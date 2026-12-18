@@ -8,6 +8,7 @@
 import { createHash } from 'node:crypto';
 
 export const ROW_SEP = ' · ';
+export const STAMPED = 'stamped:'; // tags the candidates of a SHORTENED row (cp #1556 R1-B1): a live row lists the tagged digest too only where the PR itself holds the item without text
 export const STAND_IN = '(left out)'; // what review-context.mjs#redactRound puts where a reviewer's free text was (lib/triage.mjs re-exports it)
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 
@@ -21,28 +22,35 @@ export const rowDigestOf = (head, textDigest) => sha256([...head, textDigest].jo
 // The row digests a shown row can stand for, or null when it does not have the shape of a row. A reader cannot tell whether the why cell is the final's own reason or CLI-written, so the digest is
 // returned for both readings; each is computed from the shown text alone, so a match against the live row digest means the shown text hashes to the live row (a changed id, decision, bucket, category,
 // author, title, content, stamp or why gives a digest no live row has). A stamped row (`text <stamp>`) uses the shown stamp as the removed text, and only when its title cell is the stand-in (and, for the own-reason reading, its why cell too).
+// A stamped row is a SHORTENED presentation, honest only where the PR holds the item without text, so its candidates carry the STAMPED tag and match only a live row that lists the tagged digest (rowsCover).
+// A why cell that is empty (a valid empty reason, trimmed by the hook to `why:`) reads as the empty reason `why: `.
 export function rowDigestCandidates(rowText) {
   const cells = String(rowText ?? '').split(ROW_SEP);
   if (cells.length !== 8) return null;
   const [head, [contentCell, titleCell, whyCell]] = [cells.slice(0, 5), cells.slice(5)];
-  if (head.some((c) => c === '') || !/^"[^"]*"$/.test(titleCell) || !whyCell.startsWith('why: ')) return null;
+  if (head.some((c) => c === '') || !/^"[^"]*"$/.test(titleCell) || !(whyCell === 'why:' || whyCell.startsWith('why: '))) return null;
   const stamp = /^text ([0-9a-f]{64})$/.exec(contentCell)?.[1];
   if (stamp === undefined && !/^content [0-9a-f]{12}$/.test(contentCell)) return null;
   // A stamp stands for the title and (when it is the final's own reason) the why text, so a stamped row may show nothing there but the stand-in: free text next to a stamp would be shown to the owner
   // without being bound to anything.
   if (stamp !== undefined && titleCell !== `"${STAND_IN}"`) return null;
-  const cliWhy = whyCell.slice('why: '.length);
-  const asReason = stamp ?? removedTextDigest(contentCell, titleCell, whyCell);
+  const why = whyCell === 'why:' ? 'why: ' : whyCell;
+  const cliWhy = why.slice('why: '.length);
+  const asReason = stamp ?? removedTextDigest(contentCell, titleCell, why);
   const asCli = stamp ?? removedTextDigest(contentCell, titleCell, null);
+  const tag = (d) => (stamp === undefined ? d : STAMPED + d);
   const out = [];
-  if (stamp === undefined || cliWhy === STAND_IN) out.push(rowDigestOf(head, rowTextOf(asReason, null)));
-  out.push(rowDigestOf(head, rowTextOf(asCli, cliWhy)));
+  if (stamp === undefined || cliWhy === STAND_IN || cliWhy === '') out.push(tag(rowDigestOf(head, rowTextOf(asReason, null))));
+  out.push(tag(rowDigestOf(head, rowTextOf(asCli, cliWhy))));
   return out;
 }
 
-// Does a record's shown rows (`rulingRows`: one array of candidate digests per shown row, in order) cover the LIVE row digests (strings, in order)? Same count, and each live digest among that
-// row's candidates. False for anything else, and for no live rows: an absent live value fails closed.
+// The live entry of a row the PR holds without text: its digest and the same digest tagged STAMPED (a stamped shown row may stand for it). Any other live row is the plain digest string.
+export const heldRowEntry = (digest) => [digest, STAMPED + digest];
+// Does a record's shown rows (`rulingRows`: one array of candidate digests per shown row, in order) cover the LIVE rows (in order; each a digest string, or heldRowEntry's pair)? Same count, and
+// each live row has one of its digests among that row's candidates. False for anything else, and for no live rows: an absent live value fails closed.
 export function rowsCover(shown, live) {
+  const ok = (d) => typeof d === 'string' && /^(stamped:)?[0-9a-f]{64}$/.test(d);
   return Array.isArray(shown) && Array.isArray(live) && live.length > 0 && shown.length === live.length
-    && live.every((d, i) => typeof d === 'string' && Array.isArray(shown[i]) && shown[i].includes(d));
+    && live.every((d, i) => [d].flat().every(ok) && Array.isArray(shown[i]) && [d].flat().some((x) => shown[i].includes(x)));
 }

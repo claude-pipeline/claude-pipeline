@@ -20,7 +20,7 @@ import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
 import { assertPublishedHistory, establishBaseline, pastRoundHistoryProblem, readBaseline, readPublished, publishTriage, reviewContentHash, writeBaseline } from '../pipeline/lib/review-publish.mjs';
 import { adoptPublishedGrants, compareHistory, decisionsDiff, historyPreserved, redactRound, reviewLockName } from '../pipeline/lib/review-context.mjs';
-import { rowDigestCandidates } from '../pipeline/lib/ruling-rows.mjs';
+import { rowDigestCandidates, rowsCover } from '../pipeline/lib/ruling-rows.mjs';
 import { reviewEligibilityProblems, rulingContentDigest, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsRowDigests, rulingsStandOnStamps } from '../pipeline/lib/triage.mjs';
 import { OutboundScanBlocked } from '../pipeline/lib/cli.mjs';
 import { buildReviewPrompt } from '../pipeline/lib/codex.mjs';
@@ -1159,9 +1159,9 @@ test('rowDigestCandidates: every row of a full state and of its restored copy li
     const restored = full.rounds.length > 0 && JSON.stringify(full).includes(SECRET_TITLE) ? publishRedacted(t, full) : { ...full, redacted: true, rounds: full.rounds.map((r) => redactRound(r)) };
     for (const state of [full, restored]) {
       const { rows } = rulingsInventory(state);
-      const digests = rulingsRowDigests(state);
+      const digests = rulingsRowDigests(state, state.redacted ? new Set(rows.map((r) => r.split(' · ')[0])) : null); // (a restored copy: the PR holds its items without text)
       assert.equal(rows.length, digests.length);
-      rows.forEach((row, i) => assert.ok(rowDigestCandidates(row)?.includes(digests[i]), `${state.redacted ? 'restored' : 'full'} row ${i}: ${row}`));
+      rows.forEach((row, i) => assert.ok(rowsCover([rowDigestCandidates(row)], [digests[i]]), `${state.redacted ? 'restored' : 'full'} row ${i}: ${row}`));
     }
     assert.deepEqual(rulingsRowDigests(restored), rulingsRowDigests(full));
     assert.ok(rulingsInventory(restored).rows.every((r) => / · text [0-9a-f]{64} · /.test(r)), 'a stamped row shows its stamp');
