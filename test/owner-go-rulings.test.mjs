@@ -151,6 +151,26 @@ test('approvalGap: a ruling with an empty reason is approved across checkouts, b
   ownerSays(t, 'merge', reply(...shownBlock(restored)));
   assert.equal(approvalGap({ ...crossQ, ...liveOf(full, HELD) }), 'ok', 'restored dialog, full state');
 });
+// Catches (cp #1556 R2-B1): a stamped row hashes neither why form, so a reason the PR withholds ("(left out)") shown as empty, or an empty one shown as withheld, was approved by the owner's "merge".
+test('approvalGap: a stamped row whose why form is swapped against the PR copy is refused, the genuine form approves (#1556 R2-B1)', (t) => {
+  const mk = (reason) => rulingState({ hash: 'h'.repeat(40), items: [claudeItem(), arbiterItem({ final: { decision: 'REJECT', by: 'arbiter', needsHuman: false, reason } })] });
+  for (const [name, reason, genuine, swapped] of [['withheld reason', 'a long reason', ' why: (left out)', ' why:'], ['empty reason', '', ' why:', ' why: (left out)']]) {
+    const full = mk(reason);
+    const restored = restoredOf(full);
+    const [header, ...rows] = shownBlock(restored);
+    const lastRow = rows[rows.length - 1];
+    assert.match(lastRow, new RegExp(`${genuine.replace(/[()]/g, '\\$&')}\\s*$`), `the ${name} row is shown as ${genuine.trim()} in the restored copy`);
+    const swap = [header, ...rows.slice(0, -1), lastRow.replace(/ why:( \(left out\))?\s*$/, swapped)];
+    for (const live of [liveOf(restored, HELD), liveOf(full, HELD)]) {
+      ownerSays(t, 'merge', reply(...swap));
+      assert.equal(approvalGap({ ...crossQ, ...live }), 'none', `${name} shown with the other why form`);
+    }
+    for (const live of [liveOf(restored, HELD), liveOf(full, HELD)]) {
+      ownerSays(t, 'merge', reply(...shownBlock(restored)));
+      assert.equal(approvalGap({ ...crossQ, ...live }), 'ok', `${name} shown as the PR copy holds it`);
+    }
+  }
+});
 // Catches (cp #1556 R1-B3): the row path checked the header only for shape, so right rows under a header with wrong digits (a block whose digest never matched) were approved. The digits are now the row digest's
 // (the same in a full state and its restored copy) and the row path binds them.
 test('approvalGap: right rows under a header with other digits approve nothing, on the same checkout and across checkouts (#1556 R1-B3)', (t) => {

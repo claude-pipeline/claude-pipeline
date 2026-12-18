@@ -1343,8 +1343,8 @@ export function rulingsDigest(state) {
 // The per-row digests, in row order (a record's shown rows are compared with them, cp #1556: owner-go approvalsFor via the scan's rulingRowDigests); [] when there are no rulings. A restored redacted copy gives the
 // same list as the full state it was made from.
 // `held` (a Set of item ids; the final gate passes the ids the PR itself holds without text): such a row is listed as heldRowEntry, so a shortened (stamped) shown row stands for it; a row of an item the PR holds in
-// full is the plain digest, and a shortened row never approves it (cp #1556 R1-B1).
-export const rulingsRowDigests = (state, held = null) => inventoryEntries(state).map((e) => (held?.has(e.id) ? heldRowEntry(e.digest) : e.digest));
+// full is the plain digest, and a shortened row never approves it (cp #1556 R1-B1). An own-reason why the PR copy holds EMPTY is listed for the empty form only, any other for `(left out)` only (R2-B1).
+export const rulingsRowDigests = (state, held = null) => inventoryEntries(state).map((e) => (held?.has(e.id) ? heldRowEntry(e.digest, whyIsReason(e.item) && !(typeof e.item.final.reason === 'string' && e.item.final.reason !== '')) : e.digest));
 // sha256 hex of the per-row digests joined by a newline (see the note above rowTextDigest); 'none' when there are no rulings.
 export function rulingsRowDigest(state) {
   const entries = inventoryEntries(state);

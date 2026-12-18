@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 
 export const ROW_SEP = ' · ';
 export const STAMPED = 'stamped:'; // tags the candidates of a SHORTENED row (cp #1556 R1-B1): a live row lists the tagged digest too only where the PR itself holds the item without text
+export const STAMPED_EMPTY = 'stamped-empty:'; // the tag of a stamped row whose own-reason why cell is EMPTY (cp #1556 R2-B1): a withheld reason shown as empty, or the reverse, is a different candidate
 export const STAND_IN = '(left out)'; // what review-context.mjs#redactRound puts where a reviewer's free text was (lib/triage.mjs re-exports it)
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 
@@ -40,17 +41,21 @@ export function rowDigestCandidates(rowText) {
   const asCli = stamp ?? removedTextDigest(contentCell, titleCell, null);
   const tag = (d) => (stamp === undefined ? d : STAMPED + d);
   const out = [];
-  if (stamp === undefined || cliWhy === STAND_IN || cliWhy === '') out.push(tag(rowDigestOf(head, rowTextOf(asReason, null))));
+  // A stamp hashes neither why form, so the own-reason candidate of a stamped row carries which one was shown: a withheld reason cannot be shown as empty, nor an empty one as withheld (cp #1556 R2-B1).
+  if (stamp === undefined) out.push(rowDigestOf(head, rowTextOf(asReason, null)));
+  else if (cliWhy === STAND_IN) out.push(STAMPED + rowDigestOf(head, rowTextOf(asReason, null)));
+  else if (cliWhy === '') out.push(STAMPED_EMPTY + rowDigestOf(head, rowTextOf(asReason, null)));
   out.push(tag(rowDigestOf(head, rowTextOf(asCli, cliWhy))));
   return out;
 }
 
-// The live entry of a row the PR holds without text: its digest and the same digest tagged STAMPED (a stamped shown row may stand for it). Any other live row is the plain digest string.
-export const heldRowEntry = (digest) => [digest, STAMPED + digest];
+// The live entry of a row the PR holds without text: its digest and the same digest tagged STAMPED (a stamped shown row may stand for it), or STAMPED_EMPTY when the row's why is the final's own reason and the PR copy
+// holds that reason empty (`emptyWhy`): only that why form may be shown. Any other live row is the plain digest string.
+export const heldRowEntry = (digest, emptyWhy = false) => [digest, (emptyWhy ? STAMPED_EMPTY : STAMPED) + digest];
 // Does a record's shown rows (`rulingRows`: one array of candidate digests per shown row, in order) cover the LIVE rows (in order; each a digest string, or heldRowEntry's pair)? Same count, and
 // each live row has one of its digests among that row's candidates. False for anything else, and for no live rows: an absent live value fails closed.
 export function rowsCover(shown, live) {
-  const ok = (d) => typeof d === 'string' && /^(stamped:)?[0-9a-f]{64}$/.test(d);
+  const ok = (d) => typeof d === 'string' && /^(stamped:|stamped-empty:)?[0-9a-f]{64}$/.test(d);
   return Array.isArray(shown) && Array.isArray(live) && live.length > 0 && shown.length === live.length
     && live.every((d, i) => [d].flat().every(ok) && Array.isArray(shown[i]) && [d].flat().some((x) => shown[i].includes(x)));
 }
