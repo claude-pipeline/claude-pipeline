@@ -2467,6 +2467,18 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
     assert.equal(bash(cmd, fake), 'allow', cmd);
   }
   assert.equal(file('Write', { file_path: `${M}/home/n.md`, content: 'x' }, fake), 'allow');
+  // R2-B2: failure caught = the holder folder counted as a protected folder for the shell standing in it, so `touch notes.md` or `npm test` run inside the repo of a linked script were refused
+  const inRepo = { ...fake, cwd: M };
+  for (const cmd of ['touch notes.md', 'npm test', 'git commit -m x', 'echo x > notes.md']) assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
+  for (const cmd of ['mv .setup x', `mv ${M}/.setup x`, `rm -rf ${M}`, 'rm -rf .setup']) assert.equal(bash(cmd, inRepo), 'deny', `in ${M}: ${cmd}`);
+});
+
+// R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
+test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
+  const WS = 'C:/Users/u/.claude/scripts';
+  const win = { ...WIN, readDir: (d) => (d === WS ? ['j.sh'] : null), readlink: (p) => (p === `${WS}/j.sh` ? '\\\\server\\share\\jobs\\job.sh' : null) };
+  assert.equal(file('Write', { file_path: '//server/share/jobs/job.sh', content: 'x' }, win, 'C:\\repo'), 'deny');
+  assert.equal(file('Write', { file_path: '//server/share/jobs/other.sh', content: 'x' }, win, 'C:\\repo'), 'allow');
 });
 
 // R1-B4: failure caught = a target on another drive than the home (D:\jobs\job.sh, home on C:) is protected in its native spelling only: a Git Bash / WSL / Cygwin write to it goes through.

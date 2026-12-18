@@ -362,14 +362,21 @@ function makeCtx(opts) {
     linked = cache.get(key);
     if (linked === undefined) { linked = walk(); cache.set(key, linked); }
   } else linked = walk();
-  // (R1-B2: the folders that hold a link target, up to the home, are ancestors too: moving or removing one leaves the protected link dangling, while the files beside the target stay writable)
+  // (R1-B2: the folders that hold a link target, up to the home: moving or removing one leaves the protected link dangling, while the files beside the target stay writable. R2-B2: a word that IS one is refused
+  // like an ancestor (hitHolder), but a shell standing in one is not "inside a protected folder". R2-B1: the walk up ends where a folder is its own parent (a share root, `//server/share/`).)
   const linkedHolders = unique(linked.flatMap((p) => {
     const out = [];
-    for (let d = pathsFor().dirname(p); d !== p && d !== '/' && d !== '.' && !/^[A-Za-z]:\/?$/.test(d) && !isInside(homePosix, d, platform); d = pathsFor().dirname(d)) out.push(d);
+    for (let d = pathsFor().dirname(p); d !== p && d !== '/' && d !== '.' && !/^[A-Za-z]:\/?$/.test(d) && !isInside(homePosix, d, platform);) {
+      out.push(d);
+      const up = pathsFor().dirname(d);
+      if (up === d) break;
+      d = up;
+    }
     return out;
   }));
+  const holders = withWindowsAliases(linkedHolders, platform);
   const roots = unique([...withWindowsAliases([...lexRoots, ...linked], platform), ...lexRoots.map((r) => realResolve(r, api)), ...linked]);
-  const ancestors = unique([...withWindowsAliases([...lexAncestors, ...linkedHolders], platform), ...lexAncestors.map((r) => realResolve(r, api))]);
+  const ancestors = unique([...withWindowsAliases(lexAncestors, platform), ...lexAncestors.map((r) => realResolve(r, api))]);
   // (the whole tree below ~/.claude, not just the protected entries and the directories that hold them: a `..` from projects/ climbs back to them)
   const treeRoots = unique([...withWindowsAliases([`${base}/.claude`], platform), realResolve(`${base}/.claude`, api)]);
   const ci = caseInsensitive(platform);
@@ -382,6 +389,7 @@ function makeCtx(opts) {
   // (one evaluation asks about the same words again and again: the answers are kept, bounded)
   const memo = (fn) => { const seen = new Map(); return (p) => { const k = String(p); let v = seen.get(k); if (v === undefined) { v = fn(k); if (seen.size < 4096) seen.set(k, v); } return v; }; };
   const pipelineHit = memo((p) => { const q = unFirm(p); return roots.some((r) => isInside(q, r, platform)); });
+  const holderHit = memo((p) => { const q = unFirm(p); return holders.some((a) => sameSpelling(q, a, platform)); });
   const pipelineAncestor = memo((p) => { const q = unFirm(p); return ancestors.some((a) => sameSpelling(q, a, platform)); });
   let rootIds = null;
   // #111: a symlink (or any other spelling) of the cwd's review folder. dev:ino of <cwd>/.review and of each existing
@@ -543,6 +551,7 @@ function makeCtx(opts) {
     hitTranscriptDir: (p) => withoutQualifier(p).some((q) => transcripts.dirs.some((re) => re.test(unFirm(q)))),
     hitTranscriptBelow: (p) => withoutQualifier(p).some((q) => transcripts.below.some((re) => re.test(unFirm(q)))),
     hitPipelineAncestor: pipelineAncestor,
+    hitHolder: holderHit, // (R2-B2: only for a word that names the folder, never for the folder a shell stands in)
     reviewFile, reviewDir, transcriptRoots,
     hitTree: (p) => { const q = unFirm(p); return treeRoots.some((r) => isInside(q, r, platform)); },
     unFirm,
@@ -1865,7 +1874,7 @@ function makeMatchers(ctx) {
             if (rl !== full && !fulls.includes(rl)) fulls.push(rl);
           }
           for (const fl of fulls) {
-            if (/[*?[]/.test(fl) ? globHit(fl) : (ctx.hit(fl) || (withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e))) return true;
+            if (/[*?[]/.test(fl) ? globHit(fl) : (ctx.hit(fl) || (withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitHolder(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e))) return true;
           }
         }
       }
