@@ -180,14 +180,14 @@ export function protectedRoots(home) {
   return PROTECTED_REL.map((r) => `${base}/${r}`);
 }
 
-// Git-bash, WSL and Cygwin spell C:\Users\u as /c/Users/u, /mnt/c/Users/u and /cygdrive/c/Users/u.
-function withWindowsAliases(paths, home, platform) {
+// Git-bash, WSL and Cygwin spell C:\Users\u as /c/Users/u, /mnt/c/Users/u and /cygdrive/c/Users/u. (R1-B4: from each path's own drive, so a link target on another drive than the home gets them too)
+function withWindowsAliases(paths, platform) {
   if (platform !== 'win32') return paths;
-  const m = /^([A-Za-z]):(\/.*)?$/.exec(posixHome(home));
-  if (!m) return paths;
-  const d = m[1].toLowerCase();
   const extra = [];
   for (const r of paths) {
+    const m = /^([A-Za-z]):(\/.*)?$/.exec(r);
+    if (!m) continue;
+    const d = m[1].toLowerCase();
     const rest = r.slice(2);
     extra.push(`/${d}${rest}`, `/mnt/${d}${rest}`, `/cygdrive/${d}${rest}`);
   }
@@ -263,7 +263,8 @@ function linkTargetRoots(lexRoots, api, readDir) {
       const link = readLink(cur);
       if (link === null) return;
       const l = toPosix(link).replace(DEVICE_PREFIX, '');
-      const target = pathsFor().normalize(isAbs(l) ? l : pathsFor().join(pathsFor().dirname(cur), l));
+      // (R1-B1: a relative link is read from the folder the link file really sits in: its folder may itself be a link, and `..` climbs out of the real one)
+      const target = pathsFor().normalize(isAbs(l) ? l : pathsFor().join(realResolve(pathsFor().dirname(cur), api), l));
       // the spelling as written; where the link file really sits (its folder resolved, the name kept: a hop is a file that must not be retargeted); and, at the end of the chain, the resolved target
       out.push(target, pathsFor().join(realResolve(pathsFor().dirname(target), api), posix.basename(target)));
       if (readLink(target) === null) { out.push(realResolve(target, api)); return; }
@@ -351,14 +352,26 @@ function makeCtx(opts) {
   ]);
   const lexAncestors = ANCESTOR_REL.map((r) => `${base}/${r}`);
   // (a caller that fakes the file system without a directory reader gets no walk of the real disk, as for lstat above)
-  const linked = unique(linkTargetRoots(lexRoots, api, opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir)));
-  // (the Windows spellings only for a target on the home's drive: withWindowsAliases rewrites a path as that drive's)
-  const homeDrive = /^([A-Za-z]):/.exec(homePosix)?.[1]?.toLowerCase();
-  const linkedAliased = platform === 'win32' ? linked.filter((p) => /^([A-Za-z]):/.exec(p)?.[1]?.toLowerCase() === homeDrive) : linked;
-  const roots = unique([...withWindowsAliases([...lexRoots, ...linkedAliased], homePosix, platform), ...lexRoots.map((r) => realResolve(r, api)), ...linked]);
-  const ancestors = unique([...withWindowsAliases(lexAncestors, homePosix, platform), ...lexAncestors.map((r) => realResolve(r, api))]);
+  // (R1-F1: one walk per evaluation, not per frame of it: kept on the evaluation's budget, by the roots and the platform, and only where the disk is read as is; an injected reader is never cached)
+  const walk = () => unique(linkTargetRoots(lexRoots, api, opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir)));
+  const cacheable = opts._budget && !opts.readDir && !opts.readlink && !opts.existsSync && !opts.realpath;
+  let linked;
+  if (cacheable) {
+    const cache = (opts._budget.linkTargets ??= new Map());
+    const key = `${platform}\0${lexRoots.join('\0')}`;
+    linked = cache.get(key);
+    if (linked === undefined) { linked = walk(); cache.set(key, linked); }
+  } else linked = walk();
+  // (R1-B2: the folders that hold a link target, up to the home, are ancestors too: moving or removing one leaves the protected link dangling, while the files beside the target stay writable)
+  const linkedHolders = unique(linked.flatMap((p) => {
+    const out = [];
+    for (let d = pathsFor().dirname(p); d !== p && d !== '/' && d !== '.' && !/^[A-Za-z]:\/?$/.test(d) && !isInside(homePosix, d, platform); d = pathsFor().dirname(d)) out.push(d);
+    return out;
+  }));
+  const roots = unique([...withWindowsAliases([...lexRoots, ...linked], platform), ...lexRoots.map((r) => realResolve(r, api)), ...linked]);
+  const ancestors = unique([...withWindowsAliases([...lexAncestors, ...linkedHolders], platform), ...lexAncestors.map((r) => realResolve(r, api))]);
   // (the whole tree below ~/.claude, not just the protected entries and the directories that hold them: a `..` from projects/ climbs back to them)
-  const treeRoots = unique([...withWindowsAliases([`${base}/.claude`], homePosix, platform), realResolve(`${base}/.claude`, api)]);
+  const treeRoots = unique([...withWindowsAliases([`${base}/.claude`], platform), realResolve(`${base}/.claude`, api)]);
   const ci = caseInsensitive(platform);
   const reviewFile = new RegExp(REVIEW_FILE_SRC, ci ? 'i' : '');
   const reviewDir = new RegExp(REVIEW_DIR_SRC, ci ? 'i' : '');

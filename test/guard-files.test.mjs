@@ -2444,6 +2444,39 @@ test('#1523 the targets of symlinks inside the config scripts folder are protect
   assert.equal(file('Write', { file_path: `${M}/.setup/memory-sync.sh`, content: 'x' }, { readlink: fake.readlink }), 'allow', 'no readDir under a faked existsSync: no walk');
 });
 
+// #1523 round 1 (R1-B1): failure caught = a relative link is read against the link's LEXICAL folder, so when the scripts folder is itself a link (~/.claude/scripts -> ~/dotfiles/scripts)
+// `../jobs/job.sh` protects the unrelated ~/.claude/jobs/job.sh and leaves the file the scheduled job really runs (~/dotfiles/jobs/job.sh) writable.
+test('#1523 R1-B1 a relative link inside a scripts folder that is itself a link is read from the folder it really sits in', () => {
+  const S = '/home/u/.claude/scripts';
+  const links = { [S]: '/home/u/dotfiles/scripts', [`${S}/job.sh`]: '../jobs/job.sh' };
+  const fake = { readDir: (d) => (d === S || d === '/home/u/dotfiles/scripts' ? ['job.sh'] : d === '/home/u' ? ['.claude', 'dotfiles'] : null), readlink: (p) => links[p] ?? null };
+  assert.equal(file('Write', { file_path: '/home/u/dotfiles/jobs/job.sh', content: 'x' }, fake), 'deny', 'the file the job really runs');
+  assert.equal(file('Write', { file_path: '/home/u/.claude/jobs/job.sh', content: 'x' }, fake), 'allow', 'an unrelated file beside the config folder');
+});
+
+// R1-B2: failure caught = a target's folder can be moved or removed (a new folder takes its place), so the protected link dangles and the next scheduled run loses its script.
+test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed; ordinary work in them stays allowed', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const links = { [`${S}/memory-sync.sh`]: `${M}/.setup/memory-sync.sh`, [`${S}/chain.sh`]: '/home/u/hops/hop1.sh', '/home/u/hops/hop1.sh': '../repos/real.sh' };
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh', 'chain.sh'] })[d] ?? null, readlink: (p) => links[p] ?? null };
+  for (const cmd of [`mv ${M}/.setup ${M}/.setup-old`, `mv ${M} /home/u/memory-old`, `rm -rf ${M}/.setup`, `rm -r ${M}`, 'mv /home/u/repos /home/u/repos-old', 'rm -rf /home/u/hops', `cd ${M} && mv .setup .setup-old`]) {
+    assert.equal(bash(cmd, fake), 'deny', cmd);
+  }
+  for (const cmd of [`git -C ${M} status`, `echo x > ${M}/home/n.md`, `ls ${M}`, `cd ${M} && git status`, `sh ${M}/.setup/memory-commit.sh "msg" home/n.md`, `echo x > ${M}/.setup/other.sh`]) {
+    assert.equal(bash(cmd, fake), 'allow', cmd);
+  }
+  assert.equal(file('Write', { file_path: `${M}/home/n.md`, content: 'x' }, fake), 'allow');
+});
+
+// R1-B4: failure caught = a target on another drive than the home (D:\jobs\job.sh, home on C:) is protected in its native spelling only: a Git Bash / WSL / Cygwin write to it goes through.
+test('#1523 R1-B4 a link target on another drive than the home is protected in its Git-bash, WSL and Cygwin spellings too', () => {
+  const WS = 'C:/Users/u/.claude/scripts';
+  const win = { ...WIN, readDir: (d) => (d === WS ? ['j.sh'] : null), readlink: (p) => (p === `${WS}/j.sh` ? 'D:\\jobs\\job.sh' : null) };
+  for (const p of ['D:\\jobs\\job.sh', '/d/jobs/job.sh', '/mnt/d/jobs/job.sh', '/cygdrive/d/jobs/job.sh']) assert.equal(file('Write', { file_path: p, content: 'x' }, win, 'C:\\repo'), 'deny', p);
+  assert.equal(file('Write', { file_path: '/d/jobs/other.sh', content: 'x' }, win, 'C:\\repo'), 'allow');
+});
+
 test('#256 R5-B1 the ~/.codex folder itself is a protected reference: a recursive copy, move, remove or cd+relative write into it is denied, plain reads stay open', () => {
   for (const cmd of [
     'cp -R /tmp/forged/. ~/.codex', 'cp -r /tmp/forged/. /home/u/.codex/', 'cp -a /tmp/forged/sessions ~/.codex/',
