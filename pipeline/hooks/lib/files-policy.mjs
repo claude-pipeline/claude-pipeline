@@ -2133,7 +2133,7 @@ function feedInfo(cmds, raw) {
     || (lineFeeds && (groupOnLine || (c.depth ?? 0) > 0 || (c.grp?.length ?? 0) > 0 || Object.values(c.ctl ?? {}).some(Boolean)));
 }
 // #1612: a digit in a ruby / perl switch cluster (`-W2pe`, `-l0pe`, `-0777pe`) that ends in the program-text switch `e` / `E`; a no-value prefix grammar only (as in shell-parse.mjs).
-const DIGIT_INLINE_SWITCH = /^-(?=[^-]*\d)(?:[adnpsSuUvwy]|W[0-2]?|T\d*|0[0-7]*|l[0-7]*)*[eE]$/;
+const DIGIT_INLINE_SWITCH = /^-(?=[^-]*\d)(?:[adnpsSuUvwy]|W[0-2]?(?![0-2])|T\d*(?!\d)|0[0-7]*(?![0-7])|l[0-7]*(?![0-7]))*[eE]$/; // (#1620: each digit run is taken whole, so a cluster parses one way only: linear, no backtracking blow-up)
 const DIGIT_SWITCH_NAME = new RegExp(`^(?:ruby|perl)${VERSION}$`); // (ruby / perl only: python's `-W2e` is a warning filter; a name known only at run time keeps the digit rule, fail closed)
 const BENIGN_INTERP_OPTS = /^(?:--no-warnings|--trace-warnings|--enable-source-maps|--harmony|-B|-u|-O|-OO|-v|-w|-T|-t|-s)$/;
 // (R9-F1) Does the interpreter run on a program of its own (a code option, or a file operand that is not `-`)? `python3`, `python3 -`, `node`, `bash -s` read their program from stdin, wherever it comes from.

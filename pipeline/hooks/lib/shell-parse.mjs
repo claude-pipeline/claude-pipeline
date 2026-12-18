@@ -1610,7 +1610,7 @@ export function pathRunRecord(argv) {
 }
 // #1612: a digit inside a ruby / perl switch cluster (`-W2pe`, `-l0pe`, `-0777pe`) still ends in the program-text switch. Only a no-value prefix grammar counts: digits follow only W, T, 0 (octal, so `-0x1e` is no match) or l, and any
 // value-taking switch (i x C D F I M m E K r) before a digit makes it no match; `-0777p` (no program text, the next word is a script file) and `-W2` are no match either.
-const DIGIT_INLINE_SWITCH = /^-(?=[^-]*\d)(?:[adnpsSuUvwy]|W[0-2]?|T\d*|0[0-7]*|l[0-7]*)*[eE]$/;
+const DIGIT_INLINE_SWITCH = /^-(?=[^-]*\d)(?:[adnpsSuUvwy]|W[0-2]?(?![0-2])|T\d*(?!\d)|0[0-7]*(?![0-7])|l[0-7]*(?![0-7]))*[eE]$/; // (#1620: each digit run is taken whole, so a cluster parses one way only: linear, no backtracking blow-up)
 const DIGIT_SWITCH_NAME = /^(?:ruby|perl)$/; // (python's `-W2e` is a warning filter: the digit grammar is ruby / perl only)
 function scriptFileOfArgv(argv) {
   if (!argv.length) return null;
