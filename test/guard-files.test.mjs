@@ -2961,6 +2961,27 @@ test('#746 D (files): a loop name also assigned plainly is allowed when one loop
   assert.match(writer.v.reason ?? '', /^the script \.\/bad2\.sh would run: the command redirects output to \/home\/u\/\.claude\/settings\.json, which is a protected pipeline file/);
 });
 
+test('#1555 (files, win32): a home spelled with an 8.3 short name (`RUNNER~1`) does not make the loop line `sh ./$v.sh; $v --version` refused; a loop script that writes a protected file still is', () => {
+  // Failure caught: on a real Windows runner (home = the temp folder under `C:\Users\RUNNER~1\...`, HOME = USERPROFILE = cwd) the real hook refused `for v in a b; do sh ./$v.sh; $v --version; done` with
+  // "a refers to a protected pipeline file ...": the startup file of the environment's own HOME was not recognised as the real home's (a `~` anywhere in its spelling counted as a tilde word), so the line's
+  // writes were judged as "unmodelled" and the bare `a` was read as a file of the folder holding .claude. Only a LEADING tilde (or one after a colon) is a tilde word.
+  const home = 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\cp-live-db-loopword-x';
+  const norm = (p) => p.replace(/\\/g, '/').toLowerCase();
+  const files = {};
+  for (const n of ['a', 'b', 'c', 'd']) files[norm(`${home}\\${n}.sh`)] = 'echo hi\n';
+  files[norm(`${home}\\w.sh`)] = `echo x > ${home.replaceAll('\\', '/')}/.claude/settings.json\n`;
+  const run = (line, env) => evaluateBashForFiles(line, { home, env, platform: 'win32', realpath: (p) => p, cwd: home, existsSync: (p) => norm(p) in files, readText: (p) => files[norm(p)] ?? null });
+  for (const line of ['for v in a b; do sh ./$v.sh; $v --version; done', 'for v in a b c; do sh ./$v.sh; $v --version; done; v=z; for v in d e; do echo $v; done']) {
+    for (const env of [{ HOME: home, USERPROFILE: home }, { HOME: home.replaceAll('\\', '/') }, {}]) {
+      const r = run(line, env);
+      assert.equal(r.decision, 'allow', `${line} -> ${r.reason ?? ''}`);
+    }
+  }
+  const twin = run('for v in a w; do sh ./$v.sh; $v --version; done', { HOME: home, USERPROFILE: home });
+  assert.equal(twin.decision, 'deny');
+  assert.match(twin.reason, /protected pipeline/);
+});
+
 test('#746 D (files): the working loop is still judged word by word, a write outside it and a second use keep the refusal', () => {
   const bad = judgedF746('for v in a bad2; do sh ./$v.sh; done; v=z; echo $v');
   assert.equal(bad.v.decision, 'deny');
