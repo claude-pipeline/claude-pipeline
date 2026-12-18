@@ -4041,8 +4041,8 @@ function carriedLoopNames(text) {
     // is a pattern label (`done) …;;`), not the loop's end. Both only read on: a real `done)` inside a case arm makes more names carried, never fewer)
     // (#1291: only a `done` in command position, after `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
     // No line-start case: `rest` begins in the loop's word list, so `for s in done b` would close at once. A closing quote or backtick may follow (`bash -c '…; done'`).
-    // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer)
-    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){!]|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))[ \t]*)(case)\s|(?<=(?:[;&\n){]|\|\||;\|)[ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
+    // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer. #1559: a keyword before `case` counts only in command position, as PROC_CASE reads it: `rg -l if case notes` opens no case)
+    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){!][ \t]*)(?:(?:do|then|else|if|elif|while|until|time)[ \t]+)*)(case)\s|(?<=(?:[;&\n){]|\|\||;\|)[ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
       // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
       // command position, so the word in `echo "test case passed"` opens no case)

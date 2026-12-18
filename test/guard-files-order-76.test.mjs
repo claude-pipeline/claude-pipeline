@@ -319,6 +319,12 @@ allow('dest=report; for stage in build test; do echo "$dest"; v=$(rg -l if case 
 allow('dest=report; for stage in build test; do echo "$dest"; v=$(grep -l -e then -e do case notes); done; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do x=$(if case $stage in build) :;; esac; then echo ok; fi); echo "$dest"; done; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do x=$(for y in a; do case $y in a) :;; esac; done); echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1559): carriedLoopNames counted `case` after a keyword anywhere (`rg -l if case notes`), so the argument words opened a case that never closed, `done |` read as a pattern label, the loop never closed,
+// `dest` counted as carried and the harmless copy after the loop was refused. A keyword counts only in command position, as in PROC_CASE.
+allow('dest=report; for stage in build test; do rg -l if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// ... while a real `case` after `do` / `then` still opens a case: its `done)` label is no loop end, so the carried name is still seen.
+deny('previous=report; for stage in build test; do if case $stage in\ndone) true;;\nesac; then :; fi; cp result "$previous"; previous=$stage; done');
+deny('previous=report; for stage in build test; do if true; then case $stage in\ndone) true;;\nesac; fi; cp result "$previous"; previous=$stage; done');
 // Failure caught (#1558): after a comment that ends in `\`, only a bare `case` on the next line opened a case, so in `if case` / `then case` the pattern's `)` closed the `<(` early, the apostrophe in the
 // next comment opened a quote, the loop's `done` was missed and the harmless copy after the loop was refused. A keyword chain after that comment's newline is command position, as after a `;`.
 allow('dest=report; for stage in build test; do echo "$dest"; cat <(# note \\\n if case $stage in item)# don\'t expand this\n echo ok;; esac; then :; fi); done; dest=$stage; cp result "$dest"');
