@@ -1041,3 +1041,23 @@ test('triage ruling-request --ask --recommend reject: a checkout with uncommitte
   assert.match(r.output.recommendRefused, /uncommitted changes/);
   assert.equal(typeof r.output.ask?.askId, 'string', 'the neutral dialog is still issued');
 });
+
+test('whatWasDoneOf: heading look-alikes inside certain top-level fences no longer drop the row; any uncertainty still does', () => {
+  // failure caught (cp #1568): a PR body quoting the PR template in a column-0 fenced block lost its "What was done" row, because the fail-safe counted the quoted heading
+  assert.equal(whatWasDoneOf('Template:\n```md\n## In plain English\nEXAMPLE text\n```\n\n## In plain English\nReal summary.\n\n## Tests\nnot shown'), 'Real summary.');
+  assert.equal(whatWasDoneOf('~~~md\n## In plain English\nEXAMPLE\n~~~\n## In plain English\nReal summary.'), 'Real summary.');
+  // the quoted block after the real section stays out of the row's way too
+  assert.equal(whatWasDoneOf('## In plain English\nReal summary.\n\n## Notes\n```md\n## In plain English\nEXAMPLE\n```'), 'Real summary.');
+  // failure caught: a fence-like line indented or after a list / quote marker ANYWHERE (here after the heading) makes the scanner's fence tracking uncertain, so a wrong row could show: no row
+  assert.equal(whatWasDoneOf('```md\n## In plain English\nEXAMPLE\n```\n\n## In plain English\nReal.\n\n- ```sh\n  x\n  ```'), null);
+  assert.equal(whatWasDoneOf('```md\n## In plain English\nEXAMPLE\n```\n\n## In plain English\nReal.\n\n  ~~~\n  x\n  ~~~'), null);
+  assert.equal(whatWasDoneOf('```md\n## In plain English\nEXAMPLE\n```\n\n## In plain English\nReal.\n\n> ```sh\n> x\n> ```'), null);
+  // failure caught: a look-alike outside any fence (indented code, quote, list, a second real heading) shown as, or hiding, the summary
+  const fenceFirst = '```md\n## In plain English\nEXAMPLE\n```\n\n';
+  for (const extra of ['    ## In plain English\n    indented', '> ## In plain English\n> quoted', '- ## In plain English\n  listed', '## In plain English\nSecond']) {
+    assert.equal(whatWasDoneOf(`${fenceFirst}## In plain English\nReal.\n\n${extra}`), null, extra);
+  }
+  // failure caught: an unclosed fence swallowing the rest of the body; its look-alike must not be ignored, or the row would carry the swallowed example text
+  assert.equal(whatWasDoneOf('## In plain English\nReal.\n\n```md\n## In plain English\nEXAMPLE (never closed)'), null);
+  assert.equal(whatWasDoneOf('```md\n## In plain English\nEXAMPLE (never closed)\n\n## In plain English\nReal?'), null);
+});
