@@ -1060,4 +1060,11 @@ test('whatWasDoneOf: heading look-alikes inside certain top-level fences no long
   // failure caught: an unclosed fence swallowing the rest of the body; its look-alike must not be ignored, or the row would carry the swallowed example text
   assert.equal(whatWasDoneOf('## In plain English\nReal.\n\n```md\n## In plain English\nEXAMPLE (never closed)'), null);
   assert.equal(whatWasDoneOf('```md\n## In plain English\nEXAMPLE (never closed)\n\n## In plain English\nReal?'), null);
+  // failure caught (cp #1617 review R1-B1): a comment on a fence line inside the block, stripped before scanning, turned `~~~ <!-- x -->` into a closer, so the example was dropped and the second look-alike showed as the summary; any comment in the body makes the fences uncertain
+  assert.equal(whatWasDoneOf('~~~\n## In plain English\nFirst example.\n~~~ <!-- literal -->\n## In plain English\nSecond example.\n## Notes\n~~~md\n~~~'), null);
+  assert.equal(whatWasDoneOf('<!--\n~~~\n-->\n## In plain English\nFirst.\n~~~\n## In plain English\nSecond.'), null);
+  // failure caught (R1-B2): fence markers inside HTML blocks paired up as one fence across a real heading; a line outside the fences that starts with `<` makes the fences uncertain
+  assert.equal(whatWasDoneOf('<pre>\n~~~\n</pre>\n\n## In plain English\nFirst.\n\n<pre>\n~~~\n</pre>\n\n## In plain English\nSecond.'), null);
+  // failure caught (R1-B3): a lone carriage return is a line ending the scanner does not split on, hiding a closing fence; a lone CR makes the fences uncertain
+  assert.equal(whatWasDoneOf('~~~\nExample\r~~~\n## In plain English\nFirst.\n~~~\nExample\r~~~\n## In plain English\nSecond.'), null);
 });

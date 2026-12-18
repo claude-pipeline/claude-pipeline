@@ -762,11 +762,12 @@ function mergePickFrom(values, many) {
   return { pick: values.recommend, reason };
 }
 
-// The "What was done" row of the merge dialog: the PR body's `## In plain English` section (heading case-insensitive; up to the next heading of the same or a higher level, or the end; fenced code blocks and 4-space-indented code are never headings (a run of three or more backticks with another backtick later on the same line is an inline code span, not a fence, also after a list or quote marker); the row is left out when the heading appears more than once, or only indented, or an indented or list code block comes before it; a look-alike inside a fenced block is ignored only when every fence-like line of the whole body is at column 0 and the last fence is closed, otherwise any look-alike anywhere, even in examples, counts), comments dropped, white space collapsed,
+// The "What was done" row of the merge dialog: the PR body's `## In plain English` section (heading case-insensitive; up to the next heading of the same or a higher level, or the end; fenced code blocks and 4-space-indented code are never headings (a run of three or more backticks with another backtick later on the same line is an inline code span, not a fence, also after a list or quote marker); the row is left out when the heading appears more than once, or only indented, or an indented or list code block comes before it; a look-alike inside a fenced block is ignored only when every fence-like line of the whole body is at column 0 and the last fence is closed, and the body has no comment, no lone carriage return and no line outside the fences starting with `<` (HTML blocks), otherwise any look-alike anywhere, even in examples, counts), comments dropped, white space collapsed,
 // common typographic punctuation mapped to ASCII, printable ASCII only, at most MERGE_DONE_MAX characters (cut at a word with "..."). null when the body has no such section or it is empty. Untrusted text: it only ever becomes the one row the click verifier re-checks.
 export const MERGE_DONE_MAX = 600;
 export function whatWasDoneOf(body) {
-  const lines = String(body ?? '').replace(/<!--[\s\S]*?-->/g, ' ').split(/\r?\n/);
+  const raw = String(body ?? '');
+  const lines = raw.replace(/<!--[\s\S]*?-->/g, ' ').split(/\r?\n/);
   // each line's heading level (0 = not a heading): a fence opens at 3+ backticks or tildes (up to 3 spaces in) and closes at the same character, at least as long
   let fence = null;
   const inFence = [];
@@ -780,13 +781,13 @@ export function whatWasDoneOf(body) {
   });
   // fail-safe: any line that looks like the heading (after spaces, blockquote markers, list markers; fences ignored) must be exactly one, at column 0 and seen as a heading above; otherwise no row
   const lookalike = /^(?:[ \t]|>|(?:[-*+]|\d{1,9}[.)])[ \t])*#{1,6}[ \t]+in plain english[ \t#]*$/i;
-  // a look-alike inside a fence is ignored only when the scanner's fence tracking is certain: no fence-like line anywhere is indented or after a quote / list marker, and no fence is left open at the end (it would swallow the rest)
+  // a look-alike inside a fence is ignored only when the scanner's fence tracking is certain: no fence-like line anywhere is indented or after a quote / list marker, and no fence is left open at the end (it would swallow the rest); a comment (it is stripped above, which can change fence lines), a lone CR (a line ending the split below misses) or an HTML-block line outside the fences (its fence-like lines are literal) also make it uncertain
   const nested = /^((?:[ \t]|>|(?:[-*+]|\d{1,9}[.)])[ \t])*)(`{3,}|~{3,})/;
   const nestedFence = (l) => {
     const m = nested.exec(l);
     return m !== null && m[1] !== '' && !(m[2][0] === '`' && l.slice(m[0].length).includes('`'));
   };
-  const fencesCertain = fence === null && !lines.some(nestedFence);
+  const fencesCertain = fence === null && !lines.some(nestedFence) && !raw.includes('<!--') && !/\r(?!\n)/.test(raw) && !lines.some((l, i) => !inFence[i] && /^ {0,3}</.test(l));
   const looks = lines.flatMap((l, i) => (lookalike.test(l) && !(fencesCertain && inFence[i]) ? [i] : []));
   if (looks.length !== 1 || !/^#{1,6}[ \t]+in plain english[ \t#]*$/i.test(lines[looks[0]]) || level[looks[0]] === 0) return null;
   const start = looks[0];
