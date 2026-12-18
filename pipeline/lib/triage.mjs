@@ -1499,9 +1499,11 @@ export function substituteRefusal(state, gate = DEFAULT_GATE) {
 }
 
 // `Rulings <digest first 12>` then the rows, one per line; '' when there are none.
+// #1556: the rows of a restored REDACTED copy hold stand-ins only, so a changed reason or text would leave them (and a full-text header) unchanged. A block whose rows stand on stamps therefore takes its header from
+// rulingsRowDigest, which hashes each row's stamp: the owner's "merge" on that block no longer covers a ruling whose text changed. Any other state keeps the header (and so the whole block) it always had.
 export function rulingsBlock(state) {
   const { rows } = rulingsInventory(state);
-  return rows.length === 0 ? '' : [`Rulings ${rulingsDigest(state).slice(0, 12)}`, ...rows].join('\n');
+  return rows.length === 0 ? '' : [`Rulings ${(rulingsStandOnStamps(state) ? rulingsRowDigest(state) : rulingsDigest(state)).slice(0, 12)}`, ...rows].join('\n');
 }
 
 // Did a round LATER than this item's current implementation mark ask whether the fix is real (round.confirmFixed lists its id)? An item re-marked after an earlier confirmation

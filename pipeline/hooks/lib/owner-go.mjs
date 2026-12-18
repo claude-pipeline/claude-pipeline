@@ -1278,10 +1278,11 @@ function ownedBy(list, { grant = false, home } = {}) {
 // `undefined` (absent, a caller that forgot) means "no hold" and fails closed.
 // `rulings` (plan 2026-11-05-claude-rulings E11): the sha256 the live scan holds for the Rulings block (rulingsBlockDigest, 'none' without one); the record's `rulings` must equal it, an absent
 // field reading as 'none', so a record without a block never covers a PR with rulings and the other way round. `rulings: null` (only the gated route) compares nothing.
-// `rulingsAlt` (#1556; --owner-go only): ONE more block digest the record's `rulings` may equal, the digest of the block a restored REDACTED copy of the same full state shows (the owner may have
-// approved from a checkout that holds that copy). The CLI computes it from its own full state, never from a record; absent / null / 'none' adds nothing. The other direction (an approval of the full
-// block read by a checkout that holds the copy) gets no alternate and stays refused.
-const approvalsFor = ({ repo, pr, head, items, areas, hold, rulings, rulingsAlt, ...opts }) => {
+// `rulingsAlt` (#1556; --owner-go only): ONE more block digest the record's `rulings` may equal, the digest of the block a checkout restored from the PR's published REDACTED copy shows (the owner may have
+// approved from such a checkout). The CLI computes it from the verified published copy, never from a record; absent / null / 'none' adds nothing. The other direction (an approval of the full
+// block read by a checkout that holds the copy) gets no alternate and stays refused. `rulingsOther: true` (the refusal's diagnosis only) asks the opposite question: is there a matching, owner-confirmed
+// record that carries a Rulings digest other than the wanted one (and the alternate)? It never approves anything.
+const approvalsFor = ({ repo, pr, head, items, areas, hold, rulings, rulingsAlt, rulingsOther, ...opts }) => {
   const key = repoKey(repo);
   if (key === null || !/^[0-9a-f]{40}$/.test(String(head)) || typeof items !== 'string') return [];
   const wantAreas = areas === null ? null : areasDigest(areas);
@@ -1291,7 +1292,9 @@ const approvalsFor = ({ repo, pr, head, items, areas, hold, rulings, rulingsAlt,
   const moves = movesOf(opts);
   return readApprovals(opts).filter((r) => r.requests.some((q) => sameRepo({ recorded: q.repo, recordedAt: r.ts, current: key, moves }) && q.pr === pr && q.head.length >= HEAD_CHARS && head.startsWith(q.head) && q.items === items
     && (wantAreas === null || (typeof q.areas === 'string' ? q.areas : 'none') === wantAreas)
-    && (wantRulings === null || (typeof q.rulings === 'string' ? q.rulings : 'none') === wantRulings || (altRulings !== null && q.rulings === altRulings))
+    && (rulingsOther === true
+      ? typeof q.rulings === 'string' && q.rulings !== 'none' && q.rulings !== wantRulings && q.rulings !== altRulings
+      : wantRulings === null || (typeof q.rulings === 'string' ? q.rulings : 'none') === wantRulings || (altRulings !== null && q.rulings === altRulings))
     && (wantHold === null || ((typeof q.hold === 'string' ? q.hold : 'none') === wantHold.id && (typeof q.holdBlock === 'string' ? q.holdBlock : 'none') === wantHold.digest))));
 };
 export function approvalGap(q) {

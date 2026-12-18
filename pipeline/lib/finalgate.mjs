@@ -26,7 +26,7 @@ import { loadState } from './state.mjs';
 import { parseYaml } from './yaml.mjs';
 import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps, RULING_TEXT_KEY, rulingTextStamp, textGone, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
 import { newerFormatText, readPublished, reviewContentHash as stateContentHash, sameAsPublished } from './review-publish.mjs';
-import { canonicalJson, redactRound, sha256 } from './review-context.mjs';
+import { canonicalJson, sha256 } from './review-context.mjs';
 import { verifyOwnerGrants } from './owner-grants.mjs';
 import { docsExemptFrom } from './docs-exempt.mjs';
 import { readReviewGate } from './model-floor.mjs';
@@ -1082,12 +1082,9 @@ const shortenedAgainst = (local, published) => {
     return rulingTextStamp(i) !== undefined && !sameAsFull;
   }).map((i) => i.id));
 };
-// #1556: the block a restored REDACTED copy of exactly this FULL state would show (its rounds through the same redactRound the published copy gets), as a digest: the shortened view the owner may have approved
-// from another checkout. Computed here from the local state, never read from a record; null for a state that is itself a redacted copy (it shows what it shows) and for one without rulings.
-const shortViewDigest = (state, block) => (block === '' || state?.redacted === true ? null : rulingsBlockDigest(rulingsBlock({ ...state, redacted: true, rounds: (state.rounds ?? []).map((r) => redactRound(r)) })));
 const rulingsOf = (state) => {
   const block = rulingsBlock(state);
-  return { block, digest: rulingsDigest(state), rowDigest: rulingsRowDigest(state), onStamps: rulingsStandOnStamps(state), blockDigest: rulingsBlockDigest(block), blockDigestShort: shortViewDigest(state, block), count: rulingsInventory(state).count };
+  return { block, digest: rulingsDigest(state), rowDigest: rulingsRowDigest(state), onStamps: rulingsStandOnStamps(state), blockDigest: rulingsBlockDigest(block), count: rulingsInventory(state).count };
 };
 
 export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep = defaultSleep, env, branch }) {
@@ -1154,7 +1151,10 @@ export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep 
   const eligibility = reviewEligibilityProblems(local, readReviewGate({ env }), { holdsMerge: (sha) => headHoldsCommit(sha, { cwd: root }) });
   if (eligibility.length > 0) return fail(`${eligibility.join('; ')}`, rulings);
   if (sub.refusal !== null) return fail(`${sub.refusal.error}: ${sub.refusal.reason}`, rulings);
-  return { ...check('review-complete', true, `review complete for content ${short(liveHash)}, state equal to the published one${rulings.count > 0 ? `; ${rulings.count} dismissal(s) in the Rulings block` : ''}`), rulings, substitute: sub };
+  // #1556: where the PR holds a REDACTED copy (the one just verified equal to this state, its rulings text and stamps checked above), a checkout restored from it shows ITS block: that block's digest is the one
+  // alternate an owner's "merge" may carry. Read from the verified published copy, never from this state's own `redacted` flag (sticky on a checkout that added a full-text round) and never for a PR published in full.
+  const blockDigestShort = published.state?.redacted === true && rulings.count > 0 ? rulingsBlockDigest(rulingsBlock(published.state)) : null;
+  return { ...check('review-complete', true, `review complete for content ${short(liveHash)}, state equal to the published one${rulings.count > 0 ? `; ${rulings.count} dismissal(s) in the Rulings block` : ''}`), rulings: { ...rulings, blockDigestShort }, substitute: sub };
 }
 
 // `exemptHold` (Rev-4 8): the labels check ignores needs-human for the eligible hold the owner's "merge" names; nothing else does.
@@ -1283,7 +1283,7 @@ export async function evaluateOwnerGo({ root, config, pr, gh, env, sleep = defau
     rulings: completion.rulings.block,
     rulingsDigest: completion.rulings.digest,
     rulingsBlockDigest: completion.rulings.blockDigest,
-    // #1556: the digest of the same block as a restored redacted copy of this full state shows it (null: none; the state is itself a copy), and whether THIS checkout holds such a copy (rows on stamps).
+    // #1556: the digest of the block a checkout restored from the PR's REDACTED copy shows (null: the PR holds no such copy, or there are no rulings), and whether THIS checkout holds such a copy (rows on stamps).
     rulingsBlockDigestShort: completion.rulings.blockDigestShort ?? null,
     rulingsOnStamps: completion.rulings.onStamps === true,
     rulingCount: completion.rulings.count,
