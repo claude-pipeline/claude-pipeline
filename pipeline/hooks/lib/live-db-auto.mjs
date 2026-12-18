@@ -482,7 +482,7 @@ function autoCheck({ home, entry, server, name, query, session, now, leftMs, env
   if (charProblem !== null) return notEligible(charProblem);
   // #1502: a character outside plain ASCII and the short symbol list is never auto-applied (see MARKER_SAFE_SYMBOLS)
   const fold = typeof query === 'string' ? foldMarkerSafe(query) : { folded: '' };
-  if (fold.char) return notEligible(`the file holds ${fold.char} on line ${fold.line}, a character outside plain ASCII and the short symbol list: a look-alike letter could hide an apply-after-deploy marker, so it takes the owner's go`);
+  if (fold.char) return notEligible(`the file holds ${fold.char} on line ${fold.line}, a character outside plain ASCII and the short symbol list: a look-alike letter could hide an apply-after-deploy marker, so it takes the owner's go${AFTER_DEPLOY_RE.test(query) ? '; the file is also marked apply-after-deploy: give the go only after the deploy' : ''}`); // (#1572: the marker is still the timing of that go)
   // a marked file waits for the production deploy when the owner registered it (`pipeline db-refs after-deploy on`: environment + bot; an entry with cutoff-era keys reads as not registered); otherwise it keeps the owner's click after the deploy
   const marked = markedAfterDeploy(query, fold.folded);
   const registered = typeof entry.deployEnv === 'string' && typeof entry.deployBot === 'string';

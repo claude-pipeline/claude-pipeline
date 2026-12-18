@@ -850,6 +850,28 @@ test('auto: a file with a non-ASCII character outside the short symbol list is n
   }
 });
 
+test('auto: a marked file that also holds an unlisted character keeps the after-deploy timing in its refusal (#1572)', async (t) => {
+  // Failure caught: the character refusal came before the marker check, so a file marked apply-after-deploy that also holds `é` was told only "takes the owner's go", and the owner gave the go before the deploy.
+  const timing = /give the go only after the deploy/;
+  const marked = await autoScene(t);
+  const mq = `-- pipeline: apply-after-deploy\nSELECT 'caf\u00e9';\n${SQL}`;
+  marked.answer = () => ghBase({ text: mq });
+  const r = apply(marked, { query: mq });
+  assert.equal(r.decision, 'deny');
+  assert.match(r.reason, /U\+00E9 on line 2/);
+  assert.match(r.reason, timing);
+  assert.deepEqual(hist(marked), []);
+  // ... and without the marker the refusal says nothing about the deploy.
+  const plain = await autoScene(t);
+  const pq = `SELECT 'caf\u00e9';\n${SQL}`;
+  plain.answer = () => ghBase({ text: pq });
+  const p = apply(plain, { query: pq });
+  assert.equal(p.decision, 'deny');
+  assert.match(p.reason, /U\+00E9 on line 1/);
+  assert.doesNotMatch(p.reason, timing);
+  assert.doesNotMatch(p.reason, /after the deploy/);
+});
+
 test('auto: a file the go path refuses for its characters gets that reason, not the non-ASCII "takes the owner\'s go" one (#1502)', async (t) => {
   // Failure caught: a file with a bidirectional-text control or U+FFFD is told "it takes the owner's go" though the go path refuses it ("the owner applies it"), so the owner is pointed at a go that cannot work.
   for (const [query, want] of [[`-- a ‮ b\n${SQL}`, /bidirectional-text character/], [`-- a � b\n${SQL}`, /not valid UTF-8/]]) {
