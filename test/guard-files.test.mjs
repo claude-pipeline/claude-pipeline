@@ -2377,6 +2377,8 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
   for (const cmd of [
     `ruby -W2pe 'gsub(/x*/,"y")' notes.md`, `ruby -W2 -pe 'gsub(/x*/,"y")' notes.md`, `perl -l0pe 's/x*/y/' notes.md`, `perl -0777pe 's/x*/y/' notes.md`, `perl -i -0777pe 's/x*/y/' notes.md`,
+    // (#1620: ruby's -W takes ONE level digit and the next digit starts a -0 switch, so the program text is still inline code)
+    `ruby -W20e 'puts 1' notes.md`, `ruby -W10pe 'gsub(/x*/,"y")' notes.md`, `ruby -W00e 'puts 1' notes.md`,
     // (a digit-led word AFTER the script operand is the script's own argument, never inline code)
     `python3 render.py --offset -2em --caption 'See .claude-plugin/plugin.json for defaults'`, `python3 render.py --pad -1e3 --size -10px --caption 'See .claude-plugin/plugin.json for defaults'`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
