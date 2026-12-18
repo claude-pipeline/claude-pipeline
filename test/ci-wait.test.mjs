@@ -2287,6 +2287,21 @@ test('#1211 + #743: a still-running advisory check is neither waited on nor list
   assert.equal(beside.elapsed(), 60_000);
 });
 
+// Catches (R5-B1): an advisory job that is the only job of its own still-running Actions workflow put back into `others` through that workflow run, hanging the wait until --timeout.
+test('#1211 + #743 (R5-B1): an active workflow run whose only check runs are advisory is not waited on; one that also holds a non-advisory check run still is', async () => {
+  const run = (extra) => ({ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, ...extra });
+  const world = (checkRuns) => ({ classic: present('A'), timeline: readyTimeline, advisory: ['claude-review'], headRuns: [run()], checkRuns: [cr('A', 'success', { id: 1 }), ...checkRuns] });
+  const only = sim(world([cr('claude-review', null, { id: 2, check_suite: { id: 7 } })]), { timeoutMs: 60_000 });
+  const r = await only.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.deepEqual(r.output.others, []);
+  assert.equal(only.elapsed(), 0, 'the advisory-only workflow run is not waited on');
+  const beside = sim(world([cr('claude-review', null, { id: 2, check_suite: { id: 7 } }), cr('SQL arms', null, { id: 3, check_suite: { id: 7 } })]), { timeoutMs: 60_000 });
+  const b = await beside.run();
+  assert.deepEqual(b.output.others.map((o) => o.name), ['SQL arms', 'Claude review']);
+  assert.equal(beside.elapsed(), 60_000);
+});
+
 test('#1211 (deny): a red non-required check NOT listed as advisory still ends the wait failed, even beside an advisory one; no advisory list read = none', async () => {
   const mixed = await sim({
     classic: present('A'), timeline: readyTimeline, advisory: ['claude-review'],

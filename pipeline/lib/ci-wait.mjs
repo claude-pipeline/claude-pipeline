@@ -848,6 +848,12 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     if (readers.headRuns) {
       for (const w of (await getHeadRuns(pr)) ?? (await readers.headRuns(head))) {
         if (w && ACTIVE_WORKFLOW_RUN.has(w.status)) {
+          // an advisory job is not waited on: neither is its own workflow run when every check run of that run's suite is advisory (R5-B1; the workflow and job names differ, so the suite is the link)
+          const suiteRuns = w.check_suite_id === undefined || w.check_suite_id === null ? [] : obs.checkRuns.filter((r) => r?.check_suite?.id === w.check_suite_id);
+          if (suiteRuns.length > 0) {
+            const advisoryNames = await advisorySet();
+            if (suiteRuns.every((r) => advisoryNames.has(r?.name))) continue;
+          }
           anyActiveRun = true;
           others.push({ name: w.name ?? `workflow run ${w.id ?? '?'}`, status: w.status, url: w.html_url ?? null });
         }
