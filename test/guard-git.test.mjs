@@ -3603,3 +3603,11 @@ test('#1562: a command, gh group or option named like an Object.prototype member
     assert.equal(v.decision, 'allow', `${l}: ${v.reason ?? ''}`);
   }
 });
+
+// #1581: the home startup file `bash -l` reads is judged on a copy of the alias tables; the copy was a plain object, so `gh constructor x` / `git toString` in that file crashed the check ("alias.startsWith is not a function").
+// Failure caught: a false refusal of `bash -l script.sh` whenever the startup file holds a prototype-named git / gh subcommand.
+test('#1581: a prototype-named git / gh subcommand in the startup file `bash -l` reads is judged, never an internal error', () => {
+  const files = { [resolve('/home/u/.bash_profile')]: 'gh constructor x\ngit toString\ngit constructor\n', [resolve('/work/repo/s.sh')]: 'echo hi\n' };
+  const v = evaluate('bash -l /work/repo/s.sh', { readText: (p) => files[resolve(p)] ?? null, pathExists: (p) => resolve(p) in files });
+  assert.equal(v.decision, 'allow', v.reason ?? '');
+});
