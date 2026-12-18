@@ -611,3 +611,4 @@ full record.
 - 2026-12-18 · #1582 · Guard: a Windows home with a short name (RUNNER~1) no longer makes the loop-script line refused (#1555) · risk unknown · rounds 0 · arbiter 0 · awaiting-review · Codex 7d: 1156 runs (373 high)
 - 2026-12-18 · #1576 · Guard: git status -u before a checkout push, and if case after a backslash comment, no longer refused (#1540 #1558) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 1174 runs (385 high)
 - 2026-12-18 · #1585 · Guard: a command word named like a built-in JavaScript key (constructor, __proto__) is judged, not an internal error (#1562) · risk high · rounds 2 · arbiter 2 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 1195 runs (392 high)
+- 2026-12-18 · #935 · ci-wait waits for running non-required checks on every PR (#743) · risk high · rounds 6 · arbiter 6 (fix-verify 2, opus 1) · awaiting-owner-merge · Codex 7d: 1199 runs (392 high)
