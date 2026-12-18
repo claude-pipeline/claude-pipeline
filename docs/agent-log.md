@@ -615,3 +615,4 @@ full record.
 - 2026-12-18 · #1582 · Guard: a Windows home with a short name (RUNNER~1) no longer makes the loop-script line refused (#1555) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 1207 runs (394 high)
 - 2026-12-18 · #1588 · Guard: a separate -I folder no longer hides perl/ruby program text (#1563) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1207 runs (394 high)
 - 2026-12-18 · #1578 · Codex review: a GitHub rate limit at the final check before saving no longer loses the paid answer (#1564) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1210 runs (394 high)
+- 2026-12-18 · #1585 · Guard: three more lookups a built-in JavaScript word (constructor, __proto__) could fool (#1562, after #1577) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 1212 runs (395 high)
