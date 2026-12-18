@@ -221,7 +221,11 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
     const optional = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined && v !== null));
     writeJsonAtomic(statusPath, { version: STATUS_VERSION, state: st, checkedAt, installedSha: i, mainSha: m, ...optional });
   };
-  const done = (exitCode, o, silent = false) => ({ exitCode, compact: true, ...(silent ? { silent: true } : {}), output: { mode: 'scheduled', home, ...o } });
+  // The cleanup's warnings (R1-B10): the installed job runs with --json, where `say` writes nothing, so they ride in the result (and a current run that would be silent is not, so they reach the job's log).
+  let cleanupWarnings = [];
+  const done = (exitCode, o, silent = false) => ({
+    exitCode, compact: true, ...(silent && cleanupWarnings.length === 0 ? { silent: true } : {}), output: { mode: 'scheduled', home, ...o, ...(cleanupWarnings.length ? { cleanupWarnings } : {}) },
+  });
   // A good run (nothing to do, or installed) ends every streak and forgets every notice, so the next failure tells the owner again.
   const clearState = () => { state = {}; persist(); };
   // Tell the owner once per key; a notify that throws is not marked told, so the next run tries again.
@@ -291,7 +295,8 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
   // Old pipeline-versions/ folders (#1525) are cleaned up on every run, whatever else this run decides. Never fails the run.
   try {
     const cleaned = await auto.cleanupVersions?.({ home, env, accountHome: auto.accountHome ?? accountHome() });
-    for (const warning of cleaned?.warnings ?? []) say(`scheduled update: ${warning}`);
+    cleanupWarnings = (Array.isArray(cleaned?.warnings) ? cleaned.warnings : []).map((w) => String(w).slice(0, 400)).slice(0, 10);
+    for (const warning of cleanupWarnings) say(`scheduled update: ${warning}`);
   } catch { /* a failed cleanup is retried by the next run */ }
 
   try {

@@ -169,7 +169,13 @@ async function verifyInstalled({ home, main, env }) {
 // The scheduled run's cleanup of retired pipeline-versions/ folders (#1525): the live-work scan is asked only when it can change an answer, and a scan that fails or
 // overruns leaves only the 3-day rule. Only the account's own claude-home (<account home>/.claude): the unattended installer refuses any other home, and so does this (R1-B10).
 async function removeOldVersions({ home, env, accountHome: account }) {
-  if (account && !samePath(canonicalPath(home), canonicalPath(path.join(account, '.claude')))) return { removed: [], kept: [], warnings: [] };
+  if (account) {
+    const mine = canonicalPath(home);
+    const own = canonicalPath(path.join(account, '.claude'));
+    // samePath reads a backslash as a separator, but in a POSIX folder name it is part of the name (`<account>\.claude` is not `<account>/.claude`): there the native spelling must match too (R1-B5).
+    if (path.sep === '/' && (mine.includes('\\') || own.includes('\\')) && mine !== own) return { removed: [], kept: [], warnings: [] };
+    if (!samePath(mine, own)) return { removed: [], kept: [], warnings: [] };
+  }
   const { cleanupVersions } = await import('../lib/installer.mjs');
   const { scanLiveWork } = await import('../lib/live-work-scan.mjs');
   return cleanupVersions(home, { scan: () => scanLiveWork({ env, deadlineAt: Date.now() + 30_000 }) });

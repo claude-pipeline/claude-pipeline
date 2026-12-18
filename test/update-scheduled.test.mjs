@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -118,7 +119,8 @@ test('the scheduled cleanup removes retired versions only in the account\'s own 
     const root = join(home, 'pipeline-versions');
     for (const name of ['cur', 'old']) {
       mkdirSync(join(root, name), { recursive: true });
-      writeFileSync(join(root, name, 'INSTALLED.json'), `${JSON.stringify({ folder: name })}\n`);
+      writeFileSync(join(root, name, 'a.txt'), 'listed\n');
+      writeFileSync(join(root, name, 'INSTALLED.json'), `${JSON.stringify({ folder: name, files: { 'pipeline/a.txt': createHash('sha256').update('listed\n').digest('hex') } })}\n`);
     }
     writeFileSync(join(root, 'old', '.retired'), `${new Date(Date.now() - 9 * 24 * HOUR).toISOString()}\n`);
     symlinkSync(join(root, 'cur'), join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
@@ -135,21 +137,37 @@ test('the scheduled cleanup removes retired versions only in the account\'s own 
   assert.deepEqual(await run((t) => join(t.auto.accountHome, '.claude')), ['cur'], 'the account\'s own home: the old folder goes');
 });
 
-// R1-S1: failure caught = a removal that fails on every run (permissions) leaving no trace in the scheduled log while retired folders pile up.
-test('a warning from the cleanup of old pipeline versions is logged, and the run\'s outcome is unchanged', async () => {
-  const lines = [];
-  const original = process.stderr.write;
-  process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
-  let r;
-  try {
-    const t = rig();
-    const args = ['--scheduled', '--claude-home', t.home];
-    r = await update(args, { env: {}, hasClaudeCodeAncestor: () => false, auto: { ...t.auto, cleanupVersions: async () => ({ removed: [], kept: [], warnings: ['could not remove the old pipeline version /h/pipeline-versions/x: EACCES'] }) } });
-  } finally {
-    process.stderr.write = original;
-  }
-  assert.ok(lines.some((l) => /could not remove the old pipeline version .*EACCES/.test(l)), lines.join(''));
+// R1-B10 (R1-S1): failure caught = a removal that fails on every run (permissions) leaving no trace in the scheduled log while retired folders pile up: the installed job runs with --json, where
+// nothing is written to stderr, and a run on a current install prints nothing at all.
+test('a warning from the cleanup of old pipeline versions reaches the --json result and the log line, and the run\'s outcome is unchanged', async () => {
+  const t = rig({ id: pristine(SHA_A) });
+  const warning = 'could not remove the old pipeline version /h/pipeline-versions/x: EACCES';
+  const r = await update(['--scheduled', '--json', '--claude-home', t.home], { env: {}, hasClaudeCodeAncestor: () => false, auto: { ...t.auto, cleanupVersions: async () => ({ removed: [], kept: [], warnings: [warning] }) } });
   assert.equal(r.exitCode, 0);
+  assert.equal(r.output.action, 'none');
+  assert.deepEqual(r.output.cleanupWarnings, [warning]);
+  assert.notEqual(r.silent, true, 'a current run with a warning is not silent');
+  assert.ok(printed(r).out.includes('EACCES'), 'the line the job logs');
+  const quiet = await update(['--scheduled', '--json', '--claude-home', t.home], { env: {}, hasClaudeCodeAncestor: () => false, auto: { ...t.auto, cleanupVersions: async () => ({ removed: [], kept: [], warnings: [] }) } });
+  assert.equal(quiet.silent, true, 'without warnings a current run stays silent');
+  assert.equal('cleanupWarnings' in quiet.output, false);
+});
+
+// R1-B5: failure caught = on POSIX a home named `<account>\.claude` (one folder, a literal backslash) passing the account-home gate because the backslash was read as a separator, so its retired folders were removed.
+test('the scheduled cleanup does not take `<account>\\.claude` (a literal backslash in the name) for the account\'s own claude-home', { skip: process.platform === 'win32' }, async () => {
+  const t = rig();
+  mkdirSync(join(t.auto.accountHome, '.claude'), { recursive: true });
+  const home = `${t.auto.accountHome}\\.claude`;
+  const root = join(home, 'pipeline-versions');
+  for (const name of ['cur', 'old']) {
+    mkdirSync(join(root, name), { recursive: true });
+    writeFileSync(join(root, name, 'a.txt'), 'listed\n');
+    writeFileSync(join(root, name, 'INSTALLED.json'), `${JSON.stringify({ folder: name, files: { 'pipeline/a.txt': createHash('sha256').update('listed\n').digest('hex') } })}\n`);
+  }
+  writeFileSync(join(root, 'old', '.retired'), `${new Date(Date.now() - 9 * 24 * HOUR).toISOString()}\n`);
+  symlinkSync(join(root, 'cur'), join(home, 'pipeline'), 'dir');
+  await update(['--scheduled', '--json', '--claude-home', home], { env: {}, hasClaudeCodeAncestor: () => false, auto: t.auto });
+  assert.deepEqual(readdirSync(root).sort(), ['cur', 'old']);
 });
 
 test('behind: installs with expectInstalled + requireNoLiveReviews, tells the owner "pipeline updated to <sha7> (<PR title>)", status current', async () => {
