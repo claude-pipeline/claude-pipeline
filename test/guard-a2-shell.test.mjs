@@ -12,7 +12,7 @@ import { resolve, dirname, basename } from 'node:path';
 import { evaluateGitCommand } from '../pipeline/hooks/lib/git-policy.mjs';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
 import { simpleCommands, commandName, scriptFileOf, shebangShell } from '../pipeline/hooks/lib/shell-parse.mjs';
-import { sqlShellEscapes, sqlClientPlan } from '../pipeline/hooks/lib/sql-clients.mjs';
+import { sqlShellEscapes, sqlClientPlan, sqlFamilyOf } from '../pipeline/hooks/lib/sql-clients.mjs';
 
 // #262 B1b: the shell lines the SQL scanner derives from a psql input (what the policies then judge like any shell line); the scanner is shared by git-policy and files-policy
 const psqlLines = (text) => sqlShellEscapes(text, { family: 'psql' }).join('\n');
@@ -591,6 +591,13 @@ test('S4b: a relative write to a protected name after a cd into an unknown direc
 
 const OK_SQL = { 'q.sql': "-- a comment\nselect 1;\ninsert into t values ('x');\n\\set ON_ERROR_STOP on\n\\timing\n\\x\n.mode csv\n.headers on\n" };
 const EVIL = (line) => ({ 'evil.sql': line, 'ok.sql': 'select 1;' });
+
+test('#1580: a word named like an Object.prototype key is no SQL client', () => {
+  // Failure caught: sqlFamilyOf('constructor') returned the inherited function, so a variable holding `constructor` (or toString / valueOf) was read as a client of a family no model knows.
+  for (const w of ['constructor', 'toString', 'valueOf', '__proto__', 'hasOwnProperty']) assert.equal(sqlFamilyOf(w), null, w);
+  assert.equal(sqlFamilyOf('psql'), 'psql');
+  assert.equal(sqlFamilyOf('sqlite3'), 'sqlite');
+});
 
 test('S4c: a client named by a variable is the same client (files, -c text, options)', () => {
   const F = { 'x.sql': '\\! {BAD}\nselect 1;', 'm.sql': 'system {BAD}', 's.sql': '.shell {BAD}' };
