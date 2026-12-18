@@ -1,6 +1,6 @@
 // Summarises the guard deny log (<home>/.claude/pipeline-state/guard-log.jsonl, written by the two guard hooks through
 // hooks/lib/deny-log.mjs): denies per day and per reason code over the last N days, so a false-block rate can be read
-// without scraping transcripts. Read-only; a missing file is an empty summary, unreadable lines are counted in `skipped`, lines whose session id is missing or not a UUID in `nonUuid` (like `total` and `skipped`, only lines inside the --days window), neither fatal.
+// without scraping transcripts. Read-only; a missing file is an empty summary, unreadable lines are counted in `skipped`, lines whose session id is missing or not a UUID in `nonUuid` (`nonUuid`, like `total`, counts only lines inside the --days window; `skipped` counts the whole file), neither fatal.
 import { readFileSync } from 'node:fs';
 import { EXIT, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { guardLogFile } from '../hooks/lib/deny-log.mjs';
