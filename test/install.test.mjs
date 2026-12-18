@@ -9,12 +9,13 @@ import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, cpSync,
   realpathSync, symlinkSync, lstatSync, chmodSync, statSync, utimesSync,
 } from 'node:fs';
+import nodeFs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname, delimiter, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tryAcquire, release, inspect } from '../pipeline/lib/locks.mjs';
-import { cleanupVersions, markRetired, switchLink } from '../pipeline/lib/installer.mjs';
+import { cleanupVersions, markRetired, removeVersionFolder, switchLink } from '../pipeline/lib/installer.mjs';
 import {
   mergeSettings, removeOurSettings, isOurHandler, ourAllowEntries, renameWithRetry, collectDiagnostics,
   installLockName, shellRcPaths, parseArgs, buildPlan, walkFiles, safeManifestKey, GUARD_FILES_MATCHER, GUARD_GIT_MATCHER, HOOK_LOADER, joinNative,
@@ -2834,6 +2835,60 @@ test('#1565 an unlisted .DS_Store keeps a retired folder, at any depth', () => {
     assert.equal(readFileSync(join(old, where), 'utf8'), 'mine\n');
     assert.equal(c.warnings.length, 1);
   }
+});
+
+// R2-B1: failure caught = the owner saving a note in a retired folder after it passed the contents check, and the recursive removal deleting the note with the folder.
+test('#1565 a file saved in a retired folder after its last check is not deleted by the cleanup', () => {
+  const { home, old } = retiredOldFolder();
+  const realRm = nodeFs.rmSync;
+  let saved = false;
+  nodeFs.rmSync = (...args) => { if (!saved) { saved = true; writeFileSync(join(old, 'notes.txt'), 'mine\n'); } return realRm(...args); };
+  let c;
+  try { c = cleanLater(home); } finally { nodeFs.rmSync = realRm; }
+  assert.equal(saved, true, 'the removal ran');
+  assert.deepEqual(c.removed, []);
+  assert.equal(readFileSync(join(old, 'notes.txt'), 'utf8'), 'mine\n');
+  assert.equal(c.warnings.length, 1);
+  assert.equal(cleanLater(home).removed.length, 0, 'what is left is not removed on a later run either');
+  assert.equal(readFileSync(join(old, 'notes.txt'), 'utf8'), 'mine\n');
+});
+
+// R2-B3: failure caught = uninstall deleting a note saved in a retired folder (also in a nested directory) while the other folders were still being checked, because it removed the whole folder on its old inventory.
+test('#1565 the one remover for retired folders (cleanup and uninstall) removes what the manifest lists and nothing else', () => {
+  const whole = retiredOldFolder();
+  removeVersionFolder(whole.old);
+  assert.equal(existsSync(whole.old), false, 'a folder that is exactly its manifest goes, with its marker');
+  const nested = retiredOldFolder();
+  writeFileSync(join(nested.old, 'hooks', 'notes.txt'), 'mine\n');
+  assert.throws(() => removeVersionFolder(nested.old));
+  assert.equal(readFileSync(join(nested.old, 'hooks', 'notes.txt'), 'utf8'), 'mine\n');
+  assert.equal(existsSync(join(nested.old, 'INSTALLED.json')), true, 'a folder that stays is still recognised as ours');
+});
+
+// R2-B2: failure caught = an install publishing a folder while the cleanup wrote its retirement mark, leaving a stray `.retired` in the current version.
+test('#1565 a retirement mark written while the folder became the current one is taken back', () => {
+  const h = versionsHome({ 'b-new': null });
+  const realWrite = nodeFs.writeFileSync;
+  nodeFs.writeFileSync = (...args) => {
+    const r = realWrite(...args);
+    if (String(args[0]).endsWith('.retired') && String(args[0]).includes('b-new')) { rmSync(join(h.home, 'pipeline')); symlinkSync(join(h.root, 'b-new'), join(h.home, 'pipeline'), linkKind); }
+    return r;
+  };
+  try { cleanupVersions(h.home, { scan: () => [] }); } finally { nodeFs.writeFileSync = realWrite; }
+  assert.equal(realpathSync(join(h.home, 'pipeline')), realpathSync(join(h.root, 'b-new')), 'the folder became current');
+  assert.equal(existsSync(join(h.root, 'b-new', '.retired')), false, 'the current folder carries no mark');
+});
+
+// R2-B4: failure caught = a source with pipeline/.RETIRED passing the reserved-name check on a case-insensitive volume, then losing that path when the installer removes `.retired`.
+test('#1565 a source that holds pipeline/.RETIRED is refused too', () => {
+  const home = newHome();
+  const src = copyFixture();
+  mkdirSync(join(src, 'pipeline', '.RETIRED'));
+  writeFileSync(join(src, 'pipeline', '.RETIRED', 'notes.txt'), 'x\n');
+  const r = install(home, ['--json'], { source: src });
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stdout + r.stderr, /is reserved/);
+  assert.equal(existsSync(join(home, 'pipeline')), false, 'nothing was published');
 });
 
 // R1-B6: failure caught = a failed backup of the old directory AFTER the switch deleting the folder <home>/pipeline now points at (a dangling link: every hook loader denies).

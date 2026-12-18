@@ -182,7 +182,9 @@ export function buildPlan(source) {
       .filter((r) => r !== 'INSTALLED.json')
       .map((r) => ({ rel: `pipeline/${r}`, abs: path.join(pipelineDir, ...r.split('/')) }));
     // pipeline/.retired is the name of the retirement marker (a folder's own, never part of a source): the install removes it from the new folder after publishing, which would leave listed files missing (R1-B7).
-    if (entries.some((e) => e.rel === `pipeline/${RETIRED_MARK}` || e.rel.startsWith(`pipeline/${RETIRED_MARK}/`))) problems.push(`pipeline/${RETIRED_MARK} is reserved for the installer and must not be in the source`);
+    // Compared in lower case: a case-insensitive volume resolves pipeline/.RETIRED to the same entry (R2-B4).
+    const reserved = `pipeline/${RETIRED_MARK}`.toLowerCase();
+    if (entries.some((e) => { const rel = e.rel.toLowerCase(); return rel === reserved || rel.startsWith(`${reserved}/`); })) problems.push(`pipeline/${RETIRED_MARK} is reserved for the installer and must not be in the source`);
     for (const hook of ['guard-git.mjs', 'guard-files.mjs', 'owner-go.mjs', 'update-notice.mjs', 'stack-register.mjs', 'stack-dev-bind.mjs', 'stack-session-end.mjs']) {
       if (!entries.some((e) => e.rel === `pipeline/hooks/${hook}`)) problems.push(`pipeline/hooks/${hook} is missing`);
     }
@@ -1012,6 +1014,30 @@ function inspectVersionFolder(root, name, current) {
   } catch { return null; /* not ours, or unreadable: left alone */ }
 }
 
+// Removes a version folder WITHOUT recursion (R2-B1, R2-B3): only the files its own manifest lists, then INSTALLED.json and the marker; then the directories, deepest first, by rmdir.
+// A file that is not listed (one the owner saved after the folder was checked) makes an rmdir fail, so the folder stays and the error is the caller's warning: nothing unlisted is deleted.
+// INSTALLED.json and the marker go last, so a folder that stays is still recognised as ours.
+export function removeVersionFolder(dir) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'INSTALLED.json'), 'utf8').replace(/^﻿/, ''));
+  if (manifest.folder !== path.basename(dir) || !manifest.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) throw new Error(`${dir} is not a version folder of ours`);
+  const rels = Object.keys(manifest.files).filter((r) => r.startsWith('pipeline/'));
+  const files = rels.map((r) => {
+    if (!safeManifestKey(r)) throw new Error(`${dir} lists an unsafe path`);
+    return r.slice('pipeline/'.length);
+  });
+  const dirs = new Set();
+  for (const rel of files) {
+    fs.rmSync(path.join(dir, ...rel.split('/')), { force: true });
+    for (let d = path.posix.dirname(rel); d !== '.'; d = path.posix.dirname(d)) dirs.add(d);
+  }
+  for (const d of [...dirs].sort((a, b) => b.split('/').length - a.split('/').length || byCodeUnit(b, a))) fs.rmdirSync(path.join(dir, ...d.split('/')));
+  const left = fs.readdirSync(dir).filter((n) => n !== 'INSTALLED.json' && n !== RETIRED_MARK);
+  if (left.length > 0) throw new Error(`${dir} holds a file or folder that its manifest does not list: ${left[0].slice(0, 100)}`);
+  fs.rmSync(path.join(dir, RETIRED_MARK), { force: true });
+  fs.rmSync(path.join(dir, 'INSTALLED.json'), { force: true });
+  fs.rmdirSync(dir);
+}
+
 // The root of pipeline-versions/ and the current folder, or null unless <home>/pipeline is our link AND pipeline-versions/ is a real directory of this home: with another
 // link, a missing one (a switch in progress on Windows) or a root that leads into another home, "the current one" cannot be told from the rest.
 function versionsContext(home) {
@@ -1042,7 +1068,7 @@ const lookAgain = (home, name) => {
 // Removes old version folders. `scan()` answers "is anything running?": it returns the live-work entries (any entry, a scan-error included, means yes) or throws (a deadline,
 // anything: no answer). Retired >= 1 hour ago goes when the scan finds nothing; retired > 3 days ago goes whatever the scan says; a folder with no marker (its retirement was
 // never recorded, so its own age says nothing about how long ago it stopped being current) gets its marker now and is judged from the next run on. The scan is asked only when it can change an answer. A removal that fails is a warning. -> { removed, kept, warnings }.
-export function cleanupVersions(home, { scan, now = Date.now(), remove = (d) => fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } = {}) {
+export function cleanupVersions(home, { scan, now = Date.now(), remove = removeVersionFolder } = {}) {
   const result = { removed: [], kept: [], warnings: [] };
   const folders = retiredFolders(home);
   const age = (f) => now - f.retiredAt;
@@ -1064,6 +1090,9 @@ export function cleanupVersions(home, { scan, now = Date.now(), remove = (d) => 
         const fresh = lookAgain(home, f.name);
         if (!fresh || fresh.marked || !fresh.intact) { result.kept.push(f.name); continue; }
         writeRetiredMark(f.dir, new Date(now));
+        // An install can publish this very folder while the mark is being written: read the link once more and take the mark back when the folder is current now (or cannot be told) (R2-B2).
+        const after = versionsContext(home);
+        if (!after || samePath(canonicalPath(f.dir), after.current)) fs.rmSync(path.join(f.dir, RETIRED_MARK), { force: true });
       } catch (err) {
         result.warnings.push(`could not mark the old pipeline version ${f.dir} as retired: ${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`);
       }

@@ -595,7 +595,7 @@ function doUninstall(ctx) {
       // One folder that cannot be removed (a nested directory that refuses) is a warning of its own: the others and the link below still go (R1-B6).
       for (const f of retired) {
         if (!(f.marked && f.intact)) continue;
-        try { rm(f.dir); } catch (err) { warnings.push(`could not remove the old pipeline version ${f.dir}: ${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`); }
+        try { I.removeVersionFolder(f.dir); } catch (err) { warnings.push(`could not remove the old pipeline version ${f.dir}: ${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`); }
       }
       if (!holdsOwnFiles) {
         try { fs.unlinkSync(I.fromRel(home, 'pipeline')); } catch { try { fs.rmdirSync(I.fromRel(home, 'pipeline')); } catch { /* gone, or reported below */ } }
