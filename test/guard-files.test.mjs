@@ -2469,8 +2469,18 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   assert.equal(file('Write', { file_path: `${M}/home/n.md`, content: 'x' }, fake), 'allow');
   // R2-B2: failure caught = the holder folder counted as a protected folder for the shell standing in it, so `touch notes.md` or `npm test` run inside the repo of a linked script were refused
   const inRepo = { ...fake, cwd: M };
-  for (const cmd of ['touch notes.md', 'npm test', 'git commit -m x', 'echo x > notes.md']) assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
-  for (const cmd of ['mv .setup x', `mv ${M}/.setup x`, `rm -rf ${M}`, 'rm -rf .setup']) assert.equal(bash(cmd, inRepo), 'deny', `in ${M}: ${cmd}`);
+  // R3-B3 / R3-F1: failure caught = a word that merely names the holder (`.`, the folder, a copy into it) counted as moving it: `git add .`, `prettier --write .` and a copy of an unrelated file into the repo were refused
+  for (const cmd of ['touch notes.md', 'npm test', 'git commit -m x', 'echo x > notes.md', 'cp /tmp/notes.md .', 'git add .', 'npx prettier --write .', `git -C ${M} add notes.md`]) assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
+  for (const cmd of ['mv .setup x', `mv ${M}/.setup x`, `rm -rf ${M}`, 'rm -rf .setup', 'rm -rf .', 'rmdir .setup', 'mv .set* x']) assert.equal(bash(cmd, inRepo), 'deny', `in ${M}: ${cmd}`);
+  // R3-B1: the same folder taken away by a filesystem MCP tool; a plain write into the repo stays open
+  assert.equal(file('mcp__filesystem__move_file', { source: `${M}/.setup`, destination: `${M}/.setup-old` }, fake), 'deny', 'MCP move_file of the holder');
+  assert.equal(file('mcp__filesystem__move_file', { source: '/tmp/a', destination: `${M}/home/a.md` }, fake), 'allow', 'MCP move_file into the repo');
+  assert.equal(file('mcp__filesystem__write_file', { path: `${M}/home/a.md`, content: 'x' }, fake), 'allow', 'MCP write_file in the repo');
+  // R3-B2: `npm ci` empties node_modules, so a link target inside one is lost with it
+  const NM = '/home/u/project/node_modules';
+  const nm = { readDir: (d) => ({ '/home/u': ['.claude', 'project'], [S]: ['local-job.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/local-job.sh` ? `${NM}/local-job/run.sh` : null) };
+  assert.equal(bash('npm ci', { ...nm, cwd: '/home/u/project' }), 'deny', 'npm ci over a node_modules that holds a link target');
+  assert.equal(bash('npm ci', { ...nm, cwd: '/home/u/other' }), 'allow', 'npm ci elsewhere');
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.

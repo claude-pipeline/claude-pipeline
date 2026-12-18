@@ -551,7 +551,8 @@ function makeCtx(opts) {
     hitTranscriptDir: (p) => withoutQualifier(p).some((q) => transcripts.dirs.some((re) => re.test(unFirm(q)))),
     hitTranscriptBelow: (p) => withoutQualifier(p).some((q) => transcripts.below.some((re) => re.test(unFirm(q)))),
     hitPipelineAncestor: pipelineAncestor,
-    hitHolder: holderHit, // (R2-B2: only for a word that names the folder, never for the folder a shell stands in)
+    hitHolder: holderHit, // (R2-B2 / R3-B3: only for what a command moves or removes, never for the folder a shell stands in or a word that merely names it)
+    holders,
     reviewFile, reviewDir, transcriptRoots,
     hitTree: (p) => { const q = unFirm(p); return treeRoots.some((r) => isInside(q, r, platform)); },
     unFirm,
@@ -1000,6 +1001,7 @@ const MCP_CONTENT_KEYS = new Set(['content', 'contents', 'text', 'newText', 'new
 // File content and prose are not scanned for protected references (a Notion page may mention ~/.claude/pipeline).
 const MCP_PROSE_KEYS = new Set([...MCP_CONTENT_KEYS, 'message', 'description', 'title', 'comment', 'summary', 'notes', 'markdown', 'html', 'prompt', 'subject', 'caption', 'label']);
 // Values of these keys are shell or program text: judged like a Bash command.
+const MCP_MOVE_VERB = /move|rename|delete|remove|(?:^|_)(?:rm|mv|del)(?:_|$)/i; // (R3-B1: the call can take a folder that holds a link target away: its paths are asked of hitHolder)
 const MCP_COMMAND_KEYS = new Set(['command', 'cmd', 'code', 'script', 'source_code', 'shell']);
 const MCP_WRITE_VERB = /write|edit|move|rename|create|delete|remove|copy|append|patch|update|set|put|upload|mkdir|chmod|make|download|snapshot|screenshot|export|save|replace|insert|truncate|link|touch|overwrite|modify|apply|store|(?:^|_)(?:rm|cp|mv|del|ln|add)(?:_|$)/i;
 // A tool that clearly only looks. Anything else is scanned for protected paths in ANY string value.
@@ -1067,7 +1069,7 @@ function evaluateMcpGeneric(tool, ti, input, opts) {
   // 1. a file write: the path keys name the targets (an exact ancestor dir counts too)
   const targets = writeVerb ? f.paths.map((t) => ({ t, candidates: resolve(t) })) : [];
   for (const { t, candidates } of targets) {
-    if (candidates.some((c) => ctx.hit(c) || ctx.hitAncestor(c) || ctx.hitTranscriptDir(c) || ctx.hitInode(c))) return deny(`${t} is a protected pipeline file or the directory that holds it (${PROTECTED_MSG})`);
+    if (candidates.some((c) => ctx.hit(c) || ctx.hitAncestor(c) || ctx.hitTranscriptDir(c) || ctx.hitInode(c) || (MCP_MOVE_VERB.test(last) && ctx.hitHolder(c)))) return deny(`${t} is a protected pipeline file or the directory that holds it (${PROTECTED_MSG})`);
   }
   if (targets.length) {
     const texts = f.contents.flatMap(variantsOf);
@@ -1837,6 +1839,8 @@ function makeMatchers(ctx) {
     return re.unreadable === true || ancestors.some((a) => re.test(a));
   };
 
+  const holderGlob = (g) => { const re = globToRe(g, ctx.ci); return re.unreadable === true || ctx.holders.some((a) => re.test(a)); };
+
   // A word that, resolved against any directory the command line has been in, lands inside a protected root (or is
   // exactly an ancestor dir when `withAncestors`). Catches what the textual scan cannot: `..` segments and relative
   // paths after `cd`.
@@ -1874,7 +1878,8 @@ function makeMatchers(ctx) {
             if (rl !== full && !fulls.includes(rl)) fulls.push(rl);
           }
           for (const fl of fulls) {
-            if (/[*?[]/.test(fl) ? globHit(fl) : (ctx.hit(fl) || (withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitHolder(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e))) return true;
+            // (R3-B3: 'holder' is asked ONLY of what a command moves or removes: the folder that holds a link target, or a glob that can match one; no other word counts as naming it)
+            if (/[*?[]/.test(fl) ? (withAncestors === 'holder' ? holderGlob(fl) : globHit(fl)) : (ctx.hit(fl) || (withAncestors === 'holder' ? ctx.hitHolder(fl) : withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e))) return true;
           }
         }
       }
@@ -7139,7 +7144,7 @@ function evaluateBashForFilesFrame(command, opts) {
               absP = unique(absP.flatMap((p) => { const wm = workspaceModules(pathsFor().dirname(p)); if (wm === null) wsCut = true; wsP.push(...(wm ?? [])); return [p]; }));
               if (wsCut) return deny(`${verbD} ${target}, in a project with more workspaces (or a deeper pattern) than the guard lists, so the node_modules \`npm ci\` empties cannot all be checked; name fewer workspaces or run it elsewhere (${PROTECTED_MSG})`); // (R4-B1: an incomplete list is no list)
             }
-            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || [...absP.filter((p) => !/[*?[`$]/.test(p)), ...wsP].some((p) => ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p) || (r.tree && [ctx.hitAncestor, ctx.hitTranscriptDir, ctx.hitTranscriptBelow].some((hitQ) => hitQ(realResolve(p, ctx.api)))))) return denyDir(target); // (R2-B1: `npm ci` removes what is inside node_modules, a link to a folder ABOVE a protected one included)
+            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || [...absP.filter((p) => !/[*?[`$]/.test(p)), ...wsP].some((p) => ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p) || (r.tree && [ctx.hitAncestor, ctx.hitHolder, ctx.hitTranscriptDir, ctx.hitTranscriptBelow].some((hitQ) => hitQ(realResolve(p, ctx.api)))))) return denyDir(target); // (R2-B1: `npm ci` removes what is inside node_modules, a link to a folder ABOVE a protected one included)
             continue;
           }
           // Rule B (--logs-dir and another tool's directory): the names inside D are only known at run time
@@ -7592,6 +7597,12 @@ function evaluateBashForFilesFrame(command, opts) {
     || m.rawHit(rawOfCmd(c), dirs) || winAncestor(c)
     || Object.values(c.env).some((v) => m.rawHit(v, dirs))
     || (!tooMany && opts._writesOnly !== true && wordsOf(c).some((t) => tokenHit(t, anc))); // (a rerun that only assumes a directory judges writes: a bare word that resolves into it names nothing)
+  // R3-B3: the folder that holds a link target is named only by what is moved or removed: rm / rmdir operands and mv sources (a destination folder only receives)
+  const movesHolder = (c, name) => {
+    if (tooMany || opts._writesOnly === true || !(name === 'rm' || name === 'rmdir' || name === 'mv')) return false;
+    const dest = name === 'mv' ? destsOf(wordsOf(c), name)[0] : undefined;
+    return operandsOf(c).some((w) => w !== dest && m.pathHit(w, dirs, 'holder'));
+  };
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {
     const name = baseOf(c.argv[0] ?? '');
@@ -7610,7 +7621,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll));
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name);
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
