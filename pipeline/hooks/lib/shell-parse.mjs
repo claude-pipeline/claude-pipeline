@@ -1237,8 +1237,10 @@ export const replaceTokens = (fan) => {
 export const SCRIPT_EXT = /\.(?:m?[jt]s|cjs|jsx|tsx|py|rb|pl|php|sh|bash|zsh)$/i;
 const SYSTEM_BIN = /^(?:\/usr)?(?:\/local)?\/(?:s?bin|libexec)\/|^\/opt\/homebrew\/s?bin\//;
 // Flags that make an interpreter run inline code, a module or a test runner instead of a file.
-const INLINE_FLAGS = new Set(['-e', '-E', '-p', '-c', '-m', '--eval', '--print', '--check', '--test', '--input-type']);
-const INTERP_VALUE_FLAGS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '-W', '-X', '-I', '-x', '--env-file', '--title', '--max-old-space-size']);
+const INLINE_FLAGS = new Set(['-e', '-E', '-p', '-c', '-m', '--eval', '--print', '--check', '--test']);
+const INTERP_VALUE_FLAGS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '-W', '-X', '-I', '-x', '--env-file', '--title', '--max-old-space-size', '--input-type']);
+// (python's -I and -x are plain flags: isolated mode, skip the first line; for perl and ruby they take a value. `--input-type=module` is one word; the bare spelling takes the next word)
+const takesValue = (name, t) => INTERP_VALUE_FLAGS.has(t) && !(/^python/.test(name) && (t === '-I' || t === '-x'));
 
 // Why: a command whose OPTIONS can make it run code (a shell's `-c` / `-s`, `source`, an interpreter, find -exec, sed -e / w, awk, make) and that has a word with a default / alternative
 // (`bash ${A:--c ./ev.sh}`): the word may be an option when A is unset, so the policies judge the line again with each reading (see spliceLines).
@@ -1638,7 +1640,7 @@ function scriptFileOfArgv(argv) {
       const t = argv[i];
       if (t === '--') { i++; break; }
       if (INLINE_FLAGS.has(t.split('=')[0]) || (/^-[A-Za-z]*[ecEmp]$/.test(t) && !t.startsWith('--') && name !== 'node')) return null;
-      if (t.length > 1 && t[0] === '-') { if (INTERP_VALUE_FLAGS.has(t)) i++; continue; }
+      if (t.length > 1 && t[0] === '-') { if (takesValue(name, t)) i++; continue; }
       break;
     }
     const file = argv[i];
@@ -1674,7 +1676,7 @@ function interpReadsStdin(argv) {
     if (t === '--') { i++; break; }
     if (INLINE_FLAGS.has(t.split('=')[0]) || (/^-[A-Za-z]*[ecEmp]$/.test(t) && !t.startsWith('--') && name !== 'node')) return false;
     if (/^(?:-v|-V|-h|--version|--help|--v8-options)$/.test(t)) return false; // prints and exits
-    if (t.length > 1 && t[0] === '-') { if (INTERP_VALUE_FLAGS.has(t)) i++; continue; }
+    if (t.length > 1 && t[0] === '-') { if (takesValue(name, t)) i++; continue; }
     break;
   }
   return i >= argv.length || STDIN_FILES.has(argv[i]);
@@ -1860,7 +1862,7 @@ function inlineCodeIndex(name, argv) {
     if (t === '--' || t === '-' || t[0] !== '-') return -1;
     const flag = t.split('=')[0];
     if (['-e', '-E', '-p', '-c', '-r', '--eval', '--print'].includes(flag) || (name !== 'node' && /^-[A-Za-z]*[ecEpr]$/.test(t))) return t.includes('=') && t[1] === '-' ? i : i + 1;
-    if (INTERP_VALUE_FLAGS.has(t)) i++;
+    if (takesValue(name, t)) i++;
   }
   return -1;
 }

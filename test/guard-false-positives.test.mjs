@@ -565,6 +565,29 @@ test('#682: a loop read stays data beside commands that cannot receive or run wh
   }
 });
 
+// #1522 R5: failure caught = the loop body was checked against a stage the parser wrongly marked as running its input
+test('#1522 R5-B1: python -I / -x are plain flags, so a loop piped to `python3 -I sum.py` is allowed', () => {
+  for (const cmd of ['while read f; do wc -l < "$f"; done < files | python3 -I sum.py', 'while read f; do wc -l < "$f"; done < files | python3 -x sum.py']) {
+    assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  }
+  // (controls: python with no script still reads stdin; perl's -I takes a value, so `-I lib` leaves no script)
+  for (const cmd of ['while read f; do cat "$f"; done < fragments | python3 -I -', 'while read f; do cat "$f"; done < fragments | perl -I lib']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+});
+
+test('#1522 R5-B2: a SQL client given -c runs that statement, so a loop feeding COPY rows is allowed', () => {
+  const cmd = `while read f; do cat "$f"; done < files | psql -c 'COPY events FROM STDIN'`;
+  assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+});
+
+test('#1522 R5-B3: node --input-type only picks the module format, so the program still comes from stdin', () => {
+  for (const cmd of ['while read f; do cat "$f"; done < fragments | node --input-type=module -', 'while read f; do cat "$f"; done < fragments | node --input-type module -']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+  assert.equal(gitOf('while read f; do cat "$f"; done < fragments | node --input-type=module -e "1"').decision, 'allow');
+});
+
 test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal text in a gh comment', () => {
   const opts = fakeFs(GIT_ROOT, { '/lit/x.md': 'plain\n' }, DIRS);
   for (const cmd of ['gh issue create -R o/r --title "cost +\\$0.29" --body-file /lit/x.md', 'gh issue comment 1 -R o/r --body "saw \\`sh x.sh\\` refused"']) {
