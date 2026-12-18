@@ -18,6 +18,7 @@ import { evaluateGitCommand } from '../pipeline/hooks/lib/git-policy.mjs';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
 import { simpleCommands, startupFilesOf, wrapperOutputs, isSqlShellProgram } from '../pipeline/hooks/lib/shell-parse.mjs';
 import { sqlShellEscapes } from '../pipeline/hooks/lib/sql-clients.mjs';
+import { applySed } from '../pipeline/hooks/lib/sed-emulate.mjs';
 
 function fakeFs(root, files, dirs = []) {
   const abs = (p) => resolve(root, p);
@@ -601,6 +602,8 @@ test('#1562: an Object.prototype member as a gh group / command name / sed class
       }
     }
   }
+  // `sed 's/[[:W:]]/x/' f` has no -i, so neither guard computes an edit and the class lookup above is never reached: ask the emulator directly (a prototype member is no POSIX class: not emulated, null).
+  for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) assert.equal(applySed({ args: ['-i.bak', `s/[[:${name}:]]/x/`, 'f'], word: 'f' }, 'a\n'), null, name);
 });
 
 // Failure caught (#1562): wrapperOutputs('constructor') ran Object() as if it were a wrapper and returned its own arguments as written files, and a variable holding `constructor` / `__proto__` was read as a SQL client
