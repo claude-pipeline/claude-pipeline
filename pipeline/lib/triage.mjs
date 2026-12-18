@@ -1340,6 +1340,8 @@ export function rulingsRowDigest(state) {
 }
 // Is this a restored REDACTED copy whose rulings rows stand on stamps? Only then may the final gate compare rulingsRowDigest; a full state never does.
 export const rulingsStandOnStamps = (state) => state?.redacted === true && inventoryEntries(state).some((e) => e.stamped);
+// Does any ruling row of this copy have its text gone WITHOUT a valid stamp (a legacy or hand-posted redacted copy)? Its block hashes only stand-ins, so no digest of it binds the omitted text.
+export const rulingsTextGoneUnstamped = (state) => inventoryEntries(state).some((e) => !e.stamped && textGone(e.item));
 
 // ---- the substitute inventory (plan 2026-11-11-codex-substitute-reviewer R4-1) --------------------------------------------------------------
 // Every review a Claude stand-in did instead of Codex: each substitute FIRST review (a round) and each substitute SECOND review (an item whose

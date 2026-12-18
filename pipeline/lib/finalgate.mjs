@@ -24,7 +24,7 @@ import { toPosix } from './paths.mjs';
 import { isDocPath } from './doc-paths.mjs';
 import { loadState } from './state.mjs';
 import { parseYaml } from './yaml.mjs';
-import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps, RULING_TEXT_KEY, rulingTextStamp, textGone, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
+import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps, rulingsTextGoneUnstamped, RULING_TEXT_KEY, rulingTextStamp, textGone, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
 import { newerFormatText, readPublished, reviewContentHash as stateContentHash, sameAsPublished } from './review-publish.mjs';
 import { canonicalJson, sha256 } from './review-context.mjs';
 import { verifyOwnerGrants } from './owner-grants.mjs';
@@ -1152,8 +1152,8 @@ export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep 
   if (eligibility.length > 0) return fail(`${eligibility.join('; ')}`, rulings);
   if (sub.refusal !== null) return fail(`${sub.refusal.error}: ${sub.refusal.reason}`, rulings);
   // #1556: where the PR holds a REDACTED copy (the one just verified equal to this state, its rulings text and stamps checked above), a checkout restored from it shows ITS block: that block's digest is the one
-  // alternate an owner's "merge" may carry. Read from the verified published copy, never from this state's own `redacted` flag (sticky on a checkout that added a full-text round) and never for a PR published in full.
-  const blockDigestShort = published.state?.redacted === true && rulings.count > 0 ? rulingsBlockDigest(rulingsBlock(published.state)) : null;
+  // alternate an owner's "merge" may carry. Read from the verified published copy, never from this state's own `redacted` flag (sticky on a checkout that added a full-text round) and never for a PR published in full, and never where a ruling of that copy has its text gone with no valid stamp (its block hashes stand-ins only, so it would cover a revised ruling).
+  const blockDigestShort = published.state?.redacted === true && rulings.count > 0 && !rulingsTextGoneUnstamped(published.state) ? rulingsBlockDigest(rulingsBlock(published.state)) : null;
   return { ...check('review-complete', true, `review complete for content ${short(liveHash)}, state equal to the published one${rulings.count > 0 ? `; ${rulings.count} dismissal(s) in the Rulings block` : ''}`), rulings: { ...rulings, blockDigestShort }, substitute: sub };
 }
 

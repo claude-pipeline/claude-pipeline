@@ -374,6 +374,20 @@ test('owner-go: a PR published in full gives no shortened alternate: a "merge" r
   assert.deepEqual(s.writes(), []);
 });
 
+// Catches (R2-B1): a copy published before stamps existed (text gone, no stamp) giving the shortened alternate: its block is the same for any reason, so a "merge" on it would cover a ruling revised later.
+test('owner-go: a published redacted copy whose ruling has its text gone and no stamp gives no shortened alternate: a "merge" on its block is refused on the full-notes checkout', (t) => {
+  const s = world({ items: reworded('the arbiter found it unreachable') });
+  const full = rulingState({ hash: s.hash, items: s.items });
+  const legacy = restoredOf(full);
+  for (const i of legacy.rounds[0].items) delete i.rulingText;
+  legacy.redactedHash = sha256(canonicalJson(legacy.rounds));
+  s.set(s.items, { state: full, published: legacy, marker: { digest: rulingsDigest(full), rowDigest: rulingsRowDigest(full) } });
+  assert.match(rulingsBlock(legacy), /"\(left out\)"/, 'the legacy copy shows stand-ins');
+  approveBlock(t, s, rulingsBlock(legacy));
+  refusedGo(s.go(), s, /ulings/, 'owner-go');
+  assert.deepEqual(s.writes(), []);
+});
+
 // Catches (R1-B1): the shortened block hiding every change to a ruling's reason. A "merge" recorded on the shortened view of one reason must not cover the same ruling with a revised reason (same head, republished,
 // review completed again), on the checkout that holds the full notes and on the one restored from the copy.
 test('owner-go: a reason-only change to a ruling after a "merge" on the shortened block is refused, on a full-notes checkout and on a restored one', (t) => {
