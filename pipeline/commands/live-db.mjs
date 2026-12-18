@@ -21,7 +21,7 @@ import { readDbRefs } from '../hooks/lib/db-refs.mjs';
 import { SESSION_RE } from '../hooks/lib/owner-go.mjs';
 import { authorizeMigration } from '../hooks/lib/live-db-guard.mjs';
 import { liveDbAsk } from '../hooks/lib/owner-go-click.mjs';
-import { readAttemptLog } from '../hooks/lib/live-db-auto.mjs';
+import { afterDeployHint, readAttemptLog } from '../hooks/lib/live-db-auto.mjs';
 import { blobAt, buildBlock, canonicalDataSql, liveDbRecords, liveLabel, migrationBytesProblem, migrationLayout, migrationNoTxProblem, migrationSqlProblem, migrationTxControlProblem, migrationVersionOf, numberedMigrationReason, repoOf, sha256Of, summaryProblem, withGitDeadline } from '../hooks/lib/live-db-go.mjs';
 
 export const meta = {
@@ -163,7 +163,7 @@ async function applyMigration(values, positionals, ctx, { env, home }) {
   const sql = blobAt(dir, commit, file);
   if (sql === null) return refuse(`${file} is not committed at ${commit.slice(0, 12)} in this repository (after a merge: \`git fetch origin <sha>\` first)`);
   const problem = migrationBytesProblem(sql);
-  if (problem) return refuse(problem);
+  if (problem) return refuse(`${problem}${afterDeployHint(sql)}`);
   const txProblem = migrationTxControlProblem(sql);
   if (txProblem) return refuse(txProblem, { reason: 'transaction-control' });
   const noTxProblem = migrationNoTxProblem(sql);
@@ -340,7 +340,7 @@ export async function run(argv, ctx = {}) {
   try { working = readFileSync(path.join(dir, file), 'utf8'); } catch { return FAIL(`${file} cannot be read in the working tree`); }
   if (working !== committed) return FAIL(`${file} in the working tree differs from HEAD:${file}: commit it (or restore it) so what the owner approves is what is committed`);
   const problem = migrationSqlProblem(committed) ?? migrationTxControlProblem(committed) ?? migrationNoTxProblem(committed);
-  if (problem) return FAIL(problem);
+  if (problem) return FAIL(`${problem}${afterDeployHint(committed)}`);
   const layout = migrationLayout(committed);
   // a file in the summary layout (over 300 lines, or with a character a model cannot re-type) can only be applied by `live-db apply` (apply_migration refuses its go), which needs a recordable name
   if (layout === 'summary' && !recordableName(migrationVersionOf(path.posix.basename(file)))) return FAIL(nameReason(file), { reason: 'migration-name' });

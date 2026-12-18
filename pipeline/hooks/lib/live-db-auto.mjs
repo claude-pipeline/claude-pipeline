@@ -71,6 +71,16 @@ function foldMarkerSafe(query) {
 }
 const AFTER_DEPLOY_FOLDED_RE = /pipeline[:-][ \t]*apply[:-]after[:-]deploy/i;
 const markedAfterDeploy = (query, folded) => AFTER_DEPLOY_RE.test(query) || AFTER_DEPLOY_FOLDED_RE.test(folded);
+// #1574: the timing sentence (starting "; ") for a refusal that returns before the marker is read: '' unless the file reads as marked apply-after-deploy.
+// The plain ASCII marker counts on its own (it is unambiguous whatever else the file holds, a BOM or a character the fold refuses included); the folded look-alike form counts only when the fold is clean, and a file is read
+// with CR / CRLF as line ends. Reads no more files as marked than the main path does, and never makes a file more eligible: a missing hint is acceptable, a wrong "wait" on an unmarked file is not.
+export function afterDeployHint(query) {
+  if (typeof query !== 'string') return '';
+  const tolerant = query.replace(/\r\n?/g, '\n');
+  const fold = foldMarkerSafe(tolerant);
+  const marked = AFTER_DEPLOY_RE.test(tolerant) || (!fold.char && AFTER_DEPLOY_FOLDED_RE.test(fold.folded));
+  return marked ? '; the file is marked apply-after-deploy: apply it only after the production deploy' : '';
+}
 const MAX_PR_FILE_PAGES = 30;
 const GH_MAX_BUFFER = 8 * 1024 * 1024;
 const OPEN_EXCL = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
@@ -478,18 +488,12 @@ export function autoApply({ home, entry, server, name, query, session, now, left
 
 function autoCheck({ home, entry, server, name, query, session, now, leftMs, env, carrier, io }) {
   // a file the go path refuses for its characters (CRLF, NUL, hiding control, U+FFFD) is reported as that, before the look-alike refusal below, whose "takes the owner's go" would point at a go that cannot work.
-  // That refusal always decides (never more eligible); only its reason gains the timing sentence (#1574) when a CRLF/CR-normalised copy still reads as marked apply-after-deploy, with the same marker logic as below.
-  // When that copy holds a character the fold refuses, the hint is left out: a missing hint is acceptable, a wrong "wait" on an unmarked file is not.
+  // That refusal always decides (never more eligible); only its reason gains the timing sentence (#1574, see afterDeployHint).
   const charProblem = sqlCharProblem(query);
-  if (charProblem !== null) {
-    const tolerant = typeof query === 'string' ? query.replace(/\r\n?/g, '\n') : '';
-    const tolerantFold = foldMarkerSafe(tolerant);
-    const hint = !tolerantFold.char && markedAfterDeploy(tolerant, tolerantFold.folded);
-    return notEligible(hint ? `${charProblem}; the file is marked apply-after-deploy: apply it only after the production deploy` : charProblem);
-  }
+  if (charProblem !== null) return notEligible(`${charProblem}${afterDeployHint(query)}`);
   // #1502: a character outside plain ASCII and the short symbol list is never auto-applied (see MARKER_SAFE_SYMBOLS)
   const fold = typeof query === 'string' ? foldMarkerSafe(query) : { folded: '' };
-  if (fold.char) return notEligible(`the file holds ${fold.char} on line ${fold.line}, a character outside plain ASCII and the short symbol list: a look-alike letter could hide an apply-after-deploy marker, so it takes the owner's go`);
+  if (fold.char) return notEligible(`the file holds ${fold.char} on line ${fold.line}, a character outside plain ASCII and the short symbol list: a look-alike letter could hide an apply-after-deploy marker, so it takes the owner's go${afterDeployHint(query)}`);
   // a marked file waits for the production deploy when the owner registered it (`pipeline db-refs after-deploy on`: environment + bot; an entry with cutoff-era keys reads as not registered); otherwise it keeps the owner's click after the deploy
   const marked = markedAfterDeploy(query, fold.folded);
   const registered = typeof entry.deployEnv === 'string' && typeof entry.deployBot === 'string';

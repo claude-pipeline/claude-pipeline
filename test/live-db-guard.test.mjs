@@ -1233,7 +1233,7 @@ test('auto: two enabled entries with the same repo: auto is off for both and Git
 test('the module exports only fixed-destination claims; hostile names stay inside their folders', async () => {
   // Failure caught: an export that lets a caller write an arbitrary protected file (the registry, a go record) through the history module.
   const auto = await import('../pipeline/hooks/lib/live-db-auto.mjs');
-  assert.deepEqual(Object.keys(auto).sort(), ['AFTER_DEPLOY_RE', 'AUTO_GH_TIMEOUT_MS', 'AUTO_MAX_AGE_MS', 'AUTO_MIN_CLAIM_MS', 'AUTO_MIN_START_MS', 'LIVE_DB_ATTEMPTS_REL', 'LIVE_DB_CONSUMED_REL', 'MAX_GENERATIONS', 'STEM_RE', 'autoApply', 'claimGoMarker', 'claimNext', 'history', 'importGoHistory', 'readAttemptLog']);
+  assert.deepEqual(Object.keys(auto).sort(), ['AFTER_DEPLOY_RE', 'AUTO_GH_TIMEOUT_MS', 'AUTO_MAX_AGE_MS', 'AUTO_MIN_CLAIM_MS', 'AUTO_MIN_START_MS', 'LIVE_DB_ATTEMPTS_REL', 'LIVE_DB_CONSUMED_REL', 'MAX_GENERATIONS', 'STEM_RE', 'afterDeployHint', 'autoApply', 'claimGoMarker', 'claimNext', 'history', 'importGoHistory', 'readAttemptLog']);
   const home = mkdtempSync(join(tmpdir(), 'cp-live-db-hostile-'));
   try {
     const seen = { name: { n: 0, at: 0 }, sql: { n: 0, at: 0 } };
@@ -1407,7 +1407,22 @@ test('after-deploy: a marked CRLF file is refused for its CRLF and still told to
     const ur = apply(u, { query: plain });
     assert.equal(ur.decision, 'deny', label);
     assert.match(ur.reason, /carriage return/, label);
-    assert.doesNotMatch(ur.reason, /deploy/, label);
+    assert.doesNotMatch(ur.reason, /only after the production deploy/, label);
+    // R1-B1/R1-F1: a character the fold refuses (BOM, curly apostrophe) must not hide the plain ASCII marker, CRLF or LF; the same file without the marker still gets no deploy sentence
+    for (const [what, hold] of [['BOM + CRLF', (x) => `\uFEFF${x.replace(/\n/g, '\r\n')}`], ['BOM + LF', (x) => `\uFEFF${x}`], ['curly apostrophe + LF', (x) => `${x}-- don\u2019t\n`]]) {
+      const hm = hold(MARKED);
+      const hs = await scene();
+      hs.answer = () => ghBase({ text: hm, head: COMMIT });
+      const hr = apply(hs, { query: hm });
+      assert.equal(hr.decision, 'deny', `${label} ${what}`);
+      assert.match(hr.reason, /marked apply-after-deploy.*only after the production deploy/, `${label} ${what}`);
+      const hp = hold(SQL);
+      const hu = await scene();
+      hu.answer = () => ghBase({ text: hp });
+      const hur = apply(hu, { query: hp });
+      assert.equal(hur.decision, 'deny', `${label} ${what} unmarked`);
+      assert.doesNotMatch(hur.reason, /only after the production deploy/, `${label} ${what} unmarked`);
+    }
   }
 });
 
