@@ -228,7 +228,8 @@ test('a draft-era failure also keeps waiting while a ready-era run is in progres
   });
   const r = await s.run();
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
-  assert.equal(s.elapsed(), 405_000);
+  assert.equal(s.elapsed(), 510_000); // #743: the non-required Playwright run (finishes at 500s) is waited for too, to the next poll
+  assert.deepEqual(r.output.others, []);
 });
 
 // ---- a MISSING identity is held open by a run that started BEFORE ready (PR #196, 2026-11-09 plan B) ---------------------------
@@ -682,6 +683,8 @@ test('a superseded-only absence is not held by a pre-ready run in progress: fail
 // 10 s later and passes. Reading inside that window must not end the wait `failed`.
 const guardRun = (id, status, over = {}) => ({ id, workflow_id: 7, name: 'Pipeline guards', status, created_at: `2026-01-01T12:00:${id === 100 ? '00' : '10'}Z`, ...over });
 const guardStatus = (state, id, runId, createdAt) => st('Test integrity', state, 'github-actions[bot]', { id, created_at: createdAt, target_url: RUN_URL(runId) });
+// The newer run ends when it has posted its success (t >= 30): an active run of the head is also a running `others` entry (#743), so a run that never ends holds the wait until --timeout.
+const guardRun101 = (t) => (t < 30 ? guardRun(101, 'in_progress') : guardRun(101, 'completed', { conclusion: 'success' }));
 const supersededGuardWorld = (over = {}) => ({
   classic: present(pin('Test integrity', ACTIONS)), timeline: readyTimeline,
   statuses: (t) => [
@@ -694,7 +697,7 @@ const supersededGuardWorld = (over = {}) => ({
 });
 
 test('a cancelled guards run\'s fail-closed `error` status, with a newer active run of the same workflow, is waited on: the newer run passing ends it ok, not failed (#1158)', async () => {
-  const s = sim(supersededGuardWorld());
+  const s = sim(supersededGuardWorld({ headRuns: (t) => [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun101(t)] }));
   const r = await s.run();
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
   assert.equal(r.output.verdict, 'passed');
@@ -739,14 +742,14 @@ test('a superseded status failure whose newer run never posts is never ok: faile
 
 test('the confirming pass re-reads the head\'s runs: a newer run that appeared after the first read still holds a superseded status failure (#1158)', async () => {
   let reads = 0;
-  const s = sim(supersededGuardWorld({ headRuns: () => ((reads += 1) === 1 ? [guardRun(100, 'completed', { conclusion: 'cancelled' })] : [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, 'in_progress')]) }));
+  const s = sim(supersededGuardWorld({ headRuns: (t) => ((reads += 1) === 1 ? [guardRun(100, 'completed', { conclusion: 'cancelled' })] : [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun101(t)]) }));
   const r = await s.run();
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
   assert.equal(s.elapsed(), 30_000, 'not failed on the first poll from the stale run list');
 });
 
 test('the single-run fallback for a run missing from the head list only trusts a run of THIS head (#1158)', async () => {
-  const headRuns = [guardRun(101, 'in_progress')];
+  const headRuns = (t) => [guardRun101(t)];
   const allow = sim(supersededGuardWorld({ headRuns, workflowRun: (t, id) => ({ id: Number(id), workflow_id: 7, head_sha: HEAD }) }));
   const a = await allow.run();
   assert.equal(a.output.verdict, 'passed', JSON.stringify(a.output));
@@ -1626,7 +1629,7 @@ test('e2e label: `passed` lists a still-running non-required check as others [{n
   assert.equal(r.output.verdict, 'passed');
   assert.deepEqual(r.output.others, [{ name: 'Playwright suite', status: 'in_progress', url: 'https://github.example/runs/pw' }]);
   assert.match(r.output.message, /Playwright suite/);
-  assert.equal(s.reads.labels, 1);
+  assert.equal(s.reads.labels, 0, 'the label is no longer read (#743)');
 });
 
 test('e2e label: a current failed non-required check ends the wait failed (#1186; it used to be passed with others); a cancelled one with no newer run does too (#1210); a pending status is only listed in others', async () => {
@@ -1702,8 +1705,8 @@ test('e2e label (R1-F1): a newer skipped no-op run of the suite does not hide th
 });
 
 // A run-e2e PR whose required checks are green returned `passed` with the Playwright suite still running; the hand-off then needed the same ci-wait job re-run by hand every few minutes.
-// --wait-others keeps polling until no `others` entry is running; without it the verdict is unchanged.
-test('e2e label + waitOthers: a still-running non-required check is waited for; a red one ends the wait failed at once (#1186); without the option the first read answers', async () => {
+// ci-wait keeps polling until no `others` entry is running (#743: the default, --wait-others is kept for compatibility).
+test('e2e label + waitOthers: a still-running non-required check is waited for, with or without the option; a red one ends the wait failed at once (#1186)', async () => {
   const world = (suite) => ({ classic: present('A'), labels: ['run-e2e'], checkRuns: (t) => [cr('A', 'success', { id: 1 }), suite(t)] });
   const running = (t) => (t < 100 ? cr('Playwright suite', null, { id: 2 }) : cr('Playwright suite', 'success', { id: 2 }));
   const waited = sim(world(running), { ...E2E, waitOthers: true });
@@ -1713,8 +1716,8 @@ test('e2e label + waitOthers: a still-running non-required check is waited for; 
   assert.ok(waited.elapsed() >= 100_000, 'it polled until the suite finished');
   const plain = sim(world(running), E2E);
   const p = await plain.run();
-  assert.equal(p.output.others.length, 1);
-  assert.equal(plain.elapsed(), 0);
+  assert.deepEqual(p.output.others, []); // #743: waited for without the option too (was: the first read answered with 1 running entry, elapsed 0)
+  assert.ok(plain.elapsed() >= 100_000);
   const red = sim(world(() => cr('Playwright suite', 'failure', { id: 2 })), { ...E2E, waitOthers: true });
   const r = await red.run();
   assert.equal(r.output.verdict, 'failed');
@@ -1725,30 +1728,109 @@ test('e2e label + waitOthers: a still-running non-required check is waited for; 
   assert.equal(s.output.others[0].status, 'in_progress', 'at the limit the running entry is still reported, never hidden');
 });
 
-test('e2e label: no label on the PR, or no ci.e2e_label configured, leaves the output unchanged (no `others`, no label read without the option)', async () => {
-  const world = { classic: present('A'), checkRuns: [cr('A', 'success'), cr('Playwright suite', null)] };
+// A red `others` entry is a failure that is not current (a current one ends the wait `failed`, see #1186): here a draft-era failure never re-run.
+const draftFail = (name, over = {}) => cr(name, 'failure', { completed_at: PRE, ...over });
+
+test('others (#743): no label on the PR, or no ci.e2e_label configured, makes no difference: others is reported either way and no label is read', async () => {
+  const world = { classic: present('A'), timeline: readyTimeline, checkRuns: [cr('A', 'success'), draftFail('Playwright suite')] };
   const unlabelled = sim({ ...world, labels: ['bug'] }, E2E);
   const a = await unlabelled.run();
   assert.equal(a.output.verdict, 'passed');
-  assert.equal('others' in a.output, false);
+  assert.deepEqual(a.output.others.map((o) => o.name), ['Playwright suite']);
   const unconfigured = sim({ ...world, labels: ['run-e2e'] });
   const b = await unconfigured.run();
-  assert.equal('others' in b.output, false);
-  assert.equal(unconfigured.reads.labels, 0);
+  assert.deepEqual(b.output.others.map((o) => o.name), ['Playwright suite']);
+  assert.equal(unlabelled.reads.labels + unconfigured.reads.labels, 0);
 });
 
-test('e2e label (R1-F4): a failed label read is retried on the next poll like every other read (never a plain pass that looks unlabelled); it ends as github after MAX_READ_FAILURES', async () => {
-  const world = { classic: present('A'), checkRuns: [cr('A', 'success'), cr('Playwright suite', null)] };
-  const flaky = sim({ ...world, labels: (t, n) => { if (n === 1) throw new Error('HTTP 502'); return ['run-e2e']; } }, E2E);
-  const a = await flaky.run();
-  assert.equal(a.output.verdict, 'passed');
-  assert.deepEqual(a.output.others.map((o) => o.name), ['Playwright suite']);
-  assert.equal(flaky.reads.labels, 2);
-  assert.equal(flaky.elapsed(), 15_000, 'one interval for the retry');
+// The label read is gone (#743): a label reader that fails can no longer turn a pass into `github` or hide `others`.
+test('others (#743): a failing label reader is never called, so it cannot end the wait as github or hide others', async () => {
+  const world = { classic: present('A'), timeline: readyTimeline, checkRuns: [cr('A', 'success'), draftFail('Playwright suite')] };
   const broken = sim({ ...world, labels: () => { throw new Error('HTTP 502'); } }, E2E);
   const b = await broken.run();
-  assert.equal(b.output.verdict, 'github');
-  assert.equal(broken.reads.labels, MAX_READ_FAILURES);
+  assert.equal(b.output.verdict, 'passed');
+  assert.deepEqual(b.output.others.map((o) => o.name), ['Playwright suite']);
+  assert.equal(broken.reads.labels, 0);
+});
+
+// ---- non-required path-triggered checks, on every PR (#743): no e2e label needed ----------------------------------------------
+
+// Catches: the merge ask reaching the owner while the SQL test arms / Playwright suite (non-required, path-triggered) still run,
+// because ci-wait answered `passed` on an unlabelled PR as soon as the required checks were green.
+test('others (#743): an unlabelled PR with green required checks keeps waiting while a non-required check runs, then passes with others: []', async () => {
+  const s = sim({
+    classic: present('A'),
+    checkRuns: (t) => [cr('A', 'success', { id: 1 }), t < 100 ? cr('SQL arms', null, { id: 2 }) : cr('SQL arms', 'success', { id: 2 })],
+  });
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed');
+  assert.deepEqual(r.output.others, []);
+  assert.ok(s.elapsed() >= 100_000, 'it polled until the non-required check finished');
+  // Catches (R3-F1): the confirming re-read running on every poll while a non-Actions entry keeps the wait open (doubling the reads for up to an hour): 8 polls (0..105 s) + one re-read before the verdict.
+  assert.equal(s.reads.checkRuns, 9);
+});
+
+// Catches: a stuck optional check hanging the wait forever (the timeout still ends it, with the entry reported).
+test('others (#743): a non-required check still running at --timeout ends as passed with that entry in others and the restart-then-name-it message', async () => {
+  const s = sim({ classic: present('A'), checkRuns: [cr('A', 'success', { id: 1 }), cr('SQL arms', null, { id: 2, html_url: 'https://github.example/runs/sql' })] }, { timeoutMs: 60_000 });
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed');
+  assert.deepEqual(r.output.others, [{ name: 'SQL arms', status: 'in_progress', url: 'https://github.example/runs/sql' }]);
+  assert.match(r.output.message, /SQL arms=in_progress/);
+  assert.match(r.output.message, /still running: SQL arms=in_progress: start ci-wait again \(up to the restart cap in the hand-off guide\), then name the still-running check to the owner and hand off/);
+  assert.ok(s.elapsed() >= 60_000);
+});
+
+// Catches (R1-B5): a red non-required check telling the session "do not hand off" although it never turns green: the hand-off would never happen.
+test('others (#743): a red non-required check is to be reported to the owner in the hand-off, never waited for ("do not hand off" is for running entries only)', async () => {
+  const red = await sim({ classic: present('A'), timeline: readyTimeline, checkRuns: [cr('A', 'success', { id: 1 }), draftFail('Playwright suite', { id: 2 })] }).run();
+  assert.equal(red.output.verdict, 'passed', JSON.stringify(red.output));
+  assert.doesNotMatch(red.output.message, /do not hand off|start ci-wait again/);
+  assert.match(red.output.message, /red: Playwright suite=failure: not current \(predates ready and never re-run, or superseded by a newer run that is still running\): a current failure would have ended the wait failed; name it to the owner in the hand-off/);
+  const mixed = await sim({ classic: present('A'), timeline: readyTimeline, checkRuns: [cr('A', 'success', { id: 1 }), draftFail('Playwright suite', { id: 2 }), cr('SQL arms', null, { id: 3 })] }, { timeoutMs: 30_000 }).run();
+  assert.match(mixed.output.message, /still running: SQL arms=in_progress: start ci-wait again/);
+  assert.match(mixed.output.message, /red: Playwright suite=failure: not current/);
+});
+
+// Catches (R1-B2): a `needs:`-gated non-required job (EW "SQL arms pass lookup" -> "SQL arms (shard n/3)") has no check run until its predecessor finishes; a poll
+// between the stages answered `passed, others: []` while the workflow run of the head was still queued / in progress.
+test('others (#743): an unfinished workflow run of the head with no check run yet counts as a running other, bounded by --timeout', async () => {
+  const wf = { id: 9, name: 'Migration replay', status: 'in_progress', created_at: '2026-01-01T12:00:05Z', html_url: 'https://github.example/actions/9' };
+  const world = (headRuns) => ({ classic: present('A'), checkRuns: [cr('A', 'success', { id: 1 })], headRuns });
+  const s = sim(world((t) => (t < 100 ? [wf] : [{ ...wf, status: 'completed' }])));
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed');
+  assert.deepEqual(r.output.others, []);
+  assert.ok(s.elapsed() >= 100_000, 'it waited for the workflow run to finish');
+  const stuck = await sim(world([wf]), { timeoutMs: 60_000 }).run();
+  assert.deepEqual(stuck.output.others, [{ name: 'Migration replay', status: 'in_progress', url: 'https://github.example/actions/9' }]);
+});
+
+// Catches (R2-B1): the check runs are read before the head's workflow runs; a `needs:`-gated job created and failed in between left `passed, others: []` (the head run is already completed).
+// Since #1186 a current failure ends the wait `failed` (it used to be listed in `others`); the one more check-run read still finds it.
+test('others (#743): a non-required job that appears and fails between the check-run read and the workflow-run read is found by one more check-run read', async () => {
+  const done = { id: 9, name: 'Migration replay', status: 'completed', created_at: '2026-01-01T12:00:05Z' };
+  const s = sim({ classic: present('A'), headRuns: [done], checkRuns: (t, n) => [cr('A', 'success', { id: 1 }), ...(n >= 2 ? [cr('SQL arms (shard 1/3)', 'failure', { id: 2 })] : [])] });
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'failed', JSON.stringify(r.output));
+  assert.deepEqual(r.output.failures.map((f) => [f.name, f.source]), [['SQL arms (shard 1/3)', 'unrequired']]);
+  assert.equal(s.reads.checkRuns, 2, 'one more read, never a third');
+});
+
+// Catches (R1-F1): the default wait for a running non-required check printing nothing for up to an hour (the last line stayed "no check is waiting").
+test('others (#743): progress names the running non-required checks when that set changes', async () => {
+  const s = sim({ classic: present('A'), checkRuns: (t) => [cr('A', 'success', { id: 1 }), t < 100 ? cr('SQL arms', null, { id: 2 }) : cr('SQL arms', 'success', { id: 2 })] });
+  await s.run();
+  assert.equal(s.progress.filter((l) => /SQL arms=in_progress/.test(l)).length, 1, s.progress.join(' | '));
+});
+
+// Catches: a red optional suite hidden from the hand-off on a PR without the e2e label (a draft-era failure never re-run: a current one fails the wait).
+test('others (#743): an unlabelled PR with a not-current red non-required check passes at once with it listed in others', async () => {
+  const s = sim({ classic: present('A'), timeline: readyTimeline, checkRuns: [cr('A', 'success', { id: 1 }), draftFail('Playwright suite', { id: 2, html_url: 'https://github.example/runs/pw' })] });
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed');
+  assert.deepEqual(r.output.others, [{ name: 'Playwright suite', status: 'failure', url: 'https://github.example/runs/pw' }]);
+  assert.equal(s.elapsed(), 0);
 });
 
 // ---- a passing check that ran before the ready event is flagged, never second-guessed (#642) ---------------------------------
@@ -1892,17 +1974,20 @@ test('#1186: a non-required failure that predates ready, or that a newer green r
     headRuns: [{ id: 10, workflow_id: 5, status: 'completed' }, { id: 11, workflow_id: 5, status: 'in_progress' }],
   }).run();
   assert.equal(superseded.output.verdict, 'passed', JSON.stringify(superseded.output));
+  // R5-B2: the red status is listed at timeout without the message asserting it predates ready (a newer run still running superseded it here)
+  assert.match(superseded.output.message, /red: guard=error: not current \(predates ready and never re-run, or superseded by a newer run that is still running\)/);
 });
 
-test('#1186: a pending or skipped non-required check never changes the verdict (no waiting forever on optional jobs)', async () => {
+test('#1186: a pending or skipped non-required check never changes the verdict (a pending one is waited for only until --timeout, #743; a skipped one is never listed)', async () => {
   const s = sim({
     classic: present('A'), timeline: readyTimeline,
     checkRuns: [cr('A', 'success', { id: 1 }), cr('Optional slow job', null, { id: 2 }), cr('Path-gated job', 'skipped', { id: 4 }), cr('Neutral job', 'neutral', { id: 5 })],
     statuses: [st('deploy/preview', 'pending', 'x', { id: 6, created_at: '2026-01-01T12:01:00Z' })],
-  });
+  }, { timeoutMs: 60_000 });
   const r = await s.run();
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
-  assert.equal(s.elapsed(), 0);
+  assert.deepEqual(r.output.others.map((o) => o.name), ['Optional slow job', 'deploy/preview']);
+  assert.equal(s.elapsed(), 60_000, 'the running optional checks are waited for until --timeout, never past it');
 });
 
 // #1210: the merge gate of a consuming repo blocks on cancelled as well as failed, so a non-required check whose LATEST result is
@@ -2188,6 +2273,35 @@ test('#1211: a red non-required check listed in the base config\'s advisory_chec
   assert.equal(r.exitCode, 0);
   assert.deepEqual(r.output.advisory, [{ name: 'claude-review', state: 'fail', url: 'https://github.example/runs/review' }]);
   assert.deepEqual(s.reads.advisory, ['main'], 'read once, for the PR\'s base branch');
+});
+
+// Catches: waiting for running non-required checks by default (#743) hanging every PR on its advisory check (EW `claude-review` runs for minutes) until --timeout.
+test('#1211 + #743: a still-running advisory check is neither waited on nor listed in `others`; a running non-advisory one beside it still is', async () => {
+  const world = (extra) => ({ classic: present('A'), timeline: readyTimeline, advisory: ['claude-review'], checkRuns: [cr('A', 'success', { id: 1 }), cr('claude-review', null, { id: 2 }), ...extra] });
+  const only = sim(world([]), { timeoutMs: 60_000 });
+  const r = await only.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.deepEqual(r.output.others, []);
+  assert.equal(only.elapsed(), 0, 'not waited on');
+  const beside = sim(world([cr('SQL arms', null, { id: 3 })]), { timeoutMs: 60_000 });
+  const b = await beside.run();
+  assert.deepEqual(b.output.others.map((o) => o.name), ['SQL arms']);
+  assert.equal(beside.elapsed(), 60_000);
+});
+
+// Catches (R5-B1): an advisory job that is the only job of its own still-running Actions workflow put back into `others` through that workflow run, hanging the wait until --timeout.
+test('#1211 + #743 (R5-B1): an active workflow run whose only check runs are advisory is not waited on; one that also holds a non-advisory check run still is', async () => {
+  const run = (extra) => ({ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, ...extra });
+  const world = (checkRuns) => ({ classic: present('A'), timeline: readyTimeline, advisory: ['claude-review'], headRuns: [run()], checkRuns: [cr('A', 'success', { id: 1 }), ...checkRuns] });
+  const only = sim(world([cr('claude-review', null, { id: 2, check_suite: { id: 7 } })]), { timeoutMs: 60_000 });
+  const r = await only.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.deepEqual(r.output.others, []);
+  assert.equal(only.elapsed(), 0, 'the advisory-only workflow run is not waited on');
+  const beside = sim(world([cr('claude-review', null, { id: 2, check_suite: { id: 7 } }), cr('SQL arms', null, { id: 3, check_suite: { id: 7 } })]), { timeoutMs: 60_000 });
+  const b = await beside.run();
+  assert.deepEqual(b.output.others.map((o) => o.name), ['SQL arms', 'Claude review']);
+  assert.equal(beside.elapsed(), 60_000);
 });
 
 test('#1211 (deny): a red non-required check NOT listed as advisory still ends the wait failed, even beside an advisory one; no advisory list read = none', async () => {
