@@ -825,6 +825,13 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     "perl -wI -I run.pl -e 'psq?'", // (R1-B1: a cluster ending in `I` takes the next word as its directory)
     "perl -wI -e 'psq?'",
     "ruby -wC -e 'psq?'",
+    "perl -WI -e 'psq?'", // (R3-B1 / R3-F1: any valueless flag before the value letter, with no list to miss one)
+    "perl -TI -e 'psq?'",
+    "perl -cI -e 'psq?'",
+    "perl -XI -e 'psq?'",
+    "ruby -dI -e 'psq?'",
+    "ruby -yC -e 'psq?'",
+    "ruby -W0I -e 'psq?'",
     "ruby --disable -I run.rb -e 'psq?'", // (R1-F1: a long option may take the next word, so the scan ends there)
   ]) mustRefuse(line);
 });
