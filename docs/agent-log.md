@@ -613,3 +613,4 @@ full record.
 - 2026-12-18 · #1585 · Guard: a command word named like a built-in JavaScript key (constructor, __proto__) is judged, not an internal error (#1562) · risk high · rounds 2 · arbiter 2 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 1195 runs (392 high)
 - 2026-12-18 · #935 · ci-wait waits for running non-required checks on every PR (#743) · risk high · rounds 6 · arbiter 6 (fix-verify 2, opus 1) · awaiting-owner-merge · Codex 7d: 1199 runs (392 high)
 - 2026-12-18 · #1582 · Guard: a Windows home with a short name (RUNNER~1) no longer makes the loop-script line refused (#1555) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 1207 runs (394 high)
+- 2026-12-18 · #1588 · Guard: a separate -I folder no longer hides perl/ruby program text (#1563) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1207 runs (394 high)
