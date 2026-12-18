@@ -585,3 +585,22 @@ test('#746: zsh script with cd + perl alarm/exec, python3.11 -m venv, make -C, r
   refused(`cp requirements.txt ${prot}/settings.json`, { 'requirements.txt': 'requests==2.0\n' });
   refused('bash s.sh', { 's.sh': `for v in 3.11 3.12; do echo $v > ${prot}/settings.json; done\n` });
 });
+
+// #1562: a word typed on the line must never index a plain lookup table into Object.prototype. `gh constructor x` read a function as the
+// subcommand list of GH_READ (git and files guard: `subs.includes is not a function`), `gh __proto__ list` read one as TEXT_VERBS (git guard),
+// a command named `constructor` / `__proto__` crashed INLINE_RUNNERS, the prose-flag and copy tables; every one ended as "internal error while
+// checking this command" for a line that is just an unknown command. Each is now judged like any unknown word (allowed here: no guarded text).
+test('#1562: words named like Object.prototype keys are judged, not an internal error', () => {
+  for (const w of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) {
+    for (const cmd of [`gh ${w} x`, `gh ${w} list`, `gh pr ${w}`, `${w} x`, `${w} -x foo`, `ls ${w}`, `sudo ${w} x`, `sed 's/[[:${w}:]]/x/' f.sh`, `${w} | head`]) {
+      const r = both(cmd, SPEC);
+      assert.doesNotMatch(r.git.reason ?? '', /internal error/, `git: ${cmd}`);
+      assert.doesNotMatch(r.files.reason ?? '', /internal error/, `files: ${cmd}`);
+    }
+  }
+  // the lookups still find real keys: a gh read stays allowed, an unknown / writing gh subcommand is still not a pure read
+  allowBoth('gh pr view 1', SPEC);
+  allowBoth('gh constructor x', SPEC);
+  allowBoth('gh __proto__ list', SPEC);
+  allowBoth('gh toString list', SPEC);
+});

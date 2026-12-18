@@ -3218,7 +3218,7 @@ function globWordMeets(a, pats) {
 // #312: `lit` is the parser's own list of the words with no unquoted glob character and no expansion in them (cmd.litWords, read from the lexer's per-word quoting): `rg '^(a|b)' DIR/*.md` has an unquoted
 // glob, but the quoted program is no glob. Absent (a command the parser did not build): the line-wide reading, as before. A word that is both quoted and unquoted on the command is not listed (the text is the key).
 function globOptionRisky(name, args, raw, orig = args, lit = undefined) {
-  const pats = GLOB_PATTERNS[name];
+  const pats = Object.hasOwn(GLOB_PATTERNS, name) ? GLOB_PATTERNS[name] : undefined;
   if (!pats || !args.some((a) => GLOB_CHARS.test(a))) return false;
   const globs = unquotedGlob(raw);
   for (let i = 0; i < args.length; i++) {
@@ -4366,7 +4366,7 @@ const TEST_FLAGS = { short: 't', long: ['grep', 'testNamePattern', 'test-name-pa
 // The words of `argv` that are the value of a prose flag: { values: [text], drop: Set(index of words to ignore) }.
 function proseWords(argv) {
   const name = baseOf(argv[0] ?? '');
-  const spec = PROSE_FLAGS[name] ?? (TEST_RUNNERS.has(name) ? TEST_FLAGS : null);
+  const spec = (Object.hasOwn(PROSE_FLAGS, name) ? PROSE_FLAGS[name] : undefined) ?? (TEST_RUNNERS.has(name) ? TEST_FLAGS : null);
   const out = { values: [], drop: new Set() };
   if (!spec) return out;
   const isShort = (a) => a.length >= 2 && a[0] === '-' && a[1] !== '-' && spec.short.includes(a[1]);
@@ -4676,7 +4676,7 @@ const editorHeredocHit = (cmds, c, raw, re) => {
 // `bash -h` is hashall, `-` / `-s` read stdin. (not the parser's interpReadsStdin: it takes `-v` / `-h` as print-and-exit for every name, which is wrong for python and bash; the installer feeder check above keeps its own wider rule)
 const PRINT_EXIT_LONG = new Set(['bash', 'zsh', 'node', 'nodejs', 'deno', 'bun', 'python', 'python3', 'ruby', 'perl', 'php']);
 const PRINT_EXIT_SHORT = { '--version': PRINT_EXIT_LONG, '--help': new Set([...PRINT_EXIT_LONG].filter((n) => n !== 'perl')), '-V': new Set(['python', 'python3']), '-v': new Set(['node', 'nodejs', 'perl']) };
-const printsAndExits = (argv) => argv.length === 2 && (PRINT_EXIT_SHORT[argv[1]]?.has(baseOf(argv[0])) ?? false);
+const printsAndExits = (argv) => argv.length === 2 && (Object.hasOwn(PRINT_EXIT_SHORT, argv[1]) && PRINT_EXIT_SHORT[argv[1]].has(baseOf(argv[0])));
 const feedsShell = (cmds) => cmds.some((c) => bareRunner(c));
 const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-')) && !printsAndExits(c.argv);
 // One strict rule for a git read that prints or writes with `-o` / `--output` (gitRunsProgram ignores them): its quoted-word check is skipped only when nothing can read what it printed (R1-B1 … R4-F1).

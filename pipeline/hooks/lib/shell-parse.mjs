@@ -1020,7 +1020,7 @@ export const WRAPPER_OUTPUTS = {
 };
 // the candidate output words of the wrapper argv[0] (a string, or { dyn } / { tty } for a name known only at run time / written only under a terminal); childAt: where the child command starts in argv
 export function wrapperOutputs(argv, childAt = argv.length, env = {}) {
-  const f = WRAPPER_OUTPUTS[base(argv[0] ?? '')];
+  const f = Object.hasOwn(WRAPPER_OUTPUTS, base(argv[0] ?? '')) ? WRAPPER_OUTPUTS[base(argv[0] ?? '')] : undefined;
   if (typeof f !== 'function') return [];
   const seen = new Set();
   return f(argv, childAt, env).filter((w) => { const k = typeof w === 'string' ? w : JSON.stringify(w); if (seen.has(k) || (typeof w === 'string' && w === '')) return false; seen.add(k); return true; });

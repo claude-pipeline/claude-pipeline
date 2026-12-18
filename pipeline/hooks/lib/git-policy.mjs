@@ -1449,7 +1449,7 @@ function earlierWrittenTexts(ctx, abs) {
 }
 
 function reviewMarkerVerdict(group, verb, rest, dir, ctx) {
-  if (!(TEXT_VERBS[group] ?? []).includes(verb)) return null;
+  if (!(Object.hasOwn(TEXT_VERBS, group) && TEXT_VERBS[group].includes(verb))) return null;
   // (Phase 3b, Fable attacker pass: the pipeline's comments are the agent login's own, so `--edit-last` / `--delete-last` may blank or delete the
   // run record, which P merge then reads as "no record": an ordinary run, no owner "merge" needed for a resumed one. COMMENT_EDIT_DENIED.)
   if (verb === 'comment' && rest.some((w) => /^--(?:edit-last|delete-last)(?:=|$)/.test(w))) return deny(COMMENT_EDIT_DENIED);
@@ -2712,7 +2712,7 @@ function implicitStartupVerdict(st, ctx, cmd, dir) {
   const rec = { kind: 'shell', file: st.file, startup: true };
   const fresh = {
     ...ctx, typedLine: false, ignoreUnmodelled: true, fullText: '', vars, unsureVars: unsure, tainted: new Set(ctx.tainted), aliasUnsure: new Set(ctx.aliasUnsure),
-    gitAliases: { ...ctx.gitAliases }, ghAliases: { ...ctx.ghAliases }, branches: new Map(ctx.branches),
+    gitAliases: Object.assign(Object.create(null), ctx.gitAliases), ghAliases: Object.assign(Object.create(null), ctx.ghAliases), branches: new Map(ctx.branches), // (no prototype: `gh constructor …` is no alias)
   };
   // the shell starts where the command runs (`cd sub && NVM_DIR=d bash -l`); an unknown directory (null) makes a relative name in the file unknowable
   const key = `${st.file}\u0000${stateFingerprint(fresh, dir, 0)}`;
