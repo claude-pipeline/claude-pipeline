@@ -206,11 +206,13 @@ function spawnAsync(file, args, extra, { cwd, env, input, timeoutMs, onStart } =
     let timedOut = false;
     let settled = false;
     let timer;
+    let watch;
     let grace;
     const finish = (code, signal = null, extra = {}) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearInterval(watch);
       clearTimeout(grace);
       // `signal` is how a caller tells a killed child from a plain `exit 1` (code falls back to 1 without a status). spawnAsync collects
       // all output with no maxBuffer, so `overBuffer` can never be true here; it is returned only so every result has the same shape.
@@ -229,16 +231,27 @@ function spawnAsync(file, args, extra, { cwd, env, input, timeoutMs, onStart } =
     child.on('close', (code, signal) => finish(code, signal ?? null));
     child.stdin.end(input);
     if (timeoutMs) {
-      timer = setTimeout(() => {
+      const expire = () => {
+        if (timedOut || settled) return;
         timedOut = true;
+        clearTimeout(timer);
+        clearInterval(watch);
         killTree(child.pid);
-        // Safety net: if something still holds the pipes open, give up on them rather than hang.
+        // Safety net: if something still holds the pipes open (a helper that left the process group), give up on them rather than hang;
+        // unref the child so one that survived the kill cannot keep the caller's process alive after the result is out.
         grace = setTimeout(() => {
+          child.stdin.destroy(); // an unfinished write of a large prompt is its own handle and would keep the caller alive
           child.stdout.destroy();
           child.stderr.destroy();
+          child.unref();
           finish(null);
         }, 2000);
-      }, timeoutMs);
+      };
+      // cp #1583: setTimeout counts monotonic time, which stands still while the machine sleeps, so a stalled Codex retry ran far past its 30
+      // minutes. The wall-clock deadline is checked as well; whichever sees it first ends the run.
+      const deadline = Date.now() + timeoutMs;
+      timer = setTimeout(expire, timeoutMs);
+      watch = setInterval(() => { if (Date.now() >= deadline) expire(); }, Math.min(1000, timeoutMs));
     }
   });
 }
