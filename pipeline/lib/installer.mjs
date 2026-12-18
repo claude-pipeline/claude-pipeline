@@ -1017,23 +1017,36 @@ function inspectVersionFolder(root, name, current) {
     const marked = Number.isFinite(retiredAt);
     if (!marked) retiredAt = st.mtimeMs;
     const listed = matchesOwnManifest(dir, manifest);
-    return { dir, name, retiredAt, marked, intact: listed !== null, listed };
+    return { dir, name, retiredAt, marked, intact: listed !== null, listed, identity: { dev: st.dev, ino: st.ino } };
   } catch { return null; /* not ours, or unreadable: left alone */ }
 }
 
 // Removes a version folder WITHOUT recursion (R2-B1, R2-B3): only the files of `listed` (the file -> sha map its inspection checked, never a fresh read of the manifest, R3-B3), then INSTALLED.json and the
-// marker; then the directories, deepest first, by rmdir. A listed file is reached by lstat on every component and hashed again right before it goes: a link swapped in for a directory, or an owner's edit
-// saved since the inspection, stops the removal (R3-B1, R3-B2), checked for all files before the first one goes so a refusal leaves the folder whole.
+// marker; then the directories, deepest first, by rmdir. `identity` is the folder's dev/ino from that inspection: a folder replaced since (by a link, or by another directory with the same files) is not removed (R4-B1),
+// and neither is one whose manifest does not name it (R4-B3). A listed file is reached by lstat on every component and hashed again right before it goes, checked for all files before the first one goes so a refusal
+// leaves the folder whole (R3-B1, R3-B2); each is then renamed to a temporary name in its directory and hashed there, so an editor's save landing after the check is put back, not deleted (R4-B2).
 // A file that is not listed makes an rmdir fail, so the folder stays and the error is the caller's warning: nothing unlisted is deleted.
 // INSTALLED.json and the marker go last, so a folder that stays is still recognised as ours.
-export function removeVersionFolder(dir, listed) {
-  if (!(listed instanceof Map) || listed.size === 0) throw new Error(`${dir} was not inspected`);
+export function removeVersionFolder(dir, listed, identity) {
+  if (!(listed instanceof Map) || listed.size === 0 || !identity) throw new Error(`${dir} was not inspected`);
+  const sameFolder = () => {
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory() || st.dev !== identity.dev || st.ino !== identity.ino) throw new Error(`${dir} is not the folder that was inspected`);
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'INSTALLED.json'), 'utf8').replace(/^\uFEFF/, ''));
+    if (manifest.folder !== path.basename(dir)) throw new Error(`${dir} is not a version folder of ours`);
+  };
   const unchanged = (rel, sha) => { if (hashRegularFileInside(dir, rel) !== sha) throw new Error(`${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}`); };
+  sameFolder();
   for (const [rel, sha] of listed) unchanged(rel, sha);
   const dirs = new Set();
   for (const [rel, sha] of listed) {
+    sameFolder();
     unchanged(rel, sha);
-    fs.rmSync(path.join(dir, ...rel.split('/')), { force: true });
+    const abs = path.join(dir, ...rel.split('/'));
+    const aside = `${abs}.removing-${process.pid}`;
+    fs.renameSync(abs, aside);
+    if (sha256File(aside) !== sha) { fs.renameSync(aside, abs); throw new Error(`${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}`); }
+    fs.rmSync(aside, { force: true });
     for (let d = path.posix.dirname(rel); d !== '.'; d = path.posix.dirname(d)) dirs.add(d);
   }
   for (const d of [...dirs].sort((a, b) => b.split('/').length - a.split('/').length || byCodeUnit(b, a))) fs.rmdirSync(path.join(dir, ...d.split('/')));
@@ -1112,7 +1125,7 @@ export function cleanupVersions(home, { scan, now = Date.now(), remove = removeV
       // The scan above can take a while: only the folder as it is NOW (still not the current one, still marked the same, still exactly what its manifest lists) is removed.
       const fresh = lookAgain(home, f.name);
       if (!fresh || !fresh.marked || !fresh.intact || fresh.retiredAt !== f.retiredAt) { result.kept.push(f.name); continue; }
-      remove(f.dir, fresh.listed);
+      remove(f.dir, fresh.listed, fresh.identity);
       result.removed.push(f.name);
     } catch (err) {
       result.warnings.push(`could not remove the old pipeline version ${f.dir}: ${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`);

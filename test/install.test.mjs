@@ -2683,8 +2683,8 @@ function retiredOldFolder() {
   return { home, old };
 }
 const cleanLater = (home) => cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
-// What the cleanup's inspection checked for the old folder: the file -> sha map the remover is handed.
-const inspected = (home, old) => retiredFolders(home).find((f) => f.name === basename(old)).listed;
+// What the cleanup's inspection recorded for the old folder: the file -> sha map and the folder's identity the remover is handed.
+const inspected = (home, old) => { const f = retiredFolders(home).find((r) => r.name === basename(old)); return [f.listed, f.identity]; };
 
 // R7-B1: failure caught = the contents check skipping a link to a directory (or a dangling link) inside the folder, so the owner's link, and with it a way to their directory, looked like nothing and the folder was deleted.
 for (const [what, make] of [
@@ -2858,12 +2858,12 @@ test('#1565 a file saved in a retired folder after its last check is not deleted
 // R2-B3: failure caught = uninstall deleting a note saved in a retired folder (also in a nested directory) while the other folders were still being checked, because it removed the whole folder on its old inventory.
 test('#1565 the one remover for retired folders (cleanup and uninstall) removes what the manifest lists and nothing else', () => {
   const whole = retiredOldFolder();
-  removeVersionFolder(whole.old, inspected(whole.home, whole.old));
+  removeVersionFolder(whole.old, ...inspected(whole.home, whole.old));
   assert.equal(existsSync(whole.old), false, 'a folder that is exactly its manifest goes, with its marker');
   const nested = retiredOldFolder();
-  const listed = inspected(nested.home, nested.old);
+  const [listed, identity] = inspected(nested.home, nested.old);
   writeFileSync(join(nested.old, 'hooks', 'notes.txt'), 'mine\n');
-  assert.throws(() => removeVersionFolder(nested.old, listed));
+  assert.throws(() => removeVersionFolder(nested.old, listed, identity));
   assert.equal(readFileSync(join(nested.old, 'hooks', 'notes.txt'), 'utf8'), 'mine\n');
   assert.equal(existsSync(join(nested.old, 'INSTALLED.json')), true, 'a folder that stays is still recognised as ours');
 });
@@ -2871,22 +2871,22 @@ test('#1565 the one remover for retired folders (cleanup and uninstall) removes 
 // R3-B1: failure caught = a directory of a retired folder swapped for a link after the inspection, and the remover unlinking the same-named file in the link's target.
 test('#1565 a directory swapped for a link after the inspection does not redirect the removal outside the folder', { skip: process.platform === 'win32' }, () => {
   const { home, old } = retiredOldFolder();
-  const listed = inspected(home, old);
+  const [listed, identity] = inspected(home, old);
   const rel = [...listed.keys()].find((r) => r.startsWith('hooks/'));
   const elsewhere = scratch('cp-swapped');
   renameSync(join(old, 'hooks'), join(elsewhere, 'hooks'));
   symlinkSync(join(elsewhere, 'hooks'), join(old, 'hooks'), linkKind);
-  assert.throws(() => removeVersionFolder(old, listed));
+  assert.throws(() => removeVersionFolder(old, listed, identity));
   assert.equal(existsSync(join(elsewhere, ...rel.split('/'))), true, 'the file outside is still there');
 });
 
 // R3-B2: failure caught = the owner saving a new version of a LISTED file after the inspection, and the remover unlinking it by name.
 test('#1565 a listed file the owner changed after the inspection is kept, with the rest of the folder', () => {
   const { home, old } = retiredOldFolder();
-  const listed = inspected(home, old);
+  const [listed, identity] = inspected(home, old);
   const [first, last] = [[...listed.keys()][0], [...listed.keys()].at(-1)];
   writeFileSync(join(old, ...last.split('/')), '// my edit\n');
-  assert.throws(() => removeVersionFolder(old, listed), /changed/);
+  assert.throws(() => removeVersionFolder(old, listed, identity), /changed/);
   assert.equal(readFileSync(join(old, ...last.split('/')), 'utf8'), '// my edit\n');
   assert.equal(existsSync(join(old, ...first.split('/'))), true, 'nothing was stripped before the refusal');
 });
@@ -2894,12 +2894,12 @@ test('#1565 a listed file the owner changed after the inspection is kept, with t
 // R3-B3: failure caught = a manifest replaced after the inspection (it also lists the owner's new note) widening what the remover deletes.
 test('#1565 the remover deletes only what the inspection checked, not what a newer manifest lists', () => {
   const { home, old } = retiredOldFolder();
-  const listed = inspected(home, old);
+  const [listed, identity] = inspected(home, old);
   const manifest = JSON.parse(readFileSync(join(old, 'INSTALLED.json'), 'utf8'));
   writeFileSync(join(old, 'notes.txt'), 'mine\n');
   manifest.files['pipeline/notes.txt'] = createHash('sha256').update('mine\n').digest('hex');
   writeFileSync(join(old, 'INSTALLED.json'), JSON.stringify(manifest));
-  assert.throws(() => removeVersionFolder(old, listed));
+  assert.throws(() => removeVersionFolder(old, listed, identity));
   assert.equal(readFileSync(join(old, 'notes.txt'), 'utf8'), 'mine\n');
 });
 
@@ -2913,6 +2913,45 @@ test('#1565 a retired folder holding an empty unlisted directory is kept whole',
   assert.deepEqual(c.removed, []);
   assert.equal(c.warnings.length, 1);
   assert.equal(existsSync(join(old, 'hooks', 'guard-git.mjs')), true, 'no listed file was removed');
+});
+
+// R4-B1: failure caught = the retired folder replaced after the inspection by a link to another folder (or by another directory) with the same files, and the remover deleting those files.
+test('#1565 a version folder replaced after the inspection, by a link or by another directory, is not removed', { skip: process.platform === 'win32' }, () => {
+  for (const how of ['link', 'copy']) {
+    const { home, old } = retiredOldFolder();
+    const [listed, identity] = inspected(home, old);
+    const elsewhere = join(scratch('cp-replaced'), 'copy');
+    cpSync(old, elsewhere, { recursive: true });
+    rmSync(old, { recursive: true });
+    if (how === 'link') symlinkSync(elsewhere, old, linkKind); else cpSync(elsewhere, old, { recursive: true });
+    assert.throws(() => removeVersionFolder(old, listed, identity), /not the folder that was inspected/, how);
+    for (const rel of listed.keys()) assert.equal(existsSync(join(elsewhere, ...rel.split('/'))), true, `${how}: ${rel} is still in the copy`);
+    assert.equal(existsSync(join(old, 'INSTALLED.json')), true, `${how}: its manifest is still there`);
+  }
+});
+
+// R4-B3: failure caught = a folder whose manifest no longer names it (a restored backup in its place) losing its payload and manifest to an inventory taken before.
+test('#1565 a folder whose manifest does not name it any more is not removed on an older inventory', () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const manifest = JSON.parse(readFileSync(join(old, 'INSTALLED.json'), 'utf8'));
+  writeFileSync(join(old, 'INSTALLED.json'), JSON.stringify({ ...manifest, folder: 'somebody-elses-backup' }));
+  assert.throws(() => removeVersionFolder(old, listed, identity), /not a version folder of ours/);
+  for (const rel of listed.keys()) assert.equal(existsSync(join(old, ...rel.split('/'))), true, rel);
+});
+
+// R4-B2: failure caught = an editor saving a new revision of a listed file between the final hash check and the unlink, and the remover deleting that revision.
+test('#1565 a listed file saved right before its unlink is put back, not deleted', () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const first = [...listed.keys()][0];
+  const realRename = nodeFs.renameSync;
+  let saved = false;
+  nodeFs.renameSync = (from, to) => { if (!saved) { saved = true; writeFileSync(from, '// saved just now\n'); } return realRename(from, to); };
+  try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { nodeFs.renameSync = realRename; }
+  assert.equal(saved, true, 'the removal ran');
+  assert.equal(readFileSync(join(old, ...first.split('/')), 'utf8'), '// saved just now\n');
+  assert.deepEqual(readdirSync(join(old, ...first.split('/').slice(0, -1))).filter((n) => n.includes('.removing-')), [], 'no temporary name is left');
 });
 
 // R2-B2: failure caught = an install publishing a folder while the cleanup wrote its retirement mark, leaving a stray `.retired` in the current version.
