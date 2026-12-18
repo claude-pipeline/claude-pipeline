@@ -146,6 +146,8 @@ const env = testRunEnv({
   PIPELINE_CLICK_SETTLE: 'off',
   // The outbound text guard reads its machine-local scan config from the account home unless this seam names another: an empty scratch home keeps the owner's real config out of every test.
   PIPELINE_OUTBOUND_SCAN_HOME: join(usageDir, 'scan-home'),
+  // #1615: the guard hooks log every deny to the account's real guard log (pipeline-state/guard-log.jsonl) unless this is '0'; tests that run a hook entry point would fill it with test noise. Off unless the caller chose (the few tests of the log itself set their own).
+  PIPELINE_GUARD_LOG: process.env.PIPELINE_GUARD_LOG ?? '0',
 }, { tempRoot: runRoot });
 const gitWarning = gitVersionWarning(spawnSync('git', ['--version'], { encoding: 'utf8', env }).stdout);
 if (gitWarning) console.error(gitWarning);

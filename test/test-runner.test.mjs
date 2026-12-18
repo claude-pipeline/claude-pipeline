@@ -414,6 +414,18 @@ test('the test runner gives every test file PIPELINE_CLICK_SETTLE=off, whatever 
   }
 });
 
+// Catches: tests that run a guard hook entry point writing their denies into the owner's real guard log (#1615), which made `pipeline guard-log` counts mostly test noise.
+// A value the caller chose is kept: the few tests of the log itself rely on that.
+test('the test runner gives every test file PIPELINE_GUARD_LOG=0 when the caller set none, and keeps one the caller set (#1615)', () => {
+  for (const [before, want] of [[undefined, '0'], ['1', '1']]) {
+    const env = nestedEnv();
+    if (before === undefined) delete env.PIPELINE_GUARD_LOG; else env.PIPELINE_GUARD_LOG = before;
+    const r = spawnSync(process.execPath, [runner, 'runner-env-probe.test.mjs'], { encoding: 'utf8', env });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, new RegExp(`PROBE PIPELINE_GUARD_LOG=${want}\\b`), `caller had ${JSON.stringify(before)}`);
+  }
+});
+
 test('test/helpers/owner-go.mjs sets PIPELINE_CLICK_SETTLE=off when it is imported', () => {
   const helper = join(root, 'test', 'helpers', 'owner-go.mjs');
   const child = join(root, 'test', 'helpers', 'print-settle-env.mjs');
@@ -836,7 +848,10 @@ test('scripts/test.mjs stops a hung test file past CP_TEST_FILE_LIMIT_MS: non-ze
     pid = Number(/PROBE hang pid=(\d+)/.exec(r.stdout)?.[1]);
     assert.ok(Number.isInteger(pid), r.stdout + r.stderr);
     assert.notEqual(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stderr, /FAIL: runner-env-probe\.test\.mjs passed the per-file limit of 0\.02 min and was stopped/);
+    // Both wordings are correct guard outcomes. On a loaded Windows runner the PowerShell start-time lookup can miss its own timeout, the file's identity is then unconfirmed, and the runner stops the whole run instead of the one file (#1613).
+    // POSIX confirms identity by ps / the process tree, so the whole-run wording there means the per-file wiring regressed: only Windows may fall back.
+    const outcome = process.platform === 'win32' ? /(?: and was stopped|; its process could not be identified safely, so the whole run was stopped)/ : / and was stopped/;
+    assert.match(r.stderr, new RegExp(`FAIL: runner-env-probe\\.test\\.mjs passed the per-file limit of 0\\.02 min${outcome.source}`));
     await waitFor('the hung file to be gone', () => !pidAlive(pid));
   } finally {
     // the hung file is gone (waited for above) before the folder is removed: Windows keeps a folder busy while a process runs from it. The probe ends by itself after 30 s, so no raw-pid kill here (the pid may be another program's by now)
