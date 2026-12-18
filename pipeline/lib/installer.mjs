@@ -4,7 +4,7 @@
 // what the manifest looks like, and what counts as drift. Nothing here prints or exits.
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalPath, samePath, toPosix } from './paths.mjs';
 import { VERSIONS_DIR } from './seams.mjs';
@@ -1023,24 +1023,26 @@ function inspectVersionFolder(root, name, current) {
 
 // Removes a version folder WITHOUT recursion (R2-B1, R2-B3): only the files of `listed` (the file -> sha map its inspection checked, never a fresh read of the manifest, R3-B3), then INSTALLED.json and the
 // marker; then the directories, deepest first, by rmdir. `identity` is the folder's dev/ino from that inspection: a folder replaced since (by a link, or by another directory with the same files) is not removed (R4-B1),
-// and neither is one whose manifest does not name it (R4-B3). The folder is first moved to `<folder>.removing` by one rename and checked there, and all work happens inside that name, so a swap after the check
-// cannot send a deletion elsewhere (R5-B3); any refusal moves it back. A listed file is reached by lstat on every component and hashed, checked for all files before the first one goes so a refusal leaves the folder
-// whole (R3-B1, R3-B2); each is then renamed to `<file>.removing` (never over something that is there, R5-B1) and hashed there, its size and mtime read before and after (an in-place write through a handle opened
-// earlier shows, R5-B4). A file that changed goes back only if its name is still free (R5-B2); otherwise it stays under its temporary name, which keeps the folder.
+// and neither is one whose manifest does not name it (R4-B3). The folder is first moved to `<folder>.removing-<random>` by one rename and checked there, and all work happens inside that name (R5-B3); any refusal moves it back.
+// A listed file is reached by lstat on every component and hashed, checked for all files before the first one goes so a refusal leaves the folder whole (R3-B1, R3-B2). Each is then renamed to a name nobody can guess
+// (`<file>.removing-<random>`, so no writer is at that name, R6-B1) and an open handle on it is kept through the unlink: what the handle shows afterwards is compared with the inspected sha, and so is the folder's
+// identity. A write that landed before the unlink (an editor's save, a write through an older handle, R4-B2, R5-B4, R6-B3) or a folder swapped under the work name (R6-B2) is then put back from the handle, to the file's
+// own name if that is free, else beside it, and the removal stops with the folder kept. A changed file seen before the unlink goes back only into a free name (R5-B2).
 // A file that is not listed makes an rmdir fail, so the folder stays and the error is the caller's warning: nothing unlisted is deleted. INSTALLED.json and the marker go last, so a folder that stays is still recognised as ours.
-// Left open (no Node call can close them): a save landing between the last stat and the unlink of the file, and a swap of the folder between the move and its check.
+// Left open: a write landing after the unlink through a handle opened earlier (the file is deleted then, as it would be by any delete), and a rename over the unguessable temporary name.
 export function removeVersionFolder(dir, listed, identity) {
   if (!(listed instanceof Map) || listed.size === 0 || !identity) throw new Error(`${dir} was not inspected`);
   const name = path.basename(dir);
   const taken = (p) => { try { fs.lstatSync(p); return true; } catch (err) { return err?.code !== 'ENOENT'; } };
+  const isInspected = (at) => { const st = fs.lstatSync(at); return st.isDirectory() && st.dev === identity.dev && st.ino === identity.ino; };
   const sameFolder = (at) => {
-    const st = fs.lstatSync(at);
-    if (!st.isDirectory() || st.dev !== identity.dev || st.ino !== identity.ino) throw new Error(`${dir} is not the folder that was inspected`);
+    if (!isInspected(at)) throw new Error(`${dir} is not the folder that was inspected`);
     const manifest = JSON.parse(fs.readFileSync(path.join(at, 'INSTALLED.json'), 'utf8').replace(/^\uFEFF/, ''));
     if (manifest.folder !== name) throw new Error(`${dir} is not a version folder of ours`);
   };
+  const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
   sameFolder(dir);
-  const work = `${dir}.removing`;
+  const work = `${dir}.removing-${randomBytes(8).toString('hex')}`;
   if (taken(work)) throw new Error(`${work} is in the way`);
   fs.renameSync(dir, work);
   let done = false;
@@ -1052,19 +1054,28 @@ export function removeVersionFolder(dir, listed, identity) {
     for (const [rel, sha] of listed) {
       unchanged(rel, sha);
       const abs = path.join(work, ...rel.split('/'));
-      const aside = `${abs}.removing`;
+      const aside = `${abs}.removing-${randomBytes(8).toString('hex')}`;
       if (taken(aside)) throw new Error(`${aside} is in the way`);
       fs.renameSync(abs, aside);
-      const first = fs.lstatSync(aside);
-      const hash = sha256File(aside);
-      const last = fs.lstatSync(aside);
-      if (hash !== sha || first.size !== last.size || first.mtimeMs !== last.mtimeMs || first.ino !== last.ino) {
-        let back = true;
-        try { fs.linkSync(aside, abs); } catch { back = false; } // fails when a newer save already sits at the name: that one is kept, this one stays aside
-        if (back) fs.rmSync(aside, { force: true });
-        throw new Error(`${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}${back ? '' : ` (kept as ${path.basename(aside)})`}`);
-      }
-      fs.rmSync(aside, { force: true });
+      const fd = fs.openSync(aside, 'r');
+      try {
+        const slurp = () => { const size = fs.fstatSync(fd).size; const bytes = Buffer.alloc(size); fs.readSync(fd, bytes, 0, size, 0); return bytes; };
+        const changed = `${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}`;
+        if (digest(slurp()) !== sha || !isInspected(work)) {
+          let back = true;
+          try { fs.linkSync(aside, abs); } catch { back = false; } // fails when a newer save already sits at the name: that one is kept, this one stays aside
+          if (back) fs.rmSync(aside, { force: true });
+          throw new Error(`${changed}${back ? '' : ` (kept as ${path.basename(aside)})`}`);
+        }
+        const mode = fs.fstatSync(fd).mode & 0o777;
+        fs.rmSync(aside, { force: true });
+        const after = slurp();
+        if (digest(after) !== sha || !isInspected(work)) {
+          let where = path.basename(abs);
+          try { fs.writeFileSync(abs, after, { flag: 'wx', mode }); } catch { where = path.basename(aside); fs.writeFileSync(aside, after, { flag: 'wx', mode }); }
+          throw new Error(`${changed} (put back as ${where})`);
+        }
+      } finally { fs.closeSync(fd); }
       for (let d = path.posix.dirname(rel); d !== '.'; d = path.posix.dirname(d)) dirs.add(d);
     }
     for (const d of [...dirs].sort((a, b) => b.split('/').length - a.split('/').length || byCodeUnit(b, a))) fs.rmdirSync(path.join(work, ...d.split('/')));

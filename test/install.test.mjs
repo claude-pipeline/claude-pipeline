@@ -2682,6 +2682,9 @@ function retiredOldFolder() {
   writeFileSync(join(old, '.retired'), `${new Date(Date.now() - 10 * DAY_MS).toISOString()}\n`);
   return { home, old };
 }
+// The temporary name a folder being removed is moved to, and the one a listed file is moved to (both carry a random part).
+const workOf = (old) => join(dirname(old), readdirSync(dirname(old)).find((n) => n.startsWith(`${basename(old)}.removing-`)));
+const asideOf = (file) => join(dirname(file), readdirSync(dirname(file)).find((n) => n.startsWith(`${basename(file)}.removing-`)));
 const cleanLater = (home) => cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
 // What the cleanup's inspection recorded for the old folder: the file -> sha map and the folder's identity the remover is handed.
 const inspected = (home, old) => { const f = retiredFolders(home).find((r) => r.name === basename(old)); return [f.listed, f.identity]; };
@@ -2844,7 +2847,7 @@ test('#1565 a file saved in a retired folder after its last check is not deleted
   const { home, old } = retiredOldFolder();
   const realRm = nodeFs.rmSync;
   let saved = false;
-  nodeFs.rmSync = (...args) => { if (!saved) { saved = true; writeFileSync(join(`${old}.removing`, 'notes.txt'), 'mine\n'); } return realRm(...args); };
+  nodeFs.rmSync = (...args) => { if (!saved) { saved = true; writeFileSync(join(workOf(old), 'notes.txt'), 'mine\n'); } return realRm(...args); };
   let c;
   try { c = cleanLater(home); } finally { nodeFs.rmSync = realRm; }
   assert.equal(saved, true, 'the removal ran');
@@ -2954,15 +2957,14 @@ test('#1565 a listed file saved right before its unlink is put back, not deleted
   assert.deepEqual(readdirSync(join(old, ...first.split('/').slice(0, -1))).filter((n) => n.includes('.removing-')), [], 'no temporary name is left');
 });
 
-// R5-B1: failure caught = the temporary name of a file being taken by something already there, and the rename replacing that file.
-test('#1565 a file already sitting at the temporary name is never replaced', () => {
+// R6-B1: failure caught = a writer's file at a predictable temporary name (<file>.removing) being replaced by the rename that moves the listed file aside.
+test('#1565 a file at the name <file>.removing is never replaced by the removal', () => {
   const { home, old } = retiredOldFolder();
   const [listed, identity] = inspected(home, old);
   const first = [...listed.keys()][0];
   writeFileSync(join(old, ...first.split('/')) + '.removing', 'mine\n');
-  assert.throws(() => removeVersionFolder(old, listed, identity), /in the way/);
+  assert.throws(() => removeVersionFolder(old, listed, identity));
   assert.equal(readFileSync(join(old, ...first.split('/')) + '.removing', 'utf8'), 'mine\n');
-  assert.equal(existsSync(join(old, ...first.split('/'))), true, 'and the listed file is where it was');
 });
 
 // R5-B2: failure caught = the rollback of a changed file replacing a newer save at its name with the older revision.
@@ -2981,7 +2983,7 @@ test('#1565 a file that changed is not put back over a newer save at its name', 
   };
   try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { nodeFs.renameSync = realRename; }
   assert.equal(readFileSync(join(old, ...first.split('/')), 'utf8'), '// revision B\n', 'the newer save stays');
-  assert.equal(readFileSync(join(old, ...first.split('/')) + '.removing', 'utf8'), '// revision A\n', 'the older one is kept beside it');
+  assert.equal(readFileSync(asideOf(join(old, ...first.split('/'))), 'utf8'), '// revision A\n', 'the older one is kept beside it');
 });
 
 // R5-B3: failure caught = the folder swapped for a link between the identity check and the move, the removal then running through the link.
@@ -2999,21 +3001,40 @@ test('#1565 a folder swapped for a link right before it is moved aside is not re
   for (const rel of listed.keys()) assert.equal(existsSync(join(elsewhere, ...rel.split('/'))), true, `${rel} is still in the folder the link led to`);
 });
 
-// R5-B4: failure caught = a write through a handle opened before the file was moved aside landing after the hash was taken, and the edited file being deleted.
-test('#1565 a listed file written to in place while it is hashed is put back, not deleted', () => {
+// R6-B3: failure caught = a write through a handle opened earlier landing after the last check and before the unlink, and the edited file being deleted with no trace.
+test('#1565 a write that lands just before the unlink is put back from the open handle', () => {
   const { home, old } = retiredOldFolder();
   const [listed, identity] = inspected(home, old);
   const first = [...listed.keys()][0];
-  const realRead = nodeFs.readFileSync;
+  const realRm = nodeFs.rmSync;
   let wrote = false;
-  nodeFs.readFileSync = (file, ...rest) => {
-    const r = realRead(file, ...rest);
-    if (!wrote && String(file).endsWith(`${first.split('/').at(-1)}.removing`)) { wrote = true; nodeFs.appendFileSync(file, '// late edit\n'); }
-    return r;
+  nodeFs.rmSync = (file, ...rest) => {
+    if (!wrote && String(file).includes('.removing-')) { wrote = true; nodeFs.appendFileSync(file, '// late edit\n'); }
+    return realRm(file, ...rest);
   };
-  try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { nodeFs.readFileSync = realRead; }
+  try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { nodeFs.rmSync = realRm; }
   assert.equal(wrote, true, 'the removal ran');
-  assert.match(readFileSync(join(old, ...first.split('/')), 'utf8'), /late edit/);
+  assert.match(readFileSync(join(old, ...first.split('/')), 'utf8'), /late edit/, 'the edit is back at the file name');
+});
+
+// R6-B2: failure caught = the work folder swapped for a link to another version after its check, and the removal deleting that version's file.
+test('#1565 a work folder swapped for a link after its check does not cost the other folder its file', { skip: process.platform === 'win32' }, () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const elsewhere = join(scratch('cp-swapped-work'), 'copy');
+  cpSync(old, elsewhere, { recursive: true });
+  const realRename = nodeFs.renameSync;
+  nodeFs.renameSync = (from, to) => {
+    if (from !== old && String(from).includes('.removing-')) {
+      const work = workOf(old);
+      nodeFs.renameSync = realRename;
+      realRename(work, `${work}-moved`);
+      symlinkSync(elsewhere, work, linkKind);
+    }
+    return realRename(from, to);
+  };
+  try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { nodeFs.renameSync = realRename; }
+  for (const rel of listed.keys()) assert.equal(existsSync(join(elsewhere, ...rel.split('/'))), true, `${rel} is still in the folder the link led to`);
 });
 
 // R2-B2: failure caught = an install publishing a folder while the cleanup wrote its retirement mark, leaving a stray `.retired` in the current version.
