@@ -2386,7 +2386,8 @@ function versionsHome(retired, { mtimeAgo = {} } = {}) {
   const make = (name, retiredAgo) => {
     const dir = join(root, name);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'INSTALLED.json'), `${JSON.stringify({ folder: name })}\n`);
+    writeFileSync(join(dir, 'a.txt'), 'listed\n');
+    writeFileSync(join(dir, 'INSTALLED.json'), `${JSON.stringify({ folder: name, files: { 'pipeline/a.txt': sha(join(dir, 'a.txt')) } })}\n`);
     if (retiredAgo !== null) writeFileSync(join(dir, '.retired'), `${new Date(now - retiredAgo).toISOString()}\n`);
     if (mtimeAgo[name] !== undefined) utimesSync(dir, new Date(now - mtimeAgo[name]), new Date(now - mtimeAgo[name]));
   };
@@ -2728,6 +2729,112 @@ for (const [what, relink] of [
     assert.equal(c.warnings.length, 1, 'with a warning');
   });
 }
+
+// Round 1 of #1565. An old, intact version folder marked as retired `ago` ms ago.
+function retiredAgo(ago) {
+  const r = retiredOldFolder();
+  writeFileSync(join(r.old, '.retired'), `${new Date(Date.now() - ago).toISOString()}\n`);
+  return r;
+}
+
+// R1-B1: failure caught = the owner saving a file into a retired folder, or switching back to it, while the live-work scan runs, and the cleanup deleting it on the answer it read before the scan.
+for (const [what, during] of [
+  ['an owner file saved into it', ({ old }) => writeFileSync(join(old, 'notes.txt'), 'mine\n')],
+  ['the link switched back to it', ({ home, old }) => { rmSync(join(home, 'pipeline')); symlinkSync(old, join(home, 'pipeline'), linkKind); }],
+]) {
+  test(`#1565 a retired folder is looked at again after the scan: ${what} during the scan keeps it`, () => {
+    const r = retiredAgo(2 * HOUR_MS);
+    const c = cleanupVersions(r.home, { scan: () => { during(r); return []; } });
+    assert.deepEqual(c.removed, [], 'not removed');
+    assert.equal(existsSync(r.old), true);
+    if (what.startsWith('an owner')) assert.equal(readFileSync(join(r.old, 'notes.txt'), 'utf8'), 'mine\n');
+  });
+}
+
+// R1-B3: failure caught = a cleanup that listed a folder as retired marking it after an install made it current, so the live install carries a stray `.retired` and unattended updates pause.
+test('#1565 a folder that became the current one after the listing is not marked as retired', () => {
+  const h = versionsHome({ 'a-hours': 2 * HOUR_MS, 'b-new': null });
+  const c = cleanupVersions(h.home, { scan: () => { rmSync(join(h.home, 'pipeline')); symlinkSync(join(h.root, 'b-new'), join(h.home, 'pipeline'), linkKind); return []; } });
+  assert.equal(c.removed.includes('b-new'), false);
+  assert.equal(existsSync(join(h.root, 'b-new', '.retired')), false, 'the current folder carries no marker');
+});
+
+// R1-B4: failure caught = installing a newer version replacing the owner's dangling link at `.retired` of the outgoing folder with a timestamp, so the folder then passed the contents check and was removed.
+test('#1565 a link at .retired survives the retirement of its folder, and the folder is kept with a warning', { skip: process.platform === 'win32' }, () => {
+  const { home, old } = retiredOldFolder();
+  rmSync(join(old, '.retired'));
+  symlinkSync(join(scratch('cp-linked'), 'gone'), join(old, '.retired'), 'file');
+  markRetired(old);
+  assert.equal(lstatSync(join(old, '.retired')).isSymbolicLink(), true, 'the link is still there');
+  const c = cleanLater(home);
+  assert.deepEqual(c.removed, []);
+  assert.equal(existsSync(old), true);
+  assert.equal(c.warnings.length, 1);
+});
+
+// R1-B6: failure caught = one retired folder that cannot be removed ending the uninstall early: the other folders stay and <home>/pipeline is left pointing at an emptied folder.
+test('#1565 --uninstall: a retired folder that cannot be removed is a warning, the others and the link still go', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  for (let i = 0; i < 2; i++) {
+    const src = copyFixture();
+    writeFileSync(join(src, 'pipeline', `newer${i}.txt`), 'x\n');
+    assert.equal(install(home, ['--json'], { source: src }).status, 0);
+  }
+  const current = realpathSync(join(home, 'pipeline'));
+  const olds = readdirSync(join(home, 'pipeline-versions')).map((n) => join(home, 'pipeline-versions', n)).filter((d) => d !== current).sort();
+  assert.equal(olds.length, 2);
+  const stuck = join(olds[0], 'hooks');
+  chmodSync(stuck, 0o555); // its files cannot be unlinked
+  try {
+    const u = install(home, ['--uninstall', '--json']);
+    assert.equal(u.status, 0, u.stderr + u.stdout);
+    assert.equal(existsSync(olds[1]), false, 'the other retired folder is gone');
+    assert.equal(existsSync(join(home, 'pipeline')), false, 'and so is the link');
+    assert.ok(JSON.parse(u.stdout).warnings.some((w) => w.includes(olds[0]) && /could not remove/.test(w)), u.stdout);
+  } finally {
+    chmodSync(stuck, 0o755);
+  }
+});
+
+// R1-B7: failure caught = a source holding pipeline/.retired being copied and hashed, then the installer deleting that path after publishing, so the manifest lists files that are not there.
+test('#1565 a source that holds pipeline/.retired is refused before anything is installed', () => {
+  const home = newHome();
+  const src = copyFixture();
+  mkdirSync(join(src, 'pipeline', '.retired'));
+  writeFileSync(join(src, 'pipeline', '.retired', 'notes.txt'), 'x\n');
+  const r = install(home, ['--json'], { source: src });
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stdout + r.stderr, /\.retired is reserved/);
+  assert.equal(existsSync(join(home, 'pipeline')), false, 'nothing was published');
+});
+
+// R1-B8: failure caught = an owner folder whose INSTALLED.json only names the folder (no file list) being marked on the first cleanup and deleted after the retention window.
+test('#1565 a folder whose manifest has no file list (missing, null or empty) is never marked or removed', () => {
+  for (const files of [undefined, null, {}]) {
+    const h = versionsHome({});
+    const dir = join(h.root, 'archive');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'INSTALLED.json'), `${JSON.stringify({ folder: 'archive', ...(files === undefined ? {} : { files }) })}\n`);
+    cleanupVersions(h.home, { scan: () => [] });
+    const c = cleanupVersions(h.home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
+    assert.deepEqual(c.removed, [], JSON.stringify(files));
+    assert.equal(existsSync(dir), true);
+    assert.equal(existsSync(join(dir, '.retired')), false, 'and not marked');
+  }
+});
+
+// R1-B9: failure caught = an unlisted file named .DS_Store (with the owner's data in it) being skipped by the contents check, so the folder was removed with it.
+test('#1565 an unlisted .DS_Store keeps a retired folder, at any depth', () => {
+  for (const where of ['.DS_Store', join('hooks', '.DS_Store')]) {
+    const { home, old } = retiredOldFolder();
+    writeFileSync(join(old, where), 'mine\n');
+    const c = cleanLater(home);
+    assert.deepEqual(c.removed, [], where);
+    assert.equal(readFileSync(join(old, where), 'utf8'), 'mine\n');
+    assert.equal(c.warnings.length, 1);
+  }
+});
 
 // R1-B6: failure caught = a failed backup of the old directory AFTER the switch deleting the folder <home>/pipeline now points at (a dangling link: every hook loader denies).
 test('#1525 an install over an edited old pipeline/ whose backup cannot be written leaves the old directory in place, not a dangling link', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {

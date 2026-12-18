@@ -181,6 +181,8 @@ export function buildPlan(source) {
     const entries = walkFiles(pipelineDir)
       .filter((r) => r !== 'INSTALLED.json')
       .map((r) => ({ rel: `pipeline/${r}`, abs: path.join(pipelineDir, ...r.split('/')) }));
+    // pipeline/.retired is the name of the retirement marker (a folder's own, never part of a source): the install removes it from the new folder after publishing, which would leave listed files missing (R1-B7).
+    if (entries.some((e) => e.rel === `pipeline/${RETIRED_MARK}` || e.rel.startsWith(`pipeline/${RETIRED_MARK}/`))) problems.push(`pipeline/${RETIRED_MARK} is reserved for the installer and must not be in the source`);
     for (const hook of ['guard-git.mjs', 'guard-files.mjs', 'owner-go.mjs', 'update-notice.mjs', 'stack-register.mjs', 'stack-dev-bind.mjs', 'stack-session-end.mjs']) {
       if (!entries.some((e) => e.rel === `pipeline/hooks/${hook}`)) problems.push(`pipeline/hooks/${hook} is missing`);
     }
@@ -916,13 +918,14 @@ export function isCurrentVersionDir(home, dir) {
   return samePath(canonicalPath(dir), canonicalPath(pipelineLink(home)));
 }
 
-// Writes the marker without ever writing THROUGH an entry already at that name (a link there would send the timestamp into some other file): whatever file or link is
-// there is removed itself (never a link's target), so a garbled marker still gets its clock, and the marker is created exclusively. A directory is refused.
+// Writes the marker without ever writing THROUGH or replacing anything that is not a plain file: a link at that name (dangling or not: the owner's, and a way out of the folder)
+// or a directory or special file is refused, and the folder is then kept (the contents check sees the same entry and refuses it too, R1-B4). A plain file there is ours (a garbled
+// marker still gets its clock) and is replaced; the marker is created exclusively.
 function writeRetiredMark(dir, now) {
   const mark = path.join(dir, RETIRED_MARK);
   let st = null;
   try { st = fs.lstatSync(mark); } catch { /* none yet */ }
-  if (st?.isDirectory()) throw new Error(`${mark} is a directory`);
+  if (st && !st.isFile()) throw new Error(`${mark} is not a plain file`);
   if (st) fs.unlinkSync(mark);
   fs.writeFileSync(mark, `${now.toISOString()}\n`, { flag: 'wx' });
 }
@@ -936,12 +939,15 @@ export function markRetired(dir, now = new Date()) {
 // carries the right `folder` name too, so only its contents tell it from the folder we made; one with the owner's notes in it is never ours to remove (R5-B2).
 function matchesOwnManifest(dir, manifest) {
   if (manifest.folder !== path.basename(dir)) return false;
+  // An install always lists files: a manifest without a file list (or an empty one) is not one we wrote, so nothing it names is ours to remove (R1-B8).
+  if (!manifest.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) return false;
   const listed = new Map();
-  for (const [rel, sha] of Object.entries(manifest.files ?? {})) {
+  for (const [rel, sha] of Object.entries(manifest.files)) {
     if (!safeManifestKey(rel)) return false; // a key like pipeline/../x would make the hash below read a file outside the folder (R6-B2)
     if (!rel.startsWith('pipeline/')) continue;
     listed.set(rel.slice('pipeline/'.length), sha);
   }
+  if (listed.size === 0) return false;
   const onDisk = walkWithoutLinks(dir);
   if (!onDisk) return false;
   const walked = onDisk.filter((r) => r !== 'INSTALLED.json' && r !== RETIRED_MARK);
@@ -951,7 +957,7 @@ function matchesOwnManifest(dir, manifest) {
 
 // Relative POSIX paths of every file under `dir`, or null when anything in it is not a plain file or directory (R7-B1): a symlink, a junction (to a directory or to nothing) or a special file
 // is the owner's, or a way out of the folder, and the folder is then not ours to remove. Every entry is judged by lstat, never followed. No test/ or node_modules exclusion: the owner's file in
-// either is still the owner's (R6-B1). Only a regular macOS noise file is ignored. A directory that cannot be listed counts as not whole.
+// either is still the owner's (R6-B1), and so is a file named .DS_Store: any file the manifest does not list keeps the folder (R1-B9). A directory that cannot be listed counts as not whole.
 function walkWithoutLinks(dir) {
   const out = [];
   const visit = (abs, rel) => {
@@ -964,7 +970,7 @@ function walkWithoutLinks(dir) {
       try { st = fs.lstatSync(childAbs); } catch { return false; }
       if (st.isDirectory()) { if (!visit(childAbs, childRel)) return false; continue; }
       if (!st.isFile()) return false;
-      if (e.name !== '.DS_Store') out.push(childRel);
+      out.push(childRel);
     }
     return true;
   };
@@ -984,38 +990,54 @@ function hashRegularFileInside(dir, rel) {
   return sha256File(cur);
 }
 
-// Every version folder that is NOT the current one: [{ dir, name, retiredAt (ms), marked, intact }]. Only a real directory whose INSTALLED.json records its own folder name counts as
-// one we made (a copy of a folder, an owner's backup, records another name); the current target and anything else (a stray file, a link, a folder without that) is never listed. A folder with no marker is listed with its own age
-// (marked: false; cleanupVersions starts its clock). Nothing at all unless <home>/pipeline is our link AND pipeline-versions/ is a real directory of this home: with another
-// link, a missing one (a switch in progress on Windows) or a root that leads into another home, "the current one" cannot be told from the rest.
-export function retiredFolders(home) {
-  const root = versionsRoot(home);
-  const layout = pipelineLayout(home);
-  if (layout.kind !== 'ours') return [];
-  try { if (!fs.lstatSync(root).isDirectory()) return []; } catch { return []; }
-  let names;
-  try { names = fs.readdirSync(root); } catch { return []; }
-  const current = layout.dir;
-  const out = [];
-  for (const name of names) {
-    if (!FOLDER_NAME.test(name)) continue;
-    const dir = path.join(root, name);
-    try {
-      const st = fs.lstatSync(dir);
-      if (!st.isDirectory()) continue;
-      // A copy of a version folder carries its manifest too, so the manifest must name the folder it sits in: only the installer writes `folder` (R4-B1).
-      const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'INSTALLED.json'), 'utf8').replace(/^\uFEFF/, ''));
-      if (manifest.folder !== name) continue;
-      if (samePath(canonicalPath(dir), current)) continue;
-      let retiredAt = NaN;
-      try { retiredAt = Date.parse(fs.readFileSync(path.join(dir, RETIRED_MARK), 'utf8').trim()); } catch { /* no marker */ }
-      const marked = Number.isFinite(retiredAt);
-      if (!marked) retiredAt = st.mtimeMs;
-      out.push({ dir, name, retiredAt, marked, intact: matchesOwnManifest(dir, manifest) });
-    } catch { /* not ours, or unreadable: left alone */ }
-  }
-  return out;
+// One version folder in pipeline-versions/ that is NOT `current` (the real path of the folder the link leads to): { dir, name, retiredAt (ms), marked, intact }, or null when it is not one we made.
+// Only a real directory whose INSTALLED.json records its own folder name counts (a copy of a folder, an owner's backup, records another name).
+function inspectVersionFolder(root, name, current) {
+  if (!FOLDER_NAME.test(name)) return null;
+  const dir = path.join(root, name);
+  try {
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory()) return null;
+    // A copy of a version folder carries its manifest too, so the manifest must name the folder it sits in: only the installer writes `folder` (R4-B1).
+    // A folder an install made before #1565 has no `folder` field, so it is never listed here: those (and the one that was current when this version was first installed) are never
+    // removed automatically and have to be deleted by hand (R1-W1).
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'INSTALLED.json'), 'utf8').replace(/^\uFEFF/, ''));
+    if (manifest.folder !== name) return null;
+    if (samePath(canonicalPath(dir), current)) return null;
+    let retiredAt = NaN;
+    try { retiredAt = Date.parse(fs.readFileSync(path.join(dir, RETIRED_MARK), 'utf8').trim()); } catch { /* no marker */ }
+    const marked = Number.isFinite(retiredAt);
+    if (!marked) retiredAt = st.mtimeMs;
+    return { dir, name, retiredAt, marked, intact: matchesOwnManifest(dir, manifest) };
+  } catch { return null; /* not ours, or unreadable: left alone */ }
 }
+
+// The root of pipeline-versions/ and the current folder, or null unless <home>/pipeline is our link AND pipeline-versions/ is a real directory of this home: with another
+// link, a missing one (a switch in progress on Windows) or a root that leads into another home, "the current one" cannot be told from the rest.
+function versionsContext(home) {
+  const layout = pipelineLayout(home);
+  if (layout.kind !== 'ours') return null;
+  const root = versionsRoot(home);
+  try { if (!fs.lstatSync(root).isDirectory()) return null; } catch { return null; }
+  return { root, current: layout.dir };
+}
+
+// Every version folder that is NOT the current one: [{ dir, name, retiredAt (ms), marked, intact }]. A folder with no marker is listed with its own age
+// (marked: false; cleanupVersions starts its clock). Nothing at all without a versionsContext.
+export function retiredFolders(home) {
+  const ctx = versionsContext(home);
+  if (!ctx) return [];
+  let names;
+  try { names = fs.readdirSync(ctx.root); } catch { return []; }
+  return names.sort().map((name) => inspectVersionFolder(ctx.root, name, ctx.current)).filter(Boolean);
+}
+
+// The same folder read again right before it is marked or removed (R1-B1, R1-B3): the first listing can be up to a live-work scan old, and in between an install may have made this
+// folder current again or the owner may have put a file into it. null = not ours or not retired any more.
+const lookAgain = (home, name) => {
+  const ctx = versionsContext(home);
+  return ctx ? inspectVersionFolder(ctx.root, name, ctx.current) : null;
+};
 
 // Removes old version folders. `scan()` answers "is anything running?": it returns the live-work entries (any entry, a scan-error included, means yes) or throws (a deadline,
 // anything: no answer). Retired >= 1 hour ago goes when the scan finds nothing; retired > 3 days ago goes whatever the scan says; a folder with no marker (its retirement was
@@ -1039,6 +1061,8 @@ export function cleanupVersions(home, { scan, now = Date.now(), remove = (d) => 
     }
     if (!f.marked) {
       try {
+        const fresh = lookAgain(home, f.name);
+        if (!fresh || fresh.marked || !fresh.intact) { result.kept.push(f.name); continue; }
         writeRetiredMark(f.dir, new Date(now));
       } catch (err) {
         result.warnings.push(`could not mark the old pipeline version ${f.dir} as retired: ${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`);
@@ -1050,6 +1074,9 @@ export function cleanupVersions(home, { scan, now = Date.now(), remove = (d) => 
     const gone = old || (age(f) >= RETIRED_QUIET_MS && isQuiet());
     if (!gone) { result.kept.push(f.name); continue; }
     try {
+      // The scan above can take a while: only the folder as it is NOW (still not the current one, still marked the same, still exactly what its manifest lists) is removed.
+      const fresh = lookAgain(home, f.name);
+      if (!fresh || !fresh.marked || !fresh.intact || fresh.retiredAt !== f.retiredAt) { result.kept.push(f.name); continue; }
       remove(f.dir);
       result.removed.push(f.name);
     } catch (err) {

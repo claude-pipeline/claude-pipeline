@@ -592,7 +592,11 @@ function doUninstall(ctx) {
       const holdsOwnFiles = fs.existsSync(layout.dir) && fs.readdirSync(layout.dir).length > 0;
       // Only a folder carrying our retirement marker is known to be ours; a version-shaped folder the owner made (a backup copy) has none and stays.
       // ... and one whose contents are not exactly what its own manifest lists (a restored backup with notes added) stays too (R5-B2).
-      for (const f of retired) if (f.marked && f.intact) rm(f.dir);
+      // One folder that cannot be removed (a nested directory that refuses) is a warning of its own: the others and the link below still go (R1-B6).
+      for (const f of retired) {
+        if (!(f.marked && f.intact)) continue;
+        try { rm(f.dir); } catch (err) { warnings.push(`could not remove the old pipeline version ${f.dir}: ${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`); }
+      }
       if (!holdsOwnFiles) {
         try { fs.unlinkSync(I.fromRel(home, 'pipeline')); } catch { try { fs.rmdirSync(I.fromRel(home, 'pipeline')); } catch { /* gone, or reported below */ } }
         if (ownRoot) {
