@@ -18,7 +18,7 @@ import { insideClaudeCode } from '../../lib/owner-only.mjs';
 import { REF_RE, autoEntry, dbRefsFile, readDbRefs, trustedServer } from './db-refs.mjs';
 import { readMachineId, release, tryAcquire } from '../../lib/locks.mjs';
 import { gh } from '../../lib/proc.mjs';
-import { LIVE_DB_KIND, sha256Of, sqlCharProblem } from './live-db-go.mjs';
+import { LIVE_DB_KIND, MIGRATION_MAX_BYTES, sha256Of, sqlCharProblem } from './live-db-go.mjs';
 import { FUTURE_SKEW_MS, readRecords } from './owner-go.mjs';
 
 export const LIVE_DB_CONSUMED_REL = '.claude/pipeline-state/owner-go/live-db-consumed';
@@ -76,9 +76,13 @@ const markedAfterDeploy = (query, folded) => AFTER_DEPLOY_RE.test(query) || AFTE
 // with CR / CRLF as line ends. Reads no more files as marked than the main path does, and never makes a file more eligible: a missing hint is acceptable, a wrong "wait" on an unmarked file is not.
 export function afterDeployHint(query) {
   if (typeof query !== 'string') return '';
-  const tolerant = query.replace(/\r\n?/g, '\n');
-  const fold = foldMarkerSafe(tolerant);
-  const marked = AFTER_DEPLOY_RE.test(tolerant) || (!fold.char && AFTER_DEPLOY_FOLDED_RE.test(fold.folded));
+  // neither marker regex matches across a CR or LF, so CRLF / CR files need no line-end copy
+  let marked = AFTER_DEPLOY_RE.test(query);
+  // the fold copies the text a character at a time: a file over the migration size cap (already refused for its size) is never folded
+  if (!marked && query.length <= MIGRATION_MAX_BYTES) {
+    const fold = foldMarkerSafe(query);
+    marked = !fold.char && AFTER_DEPLOY_FOLDED_RE.test(fold.folded);
+  }
   return marked ? '; the file is marked apply-after-deploy: apply it only after the production deploy' : '';
 }
 const MAX_PR_FILE_PAGES = 30;
