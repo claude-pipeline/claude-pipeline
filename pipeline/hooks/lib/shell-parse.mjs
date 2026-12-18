@@ -4632,6 +4632,7 @@ class Parser {
     const plan = sqlClientPlan(fam, argv.slice(1), this.cmd?.env ?? {});
     const src = stdinSource(seg);
     markStdin(this.cmd, false, plan.modelled ? fam : false);
+    if (this.cmd && plan.stdinScript) Object.defineProperty(this.cmd, 'sqlStdinScript', { value: true, enumerable: false, configurable: true }); // (the client's stdin is its script, not just data: `psql`, `psql -f -`; not `psql -c`)
     for (const text of src.texts) {
       if (!plan.modelled) this.subParse(text, depth);
       const e = sqlShellEscapes(text, { family: plan.modelled ? fam : 'any' });

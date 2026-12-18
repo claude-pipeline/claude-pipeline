@@ -3326,9 +3326,9 @@ function unsureVarReachingCommand(cmds, ctx) {
     }
   }
   // (R3-B1: an xargs / parallel stage reaches here as the command it launches, marked fan; R3-B2 / R4: a shell or interpreter the parser marks as reading its
-  // program from stdin (interpStdin: `python3 -`, `python3 -u`, a bare `node`; not `python3 sum.py -`, whose `-` is the script's argument, and not a SQL client
-  // given `-c`, whose stdin carries only rows; a shell is already in RUNS_TEXT))
-  const runsInput = (c) => typeof c.argv[0] === 'string' && (RUNS_TEXT.has(baseName(c.argv[0])) || c.fan === true || c.fanWords !== undefined || c.interpStdin === true
+  // program from stdin (interpStdin: `python3 -`, `python3 -u`, a bare `node`; not `python3 sum.py -`, whose `-` is the script's argument; runnerStdin: `npm exec`;
+  // sqlStdinScript: a SQL client reading its script from stdin, `psql`, `psql -f -`; not one given `-c` / `-e`, whose stdin carries only rows; a shell is already in RUNS_TEXT))
+  const runsInput = (c) => typeof c.argv[0] === 'string' && (RUNS_TEXT.has(baseName(c.argv[0])) || c.fan === true || c.fanWords !== undefined || c.interpStdin === true || c.runnerStdin !== undefined || c.sqlStdinScript === true
     || (baseName(c.argv[0]) === 'sort' && c.argv.slice(1).some((w) => /^--co/.test(w))));
   for (const { body, g, at } of crossings) {
     if (!g.slice(at).some(runsInput)) continue;

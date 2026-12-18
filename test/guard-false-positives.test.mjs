@@ -576,9 +576,15 @@ test('#1522 R5-B1: python -I / -x are plain flags, so a loop piped to `python3 -
   }
 });
 
-test('#1522 R5-B2: a SQL client given -c runs that statement, so a loop feeding COPY rows is allowed', () => {
-  const cmd = `while read f; do cat "$f"; done < files | psql -c 'COPY events FROM STDIN'`;
-  assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+test('#1522 R5-B2: a SQL client given -c / -e runs that statement, so a loop feeding rows is allowed; one reading its script from stdin still sees the loop body', () => {
+  for (const cmd of [`while read f; do cat "$f"; done < files | psql -c 'COPY events FROM STDIN'`, `while read f; do cat "$f"; done < files | mysql -e 'LOAD DATA LOCAL INFILE "/dev/stdin" INTO TABLE t'`,
+    `while read f; do cat "$f"; done < files | sqlite3 db '.import /dev/stdin t'`]) {
+    assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  }
+  // (failure caught by the deny side: dropping the SQL / runner stages from the crossing check, so the printed value reached a client's script unseen)
+  for (const cmd of ['psql', 'psql -f -', 'mysql', 'sqlite3 db', 'npm exec'].map((s) => `while read f; do cat "$f"; done < files | ${s}`)) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
 });
 
 test('#1522 R5-B3: node --input-type only picks the module format, so the program still comes from stdin', () => {
