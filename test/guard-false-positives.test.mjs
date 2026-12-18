@@ -544,6 +544,55 @@ test('#682: a loop read stays data beside commands that cannot receive or run wh
   for (const cmd of ['while read f; do ps -p $f; done < list | sh', 'while read f; do ps -p $f; done < list | sort | sh', 'while read f; do ps -p $f; done < list | sort | xargs rm', 'ls | while read -p x f; do ps -p $f; done', 'echo x | sh; pgrep a | while read f; do ps -p $f; done']) {
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
   }
+  // #1522: failure caught = `sort` counted as harmless beside the readers although GNU sort hands its temporary data to the program named by
+  // --compress-program (or any unambiguous prefix, `--co…`): a loop's printed value reached `sh` through it and the line was allowed
+  for (const cmd of ['while read f; do ps -p $f; done < list | sort --compress-program=sh -S 1k', 'while read f; do ps -p $f | sort --com sh -S 1k; done < list', 'while read f; do ps -p $f; done < list | sort -S 1k --co=sh']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+  // (#1522 R1-B1) failure caught = a stage piped after `done` was checked only against the loop's LAST pipeline, so a body that hands the value
+  // to a printer (`cat "$f"`) fed the compressor (or a shell) unseen
+  // (R3-B1: an xargs stage the parser unwrapped to the launched command; R3-B2: an interpreter that reads its program from stdin)
+  for (const cmd of ['while read f; do cat "$f"; done < list | sort --compress-program=gzip -S 1k', 'while read f; do cat "$f"; grep -c x y; done < list | sh', 'for x in a b; do while read f; do cat "$f"; done < $x; done | sort --co=sh',
+    'while read f; do cat "$f"; done < manifests | xargs rm --', 'while read f; do cat "$f"; done < fragments | python3 -', 'while read f; do cat "$f"; done < fragments | node',
+    'while read f; do cat "$f"; done < fragments | python3 -u']) { // (R4-B1: an option before no script still reads the program from stdin)
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+  // (plain sort options still leave the value as data)
+  // (R2-B1 / R2-B2: failure caught = the body was checked against any later stage, so a git command in the body, or a count summed by a literal awk program, refused the line)
+  for (const cmd of ['while read f; do ps -p $f; done < list | sort -u -S 1k', 'while read f; do cat "$f"; done < list | sort -u | head -5',
+    'while read f; do git rev-parse --short HEAD; cat "$f"; done < list | sort -u', `while read f; do wc -l < "$f"; done < files | awk '{s+=$1} END {print s}'`,
+    'while read f; do wc -l < "$f"; done < files | python3 sum.py', 'while read f; do wc -l < "$f"; done < files | python3 sum.py -']) { // (R4-B2: a `-` after the script is the script's argument)
+    assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  }
+});
+
+// #1522 R5: failure caught = the loop body was checked against a stage the parser wrongly marked as running its input
+test('#1522 R5-B1: python -I / -x are plain flags, so a loop piped to `python3 -I sum.py` is allowed', () => {
+  for (const cmd of ['while read f; do wc -l < "$f"; done < files | python3 -I sum.py', 'while read f; do wc -l < "$f"; done < files | python3 -x sum.py']) {
+    assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  }
+  // (controls: python with no script still reads stdin; perl's -I takes a value, so `-I lib` leaves no script)
+  for (const cmd of ['while read f; do cat "$f"; done < fragments | python3 -I -', 'while read f; do cat "$f"; done < fragments | perl -I lib']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+});
+
+test('#1522 R5-B2: a SQL client given -c / -e runs that statement, so a loop feeding rows is allowed; one reading its script from stdin still sees the loop body', () => {
+  for (const cmd of [`while read f; do cat "$f"; done < files | psql -c 'COPY events FROM STDIN'`, `while read f; do cat "$f"; done < files | mysql -e 'LOAD DATA LOCAL INFILE "/dev/stdin" INTO TABLE t'`,
+    `while read f; do cat "$f"; done < files | sqlite3 db '.import /dev/stdin t'`]) {
+    assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  }
+  // (failure caught by the deny side: dropping the SQL / runner stages from the crossing check, so the printed value reached a client's script unseen)
+  for (const cmd of ['psql', 'psql -f -', 'mysql', 'sqlite3 db', 'npm exec'].map((s) => `while read f; do cat "$f"; done < files | ${s}`)) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+});
+
+test('#1522 R5-B3: node --input-type only picks the module format, so the program still comes from stdin', () => {
+  for (const cmd of ['while read f; do cat "$f"; done < fragments | node --input-type=module -', 'while read f; do cat "$f"; done < fragments | node --input-type module -']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+  assert.equal(gitOf('while read f; do cat "$f"; done < fragments | node --input-type=module -e "1"').decision, 'allow');
 });
 
 test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal text in a gh comment', () => {

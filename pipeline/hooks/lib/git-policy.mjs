@@ -3066,7 +3066,8 @@ function readLandsAsData(cmds, k, at = -1) {
     if (RUNS_TEXT.has(baseName(head))) return false;
     if (!head.includes('/') && head === 'gh' && GH_READ_ONLY.has(`${c.argv[1]} ${c.argv[2]}`) && !c.argv.slice(0, 3).some((w) => wordReads(w, k))) continue;
     if (!head.includes('/') && DATA_READERS.has(head) && !(head === 'printf' && c.argv.some((w) => /^-[A-Za-z]*v/.test(w)))) continue;
-    if (!head.includes('/') && LOOP_NEUTRAL.has(head) && !c.argv.some((w) => wordReads(w, k))) continue;
+    if (!head.includes('/') && LOOP_NEUTRAL.has(head) && !c.argv.some((w) => wordReads(w, k))
+      && !(head === 'sort' && c.argv.slice(1).some((w) => /^--co/.test(w)))) continue; // (#1522: GNU sort runs --compress-program PROG, or any unambiguous prefix of it, on what it sorts)
     if (!head.includes('/') && emptinessTest(c.argv, k, c.quotedWords)) continue;
     // a stage before the loop (not inside any loop, listed before the read) runs before the value exists, and reads no name of its own
     if (at >= 0 && j < at && (c.loops?.length ?? 0) === 0 && !readLoops.some((l) => (c.loops ?? []).includes(l)) && !c.argv.some((w) => wordReads(w, k))) continue;
@@ -3305,14 +3306,33 @@ function unsureVarReachingCommand(cmds, ctx) {
   const words = (c) => [...c.argv, ...Object.values(c.env), ...(c.redirects ?? []).filter((r) => !OUTPUT_ONLY_OPS.has(r.op)).map((r) => r.target ?? '')];
   // pipelines: runs of commands joined by | (command-substitution bodies are commands of their own in this list)
   const groups = [];
+  // (#1522 R1-B1: a stage piped after `done` reads what the WHOLE loop prints, not only its last pipeline. Kept apart from the groups: only a later stage that
+  // runs what it reads (a shell, eval, source, xargs, sort --compress-program) makes the body's unsure use count (R2: not a git command in the body, not a literal awk))
+  const crossings = [];
   for (const [i, c] of cmds.entries()) {
-    if (i > 0 && c.sep === '|' && groups.length) groups[groups.length - 1].push(c);
-    else groups.push([c]);
+    if (i > 0 && c.sep === '|' && groups.length) {
+      const g = groups[groups.length - 1];
+      g.push(c);
+      const closed = (cmds[i - 1].loops ?? []).filter((l) => !(c.loops ?? []).includes(l));
+      if (closed.length) crossings.push({ body: cmds.slice(0, i).filter((d) => (d.loops ?? []).some((l) => closed.includes(l))), g, at: g.length - 1 });
+    } else groups.push([c]);
   }
   for (const g of groups) {
     const live = g.filter((c) => c.argv.length);
     if (!live.some(sensitive)) continue;
     for (const c of g) {
+      const hit = unsureVarUsed(words(c), ctx);
+      if (hit !== null) return hit;
+    }
+  }
+  // (R3-B1: an xargs / parallel stage reaches here as the command it launches, marked fan; R3-B2 / R4: a shell or interpreter the parser marks as reading its
+  // program from stdin (interpStdin: `python3 -`, `python3 -u`, a bare `node`; not `python3 sum.py -`, whose `-` is the script's argument; runnerStdin: `npm exec`;
+  // sqlStdinScript: a SQL client reading its script from stdin, `psql`, `psql -f -`; not one given `-c` / `-e`, whose stdin carries only rows; a shell is already in RUNS_TEXT))
+  const runsInput = (c) => typeof c.argv[0] === 'string' && (RUNS_TEXT.has(baseName(c.argv[0])) || c.fan === true || c.fanWords !== undefined || c.interpStdin === true || c.runnerStdin !== undefined || c.sqlStdinScript === true
+    || (baseName(c.argv[0]) === 'sort' && c.argv.slice(1).some((w) => /^--co/.test(w))));
+  for (const { body, g, at } of crossings) {
+    if (!g.slice(at).some(runsInput)) continue;
+    for (const c of body) {
       const hit = unsureVarUsed(words(c), ctx);
       if (hit !== null) return hit;
     }
