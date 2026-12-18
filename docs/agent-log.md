@@ -617,3 +617,4 @@ full record.
 - 2026-12-18 · #1578 · Codex review: a GitHub rate limit at the final check before saving no longer loses the paid answer (#1564) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1210 runs (394 high)
 - 2026-12-18 · #1585 · Guard: three more lookups a built-in JavaScript word (constructor, __proto__) could fool (#1562, after #1577) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 1212 runs (395 high)
 - 2026-12-18 · #1579 · Merge question: keep the summary row with inline code in a list; Rulings click matches on a restored review copy (#1567 #1556) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1212 runs (395 high)
+- 2026-12-18 · #1593 · Codex retry: a timed-out run ends at its wall-clock deadline (#1583) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 1213 runs (396 high)
