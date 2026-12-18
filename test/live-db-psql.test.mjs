@@ -805,6 +805,8 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     "perl -I lib -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md", // (#1563: a separate `-I` value is consumed, so the scan reaches the program text)
     "ruby -I lib -r json -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
     "ruby -E UTF-8 -C docs -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R1-S1: every listed ruby switch consumes its value)
+    "ruby -rlogger -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R2-B1: an attached value ending in `r` is no cluster end)
+    "ruby --disable=gems -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R2-B2: a `--name=value` option holds its value)
   ]) mustAllow(line);
   for (const line of [
     "perl -e 'system(\"psql -h prod\")'", // a visible family name in program text is still refused (docs/cli.md residual)
