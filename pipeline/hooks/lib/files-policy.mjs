@@ -241,6 +241,57 @@ function readLinkIfAny(p) {
   return st?.isSymbolicLink() ? fs.readlinkSync(p) : null;
 }
 
+// #1523: the targets of the symlinks inside the protected folders. A link in the config scripts folder that points into an agent-writable
+// repo (memory-sync.sh -> <home>/claude-memory/.setup/memory-sync.sh) lets an edit of the target change what a hook or scheduled job runs,
+// so the target is protected as a path (a folder target covers everything inside it, as for any root): every hop of the link chain (the
+// intermediate link files, at their real location, so they cannot be retargeted) and the final resolved target. Never the target's
+// parent folder: its siblings stay writable. Bounded, because the hook runs on every tool call: at most WALK_DEPTH levels below a root
+// and WALK_ENTRIES entries in all, the roots that hold the owner's own scripts / hooks first (a big install tree comes last, so it cannot
+// use up the allowance). A link is never followed while walking (its target is a root already, and a folder link could loop).
+const WALK_DEPTH = 3;
+const WALK_ENTRIES = 512;
+const WALK_FIRST = new Set(['scripts', 'hooks', 'pipeline-local', 'settings.json', 'settings.local.json']);
+const MAX_LINK_HOPS = 8; // (as realResolve)
+function linkTargetRoots(lexRoots, api, readDir) {
+  const out = [];
+  let left = WALK_ENTRIES;
+  const readLink = (p) => { try { const l = api.readlink(p); return typeof l === 'string' && l ? l : null; } catch { return null; } };
+  const ordered = [...lexRoots.filter((r) => WALK_FIRST.has(posix.basename(r))), ...lexRoots.filter((r) => !WALK_FIRST.has(posix.basename(r)))];
+  const follow = (entry) => {
+    let cur = entry;
+    for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
+      const link = readLink(cur);
+      if (link === null) return;
+      const l = toPosix(link).replace(DEVICE_PREFIX, '');
+      const target = pathsFor().normalize(isAbs(l) ? l : pathsFor().join(pathsFor().dirname(cur), l));
+      // the spelling as written; where the link file really sits (its folder resolved, the name kept: a hop is a file that must not be retargeted); and, at the end of the chain, the resolved target
+      out.push(target, pathsFor().join(realResolve(pathsFor().dirname(target), api), posix.basename(target)));
+      if (readLink(target) === null) { out.push(realResolve(target, api)); return; }
+      cur = target;
+    }
+  };
+  for (const root of ordered) {
+    let level = Array.isArray(readDir(root)) ? [root] : [];
+    for (let depth = 0; depth < WALK_DEPTH && level.length && left > 0; depth++) {
+      const next = [];
+      for (const dir of level) {
+        const names = readDir(dir);
+        if (!Array.isArray(names)) continue;
+        for (const name of names) {
+          if (left-- <= 0) break;
+          if (typeof name !== 'string') continue;
+          const child = pathsFor().join(dir, name);
+          if (readLink(child) !== null) follow(child);
+          else next.push(child);
+        }
+      }
+      level = next;
+    }
+    if (left <= 0) break;
+  }
+  return out;
+}
+
 // macOS spells every path on the boot volume a second way: /System/Volumes/Data/Users/u == /Users/u (a firmlink, not a
 // symlink, so realpath keeps the prefix).
 const FIRMLINK = /\/System\/Volumes\/Data(?=\/|$)/gi;
@@ -299,7 +350,12 @@ function makeCtx(opts) {
     ...listedDialogScripts(base, (f) => (api.existsSync(f) ? defaultReadText(f) : null)), // (the real file, not opts.readText: a test's fake reader is a script-read counter and clock; no stat where the caller fakes the file system and has no such file: on macOS a stat under /home stalls on autofs)
   ]);
   const lexAncestors = ANCESTOR_REL.map((r) => `${base}/${r}`);
-  const roots = unique([...withWindowsAliases(lexRoots, homePosix, platform), ...lexRoots.map((r) => realResolve(r, api))]);
+  // (a caller that fakes the file system without a directory reader gets no walk of the real disk, as for lstat above)
+  const linked = unique(linkTargetRoots(lexRoots, api, opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir)));
+  // (the Windows spellings only for a target on the home's drive: withWindowsAliases rewrites a path as that drive's)
+  const homeDrive = /^([A-Za-z]):/.exec(homePosix)?.[1]?.toLowerCase();
+  const linkedAliased = platform === 'win32' ? linked.filter((p) => /^([A-Za-z]):/.exec(p)?.[1]?.toLowerCase() === homeDrive) : linked;
+  const roots = unique([...withWindowsAliases([...lexRoots, ...linkedAliased], homePosix, platform), ...lexRoots.map((r) => realResolve(r, api)), ...linked]);
   const ancestors = unique([...withWindowsAliases(lexAncestors, homePosix, platform), ...lexAncestors.map((r) => realResolve(r, api))]);
   // (the whole tree below ~/.claude, not just the protected entries and the directories that hold them: a `..` from projects/ climbs back to them)
   const treeRoots = unique([...withWindowsAliases([`${base}/.claude`], homePosix, platform), realResolve(`${base}/.claude`, api)]);

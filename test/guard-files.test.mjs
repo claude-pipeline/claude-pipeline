@@ -2405,6 +2405,45 @@ test('#805 the config scripts folder (~/.claude/scripts) is protected from every
   assert.equal(file('Write', { file_path: '/opt/cfg/notes.md', content: 'x' }, envDir), 'allow');
 });
 
+// #1523: failure caught = a link inside the config scripts folder points into an agent-writable repo (memory-sync.sh -> <home>/claude-memory/.setup/...), so an agent edit of the
+// link TARGET changes what a session hook / scheduled job runs while the folder itself stayed protected. The tree is faked (readDir + readlink): no real disk is read.
+test('#1523 the targets of symlinks inside the config scripts folder are protected (every hop of a chain, a link one folder down, a folder target); their siblings stay writable', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const links = {
+    [`${S}/memory-sync.sh`]: `${M}/.setup/memory-sync.sh`,
+    [`${S}/worktree-autoclean.mjs`]: `${M}/.setup/worktree-autoclean/worktree-autoclean.mjs`,
+    [`${S}/test/live-sessions.test.mjs`]: `${M}/.setup/test/live-sessions.test.mjs`,
+    [`${S}/chain.sh`]: '/home/u/hops/hop1.sh', // a two-hop chain: scripts/chain.sh -> hops/hop1.sh -> repos/real.sh
+    '/home/u/hops/hop1.sh': '../repos/real.sh',
+    [`${S}/tooldir`]: `${M}/.setup/tooldir`, // a folder target
+  };
+  const dirs = { '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh', 'worktree-autoclean.mjs', 'test', 'chain.sh', 'tooldir', 'plain.sh'], [`${S}/test`]: ['live-sessions.test.mjs'] };
+  const fake = { readDir: (d) => dirs[d] ?? null, readlink: (p) => links[p] ?? null };
+  for (const p of [`${M}/.setup/memory-sync.sh`, `${M}/.setup/worktree-autoclean/worktree-autoclean.mjs`, `${M}/.setup/test/live-sessions.test.mjs`, '/home/u/repos/real.sh', '/home/u/hops/hop1.sh', `${M}/.setup/tooldir/run.sh`, `${M}/.setup/tooldir`]) {
+    assert.equal(file('Write', { file_path: p, content: 'x' }, fake), 'deny', `Write ${p}`);
+    assert.equal(file('Edit', { file_path: p, old_string: 'a', new_string: 'b' }, fake), 'deny', `Edit ${p}`);
+    assert.equal(bash(`sed -i s/a/b/ ${p}`, fake), 'deny', `sed -i ${p}`);
+    assert.equal(bash(`echo x > ${p}`, fake), 'deny', `redirect ${p}`);
+  }
+  // siblings of a target are no targets: the memory repo's own scripts and notes stay writable, and the commit helper still runs
+  for (const p of [`${M}/.setup/memory-commit.sh`, `${M}/home/note.md`, `${M}/.setup/test/other.test.mjs`, '/home/u/repos/other.sh', '/home/u/hops/hop2.sh']) {
+    assert.equal(file('Write', { file_path: p, content: 'x' }, fake), 'allow', `Write ${p}`);
+    assert.equal(file('Edit', { file_path: p, old_string: 'a', new_string: 'b' }, fake), 'allow', `Edit ${p}`);
+  }
+  assert.equal(bash(`echo x > ${M}/home/note.md`, fake), 'allow');
+  assert.equal(bash(`sh ${M}/.setup/memory-commit.sh "msg" home/n.md`, fake), 'allow');
+  // Windows: the target (written with backslashes in the link) is protected in its drive and Git-bash spellings; its sibling is not
+  const WS = 'C:/Users/u/.claude/scripts';
+  const win = { ...WIN, readDir: (d) => (d === WS ? ['m.sh'] : null), readlink: (p) => (p === `${WS}/m.sh` ? 'C:\\Users\\u\\claude-memory\\.setup\\m.sh' : null) };
+  for (const p of ['C:\\Users\\u\\claude-memory\\.setup\\m.sh', '/c/Users/u/claude-memory/.setup/m.sh']) assert.equal(file('Write', { file_path: p, content: 'x' }, win, 'C:\\repo'), 'deny', p);
+  assert.equal(file('Write', { file_path: 'C:\\Users\\u\\claude-memory\\.setup\\other.sh', content: 'x' }, win, 'C:\\repo'), 'allow');
+  // the walk is bounded: a root with more than 512 entries is cut off (the links past the cut are not read), and a caller that fakes existsSync without readDir reads no real disk
+  const many = { readDir: (d) => (d === S ? [...Array.from({ length: 600 }, (_, i) => `f${i}`), 'late.sh'] : null), readlink: (p) => (p === `${S}/late.sh` ? '/home/u/late-target.sh' : null) };
+  assert.equal(file('Write', { file_path: '/home/u/late-target.sh', content: 'x' }, many), 'allow', 'past the entry bound');
+  assert.equal(file('Write', { file_path: `${M}/.setup/memory-sync.sh`, content: 'x' }, { readlink: fake.readlink }), 'allow', 'no readDir under a faked existsSync: no walk');
+});
+
 test('#256 R5-B1 the ~/.codex folder itself is a protected reference: a recursive copy, move, remove or cd+relative write into it is denied, plain reads stay open', () => {
   for (const cmd of [
     'cp -R /tmp/forged/. ~/.codex', 'cp -r /tmp/forged/. /home/u/.codex/', 'cp -a /tmp/forged/sessions ~/.codex/',
