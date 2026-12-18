@@ -939,28 +939,34 @@ export function markRetired(dir, now = new Date()) {
 
 // Is the folder exactly what its own INSTALLED.json lists: no file besides the manifest and our marker that it does not list, no listed file changed or missing? A restored backup
 // carries the right `folder` name too, so only its contents tell it from the folder we made; one with the owner's notes in it is never ours to remove (R5-B2).
+// Returns the checked file -> sha map (what removeVersionFolder may delete, R3-B3), or null when the folder is not exactly its manifest.
 function matchesOwnManifest(dir, manifest) {
-  if (manifest.folder !== path.basename(dir)) return false;
+  if (manifest.folder !== path.basename(dir)) return null;
   // An install always lists files: a manifest without a file list (or an empty one) is not one we wrote, so nothing it names is ours to remove (R1-B8).
-  if (!manifest.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) return false;
+  if (!manifest.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) return null;
   const listed = new Map();
   for (const [rel, sha] of Object.entries(manifest.files)) {
-    if (!safeManifestKey(rel)) return false; // a key like pipeline/../x would make the hash below read a file outside the folder (R6-B2)
+    if (!safeManifestKey(rel)) return null; // a key like pipeline/../x would make the hash below read a file outside the folder (R6-B2)
     if (!rel.startsWith('pipeline/')) continue;
     listed.set(rel.slice('pipeline/'.length), sha);
   }
-  if (listed.size === 0) return false;
-  const onDisk = walkWithoutLinks(dir);
-  if (!onDisk) return false;
+  if (listed.size === 0) return null;
+  const dirsOnDisk = [];
+  const onDisk = walkWithoutLinks(dir, dirsOnDisk);
+  if (!onDisk) return null;
   const walked = onDisk.filter((r) => r !== 'INSTALLED.json' && r !== RETIRED_MARK);
-  if (walked.length !== listed.size || walked.some((r) => !listed.has(r))) return false;
-  try { return [...listed].every(([r, sha]) => hashRegularFileInside(dir, r) === sha); } catch { return false; }
+  if (walked.length !== listed.size || walked.some((r) => !listed.has(r))) return null;
+  // A directory with no listed file under it (an empty one the owner made) is not ours either: the remover would strip the files and only then fail on it (R3-B4).
+  const listedDirs = new Set();
+  for (const r of listed.keys()) for (let d = path.posix.dirname(r); d !== '.'; d = path.posix.dirname(d)) listedDirs.add(d);
+  if (dirsOnDisk.some((d) => !listedDirs.has(d))) return null;
+  try { return [...listed].every(([r, sha]) => hashRegularFileInside(dir, r) === sha) ? listed : null; } catch { return null; }
 }
 
 // Relative POSIX paths of every file under `dir`, or null when anything in it is not a plain file or directory (R7-B1): a symlink, a junction (to a directory or to nothing) or a special file
 // is the owner's, or a way out of the folder, and the folder is then not ours to remove. Every entry is judged by lstat, never followed. No test/ or node_modules exclusion: the owner's file in
 // either is still the owner's (R6-B1), and so is a file named .DS_Store: any file the manifest does not list keeps the folder (R1-B9). A directory that cannot be listed counts as not whole.
-function walkWithoutLinks(dir) {
+function walkWithoutLinks(dir, dirsOut = []) {
   const out = [];
   const visit = (abs, rel) => {
     let entries;
@@ -970,7 +976,7 @@ function walkWithoutLinks(dir) {
       const childRel = rel ? `${rel}/${e.name}` : e.name;
       let st;
       try { st = fs.lstatSync(childAbs); } catch { return false; }
-      if (st.isDirectory()) { if (!visit(childAbs, childRel)) return false; continue; }
+      if (st.isDirectory()) { dirsOut.push(childRel); if (!visit(childAbs, childRel)) return false; continue; }
       if (!st.isFile()) return false;
       out.push(childRel);
     }
@@ -1010,23 +1016,23 @@ function inspectVersionFolder(root, name, current) {
     try { retiredAt = Date.parse(fs.readFileSync(path.join(dir, RETIRED_MARK), 'utf8').trim()); } catch { /* no marker */ }
     const marked = Number.isFinite(retiredAt);
     if (!marked) retiredAt = st.mtimeMs;
-    return { dir, name, retiredAt, marked, intact: matchesOwnManifest(dir, manifest) };
+    const listed = matchesOwnManifest(dir, manifest);
+    return { dir, name, retiredAt, marked, intact: listed !== null, listed };
   } catch { return null; /* not ours, or unreadable: left alone */ }
 }
 
-// Removes a version folder WITHOUT recursion (R2-B1, R2-B3): only the files its own manifest lists, then INSTALLED.json and the marker; then the directories, deepest first, by rmdir.
-// A file that is not listed (one the owner saved after the folder was checked) makes an rmdir fail, so the folder stays and the error is the caller's warning: nothing unlisted is deleted.
+// Removes a version folder WITHOUT recursion (R2-B1, R2-B3): only the files of `listed` (the file -> sha map its inspection checked, never a fresh read of the manifest, R3-B3), then INSTALLED.json and the
+// marker; then the directories, deepest first, by rmdir. A listed file is reached by lstat on every component and hashed again right before it goes: a link swapped in for a directory, or an owner's edit
+// saved since the inspection, stops the removal (R3-B1, R3-B2), checked for all files before the first one goes so a refusal leaves the folder whole.
+// A file that is not listed makes an rmdir fail, so the folder stays and the error is the caller's warning: nothing unlisted is deleted.
 // INSTALLED.json and the marker go last, so a folder that stays is still recognised as ours.
-export function removeVersionFolder(dir) {
-  const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'INSTALLED.json'), 'utf8').replace(/^﻿/, ''));
-  if (manifest.folder !== path.basename(dir) || !manifest.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) throw new Error(`${dir} is not a version folder of ours`);
-  const rels = Object.keys(manifest.files).filter((r) => r.startsWith('pipeline/'));
-  const files = rels.map((r) => {
-    if (!safeManifestKey(r)) throw new Error(`${dir} lists an unsafe path`);
-    return r.slice('pipeline/'.length);
-  });
+export function removeVersionFolder(dir, listed) {
+  if (!(listed instanceof Map) || listed.size === 0) throw new Error(`${dir} was not inspected`);
+  const unchanged = (rel, sha) => { if (hashRegularFileInside(dir, rel) !== sha) throw new Error(`${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}`); };
+  for (const [rel, sha] of listed) unchanged(rel, sha);
   const dirs = new Set();
-  for (const rel of files) {
+  for (const [rel, sha] of listed) {
+    unchanged(rel, sha);
     fs.rmSync(path.join(dir, ...rel.split('/')), { force: true });
     for (let d = path.posix.dirname(rel); d !== '.'; d = path.posix.dirname(d)) dirs.add(d);
   }
@@ -1106,7 +1112,7 @@ export function cleanupVersions(home, { scan, now = Date.now(), remove = removeV
       // The scan above can take a while: only the folder as it is NOW (still not the current one, still marked the same, still exactly what its manifest lists) is removed.
       const fresh = lookAgain(home, f.name);
       if (!fresh || !fresh.marked || !fresh.intact || fresh.retiredAt !== f.retiredAt) { result.kept.push(f.name); continue; }
-      remove(f.dir);
+      remove(f.dir, fresh.listed);
       result.removed.push(f.name);
     } catch (err) {
       result.warnings.push(`could not remove the old pipeline version ${f.dir}: ${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`);

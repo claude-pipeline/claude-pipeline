@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, cpSync,
-  realpathSync, symlinkSync, lstatSync, chmodSync, statSync, utimesSync,
+  realpathSync, symlinkSync, lstatSync, chmodSync, statSync, utimesSync, renameSync,
 } from 'node:fs';
 import nodeFs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname, delimiter, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tryAcquire, release, inspect } from '../pipeline/lib/locks.mjs';
-import { cleanupVersions, markRetired, removeVersionFolder, switchLink } from '../pipeline/lib/installer.mjs';
+import { cleanupVersions, markRetired, removeVersionFolder, retiredFolders, switchLink } from '../pipeline/lib/installer.mjs';
 import {
   mergeSettings, removeOurSettings, isOurHandler, ourAllowEntries, renameWithRetry, collectDiagnostics,
   installLockName, shellRcPaths, parseArgs, buildPlan, walkFiles, safeManifestKey, GUARD_FILES_MATCHER, GUARD_GIT_MATCHER, HOOK_LOADER, joinNative,
@@ -2683,6 +2683,8 @@ function retiredOldFolder() {
   return { home, old };
 }
 const cleanLater = (home) => cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
+// What the cleanup's inspection checked for the old folder: the file -> sha map the remover is handed.
+const inspected = (home, old) => retiredFolders(home).find((f) => f.name === basename(old)).listed;
 
 // R7-B1: failure caught = the contents check skipping a link to a directory (or a dangling link) inside the folder, so the owner's link, and with it a way to their directory, looked like nothing and the folder was deleted.
 for (const [what, make] of [
@@ -2856,13 +2858,61 @@ test('#1565 a file saved in a retired folder after its last check is not deleted
 // R2-B3: failure caught = uninstall deleting a note saved in a retired folder (also in a nested directory) while the other folders were still being checked, because it removed the whole folder on its old inventory.
 test('#1565 the one remover for retired folders (cleanup and uninstall) removes what the manifest lists and nothing else', () => {
   const whole = retiredOldFolder();
-  removeVersionFolder(whole.old);
+  removeVersionFolder(whole.old, inspected(whole.home, whole.old));
   assert.equal(existsSync(whole.old), false, 'a folder that is exactly its manifest goes, with its marker');
   const nested = retiredOldFolder();
+  const listed = inspected(nested.home, nested.old);
   writeFileSync(join(nested.old, 'hooks', 'notes.txt'), 'mine\n');
-  assert.throws(() => removeVersionFolder(nested.old));
+  assert.throws(() => removeVersionFolder(nested.old, listed));
   assert.equal(readFileSync(join(nested.old, 'hooks', 'notes.txt'), 'utf8'), 'mine\n');
   assert.equal(existsSync(join(nested.old, 'INSTALLED.json')), true, 'a folder that stays is still recognised as ours');
+});
+
+// R3-B1: failure caught = a directory of a retired folder swapped for a link after the inspection, and the remover unlinking the same-named file in the link's target.
+test('#1565 a directory swapped for a link after the inspection does not redirect the removal outside the folder', { skip: process.platform === 'win32' }, () => {
+  const { home, old } = retiredOldFolder();
+  const listed = inspected(home, old);
+  const rel = [...listed.keys()].find((r) => r.startsWith('hooks/'));
+  const elsewhere = scratch('cp-swapped');
+  renameSync(join(old, 'hooks'), join(elsewhere, 'hooks'));
+  symlinkSync(join(elsewhere, 'hooks'), join(old, 'hooks'), linkKind);
+  assert.throws(() => removeVersionFolder(old, listed));
+  assert.equal(existsSync(join(elsewhere, ...rel.split('/'))), true, 'the file outside is still there');
+});
+
+// R3-B2: failure caught = the owner saving a new version of a LISTED file after the inspection, and the remover unlinking it by name.
+test('#1565 a listed file the owner changed after the inspection is kept, with the rest of the folder', () => {
+  const { home, old } = retiredOldFolder();
+  const listed = inspected(home, old);
+  const [first, last] = [[...listed.keys()][0], [...listed.keys()].at(-1)];
+  writeFileSync(join(old, ...last.split('/')), '// my edit\n');
+  assert.throws(() => removeVersionFolder(old, listed), /changed/);
+  assert.equal(readFileSync(join(old, ...last.split('/')), 'utf8'), '// my edit\n');
+  assert.equal(existsSync(join(old, ...first.split('/'))), true, 'nothing was stripped before the refusal');
+});
+
+// R3-B3: failure caught = a manifest replaced after the inspection (it also lists the owner's new note) widening what the remover deletes.
+test('#1565 the remover deletes only what the inspection checked, not what a newer manifest lists', () => {
+  const { home, old } = retiredOldFolder();
+  const listed = inspected(home, old);
+  const manifest = JSON.parse(readFileSync(join(old, 'INSTALLED.json'), 'utf8'));
+  writeFileSync(join(old, 'notes.txt'), 'mine\n');
+  manifest.files['pipeline/notes.txt'] = createHash('sha256').update('mine\n').digest('hex');
+  writeFileSync(join(old, 'INSTALLED.json'), JSON.stringify(manifest));
+  assert.throws(() => removeVersionFolder(old, listed));
+  assert.equal(readFileSync(join(old, 'notes.txt'), 'utf8'), 'mine\n');
+});
+
+// R3-B4: failure caught = an empty directory the owner made passing the inspection, the remover deleting every listed file and only then failing on it, leaving a stripped folder.
+test('#1565 a retired folder holding an empty unlisted directory is kept whole', () => {
+  const { home, old } = retiredOldFolder();
+  mkdirSync(join(old, 'hooks', 'scratch'));
+  const listed = retiredFolders(home).find((f) => f.name === basename(old));
+  assert.equal(listed.intact, false);
+  const c = cleanLater(home);
+  assert.deepEqual(c.removed, []);
+  assert.equal(c.warnings.length, 1);
+  assert.equal(existsSync(join(old, 'hooks', 'guard-git.mjs')), true, 'no listed file was removed');
 });
 
 // R2-B2: failure caught = an install publishing a folder while the cleanup wrote its retirement mark, leaving a stray `.retired` in the current version.
