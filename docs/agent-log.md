@@ -627,3 +627,4 @@ full record.
 - 2026-12-18 · #1592 · Guard: odd command words no longer crash the check; protected folders protect their link targets (#1562 #1523) · risk high · rounds 6 · arbiter 6 (opus 3) · awaiting-owner-merge · Codex 7d: 1194 runs (392 high)
 - 2026-12-18 · #1624 · Guard: a case inside $( ) after time -p or a closing word opens a case, as in the loop rule (#1604) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 1201 runs (398 high)
 - 2026-12-18 · #1626 · Windows CI flakes fixed; tests no longer write into the real guard log (#1613 #1611 #1615) · risk low · rounds 4 · arbiter 1 · awaiting-owner-merge · Codex 7d: 1220 runs (404 high)
+- 2026-12-18 · #1618 · Guard: a quoted "let" in a pipeline log line, a digit in a ruby/perl switch group, and a startup file with `gh constructor` are no longer refused (#1603 #1612 #1581) · risk high · rounds 6 · arbiter 6 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1221 runs (405 high)
