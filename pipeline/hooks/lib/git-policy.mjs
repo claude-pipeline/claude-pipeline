@@ -3306,19 +3306,29 @@ function unsureVarReachingCommand(cmds, ctx) {
   const words = (c) => [...c.argv, ...Object.values(c.env), ...(c.redirects ?? []).filter((r) => !OUTPUT_ONLY_OPS.has(r.op)).map((r) => r.target ?? '')];
   // pipelines: runs of commands joined by | (command-substitution bodies are commands of their own in this list)
   const groups = [];
+  // (#1522 R1-B1: a stage piped after `done` reads what the WHOLE loop prints, not only its last pipeline. Kept apart from the groups: only a later stage that
+  // runs what it reads (a shell, eval, source, xargs, sort --compress-program) makes the body's unsure use count (R2: not a git command in the body, not a literal awk))
+  const crossings = [];
   for (const [i, c] of cmds.entries()) {
     if (i > 0 && c.sep === '|' && groups.length) {
       const g = groups[groups.length - 1];
-      // (#1522 R1-B1: a stage piped after `done` reads what the WHOLE loop prints, not only its last pipeline: `while read f; do cat "$f"; done < l | sort --co=sh`)
-      const closed = (cmds[i - 1].loops ?? []).filter((l) => !(c.loops ?? []).includes(l));
-      if (closed.length) for (const d of cmds.slice(0, i)) if (!g.includes(d) && (d.loops ?? []).some((l) => closed.includes(l))) g.push(d);
       g.push(c);
+      const closed = (cmds[i - 1].loops ?? []).filter((l) => !(c.loops ?? []).includes(l));
+      if (closed.length) crossings.push({ body: cmds.slice(0, i).filter((d) => (d.loops ?? []).some((l) => closed.includes(l))), g, at: g.length - 1 });
     } else groups.push([c]);
   }
   for (const g of groups) {
     const live = g.filter((c) => c.argv.length);
     if (!live.some(sensitive)) continue;
     for (const c of g) {
+      const hit = unsureVarUsed(words(c), ctx);
+      if (hit !== null) return hit;
+    }
+  }
+  const runsInput = (c) => typeof c.argv[0] === 'string' && (RUNS_TEXT.has(baseName(c.argv[0])) || (baseName(c.argv[0]) === 'sort' && c.argv.slice(1).some((w) => /^--co/.test(w))));
+  for (const { body, g, at } of crossings) {
+    if (!g.slice(at).some(runsInput)) continue;
+    for (const c of body) {
       const hit = unsureVarUsed(words(c), ctx);
       if (hit !== null) return hit;
     }

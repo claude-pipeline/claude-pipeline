@@ -554,7 +554,9 @@ test('#682: a loop read stays data beside commands that cannot receive or run wh
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
   }
   // (plain sort options still leave the value as data)
-  for (const cmd of ['while read f; do ps -p $f; done < list | sort -u -S 1k', 'while read f; do cat "$f"; done < list | sort -u | head -5']) {
+  // (R2-B1 / R2-B2: failure caught = the body was checked against any later stage, so a git command in the body, or a count summed by a literal awk program, refused the line)
+  for (const cmd of ['while read f; do ps -p $f; done < list | sort -u -S 1k', 'while read f; do cat "$f"; done < list | sort -u | head -5',
+    'while read f; do git rev-parse --short HEAD; cat "$f"; done < list | sort -u', `while read f; do wc -l < "$f"; done < files | awk '{s+=$1} END {print s}'`]) {
     assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
   }
 });
