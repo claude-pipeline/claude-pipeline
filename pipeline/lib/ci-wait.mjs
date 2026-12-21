@@ -56,7 +56,7 @@
 // A `passed` result on EVERY PR (no label needed; `options.e2eLabel` / config ci.e2e_label is no longer read) also reports
 // `others: [{name, status, url}]`, the head's NON-required check runs / statuses that are still running or not green (path-triggered
 // suites such as EW's SQL arms / Playwright), so a green required set never hides a pending one (#743); an unfinished workflow run of the
-// head (`readers.headRuns`) counts as a running entry too (a `needs:`-gated job has no check run yet). An active run whose visible check runs are all advisory is dropped only when its definition at the head (`readers.workflowDefinition(path, head)`) shows every `needs:`-gated job advisory too; unreadable or uncertain keeps it waiting (#1594). A running entry keeps the wait open
+// head (`readers.headRuns`) counts as a running entry too (a `needs:`-gated job has no check run yet). An active run whose visible check runs are all advisory is dropped only when its workflow file provably cannot differ from the head's copy in the merge the run executed AND the head's copy shows every `needs:`-gated job advisory (`readers.workflowDefinition(path, sha)` and `readers.workflowForkPoint(path, head, base)`); unreadable or uncertain keeps it waiting (#1594). A running entry keeps the wait open
 // until --timeout (then `passed` with the entry in `others`: start ci-wait again within the restart cap, see the hand-off guide). `options.waitOthers` (--wait-others) is no longer read: waiting is the default.
 // A CURRENT failed one never reaches `others` (see the next paragraph), so a red entry there is a failure that is not current (it predates
 // the ready event and was never re-run, or a newer run that is still running superseded it): it does not change the verdict and is named to the owner in the hand-off.
@@ -203,7 +203,8 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   let runStartMemo = new Map(); // Actions run id -> ms the run started (number) | null (no readable start time, no reader, or not an Actions run) | undefined (the read threw: never normalise it to null); per poll, like markerAtMemo
   let lastOthersSignature = null; // the running non-required checks last reported as progress
   let headRunsMemo = null; // the head's workflow runs read for a failed status's supersession check (#1158) and the running-others check (#743): an array, or undefined when unreadable; null until read; per poll
-  const definitionMemo = new Map(); // `${ref}\0${path}` -> the gated job names of a workflow definition read at the head or the base (#1594), or null when read but not confidently readable; a read that could not be made is never stored, so it is retried
+  const definitionMemo = new Map(); // `${sha}\0${path}` -> the text of a workflow file at an immutable commit (#1594), or null when absent there; a read that could not be made is never stored, so it is retried
+  let forkMemo = new Map(); // `${path}` -> readers.workflowForkPoint's answer for this poll (it depends on the base branch's tip, so it is never kept across polls); a failed read is not stored
   let held = null; // the run that last kept an absent required check waiting past --appear-timeout
   let heldSignature = null;
   let mergeRetried = false; // the one extra read of a mergeability GitHub had not computed yet
@@ -561,29 +562,31 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   };
 
   // Is every job of this workflow run known to be advisory (#1594)? Its visible check runs are advisory already (the caller checked); what the suite cannot show is a `needs:`-gated job with no check run yet.
-  // GitHub lists a pull_request run under the PR head sha but runs the workflow file of the merge commit (pull_request_target: the base branch's), and the run carries no merge sha: so the definition is read at the head AND at the
-  // base branch, and the run is dropped only when both reads are confident and every gated job of both is advisory (R1-B1). No reader, a read error, an absent file or any doubt is false: the run stays in the wait.
-  // A read that was made is memoized whatever it showed (a null = not confidently readable, so it is not re-read every poll, R1-F1); one that threw is not, so it is retried.
-  const gatedNamesAt = async (path, ref) => {
-    const key = `${ref}\u0000${path}`;
+  // GitHub lists a pull_request run under the PR head sha but runs the three-way MERGE of the workflow file (pull_request_target: the base branch's), which neither the head's nor the base's copy alone shows, and the base moves.
+  // So the run is dropped only when the merged file provably equals the head's: (1) the head's file text equals the file at the merge-base of head and base, (2) no commit on the base branch after the merge-base touched the path
+  // (readers.workflowForkPoint: { mergeBase, baseUntouched }), and (3) the head's gated jobs are all advisory. No reader, a read error, an absent file or any doubt is false: the run stays in the wait.
+  // File reads are keyed by an immutable sha and memoized for the wait (a null = absent there); a read that threw is not stored, so it is retried.
+  const fileTextAt = async (path, sha) => {
+    const key = `${sha}\u0000${path}`;
     if (definitionMemo.has(key)) return definitionMemo.get(key);
-    let names;
-    try {
-      const text = await readers.workflowDefinition(path, ref);
-      names = typeof text === 'string' ? gatedJobNames(text) : null;
-    } catch {
-      return null;
-    }
-    definitionMemo.set(key, names);
-    return names;
+    const text = await readers.workflowDefinition(path, sha);
+    const value = typeof text === 'string' ? text : null;
+    definitionMemo.set(key, value);
+    return value;
   };
   const workflowKnownAdvisory = async (w, advisoryNames) => {
-    if (typeof readers.workflowDefinition !== 'function' || typeof w.path !== 'string' || !WORKFLOW_FILE.test(w.path) || typeof base !== 'string' || base === '') return false;
-    for (const ref of [head, base]) {
-      const names = await gatedNamesAt(w.path, ref);
+    if (typeof readers.workflowDefinition !== 'function' || typeof readers.workflowForkPoint !== 'function' || typeof w.path !== 'string' || !WORKFLOW_FILE.test(w.path) || typeof base !== 'string' || base === '') return false;
+    try {
+      const headText = await fileTextAt(w.path, head);
+      const names = headText === null ? null : gatedJobNames(headText);
       if (names === null || !names.every((n) => advisoryNames.has(n))) return false;
+      if (!forkMemo.has(w.path)) forkMemo.set(w.path, await readers.workflowForkPoint(w.path, head, base));
+      const fork = forkMemo.get(w.path);
+      if (fork?.baseUntouched !== true || typeof fork.mergeBase !== 'string' || !/^[0-9a-f]{40}$/.test(fork.mergeBase)) return false;
+      return (await fileTextAt(w.path, fork.mergeBase)) === headText;
+    } catch {
+      return false;
     }
-    return true;
   };
 
   // The head's checks that nobody requires (not an identity) and that are still running or not green, on every PR (#743). A check run is judged by its latest NON-skipped
@@ -716,6 +719,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     markerAtMemo = undefined;
     runStartMemo = new Map();
     headRunsMemo = null;
+    forkMemo = new Map();
     const pr = await readers.pr();
     last = { ...last, pr };
     if (head === null) {

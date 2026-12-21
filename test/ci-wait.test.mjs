@@ -23,7 +23,7 @@ const at = (v, t, n) => (typeof v === 'function' ? v(t, n) : v);
 function sim(world, options = {}) {
   let t = 0;
   const calls = [];
-  const reads = { classic: [], rules: [], statuses: 0, checkRuns: 0, headRuns: [], markers: 0, runs: [], mergeable: 0, labels: 0, advisory: [], definitions: [] }; // the base each policy read asked for
+  const reads = { classic: [], rules: [], statuses: 0, checkRuns: 0, headRuns: [], markers: 0, runs: [], mergeable: 0, labels: 0, advisory: [], definitions: [], forks: [] }; // the base each policy read asked for
   const readers = {
     pr: async () => at(world.pr ?? PR, t / 1000),
     classic: async (base) => {
@@ -51,6 +51,13 @@ function sim(world, options = {}) {
         reads.definitions.push([path, ref]);
         const v = world.workflowDefinition;
         return typeof v === 'function' ? v(t / 1000, path, ref) : v;
+      },
+    }),
+    ...(world.forkPoint === undefined ? {} : {
+      workflowForkPoint: async (path, head, base) => {
+        reads.forks.push([path, head, base]);
+        const v = world.forkPoint;
+        return typeof v === 'function' ? v(t / 1000, path, head, base) : v;
       },
     }),
     timeline: async () => at(world.timeline ?? [], t / 1000),
@@ -2299,7 +2306,7 @@ test('#1211 + #743: a still-running advisory check is neither waited on nor list
 // Catches (R5-B1): an advisory job that is the only job of its own still-running Actions workflow put back into `others` through that workflow run, hanging the wait until --timeout.
 test('#1211 + #743 (R5-B1): an active workflow run whose only check runs are advisory is not waited on; one that also holds a non-advisory check run still is', async () => {
   const run = (extra) => ({ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: '.github/workflows/review.yml', ...extra });
-  const world = (checkRuns) => ({ classic: present('A'), timeline: readyTimeline, advisory: ['claude-review'], workflowDefinition: 'jobs:\n  claude-review:\n    runs-on: x', headRuns: [run()], checkRuns: [cr('A', 'success', { id: 1 }), ...checkRuns] });
+  const world = (checkRuns) => ({ classic: present('A'), timeline: readyTimeline, advisory: ['claude-review'], workflowDefinition: 'jobs:\n  claude-review:\n    runs-on: x', forkPoint: { mergeBase: 'c'.repeat(40), baseUntouched: true }, headRuns: [run()], checkRuns: [cr('A', 'success', { id: 1 }), ...checkRuns] });
   const only = sim(world([cr('claude-review', null, { id: 2, check_suite: { id: 7 } })]), { timeoutMs: 60_000 });
   const r = await only.run();
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
@@ -2323,8 +2330,9 @@ const GATED_YML = [
   '    runs-on: ubuntu-latest',
 ].join('\n');
 const ALL_ADVISORY_YML = ['jobs:', '  claude-review:', '    runs-on: ubuntu-latest', '  summary:', '    name: claude-review-summary', '    needs: claude-review', '    runs-on: ubuntu-latest'].join('\n');
+const MERGE_BASE = 'c'.repeat(40);
 const advisoryOnlyWorld = (extra = {}) => ({
-  classic: present('A'), timeline: readyTimeline, advisory: ['claude-review', 'claude-review-summary'],
+  classic: present('A'), timeline: readyTimeline, advisory: ['claude-review', 'claude-review-summary'], forkPoint: { mergeBase: MERGE_BASE, baseUntouched: true },
   headRuns: [{ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: '.github/workflows/review.yml' }],
   checkRuns: [cr('A', 'success', { id: 1 }), cr('claude-review', null, { id: 2, check_suite: { id: 7 } })],
   ...extra,
@@ -2335,7 +2343,7 @@ test('#1594: an active workflow run whose only visible check run is advisory sta
   const r = await s.run();
   assert.deepEqual(r.output.others.map((o) => o.name), ['Claude review'], JSON.stringify(r.output));
   assert.equal(s.elapsed(), 60_000, 'kept waiting until --timeout instead of passing at once');
-  assert.deepEqual(s.reads.definitions, [['.github/workflows/review.yml', HEAD]], 'the definition is read once, not on every poll (the head read already shows the gated job, so the base is not needed)');
+  assert.deepEqual(s.reads.definitions, [['.github/workflows/review.yml', HEAD]], 'the definition is read once, not on every poll (the head read already shows the gated job, so the fork point is not needed)');
 });
 
 test('#1594 (R5-B1 kept): a workflow whose every job is advisory or ungated (definition confirms) is still dropped and the wait passes at once', async () => {
@@ -2344,7 +2352,7 @@ test('#1594 (R5-B1 kept): a workflow whose every job is advisory or ungated (def
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
   assert.deepEqual(r.output.others, []);
   assert.equal(s.elapsed(), 0);
-  assert.deepEqual(s.reads.definitions.map(([, ref]) => ref), [HEAD, 'main'], 'read at the head and at the base branch');
+  assert.deepEqual(s.reads.definitions.map(([, ref]) => ref), [HEAD, MERGE_BASE], 'read at the head and at the merge-base');
   const spaced = sim(advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, headRuns: [{ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: '.github/workflows/Claude review.yml' }] }), { timeoutMs: 60_000 });
   assert.equal((await spaced.run()).output.verdict, 'passed', 'a space in the workflow file name does not make the definition unreadable (R1-B3)');
   assert.equal(spaced.elapsed(), 0);
@@ -2363,7 +2371,11 @@ test('#1594: a workflow definition that cannot be read with confidence keeps the
     'matrix on a gated job': advisoryOnlyWorld({ workflowDefinition: gated(['    name: claude-review-summary', '    strategy:', '      matrix: { a: [1, 2] }']) }),
     'reusable gated job': advisoryOnlyWorld({ workflowDefinition: gated(['    uses: ./.github/workflows/x.yml']) }),
     'ungated reusable-workflow caller': advisoryOnlyWorld({ workflowDefinition: ['jobs:', '  claude-review:', '    uses: ./.github/workflows/called.yml'].join('\n') }),
-    'head lacks a gated job the base has (R1-B1)': advisoryOnlyWorld({ workflowDefinition: (t, path, ref) => (ref === HEAD ? ALL_ADVISORY_YML : GATED_YML) }),
+    'head file differs from the merge-base file though each is advisory-only (R2-B1: the merge of the two can hold a gated non-advisory job)': advisoryOnlyWorld({ workflowDefinition: (t, path, ref) => (ref === HEAD ? ALL_ADVISORY_YML : 'jobs:\n  claude-review:\n    runs-on: x') }),
+    'a base commit after the merge-base touched the file, even if the base tip equals the merge-base file (R2-B2)': advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, forkPoint: { mergeBase: MERGE_BASE, baseUntouched: false } }),
+    'fork point unreadable': advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, forkPoint: () => { throw new Error('HTTP 503'); } }),
+    'no fork-point reader': advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, forkPoint: undefined }),
+    'merge-base file absent': advisoryOnlyWorld({ workflowDefinition: (t, path, ref) => (ref === HEAD ? ALL_ADVISORY_YML : null) }),
     'gated job id not advisory': advisoryOnlyWorld({ workflowDefinition: gated([]) }),
     'run path outside .github/workflows': advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, headRuns: [{ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: 'dynamic/x' }] }),
   };
