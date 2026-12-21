@@ -5,7 +5,7 @@
 //               agent `arbiter-fix`, proven at effort `medium` or higher.
 // The choice never decides WHETHER Fable runs (every Fable round still needs a proven pass: triage.mjs#fablePendingRounds), only how much
 // exploration it is asked for. Anything that is not clearly a fix round is `full`.
-import { applyPostMaxDefault, countsTowardCap, postMaxPolicy } from './triage.mjs';
+import { applyPostMaxDefault, countsTowardCap, postMaxPolicy, reviewsOwnChanges } from './triage.mjs';
 import { DEFAULTS, baseConfigAt, loadConfig } from './config.mjs';
 import { GitError, diffFiles, effectiveReviewBase, mergeBase } from './git.mjs';
 import { matchAny } from './glob.mjs';
@@ -44,10 +44,10 @@ export { opusRoundProblem } from './triage.mjs';
 // The effort(s) the proof accepts for an expectation: `high` exactly for full; `medium` or higher for fix-verify.
 export const acceptedEfforts = (expectation) => (expectation.brief === BRIEF_FIX_VERIFY ? effortsAtLeast(expectation.effort) : expectation.effort);
 
-// The ACCEPT items of the previous COUNTED round (baseOnly / resolutionOnly / fableRefresh rounds are skipped: countsTowardCap), or null
+// The ACCEPT items of the previous round that reviewed the PR's own changes (a counted one or a test-only one; baseOnly / resolutionOnly / fableRefresh rounds are skipped: reviewsOwnChanges), or null
 // when there is no such round. An ACCEPT that still waits for a human is not a fix anyone is making, so it does not count.
 export function previousAccepts(state, n) {
-  const previous = (state?.rounds ?? []).filter((r) => r.n < n && countsTowardCap(r)).at(-1);
+  const previous = (state?.rounds ?? []).filter((r) => r.n < n && reviewsOwnChanges(r)).at(-1);
   if (!previous) return null;
   const accepted = (previous.items ?? []).filter((i) => i?.final?.decision === 'ACCEPT' && i.final.needsHuman !== true);
   return { round: previous.n, accepted };

@@ -584,6 +584,10 @@ test('fix-verify lib: expectations, accepted efforts and the state-only conditio
   assert.deepEqual(previousAccepts(state, 4)?.round, 1, 'uncounted rounds in between are skipped');
   assert.equal(previousAccepts(state, 4)?.accepted.length, 1);
   assert.equal(previousAccepts(state, 1), null);
+  // Failure caught (#728 R1-F2): a test-only round is a full review of its own range, so the previous accepts of the round after it are ITS items, not an older counted round's.
+  const accB = { id: 'B', final: { decision: 'ACCEPT', needsHuman: false } };
+  const afterTestOnly = previousAccepts({ rounds: [{ n: 1, items: [acc] }, { n: 2, testOnly: true, items: [accB] }] }, 3);
+  assert.deepEqual([afterTestOnly?.round, afterTestOnly?.accepted.map((i) => i.id)], [2, ['B']]);
   assert.equal(previousAccepts({ rounds: [{ n: 1, items: [{ final: { decision: 'ACCEPT', needsHuman: true } }] }] }, 2)?.accepted.length, 0, 'an ACCEPT still waiting for a human is not a fix');
   const next = { n: 4 };
   assert.equal(fixRoundCandidate(state, next, { scope: 'round' }).ok, true);

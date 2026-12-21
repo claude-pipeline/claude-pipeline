@@ -1038,6 +1038,9 @@ export function markLightLane(items) {
 // whose Fable proof is older than MIN_FABLE; it asks Codex nothing). Nor does the one small test-only round of a PR (testOnly, #728: review-round.mjs#isTestOnlyRound). Nor does a catch-up round (catchUp, #716: a fully reviewed 'conflict' round with no own commit, no non-text conflict,
 // no accepted item waiting for its fix and at most 20 added lines: review-round.mjs#isCatchUp). Only the other rounds are counted by the cap.
 export const countsTowardCap = (r) => r?.baseOnly !== true && r?.resolutionOnly !== true && r?.fableRefresh !== true && r?.catchUp !== true && r?.testOnly !== true;
+// A round that reviewed the PR's own changes since the previous head in full: a counted round, or a test-only one (#728: it does not count toward the cap but is a full previous..head review).
+// "The last round that reviewed the fixes" walks (roundsAwaitingFixReview, fix-verify's previousAccepts) stop at it; cap accounting stays on countsTowardCap.
+export const reviewsOwnChanges = (r) => countsTowardCap(r) || r?.testOnly === true;
 export const reviewedRoundCount = (state) => (state?.rounds ?? []).filter(countsTowardCap).length;
 
 // ---- owner-granted rounds (the pure side; the owner's records are looked up by the caller and INJECTED) ---------------------------
@@ -1084,7 +1087,7 @@ const roundsAwaitingFixReview = (rounds) => {
   for (let i = rounds.length - 1; i >= 0; i -= 1) {
     if (rounds[i]?.baseOnly === true) continue;
     out.push(rounds[i]);
-    if (countsTowardCap(rounds[i])) break;
+    if (reviewsOwnChanges(rounds[i])) break;
   }
   return out;
 };

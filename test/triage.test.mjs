@@ -1557,6 +1557,17 @@ test('reviewValidFor agrees with roundOutcome.clean over resolution-only histori
   }
 });
 
+// Failure caught (#728 R1-B1): a clean test-only round that reviewed the fix of an item accepted in round 1 left that accept in newAccepted (the walk went past the uncounted round), so the review could not complete and a retry at the same head was an empty range.
+test('roundOutcome: a clean test-only round that follows a round with an implemented accept settles it (a resolution-only round still does not hide an accept before it)', () => {
+  const acc = item({ id: 'R1-B1', bucket: 'BLOCKING', final: settled('ACCEPT', 'judge'), implemented: true });
+  const s = stateOf([round(1, [acc], 'h-1'), round(2, [], 'h-2', { testOnly: true })], { currentContentHash: 'h-2' });
+  assert.deepEqual(roundOutcome(s).newAccepted, []);
+  assert.equal(roundOutcome(s).clean, true);
+  assert.equal(reviewValidFor(s, 'h-2'), true);
+  const res = stateOf([round(1, [acc], 'h-1'), round(2, [], 'h-2', { resolutionOnly: true })], { currentContentHash: 'h-2' });
+  assert.equal(roundOutcome(res).newAccepted.length, 1, 'a resolution-only round does not review the fix');
+});
+
 // ---- owner-granted rounds (the record lookup is injected: no files here) ---------------------------------------------------------
 
 const H40 = 'a'.repeat(40);
