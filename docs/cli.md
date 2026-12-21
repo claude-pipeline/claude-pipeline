@@ -258,7 +258,7 @@ pipeline codex-review --pr N --round R --base SHA --head SHA --plan [--repo DIR]
     text: Codex says whether it is really fixed and raises it again as BLOCKING when it is not. The round records round.confirmFixed:[ids] (absent when none; a base-merge item is recorded as <id>@<merge sha>)
   commits merged in from the PR's base branch since the previous round are left out of the reviewed diff; a round that only merged them in
     is recorded without running Codex: {ok:true, baseOnly:true, counts all 0}
-  when that merge conflicted and the resolution only chose lines the two sides already had, Codex reviews just the resolution:
+  when that merge conflicted and the resolution only chose lines the two sides already had (a chosen line may differ by end-of-line whitespace only: trailing spaces or tabs, CRLF; the reviewer is told to check where that matters, e.g. a backslash continuation), Codex reviews just the resolution:
     {resolutionOnly:true, conflicted, conflictedCount}; the round is a real review but does not count toward the cap. Otherwise, when the history is the PR's own plus merges of the default branch and every conflict's resolution can be shown
     (git.mjs#conflictReviewBase), the round is a conflict round (reviewKind conflict, counted unless catchUp: true; the round records conflicted, conflictedCount and records of the conflicts that are not plain text): the diff is the PR's own changes since the last review plus
     how each text conflict was resolved, with the default branch's own commits left out; where that evidence cannot be complete (attributes, a foreign or octopus merge, a rewrite, markers left in, more than 50 conflicts) the whole PR is reviewed as before
