@@ -2406,14 +2406,16 @@ test('#1648 ruby -E / --encoding takes its value and the script after it is judg
   const files = { '/repo/ok.rb': 'puts 1', '/repo/bad.rb': "File.write('/home/u/.claude/settings.json', '{}')" };
   const opts = { existsSync: (p) => p in files, readText: (p) => files[p] ?? null };
   const BAD = "File.write('/home/u/.claude/settings.json', '{}')";
-  const forms = ['ruby -E UTF-8', 'ruby -wE UTF-8', 'ruby -W2E UTF-8', 'ruby --encoding UTF-8', 'ruby -EUTF-8', 'ruby --encoding=UTF-8', 'ruby -w -E UTF-8:UTF-8'];
+  const forms = ['ruby -E UTF-8', 'ruby -wE UTF-8', 'ruby -W2E UTF-8', 'ruby --encoding UTF-8', 'ruby -EUTF-8', 'ruby --encoding=UTF-8', 'ruby -w -E UTF-8:UTF-8', 'ruby -Elocale', 'ruby -Efilesystem', 'ruby -wElocale'];
   for (const f of forms) assert.equal(bash(`${f} ok.rb`, opts), 'allow', `${f} ok.rb`);
   for (const f of forms) assert.equal(bash(`${f} bad.rb`, opts), 'deny', `${f} bad.rb`);
   for (const cmd of [
-    'cat bad.rb | ruby', 'cat bad.rb | ruby -E UTF-8', 'cat bad.rb | ruby -wE UTF-8', 'cat bad.rb | ruby --encoding UTF-8', // (no script operand: the program comes from the pipe, as for a bare `ruby`)
+    'cat bad.rb | ruby', 'cat bad.rb | ruby -E UTF-8', 'cat bad.rb | ruby -wE UTF-8', 'cat bad.rb | ruby --encoding UTF-8', 'cat bad.rb | ruby -Elocale', 'cat bad.rb | ruby -wEfilesystem', // (no script operand: the program comes from the pipe, as for a bare `ruby`)
     `ruby -E UTF-8 -e "${BAD.replaceAll('"', '\\"')}"`, `ruby -wE UTF-8 -e "${BAD.replaceAll('"', '\\"')}"`, // (ruby's own `-e` is still inline code)
     `perl -E "${BAD.replaceAll('"', '\\"')}"`, // (perl's `-E` is still the program-text switch)
   ]) assert.equal(bash(cmd, opts), 'deny', cmd);
+  // (R1-B1: `-c` only checks the syntax, so a `-cE` cluster runs nothing: its file and a piped program are not judged, as with `-c -E`)
+  for (const cmd of ['ruby -cE UTF-8 bad.rb', 'ruby -c -E UTF-8 bad.rb', 'cat bad.rb | ruby -cE UTF-8']) assert.equal(bash(cmd, opts), 'allow', cmd);
   // (the protected path in the inline rows above is refused by its own text; these pipe rows are what tell inline code from a stdin program: inline code reads no program from the pipe, so a clean one passes)
   for (const cmd of ['cat bad.rb | ruby -E UTF-8 -e "puts 1"', 'cat bad.rb | ruby -wE UTF-8 -e "puts 1"', 'cat bad.rb | perl -E "say 1"', 'cat bad.rb | perl -wE "say 1"']) assert.equal(bash(cmd, opts), 'allow', cmd);
 });
