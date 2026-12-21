@@ -124,12 +124,54 @@ function outOfModelOf(item, { models, files }) {
 // review.regression_only_paths: the globs of `globs` matching these paths, in config order.
 const regressionAmong = (globs, paths) => regressionOnlyFor(paths.map((p) => ({ path: p })), { review: { regression_only_paths: Array.isArray(globs) ? globs : [] } });
 
+// The new-side line spans of every change in a file's whole-PR diff entry, rebuilt from its added (new numbers) and removed (old numbers) lines alone: a run of consecutive numbers is one hunk side
+// (git -U0 never puts two hunks next to each other), and an added run belongs to the removed run whose old start is its own start less the lines the earlier hunks shifted. A pure deletion has no new
+// lines: its span is the two new lines around the gap. -> [[lo, hi]] | null when the entry carries no usable added/removed lines (the caller then waives nothing).
+const SAME_ON_BASE_DISTANCE = 3;
+function changeSpans(entry) {
+  const lines = (list) => (Array.isArray(list) && list.every((x) => Number.isInteger(x?.line) && x.line > 0) ? list.map((x) => x.line).sort((a, b) => a - b) : null);
+  const added = lines(entry.added);
+  const removed = lines(entry.removed);
+  if (added === null || removed === null) return null;
+  const runs = (nums) => nums.reduce((acc, n) => {
+    const last = acc[acc.length - 1];
+    if (last !== undefined && n === last.start + last.len) last.len += 1;
+    else acc.push({ start: n, len: 1 });
+    return acc;
+  }, []);
+  const [adds, dels] = [runs(added), runs(removed)];
+  const spans = [];
+  let delta = 0;
+  while (adds.length > 0 || dels.length > 0) {
+    const a = adds[0];
+    const d = dels[0];
+    if (a !== undefined && (d === undefined || a.start - delta <= d.start)) {
+      const same = d !== undefined && a.start - delta === d.start;
+      spans.push([a.start, a.start + a.len - 1]);
+      delta += a.len - (same ? d.len : 0);
+      adds.shift();
+      if (same) dels.shift();
+    } else {
+      spans.push([d.start + delta - 1, d.start + delta]);
+      delta -= d.len;
+      dels.shift();
+    }
+  }
+  return spans;
+}
+
+// true when the whole-PR diff of the entry changes (adds OR removes) a line at or within SAME_ON_BASE_DISTANCE of `line`, or cannot be read (fail closed).
+const nearChange = (entry, line) => {
+  const spans = changeSpans(entry);
+  return spans === null || spans.some(([lo, hi]) => line >= lo - SAME_ON_BASE_DISTANCE && line <= hi + SAME_ON_BASE_DISTANCE);
+};
+
 // -> { name, waive } | null. `name` is the first glob that matches the item's file: the marker `final.sameOnBase`, set for EVERY arbiter FOLLOW-UP / REJECT on such a file, whatever its
 // bucket, category or scope (so the Rulings block lists it, the filing gate holds a FOLLOW-UP until its issue is filed and the owner's merge is bound to it). `waive` is true only when
 // the BLOCKING-security needsHuman exception may apply: `files` (the PR's WHOLE diff from the merge base, git.mjs#diffFiles entries) holds exactly ONE entry for the file, it is a plain
 // modification (status M: not an added file, a rename or a copy, so the path exists at the merge base and the arbiter could compare it; not a binary file by git's own numstat verdict (`gitBinary`: --text hides it
-// in `binary`), a symlink or a submodule, which have no text to compare; and the cited line is not one the PR itself ADDS in that whole-PR diff: a weakness it added in an earlier round is no
-// pre-existing one), old and new path are the one clean repo path, and it
+// in `binary`), a symlink or a submodule, which have no text to compare; and no change of the PR's whole diff, an added OR a removed line, lies at or within 3 lines of the cited line (a weakness it added in an earlier round is no
+// pre-existing one, and a guard it deleted next to the spot is the PR's own change; an entry without readable added/removed lines is never waived, #669)), old and new path are the one clean repo path, and it
 // matches a glob; and the item cites a real line (an integer > 0: a file-level finding with no line cannot be checked against the PR's added lines, so it is never waived, #631).
 // Anything else: no waiver, today's rule.
 function sameOnBaseOf(item, { globs, files } = {}) {
@@ -138,7 +180,7 @@ function sameOnBaseOf(item, { globs, files } = {}) {
   if (hit === undefined) return null;
   const entries = Array.isArray(files) && locationProblem(item.file) === null ? files.filter((f) => entryPaths(f).includes(item.file)) : [];
   const only = entries.length === 1 ? entries[0] : null;
-  const waive = Number.isInteger(item.line) && item.line > 0 && only !== null && only.status === 'M' && only.binary !== true && only.gitBinary !== true && only.symlink !== true && only.gitlink !== true && !(Array.isArray(only.added) && only.added.some((a) => a.line === item.line)) && only.oldPath === item.file && only.newPath === item.file && regressionAmong(globs, entryPaths(only)).length > 0;
+  const waive = Number.isInteger(item.line) && item.line > 0 && only !== null && only.status === 'M' && only.binary !== true && only.gitBinary !== true && only.symlink !== true && only.gitlink !== true && nearChange(only, item.line) === false && only.oldPath === item.file && only.newPath === item.file && regressionAmong(globs, entryPaths(only)).length > 0;
   return { name: hit, waive };
 }
 
