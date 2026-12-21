@@ -25,6 +25,7 @@ import {
   STATE_VERSION_BASE_MERGE,
   STATE_VERSION_REDACTED,
   STATE_VERSION_CATCH_UP,
+  STATE_VERSION_TEST_ONLY,
   stateNeedsConflictVersion,
   STATE_VERSION_POST_MAX,
   STATE_VERSION_OWNER_DEFERRAL,
@@ -589,7 +590,7 @@ test('N1/F4: stateNeedsOutOfModelVersion is true only when a final carries outOf
   assert.equal(stateNeedsOutOfModelVersion(marked), true);
   const bumped = withStateVersion(marked, STATE_VERSION_OUT_OF_MODEL);
   assert.equal(bumped.version, STATE_VERSION_OUT_OF_MODEL);
-  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_REDACTED);
+  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_TEST_ONLY);
   assert.ok(STATE_VERSION_OUT_OF_MODEL > STATE_VERSION_SUBSTITUTE, 'above the substitute version an installation from before this change supports');
   assert.equal(stateNeedsOutOfModelVersion({ rounds: [{ items: [{ final: { outOfModel: '' } }] }] }), false, 'an empty marker is no marker');
   assert.equal(stateNeedsOutOfModelVersion(null), false);
@@ -764,6 +765,23 @@ test('catch-up round (#716): version 14 ONLY when a round carries catchUp (it wi
   assert.equal(caught.version, STATE_VERSION_CATCH_UP, 'addRound lifts the state');
   assert.ok(STATE_VERSION_CATCH_UP > STATE_VERSION_OPUS_REVIEWER);
   assert.ok(STATE_VERSION_OPUS_REVIEWER > STATE_VERSION_CAP_LOWERED);
+});
+
+// Failure caught (#728): an installation that does not know testOnly counts the free test-only round, so its ordinal k is one higher: a grant stored with that k fails verification on the new reading, and a normal round at the cap reads there as an unadmitted past-cap round
+test('test-only round (#728): version 17 ONLY when a round carries testOnly (it wins over a redacted copy and a catch-up round); a CLI supporting 16 refuses it', () => {
+  const base = emptyState({ repo: 'o/r', pr: 3, branch: 'b', risk: 'low' });
+  const round = (extra) => addRound(base, { n: 1, fromHead: 'a', toHead: 'b', contentHashAtToHead: 'h', items: [], ...extra });
+  const free = round({ testOnly: true });
+  assert.equal(STATE_VERSION_TEST_ONLY, 17);
+  assert.equal(requiredStateVersion(free), STATE_VERSION_TEST_ONLY);
+  assert.equal(free.version, STATE_VERSION_TEST_ONLY, 'addRound lifts the state');
+  assert.equal(free.rounds[0].testOnly, true);
+  assert.equal(requiredStateVersion(round({})), 1, 'an ordinary round keeps its version');
+  assert.equal(requiredStateVersion(round({ testOnly: false })), 1, 'only testOnly: true raises it');
+  assert.equal(requiredStateVersion({ ...round({ catchUp: true }), redacted: true }), STATE_VERSION_REDACTED, 'a redacted copy without a test-only round stays 16');
+  assert.equal(requiredStateVersion({ ...free, redacted: true }), STATE_VERSION_TEST_ONLY, '17 wins over 16');
+  assert.equal(decodeFromComment(encodeForComment({ ...free, version: 1 })).version, STATE_VERSION_TEST_ONLY, 'a writer that rebuilt the state from an old copy is lifted');
+  assert.ok(STATE_VERSION_TEST_ONLY > STATE_VERSION_REDACTED);
 });
 
 // Failure caught (#1155): an installation from before the base-merge mark filters confirmations on 'other-files' only, so it reads a base-merge item as implemented with nothing to confirm and completes the review after any ordinary round.

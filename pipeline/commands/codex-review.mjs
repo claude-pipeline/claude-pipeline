@@ -52,8 +52,8 @@ export const meta = {
     '    at least review.codex_budget.soft, every other round that is not protected use review.effort.small_fix. Protected rounds always keep the normal effort: round 1, the first round after a maxRisk rise (or one that sees the rise),',
     '    a round with confirmFixed items, a resolution-only round, a whole-PR round that is owed. The round records effort; a round the governor lowered also records governor:{usedPct, threshold, observedAt} (state version 4)',
     '  --plan prints what the round would do and runs nothing, writes no route.json and no round: {ok, plan:{route: codex|substitute, evidence: none|budget|governor, effort, why, round, base (the base to pass as --base: the previous round toHead, else the fork point), reviewBase + reviewBaseKind (the range the round reviews), wholePrOwed, protected, small, lowered?, budget:{used, budget},',
-    '    governor:{usedPct, soft, hard, observedAt}|null, facts:{changedLines, newFile, sensitive}, reviewKind, resolutionOnly?, catchUp?, resolutionIneligible?}, expectedEffort}; the skill passes expectedEffort as --effort (--effort is optional with --plan)',
-    '    reviewKind (display only) = what the round would review: merge-base (round 1 / a whole PR owed) | previous | synthetic (the default branch merged in cleanly) | resolution (resolutionOnly: true) | conflict (a conflicting default-branch merge, counted unless catchUp is true: the changes of the PR itself plus the conflict resolutions) | whole-pr; resolutionIneligible = the short code (and detail) of why the free resolution-only round was refused, when it was tried (it does not say the round counts); catchUp: true = a conflict round with no own commit since the last reviewed head (only merges of the default branch), reviewed in full but not counted and needing no owner grant',
+    '    governor:{usedPct, soft, hard, observedAt}|null, facts:{changedLines, newFile, sensitive}, reviewKind, resolutionOnly?, catchUp?, testOnly?, resolutionIneligible?}, expectedEffort}; the skill passes expectedEffort as --effort (--effort is optional with --plan)',
+    '    reviewKind (display only) = what the round would review: merge-base (round 1 / a whole PR owed) | previous | synthetic (the default branch merged in cleanly) | resolution (resolutionOnly: true) | conflict (a conflicting default-branch merge, counted unless catchUp is true: the changes of the PR itself plus the conflict resolutions) | whole-pr; resolutionIneligible = the short code (and detail) of why the free resolution-only round was refused, when it was tried (it does not say the round counts); catchUp: true = a conflict round with no own commit since the last reviewed head (only merges of the default branch), reviewed in full but not counted and needing no owner grant; testOnly: true = the round\'s own changes since the last reviewed head (a clean merge of the default branch may also be in the range) are test files only (integrity.test_globs) and at most review.effort.small_fix_lines changed lines: reviewed in full but not counted (the first such round of a PR only, never round 1; a second one counts)',
     '  a small fix-check (not protected, see above) goes to the substitute instead of Codex when the PR has used review.codex_round_budget Codex runs (recorded Codex rounds and recorded Codex second reviews in the state; a killed or retried run',
     '    does not count) or the weekly Codex quota used is at least review.codex_budget.hard (P codex-status; an unreadable figure turns the governor off). Codex is not run: exit 3 {ok:false, unavailable:true, reason:withheld, message,',
     '    substitute:{eligible:true, why: budget-spent|governor-hard, evidence: budget|governor, agent, resetAt:null}, plan}; route.json holds {evidence: budget, budget:{used, budget}} or {evidence: governor, governor:{usedPct, threshold, observedAt}}',
@@ -197,7 +197,7 @@ export const run = guarded(async (argv, ctx) => {
   const plan = adm.baseOnly ? null : planRound(adm, { env: ctx.env });
   if (planOnly) {
     // What the round reviews (display only): its kind, and why the free resolution-only round was refused when it was tried.
-    const kind = { reviewKind: adm.review.kind, ...(resolutionOnly ? { resolutionOnly: true } : {}), ...(adm.catchUp ? { catchUp: true } : {}), ...(resolutionIneligible === undefined ? {} : { resolutionIneligible }) };
+    const kind = { reviewKind: adm.review.kind, ...(resolutionOnly ? { resolutionOnly: true } : {}), ...(adm.catchUp ? { catchUp: true } : {}), ...(adm.testOnly ? { testOnly: true } : {}), ...(resolutionIneligible === undefined ? {} : { resolutionIneligible }) };
     return {
       exitCode: EXIT.OK,
       output: {
@@ -397,6 +397,7 @@ export const run = guarded(async (argv, ctx) => {
       ...(baseOnly ? { baseOnly: true } : {}),
       reviewKind: adm.review.kind,
       ...(adm.catchUp ? { catchUp: true } : {}),
+      ...(adm.testOnly ? { testOnly: true } : {}),
       ...(retried ? { retried } : {}),
       ...(modelNote === undefined ? {} : { modelNote }),
       ...(plan?.effortNote === undefined ? {} : { effortNote: plan.effortNote }),

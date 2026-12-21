@@ -1229,6 +1229,8 @@ async function roundRequest(rest, ctx) {
     }
     // Only when admission would see it the same way (the real base branch, no escalation, the published decisions): otherwise the round may be a counted one, and the ask stays (its prediction line is worded as conditional).
     if (nextRound?.catchUp === true && await catchUpIsCertain({ root, config, gh, pr, state, head })) return refuse(`round ${n} is a catch-up round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
+    // #728: a small test-only round is free the same way (catchUpIsCertain holds the same agreements: the real base branch, no escalation, the published decisions).
+    if (nextRound?.testOnly === true && await catchUpIsCertain({ root, config, gh, pr, state, head })) return refuse(`round ${n} is a small test-only round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
     const line = `🔁 Extra review round needed #${pr}: round ${k} · head ${head.slice(0, 12)} · repo ${slug}`;
     let shown = {};
     let longReview = null; // counted round 6 or later: the last rounds' findings and the blocking-loop flag (round-ask.mjs#longReviewOf)

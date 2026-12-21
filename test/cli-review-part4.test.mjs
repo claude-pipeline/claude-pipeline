@@ -1334,3 +1334,89 @@ test('codex-review: a pending base-merge confirmation makes a would-be resolutio
   assert.equal(w.state().rounds[2].confirmFixed.length, 1);
   assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2, 'the confirm round counts');
 });
+
+// ---- the free small test-only round (#728) ------------------------------------------------------------------------------------------------------------------------------------------
+// Failure caught: a PR that only adds or fixes tests after a review (the usual answer to a "needs a test" finding) used up one of its max_rounds (or needed the owner's extra-round click) for a few lines of test.
+const testLines = (n, tag = 't') => Array.from({ length: n }, (_, i) => `export const ${tag}${i} = ${i};\n`).join('');
+const testCommit = (w, n, file = 'src/new.test.js', tag = 't') => {
+  w.repo.write(file, testLines(n, tag));
+  return w.repo.commit(`test ${tag}`);
+};
+test('codex-review: a test-only round of at most small_fix_lines lines is reviewed in full but not counted, even at the cap, and lifts the state to version 17', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf()), 0);
+  assert.ok(w.state().version === undefined || w.state().version < 17, 'no test-only round yet: the version is not raised');
+  const head2 = testCommit(w, 40);
+  const plan = w.cli(['codex-review', '--pr', '7', '--round', '2', '--base', w.head, '--head', head2, '--plan']);
+  assertExit(plan, 0, plan.stderr + plan.stdout);
+  assert.equal(plan.json.plan.testOnly, true, 'the plan says the round will not count');
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.testOnly, true);
+  const round = w.state().rounds[1];
+  assert.deepEqual([round.testOnly, round.admission, round.catchUp, round.resolutionOnly], [true, undefined, undefined, undefined]);
+  assert.equal(w.state().version, 17);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 1, 'uncounted');
+  assert.match(patchOf(w, 2), /src\/new\.test\.js/, 'still fully reviewed: the test is in the patch');
+});
+
+// Failure caught: a base merge in the range hid the PR's own small test change from the rule (or let the base's files in), so the round counted.
+test('codex-review: a test-only round also qualifies when a clean merge of the default branch is in the range, and main\'s own file is not charged to it', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf()), 0);
+  mergeMainInto(w, { 'src/from-main.js': testLines(60, 'm') });
+  const head2 = testCommit(w, 5);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.reviewKind, 'synthetic');
+  assert.equal(w.state().rounds[1].testOnly, true);
+  assert.doesNotMatch(patchOf(w, 2), /from-main/);
+});
+
+// Failure caught: no limit of one, so a PR could chain free test rounds forever.
+test('codex-review: a second qualifying test-only round counts normally (at most one free round per PR)', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const head2 = testCommit(w, 5, 'src/one.test.js', 'a');
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  const head3 = testCommit(w, 5, 'src/two.test.js', 'b');
+  const r = w.codex(3, findingsOf(), { from: head2, to: head3 });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual(w.state().rounds.map((x) => x.testOnly), [undefined, true, undefined]);
+  assert.equal(r.json.testOnly, undefined);
+  assert.equal(w.state().rounds[2].admission, 'normal');
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught: a source change smuggled into a test-only round (here beside a test file) would get a free review.
+test('codex-review: one non-test file in the range keeps the round counted', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  w.repo.write('src/c.js', 'export const c = 1;\n');
+  const head2 = testCommit(w, 5);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  assert.equal(w.state().rounds[1].testOnly, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+  assert.equal(w.state().version === undefined || w.state().version < 17, true, 'the version is not raised without a test-only round');
+});
+
+// Failure caught: the line limit ignored (or hard-coded wrongly), so a big test rewrite went free.
+test('codex-review: a test-only round of 41 changed lines stays counted (the limit is small_fix_lines = 40)', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const head2 = testCommit(w, 41);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  assert.equal(w.state().rounds[1].testOnly, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught: the working-tree integrity.test_globs decided, so a PR could list src/** as tests in its own config and get free source rounds.
+test('codex-review: a PR that widens integrity.test_globs in its own pipeline.yml does not make source files test files', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  writeFileSync(join(w.repo.dir, '.claude/pipeline.yml'), `${readFileSync(join(w.repo.dir, '.claude/pipeline.yml'), 'utf8')}integrity:\n  test_globs: ['src/**', '.claude/**']\n`);
+  w.repo.write('src/c.js', 'export const c = 1;\n');
+  const head2 = w.repo.commit('widen the globs and add source');
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  assert.equal(w.state().rounds[1].testOnly, undefined);
+});

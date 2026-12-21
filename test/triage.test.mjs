@@ -1473,8 +1473,9 @@ test('rulingContentDigest: ignores the decision fields, so applying one ruling d
 
 // ---- resolutionOnly rounds (a conflict with main resolved by choosing lines): real reviews that do not count toward the cap ----
 
-test('countsTowardCap: neither a base-only nor a resolution-only round counts; reviewedRoundCount uses it', () => {
-  assert.deepEqual([{}, { baseOnly: true }, { resolutionOnly: true }, { resolutionOnly: false }].map(countsTowardCap), [true, false, false, true]);
+test('countsTowardCap: neither a base-only, a resolution-only nor a free test-only round counts; reviewedRoundCount uses it', () => {
+  assert.deepEqual([{}, { baseOnly: true }, { resolutionOnly: true }, { resolutionOnly: false }, { testOnly: true }, { testOnly: false }].map(countsTowardCap), [true, false, false, true, false, true]);
+  assert.equal(reviewedRoundCount({ rounds: [round(1, []), round(2, [], 'h', { testOnly: true })] }), 1, 'a test-only round is not a reviewed (counted) round (#728)');
   const rounds = [round(1, []), round(2, [], 'h', { resolutionOnly: true }), round(3, [], 'h', { baseOnly: true }), round(4, [])];
   assert.equal(reviewedRoundCount({ rounds }), 2);
   assert.equal(reviewedRoundCount(null), 0);
@@ -1616,6 +1617,7 @@ test('roundAdmission: normal, auto-extra, owner, uncounted - and why a round is 
   assert.equal(asked(stateOf(upTo(3, [fixed(3)]))).admission, 'auto-extra', 'the auto extra is checked first: no grant lookup');
   assert.equal(asked(stateOf(upTo(4, [fixed(4)])), { baseOnly: true }).admission, 'uncounted');
   assert.equal(asked(stateOf(upTo(4, [fixed(4)])), { resolutionOnly: true }).admission, 'uncounted');
+  assert.equal(asked(stateOf(upTo(4, [fixed(4)])), { testOnly: true }).admission, 'uncounted', 'a free test-only round is admitted at the cap with no grant lookup (#728)');
   const blocked = stateOf(upTo(3, [fixed(3), stuck()], 'h-old'));
   assert.deepEqual(roundAdmission(blocked, 4, { head: H40, grants: grantFor(4) }), { admission: 'owner', problem: null, k: 4 });
   const stale = roundAdmission(blocked, 4, { head: H40, grants: grantFor(4, 'b'.repeat(12)) });
