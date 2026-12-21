@@ -2406,12 +2406,16 @@ test('#1637 prose let / local / typeset words in quoted read-only arguments, sor
     `grep "it's" ${P} | node -e '((1))'`, `rg -n 'let x' ${LIB} | jq .`, `rg -n 'let x' ${LIB} | sort -u`,
     // (R1-B1: a `$HOME` path word gives the mask up, but every command is a no-evaluator, so the quote-stripped second look has nothing to find; R1-B2: sort --check runs no program)
     'rg -w \'let\' "$HOME/.claude/pipeline/lib"', `rg 'let' ${LIB} | sort --check`,
+    // (R2-B1: a `<<` / `<(` that sits inside a quoted search word is data, not a heredoc, so it does not switch the no-evaluator gate off)
+    `rg -F -e 'let' -e '<<' ${LIB}`, `rg -F -e 'let' -e '<(' ${LIB}`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     ...[`rg 'let x' ${P} | sort --compress-program=sh`, `rg 'let x' ${P} | sort --comp=sh`, `rg "let \\w" ${P}`, `rg 'let x' ${P} | awk '{print}'`, `rg 'let x' ${P} | sed -n p`, `grep 'a" | node -e '((1))' ${P}`],
     // (an unquoted, evaluating or expanded word next to the exempt spans keeps the refusal)
     `rg 'let \\w+' ${P} $HOME`, `rg 'let x' ${P} | sort -o 'a'; let y=1`, `rg 'let x' ${P} | sort --compress-program sh`, `rg 'let x' ${P} | sort -S1 -T x --c=sh`,
     `grep 'x' ${P} | node -e "let n=\${y}"`, `echo "a" ${P} | node -e '((1))' | sh -c 'let x=1'`,
+    // (R2-B1: an UNQUOTED heredoc / process substitution keeps the second look; an unpaired quote keeps it too)
+    `rg 'let x' ${P} <<EOF`, `rg 'let x' ${P} <(echo y)`, `rg -e 'let x' -e '<<' ${P} <<EOF`, `rg -e 'let x' -e '<< ${P}`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
   const r = evaluateBashForFiles(`rg 'let x' ${P} | sort --comp=sh`, { ...LINUX, cwd: '/repo' });
   assert.match(r.reason, /arithmetic context/);
