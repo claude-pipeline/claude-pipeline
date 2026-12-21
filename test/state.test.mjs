@@ -23,7 +23,7 @@ import {
   STATE_VERSION_CAP_LOWERED,
   STATE_VERSION_OPUS_REVIEWER,
   STATE_VERSION_BASE_MERGE,
-  STATE_VERSION_REDACTED,
+  STATE_VERSION_TEST_ONLY,
   STATE_VERSION_CATCH_UP,
   stateNeedsConflictVersion,
   STATE_VERSION_POST_MAX,
@@ -590,7 +590,7 @@ test('N1/F4: stateNeedsOutOfModelVersion is true only when a final carries outOf
   assert.equal(stateNeedsOutOfModelVersion(marked), true);
   const bumped = withStateVersion(marked, STATE_VERSION_OUT_OF_MODEL);
   assert.equal(bumped.version, STATE_VERSION_OUT_OF_MODEL);
-  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_REDACTED);
+  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_TEST_ONLY);
   assert.ok(STATE_VERSION_OUT_OF_MODEL > STATE_VERSION_SUBSTITUTE, 'above the substitute version an installation from before this change supports');
   assert.equal(stateNeedsOutOfModelVersion({ rounds: [{ items: [{ final: { outOfModel: '' } }] }] }), false, 'an empty marker is no marker');
   assert.equal(stateNeedsOutOfModelVersion(null), false);
