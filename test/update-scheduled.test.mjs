@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { run as update, meta } from '../pipeline/commands/update.mjs';
@@ -1086,4 +1086,29 @@ test('#1565 a scheduled run that moved folders or got warnings says so in its --
   assert.equal(loud.output.action, 'none');
   const broken = await t.go({ moveVersions: () => { throw new Error('disk gone'); } });
   assert.deepEqual([broken.exitCode, broken.silent, broken.output.action], [0, true, 'none']);
+});
+
+// #1565: failures caught = (a) the account-home check inverted or too strict, so the scheduled job never moves anything on the real home; (b) the same check too loose, so an
+// unattended run moves folders in another home; (c) the deps name drifting from the optional call in runScheduled, which turns the whole move into a silent no-op.
+test('#1565 a scheduled run moves a retired folder in the account\'s own .claude (real wiring) and leaves another home alone', async () => {
+  const t = rig({ id: pristine(SHA_A), main: { ok: true, sha: SHA_A, via: 'gh' } });
+  const current = '111111111111-20260101T000000Z'; // installed long ago: past 3 days, so no live-work scan is asked
+  const retired = '222222222222-20251201T000000Z';
+  const layout = (home) => {
+    for (const name of [current, retired]) mkdirSync(join(home, 'pipeline-versions', name), { recursive: true });
+    symlinkSync(join(home, 'pipeline-versions', current), join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
+  };
+  const run = (home) => update(['--scheduled', '--json', '--claude-home', home], { env: {}, hasClaudeCodeAncestor: () => false, auto: t.auto });
+  const own = join(t.auto.accountHome, '.claude');
+  layout(own);
+  layout(t.home);
+  const other = await run(t.home);
+  assert.equal('trashedVersions' in other.output, false);
+  assert.equal(existsSync(join(t.home, 'pipeline-versions', retired)), true, 'another home is never touched by an unattended run');
+  assert.equal(existsSync(join(t.home, 'pipeline-versions', '.trash')), false);
+  const mine = await run(own);
+  assert.equal(mine.exitCode, 0);
+  assert.deepEqual(mine.output.trashedVersions, [retired]);
+  assert.equal(existsSync(join(own, 'pipeline-versions', '.trash', retired)), true);
+  assert.equal(existsSync(join(own, 'pipeline-versions', current)), true);
 });

@@ -951,7 +951,7 @@ export function moveRetiredVersions(home, { now = Date.now(), scan, lock, env = 
     const age = now - installedAt;
 
     const candidates = [];
-    for (const name of fs.readdirSync(versionsRoot(home)).filter((n) => FOLDER_NAME.test(n)).sort(byCodeUnit)) {
+    for (const name of fs.readdirSync(versionsRoot(home)).filter((n) => VERSION_STAMP.test(n)).sort(byCodeUnit)) { // only folders the installer named; a folder the owner put here stays
       const dir = path.join(versionsRoot(home), name);
       let st;
       try { st = fs.lstatSync(dir); } catch { continue; }
@@ -974,14 +974,18 @@ export function moveRetiredVersions(home, { now = Date.now(), scan, lock, env = 
     }
 
     const got = typeof lock === 'function' ? lock() : tryAcquire(installLockName(home), { dir: env.PIPELINE_LOCK_DIR || installLockDir(home) });
-    if (!got?.acquired) return result; // another install holds the write lock: nothing is moved, this run says nothing
+    if (!got?.acquired) { // another install holds the write lock: nothing is moved and this run says nothing; a lock that could not be written is a failure worth showing
+      if (got?.error) result.warnings.push(`old pipeline versions were not moved: the install lock could not be taken (${got.error?.code ?? String(got.error?.message ?? got.error).slice(0, 120)})`);
+      return result;
+    }
     held = got.lock;
 
     let trashReady = false;
     for (const name of candidates) {
       const src = path.join(versionsRoot(home), name);
-      // Right before the rename, under the lock: still our layout, still not the current version, still a real directory.
-      if (pipelineLayout(home).kind !== 'ours' || isCurrentVersionDir(home, src) || !isRealDir(src)) { result.kept.push({ name, reason: 'changed' }); continue; }
+      // Right before the rename, under the lock: still our layout, still the same current version whose stamp gave the age, still not the current version, still a real directory.
+      const again = pipelineLayout(home);
+      if (again.kind !== 'ours' || again.dir !== layout.dir || isCurrentVersionDir(home, src) || !isRealDir(src)) { result.kept.push({ name, reason: 'changed' }); continue; }
       if (!trashReady) {
         try { fs.mkdirSync(trash); } catch (err) { if (err?.code !== 'EEXIST') { result.warnings.push(`could not make ${trash}: ${err?.code ?? err?.message}`); return result; } }
         if (!isRealDir(trash)) { result.warnings.push(`${trash} is not a real folder, so nothing was moved`); return result; }

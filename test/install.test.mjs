@@ -2679,6 +2679,40 @@ test('#1565 another install holding the write lock: nothing is moved, nothing is
   assert.deepEqual(t.move().moved, [RETIRED_NAME]);
 });
 
+// Failure caught: a lock whose owner record cannot be written (disk full) reported as ordinary contention, so a scheduled run says nothing while it fails every time.
+test('#1565 a lock that could not be taken for a reason other than another install holding it: nothing moves and a warning says so', () => {
+  const t = trashRig();
+  const r = t.move({ lock: () => ({ acquired: false, error: Object.assign(new Error('full'), { code: 'ENOSPC' }) }) });
+  assert.deepEqual(r.moved, []);
+  assert.ok(r.warnings.some((w) => /lock could not be taken.*ENOSPC/.test(w)), r.warnings.join('|'));
+  assert.equal(existsSync(join(t.versions, RETIRED_NAME, 'owner-notes.txt')), true);
+});
+
+// Failure caught: an install switching the link to a newer version while the move waits for the lock; the age was read from the old current version, so the move must not go on.
+test('#1565 the current version changes between the age check and the lock: nothing is moved', () => {
+  const newer = '444444444444-20261216T000000Z';
+  const t = trashRig({ extra: [newer] });
+  const r = t.move({
+    lock: () => {
+      rmSync(join(t.home, 'pipeline'), { force: true });
+      symlinkSync(join(t.versions, newer), join(t.home, 'pipeline'), linkKind);
+      return tryAcquire(installLockName(t.home), { dir: t.lockDir });
+    },
+  });
+  assert.deepEqual(r.moved, []);
+  assert.deepEqual(r.kept.map((k) => k.reason), ['changed', 'changed']);
+  assert.equal(existsSync(join(t.versions, RETIRED_NAME, 'owner-notes.txt')), true);
+});
+
+// Failure caught: a folder the owner put in pipeline-versions/ swept into .trash/ with the old versions and deleted with them.
+test('#1565 only installer-named folders move; a folder the owner made stays where it is', () => {
+  const t = trashRig({ extra: ['my-backup', 'keep'] });
+  const r = t.move();
+  assert.deepEqual(r.moved, [RETIRED_NAME]);
+  assert.equal(existsSync(join(t.versions, 'my-backup', 'INSTALLED.json')), true);
+  assert.equal(existsSync(join(t.versions, 'keep', 'INSTALLED.json')), true);
+});
+
 // Failure caught: moving the owner's content (or a folder of another home) elsewhere by following a link in pipeline-versions/.
 test('#1565 a link at a folder name, and a link at .trash: nothing moves through it, a warning says so', () => {
   const elsewhere = scratch('cp-elsewhere');

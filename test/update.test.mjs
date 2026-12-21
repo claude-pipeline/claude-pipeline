@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync, cpSync, copyFileSync, existsSync, lstatSync, statSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, cpSync, copyFileSync, existsSync, lstatSync, statSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
@@ -371,6 +371,25 @@ test('update on an up-to-date install changes nothing and reports before === aft
   assert.equal(r.output.changed, false);
   assert.equal(r.output.before, r.output.after);
   assert.equal(readFileSync(join(home, 'pipeline', 'INSTALLED.json'), 'utf8'), before);
+});
+
+// #1565: failure caught = the manual update's tail not running (the deps name or the call drifting), or a move failing the update / changing its exit code.
+test('#1565 a manual update moves a retired folder into .trash/ after the install step and keeps the exit code 0', async () => {
+  const { sha } = remote();
+  const home = await updatedHome();
+  const versions = join(home, 'pipeline-versions');
+  const [id] = readdirSync(versions);
+  const old = `${id.split('-')[0]}-20260101T000000Z`; // installed long ago: past 3 days, so no live-work scan is asked
+  renameSync(join(versions, id), join(versions, old));
+  rmSync(join(home, 'pipeline'));
+  symlinkSync(join(versions, old), join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
+  const retired = '999999999999-20251201T000000Z';
+  mkdirSync(join(versions, retired));
+  const r = await update(['--claude-home', home], { env: envFor(ghFor(sha, cmp('identical', sha, sha))) });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.deepEqual(r.output.trashedVersions, [retired]);
+  assert.equal(existsSync(join(versions, '.trash', retired)), true);
+  assert.equal(existsSync(join(versions, old)), true, 'the current folder stays');
 });
 
 test('update repairs a modified install', async () => {
