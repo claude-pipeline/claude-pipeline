@@ -925,6 +925,9 @@ export const RETIRE_AFTER_MS = 3 * 24 * 60 * 60 * 1000; // ... after 3 days what
 const VERSION_STAMP = /^(?:[0-9a-f]{1,12}|local)-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-\d+)?$/; // <sha12|local>-<safeTimestamp>[-n], as the installer names a version folder
 
 const isRealDir = (p) => { try { return fs.lstatSync(p).isDirectory(); } catch { return false; } };
+// dev+ino of a real directory (not a link), or null.
+const idOf = (p) => { try { const st = fs.lstatSync(p); return st.isDirectory() ? `${st.dev}:${st.ino}` : null; } catch { return null; } };
+const sameId = (a, b) => a !== null && a === b;
 
 // When the version folder `name` was installed (ms), or null when its name carries no readable stamp.
 function installedAtOf(name) {
@@ -995,8 +998,19 @@ export function moveRetiredVersions(home, { now = Date.now(), scan, lock, env = 
       let dest = path.join(trash, name);
       for (let n = 1; lexists(dest) && n <= 99; n++) dest = path.join(trash, `${name}.${n}`);
       if (lexists(dest)) { result.warnings.push(`${name} was not moved: ${trash} already holds ${name} and 99 numbered copies`); result.kept.push({ name, reason: 'trash-name-taken' }); continue; }
+      // Node has no renameat, so the rename resolves `trash` again: .trash swapped for a link after the check above would take the folder elsewhere. Detect it after the rename and undo it.
+      const trashId = idOf(trash);
+      const srcId = idOf(src);
       try {
         rename(src, dest);
+        const destId = idOf(dest);
+        if (!sameId(idOf(trash), trashId) || !sameId(destId, srcId)) {
+          let back = false;
+          try { fs.renameSync(dest, src); back = true; } catch { /* reported below */ }
+          result.warnings.push(`${name} landed somewhere other than ${trash}/ (the folder was replaced during the move); ${back ? 'it was put back where it was' : `it could NOT be put back: look for ${name} outside pipeline-versions/`}, and nothing more was moved`);
+          result.kept.push({ name, reason: 'redirected' });
+          return result;
+        }
         result.moved.push(name);
       } catch (err) {
         result.warnings.push(`${name} was not moved to ${TRASH_DIR}/: ${err?.code ?? String(err?.message ?? err).slice(0, 120)}`);

@@ -2728,11 +2728,24 @@ test('#1565 .trash replaced by a link in the middle of a batch: the next folder 
   const second = '333333333333-20261203T000000Z';
   const t = trashRig({ extra: [second] });
   const outside = scratch('cp-trash-swap');
-  const r = t.move({ rename: (from, to) => { renameSync(from, to); rmSync(t.trash, { recursive: true }); symlinkSync(outside, t.trash, linkKind); } });
+  let calls = 0;
+  const r = t.move({ rename: (from, to) => { calls += 1; if (calls === 2) { renameSync(t.trash, join(t.home, 'aside')); symlinkSync(outside, t.trash, linkKind); } renameSync(from, to); } });
   assert.deepEqual(r.moved, [RETIRED_NAME]);
-  assert.ok(r.warnings.some((w) => /not a real folder/.test(w)), r.warnings.join('|'));
+  assert.ok(r.warnings.some((w) => /landed somewhere other than/.test(w)), r.warnings.join('|'));
   assert.deepEqual(readdirSync(outside), [], 'nothing went through the link');
   assert.equal(existsSync(join(t.versions, second, 'INSTALLED.json')), true);
+});
+
+// Failure caught (R2-B2): .trash swapped for a link just before the rename, so the folder lands outside pipeline-versions/ and the move reports success.
+test('#1565 .trash replaced by a link just before the rename: the folder is put back, not reported as moved, a warning says so', () => {
+  const t = trashRig();
+  const outside = scratch('cp-trash-redirect');
+  const r = t.move({ rename: (from, to) => { rmSync(t.trash, { recursive: true }); symlinkSync(outside, t.trash, linkKind); renameSync(from, to); } });
+  assert.deepEqual(r.moved, []);
+  assert.deepEqual(r.kept, [{ name: RETIRED_NAME, reason: 'redirected' }]);
+  assert.ok(r.warnings.some((w) => /landed somewhere other than/.test(w) && /put back/.test(w)), r.warnings.join('|'));
+  assert.equal(readFileSync(join(t.versions, RETIRED_NAME, 'owner-notes.txt'), 'utf8'), 'kept by the owner\n', 'the folder is back where it was');
+  assert.deepEqual(readdirSync(outside), [], 'nothing is left outside');
 });
 
 // Failure caught: moving the owner's content (or a folder of another home) elsewhere by following a link in pipeline-versions/.
