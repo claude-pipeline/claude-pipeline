@@ -73,7 +73,7 @@ risk:
   high_risk_paths: [
     "pipeline/hooks/**", "pipeline/lib/hardstops.mjs", "pipeline/lib/finalgate.mjs", "install.mjs", "pipeline/lib/installer.mjs",
     "pipeline/lib/risk.mjs", "pipeline/lib/config.mjs", "pipeline/commands/codex-review.mjs", "pipeline/commands/review-complete.mjs",
-    "pipeline/commands/arbiter.mjs", "pipeline/commands/merge.mjs", "pipeline/lib/triage.mjs", "pipeline/lib/owner-grants.mjs",
+    "pipeline/commands/arbiter.mjs", "pipeline/commands/merge.mjs", "pipeline/lib/triage.mjs", "pipeline/lib/ruling-rows.mjs", "pipeline/lib/owner-grants.mjs",
     "pipeline/lib/review-marker.mjs", "pipeline/lib/floor-proof.mjs", "pipeline/lib/model-floor.mjs", "package.json",
     "**/.githooks/**", "**/.husky/**",
     "pipeline/lib/glob.mjs", "pipeline/lib/git.mjs", "pipeline/lib/diff.mjs", "pipeline/lib/doc-paths.mjs", "pipeline/lib/docs-exempt.mjs",

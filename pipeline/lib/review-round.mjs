@@ -24,6 +24,7 @@ import {
 } from './git.mjs';
 import { createGitHub } from './github.mjs';
 import { assertPublishedHistory, decisionsArePublished } from './review-publish.mjs';
+import { isRateLimited } from './gh-retry.mjs';
 import { GhError } from './proc.mjs';
 import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase } from './risk.mjs';
 import { DEFAULTS, EFFORTS, EFFORT_LANES, baseConfigAt } from './config.mjs';
@@ -60,7 +61,8 @@ export const checkPublished = ({ gh, pr, state, flags }) => {
   try {
     assertPublishedHistory({ gh, pr, state });
   } catch (err) {
-    if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message });
+    // rateLimited: the caller (codex-review, #1564) may wait the limit out OUTSIDE every lock and run the round again; waiting here would hold the locks.
+    if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message, ...(isRateLimited(err) ? { rateLimited: true } : {}) });
     throw err;
   }
 };
@@ -71,7 +73,7 @@ export const decisionsPublished = ({ gh, pr, state }) => {
   try {
     return decisionsArePublished({ gh, pr, state });
   } catch (err) {
-    if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message });
+    if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message, ...(isRateLimited(err) ? { rateLimited: true } : {}) }); // (rateLimited: as checkPublished, #1564)
     throw err;
   }
 };

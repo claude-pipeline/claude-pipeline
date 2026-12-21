@@ -32,6 +32,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, writeSync } from 'node:fs';
 import path from 'node:path';
+import { rowDigestCandidates, rowsCover } from '../../lib/ruling-rows.mjs';
 import { REPO_NAME, readRepoMoves, sameRepo } from './repo-moves.mjs';
 import { clickProvenance, pendingClickProblems, settlePendingClicks } from './owner-go-click.mjs';
 import { accountHome, isInside, isTranscriptFile, TRANSCRIPT_PROJECT_RE, transcriptConfigDirs } from '../../lib/paths.mjs';
@@ -111,7 +112,7 @@ export function parseApproval(prompt) {
 // other than its Head's `hold` field, a malformed rest) makes the WHOLE reply bind nothing (one exception, #585: an earlier line that is an identical copy of a Hold line the block consumed, see below), and so does a Head line with `hold X` and no Hold line right above it; a hold field repeated
 // or after `repo` is no Head line at all. The record keeps the hold id and sha256 of the block (holdDigest). And a request with a hold binds only when the 🔀 line says it lifts the hold
 // (readyLine, LIFT_PHRASE) AND every request bound carries one (singular: the one PR; plural: all listed): the phrase with no hold in the bound requests, or a hold with no phrase, binds nothing.
-// Returns { prs: [N…] (every PR on the 🔀 line; [] when the reply does not end with it), requests: [{ pr, head, items, repo, areas?, hold?, holdBlock? }] } (repo: the
+// Returns { prs: [N…] (every PR on the 🔀 line; [] when the reply does not end with it), requests: [{ pr, head, items, repo, areas?, rulings?, rulingRowCandidates?, rulingsHead?, hold?, holdBlock? }] } (repo: the
 // lower-cased owner/name, or null when the line names none: such a request approves nothing; areas: the block's digest, absent = no areas shown; hold: the event id,
 // holdBlock: the Hold block's digest, both absent = no hold).
 const READY_LINE = /🔀\s*Ready to merge\s+([^\n]*)/;
@@ -165,7 +166,9 @@ const liftsHold = (rest, prs) => {
 // The rulings block (plan 2026-11-05-claude-rulings, E11): `Rulings <digest12>` then one `<item id> · …` row per dismissed BLOCKING / security item (P merge --dry-run --owner-go prints it).
 // presentedRequests binds it only as ONE contiguous run of rows directly under the header and directly above the Areas / Hold / Head lines. Every other shape binds no rulings
 // (the record then carries none, which fails closed against a live digest): header-less rows, a header with no rows, prose between, a second header or run of rows above it.
-const RULINGS_HEADER = /^\s*Rulings\s+[0-9a-f]{12}\s*$/;
+// cp #1556: besides the block digest the record carries `rulingRowCandidates` (per shown row, the row digests it can stand for), only when every shown row parses, and `rulingsHead` (the 12 header digits shown, the
+// first 12 of rulingsRowDigest, R1-B3); approvalsFor accepts either the block digest or the rows WITH those digits.
+const RULINGS_HEADER = /^\s*Rulings\s+([0-9a-f]{12})\s*$/;
 const RULINGS_ROW = /^\s*R\d+-[A-Za-z]\d+\s+·\s+.+$/;
 // What the record stores for the block and P merge compares: sha256 of its non-blank lines (each trimmed, runs of white space as one space) joined by a newline; 'none' for no block.
 export const rulingsBlockDigest = (text) => {
@@ -194,6 +197,8 @@ export function presentedRequests(text) {
   // The rulings block, if any, sits directly above the Areas / Hold / Head lines: rows walked up while contiguous, then exactly one header. A run of rows with no header directly above, a
   // header with no rows, prose in between, or a second header / run above the one found binds nothing (rulings stay absent; the lines are then plain prose to every rule below).
   let rulings = null;
+  let rowCandidates = null; // cp #1556: per shown row, the row digests it can stand for (rowDigestCandidates); null unless every shown row parses
+  let rulingsHead = null; // cp #1556 R1-B3: the header digits shown above those rows
   {
     const lineOk = (l) => l !== undefined && !l.includes('\r');
     let k = i;
@@ -203,6 +208,8 @@ export function presentedRequests(text) {
       const stacked = lineOk(above) && (RULINGS_ROW.test(above) || RULINGS_HEADER.test(above)); // a duplicate header, or rows apart from this block
       if (!stacked) {
         rulings = rulingsBlockDigest(lines.slice(k, i + 1).join('\n'));
+        const candidates = lines.slice(k + 1, i + 1).map((l) => rowDigestCandidates(l.trim().replace(/\s+/g, ' ')));
+        if (candidates.every((c) => c !== null)) { rowCandidates = candidates; rulingsHead = RULINGS_HEADER.exec(lines[k])[1]; }
         i = k - 1;
       }
     }
@@ -233,7 +240,7 @@ export function presentedRequests(text) {
     if (pr === null || !prs.includes(pr)) continue;
     if (holdText !== null) holdsOf.push({ pr, text: holdText });
     const areas = above ? createHash('sha256').update(`Areas ${above[2].trim().split(/\s+/).join(' ')}`).digest('hex') : null;
-    bound.set(pr, bound.has(pr) ? null : { pr, head: h[2].toLowerCase(), items: h[3].toLowerCase(), repo: h[5] ? h[5].toLowerCase() : null, ...(areas ? { areas } : {}), ...(rulings !== null ? { rulings } : {}), ...(hasHold ? { hold: hasHold.id, holdBlock: holdDigest(hasHold) } : {}) });
+    bound.set(pr, bound.has(pr) ? null : { pr, head: h[2].toLowerCase(), items: h[3].toLowerCase(), repo: h[5] ? h[5].toLowerCase() : null, ...(areas ? { areas } : {}), ...(rulings !== null ? { rulings } : {}), ...(rowCandidates !== null ? { rulingRowCandidates: rowCandidates, rulingsHead } : {}), ...(hasHold ? { hold: hasHold.id, holdBlock: holdDigest(hasHold) } : {}) });
   }
   // An Areas line that no Head line below it takes (a second one in a row, one against the 🔀 line) is a malformed block; so is a Hold line no Head line right below takes.
   const takesHead = (j) => block[j + 1]?.h || (block[j + 1]?.o && block[j + 2]?.h);
@@ -1278,7 +1285,12 @@ function ownedBy(list, { grant = false, home } = {}) {
 // `undefined` (absent, a caller that forgot) means "no hold" and fails closed.
 // `rulings` (plan 2026-11-05-claude-rulings E11): the sha256 the live scan holds for the Rulings block (rulingsBlockDigest, 'none' without one); the record's `rulings` must equal it, an absent
 // field reading as 'none', so a record without a block never covers a PR with rulings and the other way round. `rulings: null` (only the gated route) compares nothing.
-const approvalsFor = ({ repo, pr, head, items, areas, hold, rulings, ...opts }) => {
+// `rulingRows` (cp #1556): the LIVE per-row digests (triage.mjs#rulingsRowDigests, in row order). A block shown from the other kind of checkout (a full state against a restored redacted copy, whose rows
+// differ in the content / title / why cells) has another block digest but the same rulings, so the record also matches when its `rulingRowCandidates` (one array of candidate row digests per shown row, built from the
+// shown text alone by rowDigestCandidates) has exactly the live row count and each live row digest is among that row's candidates. A record without `rulingRowCandidates` (R3-B1: also one minted under the earlier field name `rulingRows`, whose empty-why and withheld-reason rows shared one candidate and which is never recomputed), an absent live value, or any changed
+// row fails closed; the `rulings` rule above is unchanged. `rulingsHead` (R1-B3): the first 12 of the live rulingsRowDigest (the digits triage.mjs#rulingsBlock shows, equal in both kinds of checkout); the row
+// path also needs the record's shown header digits to equal it, so right rows under a header with other digits (a block whose digest never matched) approve nothing. Absent on either side fails closed.
+const approvalsFor = ({ repo, pr, head, items, areas, hold, rulings, rulingRows, rulingsHead, ...opts }) => {
   const key = repoKey(repo);
   if (key === null || !/^[0-9a-f]{40}$/.test(String(head)) || typeof items !== 'string') return [];
   const wantAreas = areas === null ? null : areasDigest(areas);
@@ -1287,7 +1299,7 @@ const approvalsFor = ({ repo, pr, head, items, areas, hold, rulings, ...opts }) 
   const moves = movesOf(opts);
   return readApprovals(opts).filter((r) => r.requests.some((q) => sameRepo({ recorded: q.repo, recordedAt: r.ts, current: key, moves }) && q.pr === pr && q.head.length >= HEAD_CHARS && head.startsWith(q.head) && q.items === items
     && (wantAreas === null || (typeof q.areas === 'string' ? q.areas : 'none') === wantAreas)
-    && (wantRulings === null || (typeof q.rulings === 'string' ? q.rulings : 'none') === wantRulings)
+    && (wantRulings === null || (typeof q.rulings === 'string' ? q.rulings : 'none') === wantRulings || (typeof rulingsHead === 'string' && q.rulingsHead === rulingsHead && rowsCover(q.rulingRowCandidates, rulingRows)))
     && (wantHold === null || ((typeof q.hold === 'string' ? q.hold : 'none') === wantHold.id && (typeof q.holdBlock === 'string' ? q.holdBlock : 'none') === wantHold.digest))));
 };
 export function approvalGap(q) {

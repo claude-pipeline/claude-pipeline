@@ -95,7 +95,13 @@ export function realGitWiring() {
       return r;
     };
     // (exit 1 = none set; 0 = one is set; anything else = unreadable: all but 1 are false). R2-B3: remote.<r>.mirror pushes every local ref; R2-B4: an includeIf onbranch: file may set remote.<r>.push once the line has switched branch, which the read here (made on the branch being left) cannot see
-    for (const key of ['^remote\\..*\\.push$', '^remote\\..*\\.mirror$', '^includeif\\..*onbranch:']) if (git(['config', '--get-regexp', key]).code !== 1) return false;
+    for (const key of ['^remote\\..*\\.push$', '^includeif\\..*onbranch:']) if (git(['config', '--get-regexp', key]).code !== 1) return false;
+    // #1537: an explicit remote.<r>.mirror=false is no mirror: read the values as booleans; a true value, or output that is not `key false` lines, refuses
+    const mirror = git(['config', '--type=bool', '--get-regexp', '^remote\\..*\\.mirror$']);
+    if (mirror.code !== 1) {
+      const lines = mirror.stdout.split(/\r?\n/).filter((l) => l.trim() !== '');
+      if (mirror.code !== 0 || lines.length === 0 || !lines.every((l) => /^\S+ false$/.test(l.trim()))) return false;
+    }
     const pd = git(['config', '--get', 'push.default']);
     if (pd.code === 1) return true;
     return pd.code === 0 && ['simple', 'current'].includes(pd.stdout.trim().toLowerCase()); // (R2-B2: not upstream / tracking: a branch made from main, origin/HEAD or @{upstream} can track main, e.g. branch.autoSetupMerge=inherit)

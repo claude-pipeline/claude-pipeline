@@ -180,14 +180,14 @@ export function protectedRoots(home) {
   return PROTECTED_REL.map((r) => `${base}/${r}`);
 }
 
-// Git-bash, WSL and Cygwin spell C:\Users\u as /c/Users/u, /mnt/c/Users/u and /cygdrive/c/Users/u.
-function withWindowsAliases(paths, home, platform) {
+// Git-bash, WSL and Cygwin spell C:\Users\u as /c/Users/u, /mnt/c/Users/u and /cygdrive/c/Users/u. (R1-B4: from each path's own drive, so a link target on another drive than the home gets them too)
+function withWindowsAliases(paths, platform) {
   if (platform !== 'win32') return paths;
-  const m = /^([A-Za-z]):(\/.*)?$/.exec(posixHome(home));
-  if (!m) return paths;
-  const d = m[1].toLowerCase();
   const extra = [];
   for (const r of paths) {
+    const m = /^([A-Za-z]):(\/.*)?$/.exec(r);
+    if (!m) continue;
+    const d = m[1].toLowerCase();
     const rest = r.slice(2);
     extra.push(`/${d}${rest}`, `/mnt/${d}${rest}`, `/cygdrive/${d}${rest}`);
   }
@@ -239,6 +239,58 @@ function realResolve(p, api, depth = 0, budget = null) {
 function readLinkIfAny(p) {
   const st = fs.lstatSync(p, { throwIfNoEntry: false });
   return st?.isSymbolicLink() ? fs.readlinkSync(p) : null;
+}
+
+// #1523: the targets of the symlinks inside the protected folders. A link in the config scripts folder that points into an agent-writable
+// repo (memory-sync.sh -> <home>/claude-memory/.setup/memory-sync.sh) lets an edit of the target change what a hook or scheduled job runs,
+// so the target is protected as a path (a folder target covers everything inside it, as for any root): every hop of the link chain (the
+// intermediate link files, at their real location, so they cannot be retargeted) and the final resolved target. Never the target's
+// parent folder: its siblings stay writable. Bounded, because the hook runs on every tool call: at most WALK_DEPTH levels below a root
+// and WALK_ENTRIES entries in all, the roots that hold the owner's own scripts / hooks first (a big install tree comes last, so it cannot
+// use up the allowance). A link is never followed while walking (its target is a root already, and a folder link could loop).
+const WALK_DEPTH = 3;
+const WALK_ENTRIES = 512;
+const WALK_FIRST = new Set(['scripts', 'hooks', 'pipeline-local', 'settings.json', 'settings.local.json']);
+const MAX_LINK_HOPS = 8; // (as realResolve)
+function linkTargetRoots(lexRoots, api, readDir) {
+  const out = [];
+  let left = WALK_ENTRIES;
+  const readLink = (p) => { try { const l = api.readlink(p); return typeof l === 'string' && l ? l : null; } catch { return null; } };
+  const ordered = [...lexRoots.filter((r) => WALK_FIRST.has(posix.basename(r))), ...lexRoots.filter((r) => !WALK_FIRST.has(posix.basename(r)))];
+  const follow = (entry) => {
+    let cur = entry;
+    for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
+      const link = readLink(cur);
+      if (link === null) return;
+      const l = toPosix(link).replace(DEVICE_PREFIX, '');
+      // (R1-B1: a relative link is read from the folder the link file really sits in: its folder may itself be a link, and `..` climbs out of the real one)
+      const target = pathsFor().normalize(isAbs(l) ? l : pathsFor().join(realResolve(pathsFor().dirname(cur), api), l));
+      // the spelling as written; where the link file really sits (its folder resolved, the name kept: a hop is a file that must not be retargeted); and, at the end of the chain, the resolved target
+      out.push(target, pathsFor().join(realResolve(pathsFor().dirname(target), api), posix.basename(target)));
+      if (readLink(target) === null) { out.push(realResolve(target, api)); return; }
+      cur = target;
+    }
+  };
+  for (const root of ordered) {
+    let level = Array.isArray(readDir(root)) ? [root] : [];
+    for (let depth = 0; depth < WALK_DEPTH && level.length && left > 0; depth++) {
+      const next = [];
+      for (const dir of level) {
+        const names = readDir(dir);
+        if (!Array.isArray(names)) continue;
+        for (const name of names) {
+          if (left-- <= 0) break;
+          if (typeof name !== 'string') continue;
+          const child = pathsFor().join(dir, name);
+          if (readLink(child) !== null) follow(child);
+          else next.push(child);
+        }
+      }
+      level = next;
+    }
+    if (left <= 0) break;
+  }
+  return out;
 }
 
 // macOS spells every path on the boot volume a second way: /System/Volumes/Data/Users/u == /Users/u (a firmlink, not a
@@ -299,10 +351,34 @@ function makeCtx(opts) {
     ...listedDialogScripts(base, (f) => (api.existsSync(f) ? defaultReadText(f) : null)), // (the real file, not opts.readText: a test's fake reader is a script-read counter and clock; no stat where the caller fakes the file system and has no such file: on macOS a stat under /home stalls on autofs)
   ]);
   const lexAncestors = ANCESTOR_REL.map((r) => `${base}/${r}`);
-  const roots = unique([...withWindowsAliases(lexRoots, homePosix, platform), ...lexRoots.map((r) => realResolve(r, api))]);
-  const ancestors = unique([...withWindowsAliases(lexAncestors, homePosix, platform), ...lexAncestors.map((r) => realResolve(r, api))]);
+  // (a caller that fakes the file system without a directory reader gets no walk of the real disk, as for lstat above)
+  // (R1-F1: one walk per evaluation, not per frame of it: kept on the evaluation's budget, by the roots and the platform, and only where the disk is read as is; an injected reader is never cached)
+  const walk = () => unique(linkTargetRoots(lexRoots, api, opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir)));
+  const cacheable = opts._budget && !opts.readDir && !opts.readlink && !opts.existsSync && !opts.realpath;
+  let linked;
+  if (cacheable) {
+    const cache = (opts._budget.linkTargets ??= new Map());
+    const key = `${platform}\0${lexRoots.join('\0')}`;
+    linked = cache.get(key);
+    if (linked === undefined) { linked = walk(); cache.set(key, linked); }
+  } else linked = walk();
+  // (R1-B2: the folders that hold a link target, up to the home: moving or removing one leaves the protected link dangling, while the files beside the target stay writable. R2-B2: a word that IS one is refused
+  // like an ancestor (hitHolder), but a shell standing in one is not "inside a protected folder". R2-B1: the walk up ends where a folder is its own parent (a share root, `//server/share/`).)
+  const linkedHolders = unique(linked.flatMap((p) => {
+    const out = [];
+    for (let d = pathsFor().dirname(p); d !== p && d !== '/' && d !== '.' && !/^[A-Za-z]:\/?$/.test(d) && !isInside(homePosix, d, platform);) {
+      out.push(d);
+      const up = pathsFor().dirname(d);
+      if (up === d) break;
+      d = up;
+    }
+    return out;
+  }));
+  const holders = withWindowsAliases(linkedHolders, platform);
+  const roots = unique([...withWindowsAliases([...lexRoots, ...linked], platform), ...lexRoots.map((r) => realResolve(r, api)), ...linked]);
+  const ancestors = unique([...withWindowsAliases(lexAncestors, platform), ...lexAncestors.map((r) => realResolve(r, api))]);
   // (the whole tree below ~/.claude, not just the protected entries and the directories that hold them: a `..` from projects/ climbs back to them)
-  const treeRoots = unique([...withWindowsAliases([`${base}/.claude`], homePosix, platform), realResolve(`${base}/.claude`, api)]);
+  const treeRoots = unique([...withWindowsAliases([`${base}/.claude`], platform), realResolve(`${base}/.claude`, api)]);
   const ci = caseInsensitive(platform);
   const reviewFile = new RegExp(REVIEW_FILE_SRC, ci ? 'i' : '');
   const reviewDir = new RegExp(REVIEW_DIR_SRC, ci ? 'i' : '');
@@ -313,6 +389,7 @@ function makeCtx(opts) {
   // (one evaluation asks about the same words again and again: the answers are kept, bounded)
   const memo = (fn) => { const seen = new Map(); return (p) => { const k = String(p); let v = seen.get(k); if (v === undefined) { v = fn(k); if (seen.size < 4096) seen.set(k, v); } return v; }; };
   const pipelineHit = memo((p) => { const q = unFirm(p); return roots.some((r) => isInside(q, r, platform)); });
+  const holderHit = memo((p) => { const q = unFirm(p); return holders.some((a) => sameSpelling(q, a, platform)); });
   const pipelineAncestor = memo((p) => { const q = unFirm(p); return ancestors.some((a) => sameSpelling(q, a, platform)); });
   let rootIds = null;
   // #111: a symlink (or any other spelling) of the cwd's review folder. dev:ino of <cwd>/.review and of each existing
@@ -474,6 +551,8 @@ function makeCtx(opts) {
     hitTranscriptDir: (p) => withoutQualifier(p).some((q) => transcripts.dirs.some((re) => re.test(unFirm(q)))),
     hitTranscriptBelow: (p) => withoutQualifier(p).some((q) => transcripts.below.some((re) => re.test(unFirm(q)))),
     hitPipelineAncestor: pipelineAncestor,
+    hitHolder: holderHit, // (R2-B2 / R3-B3: only for what a command moves or removes, never for the folder a shell stands in or a word that merely names it)
+    holders,
     reviewFile, reviewDir, transcriptRoots,
     hitTree: (p) => { const q = unFirm(p); return treeRoots.some((r) => isInside(q, r, platform)); },
     unFirm,
@@ -922,6 +1001,7 @@ const MCP_CONTENT_KEYS = new Set(['content', 'contents', 'text', 'newText', 'new
 // File content and prose are not scanned for protected references (a Notion page may mention ~/.claude/pipeline).
 const MCP_PROSE_KEYS = new Set([...MCP_CONTENT_KEYS, 'message', 'description', 'title', 'comment', 'summary', 'notes', 'markdown', 'html', 'prompt', 'subject', 'caption', 'label']);
 // Values of these keys are shell or program text: judged like a Bash command.
+const MCP_MOVE_VERB = /move|rename|delete|remove|(?:^|_)(?:rm|mv|del)(?:_|$)/i; // (R3-B1: the call can take a folder that holds a link target away: its paths are asked of hitHolder)
 const MCP_COMMAND_KEYS = new Set(['command', 'cmd', 'code', 'script', 'source_code', 'shell']);
 const MCP_WRITE_VERB = /write|edit|move|rename|create|delete|remove|copy|append|patch|update|set|put|upload|mkdir|chmod|make|download|snapshot|screenshot|export|save|replace|insert|truncate|link|touch|overwrite|modify|apply|store|(?:^|_)(?:rm|cp|mv|del|ln|add)(?:_|$)/i;
 // A tool that clearly only looks. Anything else is scanned for protected paths in ANY string value.
@@ -989,7 +1069,7 @@ function evaluateMcpGeneric(tool, ti, input, opts) {
   // 1. a file write: the path keys name the targets (an exact ancestor dir counts too)
   const targets = writeVerb ? f.paths.map((t) => ({ t, candidates: resolve(t) })) : [];
   for (const { t, candidates } of targets) {
-    if (candidates.some((c) => ctx.hit(c) || ctx.hitAncestor(c) || ctx.hitTranscriptDir(c) || ctx.hitInode(c))) return deny(`${t} is a protected pipeline file or the directory that holds it (${PROTECTED_MSG})`);
+    if (candidates.some((c) => ctx.hit(c) || ctx.hitAncestor(c) || ctx.hitTranscriptDir(c) || ctx.hitInode(c) || (MCP_MOVE_VERB.test(last) && ctx.hitHolder(c)))) return deny(`${t} is a protected pipeline file or the directory that holds it (${PROTECTED_MSG})`);
   }
   if (targets.length) {
     const texts = f.contents.flatMap(variantsOf);
@@ -1759,6 +1839,8 @@ function makeMatchers(ctx) {
     return re.unreadable === true || ancestors.some((a) => re.test(a));
   };
 
+  const holderGlob = (g) => { const re = globToRe(g, ctx.ci); return re.unreadable === true || ctx.holders.some((a) => re.test(a)); };
+
   // A word that, resolved against any directory the command line has been in, lands inside a protected root (or is
   // exactly an ancestor dir when `withAncestors`). Catches what the textual scan cannot: `..` segments and relative
   // paths after `cd`.
@@ -1796,7 +1878,8 @@ function makeMatchers(ctx) {
             if (rl !== full && !fulls.includes(rl)) fulls.push(rl);
           }
           for (const fl of fulls) {
-            if (/[*?[]/.test(fl) ? globHit(fl) : (ctx.hit(fl) || (withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e))) return true;
+            // (R3-B3: 'holder' is asked ONLY of what a command moves or removes: the folder that holds a link target, or a glob that can match one; no other word counts as naming it)
+            if (/[*?[]/.test(fl) ? (withAncestors === 'holder' ? holderGlob(fl) : globHit(fl)) : (ctx.hit(fl) || (withAncestors === 'holder' ? ctx.hitHolder(fl) : withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e))) return true;
           }
         }
       }
@@ -2132,14 +2215,19 @@ function feedInfo(cmds, raw) {
   return (c) => stdinReplaced || c.sep === '|' || inputRedirect(c) || hasProcSub(c)
     || (lineFeeds && (groupOnLine || (c.depth ?? 0) > 0 || (c.grp?.length ?? 0) > 0 || Object.values(c.ctl ?? {}).some(Boolean)));
 }
+// #1612: a digit in a ruby / perl switch cluster (`-W2pe`, `-l0pe`, `-0777pe`) that ends in the program-text switch `e` / `E`; a no-value prefix grammar only (as in shell-parse.mjs).
+const DIGIT_INLINE_SWITCH = /^-(?=[^-]*\d)(?:[adnpsSuUvwy]|W(?:[0-2]|(?![0-2]))|T\d*(?!\d)|0[0-7]*(?![0-7])|l[0-7]*(?![0-7]))*[eE]$/; // (#1620: each digit run is taken whole, so a cluster parses one way only: linear, no backtracking blow-up)
+const DIGIT_SWITCH_NAME = new RegExp(`^(?:ruby|perl)${VERSION}$`); // (ruby / perl only: python's `-W2e` is a warning filter; a name known only at run time keeps the digit rule, fail closed)
 const BENIGN_INTERP_OPTS = /^(?:--no-warnings|--trace-warnings|--enable-source-maps|--harmony|-B|-u|-O|-OO|-v|-w|-T|-t|-s)$/;
 // (R9-F1) Does the interpreter run on a program of its own (a code option, or a file operand that is not `-`)? `python3`, `python3 -`, `node`, `bash -s` read their program from stdin, wherever it comes from.
 // The same computation as runsInlineCode's last line; a version / help flag alone runs nothing.
 function lacksOwnProgram(argv) {
   let i = argv.findIndex((w) => INTERPRETERS.test(baseOf(w)));
+  const digitOk = i < 0 || DIGIT_SWITCH_NAME.test(baseOf(argv[i]));
   if (i < 0) i = 0; // (a name known only at run time: its words follow it)
   const rest = argv.slice(i + 1);
-  if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a))) return false;
+  const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
+  if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a)) || (digitOk && rest.slice(0, file < 0 ? rest.length : file).some((a) => DIGIT_INLINE_SWITCH.test(a)))) return false; // (#1612: digits in the cluster, before the script operand only)
   // (R10-F6: `node -v`, `python3 -VV` print a version. #269 scan S2: only where the flag is a version / help flag: `-v` is verbose mode for python, bash, sh and zsh and ruby runs stdin after it, `bash -h` is hashall)
   if (rest.length === 1) {
     const n = i < 0 || i >= argv.length ? '' : baseOf(argv[i]);
@@ -2147,7 +2235,6 @@ function lacksOwnProgram(argv) {
     if (rest[0] === '-v' && new RegExp(`^(?:node|nodejs|deno|bun|php|perl)${VERSION}$`).test(n)) return false;
     if (/^-(?:VV?|h)$/.test(rest[0]) && new RegExp(`^(?:python|pypy)${VERSION}$`).test(n)) return false;
   }
-  const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
   return file < 0 || rest[file] === '-';
 }
 function runsInlineCode(c, ctx) {
@@ -2160,8 +2247,8 @@ function runsInlineCode(c, ctx) {
     if (baseOf(w) === 'deno' && rest[0] === 'eval') return true;
     // (fail closed: any word that is a code option, attached or not (`-e'..'`, `-cprint(1)`, `--eval`), no file operand, or an option we do not know before the first operand
     // (it may take a value, so what follows is not known to be the file: `node -r x.js -e ..`, `perl -I lib -e ..`, `python3 -W ignore -c ..`))
-    if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a))) return true;
     const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
+    if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a)) || (DIGIT_SWITCH_NAME.test(baseOf(w)) && rest.slice(0, file < 0 ? rest.length : file).some((a) => DIGIT_INLINE_SWITCH.test(a)))) return true; // (#1612: a digit word counts only before the script operand: `render.py --offset -2em` passes -2em to the script)
     return file < 0 || rest[file] === '-' || rest.slice(0, file).some((a) => !BENIGN_INTERP_OPTS.test(a));
   });
 }
@@ -2566,7 +2653,29 @@ const ARITH_CONTEXT = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s
 // program with no `$` and no backtick in it (so no expansion can run) a `((` is none. Only those two spellings are rewritten: `$((`, `$[`, a lone `_`, `((` / let in shell code, a program word with an
 // unquoted part and every other match of ARITH_CONTEXT are read as written.
 const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--print)\s+(?:'([^']*)'|"((?:[^"\\$`]|\\[^$`])*)")(?=\s|$|[;&|)])/g;
-function arithView(raw) {
+// #1603: the English word `let` / `integer` inside a quoted argument (`agent-log publish --line '… let Claude close …'`) is prose, not the shell builtin. Only that alternative, and only when ALL hold (else the line is read as written): the parse is complete;
+// the raw line has no `$`, backtick, backslash, `<<`, process substitution or unquoted `#` and its quotes pair up (a simple scan, as for the node -e rewrite above); and EVERY command is known not to evaluate its argument text as shell code: the installed pipeline CLI (`node <…>/pipeline.mjs`, no `job`, `--` or
+// `--test-cmd`, which run their words) or a read-only lister, plain (no env prefix, wrapper, pager / preprocessor option, group or substitution). The word is rewritten in place (`lXt`), so the length and every other alternative of ARITH_CONTEXT are unchanged.
+const QUOTED_LET = /(?<![\w])(let|integer)(?=\s)/g;
+const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
+  (c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx) && c.argv[2] !== 'job' && !c.argv.slice(2).some((w) => w === '--' || w === '--test-cmd' || w.startsWith('--test-cmd=')))
+  || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w))));
+function maskQuotedLet(raw, cmds, ctx) {
+  if (!/(?:let|integer)\s/.test(raw) || /[$`\\]|<<|[<>]\(/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
+  let out = '';
+  for (let i = 0; i < raw.length;) {
+    const q = raw[i];
+    if (q === '#') return raw; // (an unquoted comment: a quote scan cannot tell what it hides)
+    if (q !== "'" && q !== '"') { out += q; i++; continue; }
+    const j = raw.indexOf(q, i + 1);
+    if (j < 0) return raw;
+    out += q + raw.slice(i + 1, j).replace(QUOTED_LET, (w) => (w === 'let' ? 'lXt' : 'inXeger')) + q;
+    i = j + 1;
+  }
+  return out;
+}
+function arithView(line, cmds, ctx) {
+  const raw = maskQuotedLet(line, cmds, ctx);
   return raw.replace(INLINE_NODE_WORD, (all, single, double, at) => {
     const before = raw.slice(0, at);
     if (/['"#$\\`]|<</.test(before)) return all; // (R1-B3 / R1-F1: a quote, a comment, an expansion, an escape or a heredoc anywhere before the word: a quote scan cannot tell where the shell is quoted once a comment, an ANSI-C quote, a nested "${…}" or an escape is in play, so the line is read as written)
@@ -3851,9 +3960,12 @@ const MAX_CARRIED_TOKENS = 20_000;
 // (#1440 R3-B1: the newline of a `\<newline>` continuation is no command boundary: `grep \<nl> case a` has `case` for an argument, as quoteLevels joins that text)
 const PROC_BREAK = String.raw`(?<!(?<!\\)\\)(?<!(?<!\\)\\\r)\n`;
 const PROC_BLANKS = String.raw`(?:[ \t]|\\\r?\n)*`;
-// (#1492: a keyword before `case` counts only when it is itself in command position, after a separator or another such keyword: in `$(rg -l if case notes)` the `if` is an argument, so `case` is too)
-const PROC_KEYWORDS = String.raw`(?:(?:do|then|else|if|elif|while|until|time)(?:[ \t]|\\\r?\n)+)*`;
-const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS})case\s`, 'y');
+// (#1492: a keyword before `case` counts only when it is itself in command position, after a separator or another such keyword: in `$(rg -l if case notes)` the `if` is an argument, so `case` is too.
+// #1604: the same shapes as carriedLoopNames reads (#1559): `time` may take `-p` / `--`, and a keyword chain also counts after a closing word (`]]`, a standalone `}`, `fi` / `done` / `esac`, not preceded by a non-separator, so the `}` of `${pat}` is none) that has no `;` of its own: `if { true; } then case …`)
+const PROC_KEYWORD = String.raw`(?:do|then|else|if|elif|while|until|time(?:(?:[ \t]|\\\r?\n)+(?:-p|--))*)`;
+const PROC_KEYWORDS = String.raw`(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*`;
+const PROC_AFTER_CLOSING = String.raw`(?<![^\s;&|(){!])(?:\]\]|\}|fi|done|esac)(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
+const PROC_CASE = new RegExp(String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS}|${PROC_AFTER_CLOSING}))case\s`, 'y');
 // (#1558: the same command position after the newline that ends a comment, which PROC_BREAK misses when a `\` ends the comment: `# note \<nl> if case …` opens a case as `; if case …` does)
 const AFTER_COMMENT_CASE = new RegExp(String.raw`^${PROC_BLANKS}${PROC_KEYWORDS}$`);
 const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
@@ -3862,6 +3974,16 @@ const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${P
 // `cmd | esac` / `( esac` are syntax errors in bash and zsh. After `||` it still counts: zsh accepts `cmd || esac`; so does zsh's `;|` arm end (`echo ok;| esac`, R2-B1))
 const CASE_AS_PATTERN = /(?:\s|\\\r?\n)*[|)]/y;
 const caseIsPattern = (s, at) => { CASE_AS_PATTERN.lastIndex = at; return CASE_AS_PATTERN.test(s); };
+// (#1586 R1-B4: the innermost paren open around `at` is an array literal (`name=(`, `name+=(`), whose words are elements: a `case` / `esac` there is no keyword. A bounded look back, quotes unread: a miss only reads the word as before)
+const inArrayLiteral = (s, at, level, base) => {
+  let depth = 0;
+  for (let k = at - 1; k >= 0 && k >= at - 4096; k--) {
+    if (level[base + k] !== level[base + at]) continue; // (R2-B1: only parens at the keyword's own quoting level count: the `(` of `echo 'arr=('` or of a comment is no array open; `level` is quoteLevels', `base` the offset of `s` in the text)
+    if (s[k] === ')') depth++;
+    else if (s[k] === '(') { if (depth === 0) return /[A-Za-z_]\w*\+?=$/.test(s.slice(Math.max(0, k - 64), k)); depth--; }
+  }
+  return false;
+};
 // (#1487 R3-B1/F1: `literal`, when given, is a Uint8Array the length of the text: 1 at each character whose innermost frame is a here-document body, quoted or not, i.e. printed text; text in a `$(` / backtick there has its own frame and stays 0.
 // #1487 pre-R4: only a body whose delimiter line was found is marked: an unterminated one (a misread shift, `a[1<<2]=x`, `let x=1<<2`) runs to the end of the text and must not drop a real loop after it: more names carried, never fewer)
 function quoteLevels(text, literal) {
@@ -3880,7 +4002,12 @@ function quoteLevels(text, literal) {
   const subs = []; // the open `$[ ]` / `${ }`, where `<<` is a shift or part of a subscript: [stack depth, closer, open openers] (#1487 pre-R4)
   // (#1440 R2-F1: a `case` / `esac` counts only in command position, as `carriedLoopNames` reads them: `grep case a` opens no case.
   // #1440 R4-B1: the newline that ends a comment is a boundary though a `\` ends the comment: PROC_BREAK reads that `\` as a continuation. #1470: the gap may hold `\<newline>` continuations (bash removes them), as PROC_BLANKS reads it. #1447: one reading for the `<(` / `>(` and the `$(` frame: +1 opens a case, -1 closes one)
-  const caseStep = (i, ch, open) => {
+  // (#1586: the parens open around a character, per `$(` / `<(` frame: true for an array literal (`name=(`, `name+=(`), whose words are elements, never commands: a `case` / `esac` there opens or closes nothing)
+  const parens = new WeakMap();
+  const openParen = (frame, i) => { const f = parens.get(frame) ?? []; f.push(/[A-Za-z_]\w*\+?=$/.test(text.slice(Math.max(0, i - 64), i))); parens.set(frame, f); };
+  const closeParen = (frame) => parens.get(frame)?.pop();
+  const caseStep = (i, ch, open, frame) => {
+    if (parens.get(frame)?.at(-1)) return 0;
     const afterComment = commentNl >= 0 && (ch === 'c' || ch === 'e') && (ch === 'c' ? AFTER_COMMENT_CASE : /^(?:[ \t]|\\\r?\n)*$/).test(text.slice(commentNl + 1, i));
     if (ch === 'c') { PROC_CASE.lastIndex = i; return (PROC_CASE.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5)))) && !caseIsPattern(text, i + 4) ? 1 : 0; }
     if (ch === 'e' && open) { PROC_ESAC.lastIndex = i; return PROC_ESAC.test(text) || (afterComment && /^esac(?!\w)/.test(text.slice(i, i + 5))) ? -1 : 0; }
@@ -3956,7 +4083,7 @@ function quoteLevels(text, literal) {
     if (kind === '"' || kind === '<<') continue;
     // (#1433: an unquoted `<(…)` / `>(…)` opens no quoting level (its loops and `done`s count as the base counted them), but its closing `)` sets `closed`, so a `#` glued after it is one word, not a comment: `echo <(echo ok)#123`.
     // #1440 R1-F1: inside it a `)` closes it only at paren depth 0 and outside a `case … esac` (a case pattern's `)` is no closer); `ps` holds [paren depth, open cases, stack depth it was opened at])
-    if ((ch === '<' || ch === '>') && text[i + 1] === '(') { ps.push([0, 0, stack.length]); i++; continue; }
+    if ((ch === '<' || ch === '>') && text[i + 1] === '(') { ps.push([0, 0, stack.length]); level[i + 1] = level[i]; i++; continue; } // (R3-B1: the `(` keeps its opener's level, as the `$(` branch sets it)
     // (#1487 pre-R4: `$[ … ]` and `${ … }` read `<<` as a shift or subscript, not a here-document: `$[1<<2]`, `${a[1<<2]}`. A `<<` misread as one must never drop a real loop (the unterminated body that follows would mark every later loop as printed text), see `literal`)
     const sb = subs.at(-1);
     if (sb && sb[0] === stack.length) { if (ch === sb[1]) { if (--sb[2] === 0) subs.pop(); } else if (ch === (sb[1] === ']' ? '[' : '{')) sb[2]++; }
@@ -4007,16 +4134,16 @@ function quoteLevels(text, literal) {
     }
     const proc = ps.at(-1);
     if (proc && proc[2] === stack.length) {
-      if (ch === '(') { proc[0]++; continue; }
-      if (ch === ')') { if (proc[0] > 0) proc[0]--; else if (!proc[1]) { ps.pop(); closed = i; } continue; }
-      proc[1] += caseStep(i, ch, proc[1]);
+      if (ch === '(') { proc[0]++; openParen(proc, i); continue; }
+      if (ch === ')') { if (proc[0] > 0) { proc[0]--; closeParen(proc); } else if (!proc[1]) { ps.pop(); closed = i; } continue; }
+      proc[1] += caseStep(i, ch, proc[1], proc);
     }
     if (ch === "'" || ch === '"') stack.push([ch, i, 0]);
     else if (kind === '$(' && !(proc && proc[2] === stack.length)) {
       // (#1447: as in `<(…)`, a `)` closes the `$(` only at paren depth 0 and outside a `case … esac`: a case pattern's `)` closed it and the inner loop lost its level)
-      if (ch === '(') top[2]++;
-      else if (ch === ')') { if (top[2] > 0) top[2]--; else if (!top[3]) { stack.pop(); closed = i; } }
-      else top[3] += caseStep(i, ch, top[3]);
+      if (ch === '(') { top[2]++; openParen(top, i); }
+      else if (ch === ')') { if (top[2] > 0) { top[2]--; closeParen(top); } else if (!top[3]) { stack.pop(); closed = i; } }
+      else top[3] += caseStep(i, ch, top[3], top);
     }
   }
   return level;
@@ -4041,12 +4168,13 @@ function carriedLoopNames(text) {
     // is a pattern label (`done) …;;`), not the loop's end. Both only read on: a real `done)` inside a case arm makes more names carried, never fewer)
     // (#1291: only a `done` in command position, after `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
     // No line-start case: `rest` begins in the loop's word list, so `for s in done b` would close at once. A closing quote or backtick may follow (`bash -c '…; done'`).
-    // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer)
-    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){!]|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))[ \t]*)(case)\s|(?<=(?:[;&\n){]|\|\||;\|)[ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
+    // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer. #1559: a keyword before `case` counts only in command position: after `; & | newline ( ) { !`, or after a closing word (`]]`, a standalone `}`, `fi` / `done` / `esac`) that has no `;` of its own, and `time` may take `-p` / `--`. So `rg -l if case notes` opens no case, nor does `rg -l ${pat} if case notes` (that `}` ends a `${…}`). PROC_CASE (inside `$(…)` / `<(…)`) reads the same shapes since #1604)
+    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){!][ \t]*(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)*|(?<![^\s;&|(){!])(?:\]\]|\}|fi|done|esac)[ \t]+(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)+))(case)\s|(?<=(?:[;&\n){]|\|\||;\|)[ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
       // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
       // command position, so the word in `echo "test case passed"` opens no case)
       const own = !(t[3] || t[4] || t[5] || t[6]) || level[off + t.index] === level[m.index];
+      if ((t[5] || t[6]) && inArrayLiteral(rest, t.index, level, off)) continue;
       if (t[3]) { if (own) depth++; }
       else if (t[5]) { if (own && !caseIsPattern(rest, t.index + t[0].length - 1)) cases++; }
       else if (t[6]) { if (own && cases > 0) cases--; }
@@ -4679,7 +4807,7 @@ const editorHeredocHit = (cmds, c, raw, re) => {
 // `bash -h` is hashall, `-` / `-s` read stdin. (not the parser's interpReadsStdin: it takes `-v` / `-h` as print-and-exit for every name, which is wrong for python and bash; the installer feeder check above keeps its own wider rule)
 const PRINT_EXIT_LONG = new Set(['bash', 'zsh', 'node', 'nodejs', 'deno', 'bun', 'python', 'python3', 'ruby', 'perl', 'php']);
 const PRINT_EXIT_SHORT = { '--version': PRINT_EXIT_LONG, '--help': new Set([...PRINT_EXIT_LONG].filter((n) => n !== 'perl')), '-V': new Set(['python', 'python3']), '-v': new Set(['node', 'nodejs', 'perl']) };
-const printsAndExits = (argv) => argv.length === 2 && (PRINT_EXIT_SHORT[argv[1]]?.has(baseOf(argv[0])) ?? false);
+const printsAndExits = (argv) => argv.length === 2 && (Object.hasOwn(PRINT_EXIT_SHORT, argv[1]) && PRINT_EXIT_SHORT[argv[1]].has(baseOf(argv[0])));
 const feedsShell = (cmds) => cmds.some((c) => bareRunner(c));
 const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-')) && !printsAndExits(c.argv);
 // One strict rule for a git read that prints or writes with `-o` / `--output` (gitRunsProgram ignores them): its quoted-word check is skipped only when nothing can read what it printed (R1-B1 … R4-F1).
@@ -7064,7 +7192,7 @@ function evaluateBashForFilesFrame(command, opts) {
               absP = unique(absP.flatMap((p) => { const wm = workspaceModules(pathsFor().dirname(p)); if (wm === null) wsCut = true; wsP.push(...(wm ?? [])); return [p]; }));
               if (wsCut) return deny(`${verbD} ${target}, in a project with more workspaces (or a deeper pattern) than the guard lists, so the node_modules \`npm ci\` empties cannot all be checked; name fewer workspaces or run it elsewhere (${PROTECTED_MSG})`); // (R4-B1: an incomplete list is no list)
             }
-            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || [...absP.filter((p) => !/[*?[`$]/.test(p)), ...wsP].some((p) => ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p) || (r.tree && [ctx.hitAncestor, ctx.hitTranscriptDir, ctx.hitTranscriptBelow].some((hitQ) => hitQ(realResolve(p, ctx.api)))))) return denyDir(target); // (R2-B1: `npm ci` removes what is inside node_modules, a link to a folder ABOVE a protected one included)
+            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || [...absP.filter((p) => !/[*?[`$]/.test(p)), ...wsP].some((p) => ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p) || (r.tree && [ctx.hitAncestor, ctx.hitHolder, ctx.hitTranscriptDir, ctx.hitTranscriptBelow].some((hitQ) => hitQ(realResolve(p, ctx.api)))))) return denyDir(target); // (R2-B1: `npm ci` removes what is inside node_modules, a link to a folder ABOVE a protected one included)
             continue;
           }
           // Rule B (--logs-dir and another tool's directory): the names inside D are only known at run time
@@ -7499,7 +7627,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // R7-F3 (#266): in arithmetic zsh reads a bare name `_` (the last word of the previous command) and evaluates its text again, a subscript with a substitution included. `echo 'path[$(cmd)]'; echo $((_))`
   // plants nothing a rule can refuse, and the reader names no protected file, so it is never judged: on a line that names a protected file an arithmetic context anywhere denies the line. The gate reads the UNMASKED line (post-push review of #288): a path inside a prose value
   // (a quoted echo argument, a commit message) is masked out of protectedInRaw, but the planted text can sit anywhere.
-  if (protectedAnywhere && (listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arithView(raw))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
+  if (protectedAnywhere && (listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arithView(raw, cmds, ctx))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
 
   const winAncestor = (c) => c.raw.includes('\\') && m.ancestorRaw(rawOfCmd(c));
   // Why: in a rerun that assumes the directory (after a cd only known at run time) every relative word resolves inside the assumed protected directory (`npm`, `test`), so a word counts only when it can name
@@ -7517,6 +7645,12 @@ function evaluateBashForFilesFrame(command, opts) {
     || m.rawHit(rawOfCmd(c), dirs) || winAncestor(c)
     || Object.values(c.env).some((v) => m.rawHit(v, dirs))
     || (!tooMany && opts._writesOnly !== true && wordsOf(c).some((t) => tokenHit(t, anc))); // (a rerun that only assumes a directory judges writes: a bare word that resolves into it names nothing)
+  // R3-B3: the folder that holds a link target is named only by what is moved or removed: rm / rmdir operands and mv sources (a destination folder only receives)
+  const movesHolder = (c, name) => {
+    if (tooMany || opts._writesOnly === true || !(name === 'rm' || name === 'rmdir' || name === 'mv')) return false;
+    const dest = name === 'mv' ? destsOf(wordsOf(c), name)[0] : undefined;
+    return operandsOf(c).some((w) => w !== dest && m.pathHit(w, dirs, 'holder'));
+  };
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {
     const name = baseOf(c.argv[0] ?? '');
@@ -7535,7 +7669,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll));
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name);
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:

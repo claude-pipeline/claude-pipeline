@@ -442,7 +442,7 @@ function markerPaths(words, site) {
     if (w === '-t' || w === '--target-directory') { target = words[++i] ?? ''; continue; }
     if (w.startsWith('--target-directory=')) { target = w.slice(19); continue; }
     if (/^-t./.test(w) && !w.startsWith('--') && !(name === 'touch' || name === 'rm')) { target = w.slice(2); continue; }
-    if (FS_VALUE_OPTS[name]?.includes(w)) { i++; continue; }
+    if (Object.hasOwn(FS_VALUE_OPTS, name) && FS_VALUE_OPTS[name].includes(w)) { i++; continue; }
     if (w.startsWith('-') && w !== '-') continue;
     pos.push(w);
   }
