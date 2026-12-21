@@ -112,6 +112,29 @@ test('#631 applyRulings / fableFindingItems: a same-on-base finding with no line
   assert.deepEqual([ok.final.needsHuman, ok.final.sameOnBase], [false, 'pipeline/hooks/**'], 'a real unchanged line is waived');
 });
 
+// #669. Failure caught: a PR that DELETES the guard line next to the cited line (a removal is no added line) still got a BLOCKING security FOLLOW-UP waived as "same on the base", though the code the reviewer
+// flagged is exactly what the PR changed. Any change (added or removed, a pure deletion mapped to the two new lines around the gap) at or within 3 lines of the cited line parks for a human; an entry with no
+// readable removed lines never waives.
+test('#669 applyRulings: a same-on-base finding next to a line the PR removed (or changed) is never waived; 4+ lines away, and across earlier hunks that shifted the numbers, it still is', () => {
+  const del = (...lines) => lines.map((line) => ({ line, text: 'x' }));
+  const waivedAt = (line, over) => {
+    const it = item({ line });
+    const [out] = apply([it], [rule(it)], { regression: { globs: GLOBS, files: [entry('pipeline/hooks/a.mjs', over)] } });
+    return out.final.needsHuman === false;
+  };
+  // Old line 5 deleted: the gap sits between new lines 4 and 5.
+  assert.equal(waivedAt(4, { removed: del(5) }), false, 'the deleted line is the one right after the cited line');
+  assert.equal(waivedAt(7, { removed: del(5) }), false, 'three lines after the gap');
+  assert.equal(waivedAt(9, { removed: del(5) }), true, 'four lines after the gap is far enough');
+  assert.equal(waivedAt(1, { removed: del(5) }), false, 'three lines before the gap');
+  assert.equal(waivedAt(4, { removed: del(2, 3), added: del(2) }), false, 'a replaced line is a change at the cited spot');
+  // Five lines were added at the top (new 1-5), so old line 10 is gone from between new lines 14 and 15.
+  assert.equal(waivedAt(12, { added: del(1, 2, 3, 4, 5), removed: del(10) }), false, 'the shift of an earlier hunk is applied to the deletion');
+  assert.equal(waivedAt(10, { added: del(1, 2, 3, 4, 5), removed: del(10) }), true, 'unshifted it would wrongly look near; shifted it is 4 lines away');
+  assert.equal(waivedAt(4, { removed: undefined }), false, 'an entry with no removed-line data fails closed');
+  assert.equal(waivedAt(4, {}), true, 'a file the PR changes nowhere near the cited line is still waived');
+});
+
 // R6-F1. Failure caught: a SUGGESTION (or a non-security BLOCKING) Codex item ruled FOLLOW-UP "same on base" on a file the PR adds, stored as same-on-base with no human.
 test('R6-F1 applyRulings: a SUGGESTION or non-security BLOCKING FOLLOW-UP with the scope on an added file or a PR-added line parks for a human with no scope; a plain modification is unchanged', () => {
   const added = { globs: GLOBS, files: [entry('pipeline/hooks/new.mjs', { oldPath: null, status: 'A' }), entry('pipeline/hooks/a.mjs', { added: [{ line: 4, text: 'x' }] })] };

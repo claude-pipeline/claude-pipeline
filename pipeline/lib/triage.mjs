@@ -124,12 +124,54 @@ function outOfModelOf(item, { models, files }) {
 // review.regression_only_paths: the globs of `globs` matching these paths, in config order.
 const regressionAmong = (globs, paths) => regressionOnlyFor(paths.map((p) => ({ path: p })), { review: { regression_only_paths: Array.isArray(globs) ? globs : [] } });
 
+// The new-side line spans of every change in a file's whole-PR diff entry, rebuilt from its added (new numbers) and removed (old numbers) lines alone: a run of consecutive numbers is one hunk side
+// (git -U0 never puts two hunks next to each other), and an added run belongs to the removed run whose old start is its own start less the lines the earlier hunks shifted. A pure deletion has no new
+// lines: its span is the two new lines around the gap. -> [[lo, hi]] | null when the entry carries no usable added/removed lines (the caller then waives nothing).
+const SAME_ON_BASE_DISTANCE = 3;
+function changeSpans(entry) {
+  const lines = (list) => (Array.isArray(list) && list.every((x) => Number.isInteger(x?.line) && x.line > 0) ? list.map((x) => x.line).sort((a, b) => a - b) : null);
+  const added = lines(entry.added);
+  const removed = lines(entry.removed);
+  if (added === null || removed === null) return null;
+  const runs = (nums) => nums.reduce((acc, n) => {
+    const last = acc[acc.length - 1];
+    if (last !== undefined && n === last.start + last.len) last.len += 1;
+    else acc.push({ start: n, len: 1 });
+    return acc;
+  }, []);
+  const [adds, dels] = [runs(added), runs(removed)];
+  const spans = [];
+  let delta = 0;
+  while (adds.length > 0 || dels.length > 0) {
+    const a = adds[0];
+    const d = dels[0];
+    if (a !== undefined && (d === undefined || a.start - delta <= d.start)) {
+      const same = d !== undefined && a.start - delta === d.start;
+      spans.push([a.start, a.start + a.len - 1]);
+      delta += a.len - (same ? d.len : 0);
+      adds.shift();
+      if (same) dels.shift();
+    } else {
+      spans.push([d.start + delta - 1, d.start + delta]);
+      delta -= d.len;
+      dels.shift();
+    }
+  }
+  return spans;
+}
+
+// true when the whole-PR diff of the entry changes (adds OR removes) a line at or within SAME_ON_BASE_DISTANCE of `line`, or cannot be read (fail closed).
+const nearChange = (entry, line) => {
+  const spans = changeSpans(entry);
+  return spans === null || spans.some(([lo, hi]) => line >= lo - SAME_ON_BASE_DISTANCE && line <= hi + SAME_ON_BASE_DISTANCE);
+};
+
 // -> { name, waive } | null. `name` is the first glob that matches the item's file: the marker `final.sameOnBase`, set for EVERY arbiter FOLLOW-UP / REJECT on such a file, whatever its
 // bucket, category or scope (so the Rulings block lists it, the filing gate holds a FOLLOW-UP until its issue is filed and the owner's merge is bound to it). `waive` is true only when
 // the BLOCKING-security needsHuman exception may apply: `files` (the PR's WHOLE diff from the merge base, git.mjs#diffFiles entries) holds exactly ONE entry for the file, it is a plain
 // modification (status M: not an added file, a rename or a copy, so the path exists at the merge base and the arbiter could compare it; not a binary file by git's own numstat verdict (`gitBinary`: --text hides it
-// in `binary`), a symlink or a submodule, which have no text to compare; and the cited line is not one the PR itself ADDS in that whole-PR diff: a weakness it added in an earlier round is no
-// pre-existing one), old and new path are the one clean repo path, and it
+// in `binary`), a symlink or a submodule, which have no text to compare; and no change of the PR's whole diff, an added OR a removed line, lies at or within 3 lines of the cited line (a weakness it added in an earlier round is no
+// pre-existing one, and a guard it deleted next to the spot is the PR's own change; an entry without readable added/removed lines is never waived, #669)), old and new path are the one clean repo path, and it
 // matches a glob; and the item cites a real line (an integer > 0: a file-level finding with no line cannot be checked against the PR's added lines, so it is never waived, #631).
 // Anything else: no waiver, today's rule.
 function sameOnBaseOf(item, { globs, files } = {}) {
@@ -138,7 +180,7 @@ function sameOnBaseOf(item, { globs, files } = {}) {
   if (hit === undefined) return null;
   const entries = Array.isArray(files) && locationProblem(item.file) === null ? files.filter((f) => entryPaths(f).includes(item.file)) : [];
   const only = entries.length === 1 ? entries[0] : null;
-  const waive = Number.isInteger(item.line) && item.line > 0 && only !== null && only.status === 'M' && only.binary !== true && only.gitBinary !== true && only.symlink !== true && only.gitlink !== true && !(Array.isArray(only.added) && only.added.some((a) => a.line === item.line)) && only.oldPath === item.file && only.newPath === item.file && regressionAmong(globs, entryPaths(only)).length > 0;
+  const waive = Number.isInteger(item.line) && item.line > 0 && only !== null && only.status === 'M' && only.binary !== true && only.gitBinary !== true && only.symlink !== true && only.gitlink !== true && nearChange(only, item.line) === false && only.oldPath === item.file && only.newPath === item.file && regressionAmong(globs, entryPaths(only)).length > 0;
   return { name: hit, waive };
 }
 
@@ -1037,7 +1079,10 @@ export function markLightLane(items) {
 // and Fable all run), only the cap is waived. Nor does a Fable refresh round (fableRefresh: state fable-refresh re-runs ONLY the Fable pass on a head
 // whose Fable proof is older than MIN_FABLE; it asks Codex nothing). Nor does a catch-up round (catchUp, #716: a fully reviewed 'conflict' round with no own commit, no non-text conflict,
 // no accepted item waiting for its fix and at most 20 added lines: review-round.mjs#isCatchUp). Only the other rounds are counted by the cap.
-export const countsTowardCap = (r) => r?.baseOnly !== true && r?.resolutionOnly !== true && r?.fableRefresh !== true && r?.catchUp !== true;
+export const countsTowardCap = (r) => r?.baseOnly !== true && r?.resolutionOnly !== true && r?.fableRefresh !== true && r?.catchUp !== true && r?.testOnly !== true;
+// The rounds that reviewed the PR's OWN commits (so the accepts before them have had their fix checked): the counted ones and the free test-only round (#728), which is reviewed in full but not counted.
+// NOT the cap's predicate: a baseOnly / resolutionOnly / fableRefresh / catchUp round reviewed nothing of the PR's own.
+export const reviewedOwnChanges = (r) => countsTowardCap(r) || r?.testOnly === true;
 export const reviewedRoundCount = (state) => (state?.rounds ?? []).filter(countsTowardCap).length;
 
 // ---- owner-granted rounds (the pure side; the owner's records are looked up by the caller and INJECTED) ---------------------------
@@ -1077,14 +1122,14 @@ export function autoExtraOrdinal(state) {
 
 // The rounds whose new accepts still wait for a round that reviews their fixes: from the end back through the rounds that
 // reviewed nothing of their own (baseOnly, skipped) and the resolution-only ones (their own accepts count, and so do the
-// earlier round's, which a conflict resolved before the fix was made must not hide), up to the first round that counts toward
-// the cap. Without that, a resolution round recorded between an accept and its fix would strand the confirm round.
+// earlier round's, which a conflict resolved before the fix was made must not hide), up to the first round that reviewed the PR's own commits (a counted one, or the free
+// test-only round: reviewedOwnChanges). Without that, a resolution round recorded between an accept and its fix would strand the confirm round.
 const roundsAwaitingFixReview = (rounds) => {
   const out = [];
   for (let i = rounds.length - 1; i >= 0; i -= 1) {
     if (rounds[i]?.baseOnly === true) continue;
     out.push(rounds[i]);
-    if (countsTowardCap(rounds[i])) break;
+    if (reviewedOwnChanges(rounds[i])) break;
   }
   return out;
 };
@@ -1177,9 +1222,9 @@ export function roundOutcome(state, { grants, head } = {}) {
 // grant), 'normal' (within maxRounds, or no finite maxRounds), 'auto-extra' (the one extra confirm round roundOutcome grants), 'owner' (an
 // open owner grant for counted ordinal reviewed + 1 that covers `head`), or null with `problem` (the reason it may not). The automatic
 // extra is checked first and wins; a grant only admits what ordinary admission does not cover.
-export function roundAdmission(state, n, { baseOnly = false, resolutionOnly = false, fableRefresh = false, catchUp = false, head, grants } = {}) {
+export function roundAdmission(state, n, { baseOnly = false, resolutionOnly = false, fableRefresh = false, catchUp = false, testOnly = false, head, grants } = {}) {
   const max = state?.maxRounds;
-  if (baseOnly || resolutionOnly || fableRefresh || catchUp) return { admission: 'uncounted', problem: null };
+  if (baseOnly || resolutionOnly || fableRefresh || catchUp || testOnly) return { admission: 'uncounted', problem: null };
   if (!Number.isFinite(max)) return { admission: 'normal', problem: null };
   const reviewed = reviewedRoundCount(state);
   const next = reviewed + 1;
@@ -1614,9 +1659,9 @@ export function itemSeverity(item, { state, config, files, baseConfig } = {}) {
 }
 
 const idList = (ids) => ids.join(', ');
-// Was this implemented item's fix made before the last counted round? `implementedAfterRound` (the newest round number when it was marked) is below that round's number.
+// Was this implemented item's fix made before the last round that reviewed the PR's own commits (reviewedOwnChanges)? `implementedAfterRound` (the newest round number when it was marked) is below that round's number.
 const markedBefore = (item, rounds) => {
-  const counted = rounds.filter(countsTowardCap).at(-1);
+  const counted = rounds.filter(reviewedOwnChanges).at(-1);
   return Number.isInteger(item.implementedAfterRound) && counted !== undefined && counted.n > item.implementedAfterRound;
 };
 

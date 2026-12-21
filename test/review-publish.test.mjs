@@ -347,6 +347,10 @@ test('historyPreserved / compareHistory: rounds by identity, grants add-only, de
   const gap = { ...history(3), rounds: history(3).rounds.filter((r) => r.n !== 2) };
   assert.equal(compareHistory(history(3), gap), 'diverged');
   assert.equal(compareHistory(history(0), history(0)), 'in-sync');
+  // Failure caught (#728): a copy that counted round 2 and one that marked it the PR's free test-only round were "in sync", so the copy that upgraded could admit a second free round from its local state.
+  assert.equal(compareHistory(withRound(pub, 2, { testOnly: true }), pub), 'diverged', 'one copy marks the round free, the PR holds it counted');
+  assert.equal(compareHistory(pub, withRound(pub, 2, { testOnly: true })), 'diverged', 'and the other way round');
+  assert.equal(compareHistory(withRound(pub, 2, { testOnly: true }), withRound(pub, 2, { testOnly: true })), 'in-sync');
 });
 
 test('decisionsDiff: cache provenance counts only for an ACCEPT (triage.mjs#isNewAccept), not for a dismissal', () => {

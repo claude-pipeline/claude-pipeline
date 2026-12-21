@@ -106,6 +106,139 @@ test('codex-review: a catch-up round is admitted at the cap (max_rounds 1) inste
   assert.equal(w.state().rounds[1].catchUp, true);
 });
 
+// Failure caught (#728): a PR at its round cap could not take a few lines of test fix (the tests a review asked for) without the owner's extra-round click, so owners were asked for a grant over a handful of test lines;
+// and the waiver must not become a way around the cap: one per PR, test files only (integrity.test_globs), at most review.effort.small_fix_lines (40) changed lines.
+const testLines = (n, tag) => Array.from({ length: n }, (_, i) => `test('${tag}${i}', () => {});\n`).join('');
+test('codex-review: the first small test-only round is reviewed in full, admitted at the cap and not counted; a second one counts', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf()), 0);
+  w.repo.write('src/x.test.js', testLines(40, 'a'));
+  const head2 = w.repo.commit('add tests');
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(r, 0, r.stderr + r.stdout);
+  const round = w.state().rounds[1];
+  assert.deepEqual([round.testOnly, round.admission, r.json.testOnly], [true, undefined, true]);
+  assert.equal(w.state().version, 17);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 1, 'the free test round is uncounted');
+  assert.match(patchOf(w, 2), /src\/x\.test\.js/, 'still fully reviewed');
+  w.repo.write('src/y.test.js', testLines(2, 'b'));
+  const head3 = w.repo.commit('more tests');
+  const second = w.codex(3, findingsOf(), { from: head2, to: head3 });
+  assertExit(second, 2, second.stderr + second.stdout);
+  assert.equal(second.json.error, 'round-cap', 'only ONE free test round per PR');
+});
+
+// Failure caught (#728 R2-F1): the free test-only round ended the walk back to an earlier accept, so a round recorded while an accept was still unfixed hid it: its later fix then found no automatic extra round and the owner was asked.
+// The round is refused (round-cap) until every earlier accept is fixed; fixing both together is the one automatic extra round.
+test('codex-review: a small test-only round is not free while an earlier accept is still unfixed; fixing both is the automatic extra round', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  w.repo.write('src/x.test.js', testLines(2, 'a'));
+  const head2 = w.repo.commit('add tests');
+  const early = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(early, 2, early.stderr + early.stdout);
+  assert.equal(early.json.error, 'round-cap', 'the accept in src/a.js is not fixed yet');
+  w.repo.write('src/a.js', aFile(true).replace('compute(x.y)', 'compute(x?.y)'));
+  const head3 = w.repo.commit('fix');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head3 });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([w.state().rounds[1].testOnly, w.state().rounds[1].admission], [undefined, 'auto-extra']);
+});
+
+// Failure caught (#728 R3-B1): the free test-only round rests on the local item decisions (no accepted or unruled item) but, unlike the catch-up waiver, did not check them against the PR's published ones: a checkout holding a stale dismissal
+// recorded an uncounted round over an ACCEPT another checkout had published, still unfixed.
+test('codex-review: a small test-only round whose local decisions are not the published ones (a published ACCEPT this copy lacks) stays counted', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  deferRound1(w);
+  const published = structuredClone(w.state());
+  published.rounds[0].items[0].final = { ...published.rounds[0].items[0].final, decision: 'ACCEPT' };
+  w.setGh([...GH, commentsEntry([triageNote(published)])]);
+  w.repo.write('src/x.test.js', testLines(2, 'a'));
+  const head2 = w.repo.commit('add tests');
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'round-cap', 'the published ACCEPT is unfixed: not free');
+  assert.equal(w.state().rounds.length, 1);
+});
+
+// Failure caught (#728 R3-B2): a round still owing its Fable pass (zero Codex items, so nothing else pending) did not stop the free test-only round, which ended the walk back to the accepts Fable would add to that round:
+// their later fix found no automatic extra round.
+test('codex-review: a small test-only round is not free while an earlier round still owes its Fable pass', (t) => {
+  const w = worldIgnoringReview(t, { yml: `${SENSITIVE_YML}  max_rounds: 1\n` });
+  assertExit(w.codex(1, findingsOf()), 0);
+  assert.deepEqual(w.cli(['state', 'outcome']).json.fablePending, [1]);
+  w.repo.write('src/x.test.js', testLines(2, 'a'));
+  const head2 = w.repo.commit('add tests');
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'round-cap', 'round 1 still owes its Fable pass: not free');
+});
+
+test('codex-review: a test-only round of 41 lines, or one that also touches a non-test file, stays counted (round-cap at the cap)', (t) => {
+  const big = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(big.codex(1, findingsOf()), 0);
+  big.repo.write('src/x.test.js', testLines(41, 'a'));
+  const refused = big.codex(2, findingsOf(), { from: big.head, to: big.repo.commit('41 lines') });
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'round-cap');
+  const mixed = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(mixed.codex(1, findingsOf()), 0);
+  mixed.repo.write('src/x.test.js', testLines(2, 'a'));
+  mixed.repo.write('src/b.js', 'export const b = 1;\n');
+  const refusedMixed = mixed.codex(2, findingsOf(), { from: mixed.head, to: mixed.repo.commit('tests and code') });
+  assertExit(refusedMixed, 2, refusedMixed.stderr + refusedMixed.stdout);
+  assert.equal(refusedMixed.json.error, 'round-cap');
+});
+
+// Failure caught (#728): the free-round test-file match was case-insensitive while the integrity checker's is not, so a change to src/TESTS/x.js (production code to the checker) rode the cap waiver;
+// and a submodule pointer change hidden by diff.ignoreSubmodules=all left only the test file in the inventory, so a code change rode along as test-only.
+test('codex-review: a small change under src/TESTS/ (not a test path to the integrity checker), or one hiding a submodule pointer change, stays counted', (t) => {
+  const upper = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(upper.codex(1, findingsOf()), 0);
+  upper.repo.write('src/TESTS/service.js', testLines(2, 'a'));
+  const refusedCase = upper.codex(2, findingsOf(), { from: upper.head, to: upper.repo.commit('uppercase dir') });
+  assertExit(refusedCase, 2, refusedCase.stderr + refusedCase.stdout);
+  assert.equal(refusedCase.json.error, 'round-cap');
+  const sub = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(sub.codex(1, findingsOf()), 0);
+  sub.repo.git(['config', 'diff.ignoreSubmodules', 'all']);
+  sub.repo.write('src/x.test.js', testLines(2, 'a'));
+  sub.repo.git(['add', 'src/x.test.js']);
+  sub.repo.git(['update-index', '--add', '--cacheinfo', `160000,${sub.head},vendor/lib`]);
+  sub.repo.git(['commit', '-q', '-m', 'test plus a submodule pointer']); // (repo.commit would `add -A` the missing vendor/lib away again)
+  const refusedSub = sub.codex(2, findingsOf(), { from: sub.head, to: sub.repo.git(['rev-parse', 'HEAD']).trim() });
+  assertExit(refusedSub, 2, refusedSub.stderr + refusedSub.stdout);
+  assert.equal(refusedSub.json.error, 'round-cap');
+});
+
+// Failure caught (#728): a clean "Update branch" in the range silently turned the free test-only round into a counted one (its own changes are the commits after the merge only); and a merge that CONFLICTED
+// in a non-test file must not ride along free (the resolution touches a non-test file). The prediction (--plan) must say what admission does.
+test('codex-review: a clean merge of the default branch plus a small test-only commit is still the free round (plan agrees); a conflicted merge resolved in a non-test file stays counted', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf()), 0);
+  mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
+  w.repo.write('src/x.test.js', testLines(40, 'a'));
+  const head2 = w.repo.commit('add tests');
+  const plan = w.cli(['codex-review', '--pr', '7', '--round', '2', '--base', w.head, '--head', head2, '--plan']);
+  assertExit(plan, 0, plan.stderr + plan.stdout);
+  assert.deepEqual([plan.json.plan.reviewKind, plan.json.plan.testOnly], ['synthetic', true]);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([w.state().rounds[1].reviewBaseKind, w.state().rounds[1].testOnly], ['synthetic', true]);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 1);
+  assert.doesNotMatch(patchOf(w, 2), /from-main\.js/, 'what the merge brought in is not reviewed as the round\'s own change');
+  const c = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(c.codex(1, findingsOf()), 0);
+  typedMerge(c);
+  c.repo.write('src/x.test.js', testLines(2, 'a'));
+  const refused = c.codex(2, findingsOf(), { from: c.head, to: c.repo.commit('add tests after a conflicted merge') });
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'round-cap');
+});
+
 // Failure caught: the typed text of the merge is a bigger edit than a catch-up, and would go unbudgeted.
 test('codex-review: a conflict round whose patch adds more than 20 lines stays counted (no catch-up)', (t) => {
   const w = worldIgnoringReview(t);
