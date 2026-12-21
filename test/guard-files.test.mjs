@@ -2389,6 +2389,7 @@ test('#1642 #1649 a quoted let word in a search under $HOME/ is prose; another e
   for (const cmd of [
     `rg -F "example: bash -c 'let x=1'" "$HOME/.claude/pipeline"`, `rg -F "note: let x=1" \${HOME}/.claude/pipeline`, `grep -rn 'integer n' "$HOME/.claude/pipeline/hooks"`,
     `cat "$HOME/.codex/sessions/2026/11/20/a.jsonl" | grep 'let x'`,
+    `rg -F 'let x=1' "$HOME/.claude/pipeline" "\${HOME}/.claude/pipeline/hooks"`, // (R1-S1: every home prefix is read as home, not only the first)
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     // (the expansion is no plain home folder: another name, a longer name, an operator form, a substitution, a bare $HOME with no slash after it)
