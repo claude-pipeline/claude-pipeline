@@ -354,5 +354,8 @@ export function sqlClientPlan(family, words, env = {}, resolve = null) {
   }
   lines.push(...a.pipes);
   for (const w of a.writes) lines.push(`: > ${targetOf(w)}`);
-  return { modelled: a.modelled, lines, files, rc: sqlRcFiles(family, a) };
+  // stdinScript: the client reads its script from stdin (outside the allowlist, `-f -`, or no SQL text and no input file: `psql`, `mysql`, `sqlite3 db`); with `-c` / `-e` / sqlite3's SQL words, stdin only carries data (COPY rows)
+  // (sqlite3's files are only `-init`: it still reads stdin)
+  const stdinScript = !a.modelled || a.files.includes('-') || (a.texts.length === 0 && (family === 'sqlite' || a.files.length === 0));
+  return { modelled: a.modelled, lines, files, rc: sqlRcFiles(family, a), stdinScript };
 }
