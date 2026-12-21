@@ -488,8 +488,8 @@ async function chooseBrief(state, round, diff, root, { forceFull = false, truste
 
 // ---- who reviews an ordinary later round: Fable or Opus (review.later_rounds_reviewer) --------------------------------------------------------------------------------
 // Opus only when ALL hold, anything else stays Fable (today's behaviour): the round-fact rules (lib/fix-verify.mjs#opusRoundProblem), the off switch unset in ALL THREE configs (working tree, fork point, trusted default branch),
-// a readable Fable floor registry, and every SENSITIVE side path of the round's own range (risk.high_risk_paths / review.arbiter_always_paths under any config, both sides of every entry) already read by a
-// Fable-model round. `apply` runs the same check again from the round itself (nothing the stored choice or an earlier round's stored inventory says is trusted where git can say it).
+// a readable Fable floor registry, every SENSITIVE side path of the round's own range (risk.high_risk_paths / review.arbiter_always_paths under any config, both sides of every entry) already read by a
+// Fable-model round, and NO counted hard-stop hit in the round's own range (any file, as chooseBrief: risk.ignore_hard_stop_rules honoured, #1023). `apply` runs the same check again from the round itself (nothing the stored choice or an earlier round's stored inventory says is trusted where git can say it).
 
 // The configs the rule reads. -> { list: [every config that could be read], problem: string|null (the first one that could not) }
 async function reviewerConfigs(round, root, trustedSha) {
@@ -541,8 +541,26 @@ function fableCoverage(state, round, configs, root) {
   return covered;
 }
 
+// A counted hard-stop hit in the round's own range (riskHits: the same hits chooseBrief calls "not an ordinary fix round", so risk.ignore_hard_stop_rules is honoured) keeps the round on Fable
+// whatever file it is on, also one outside risk.high_risk_paths / review.arbiter_always_paths (#1023). A config set that cannot be scanned is not ordinary either (fail closed). -> null | { code, reason }.
+async function hardStopProblem(range, configs, root) {
+  try {
+    const seen = new Set();
+    for (const config of configs.list) {
+      const key = JSON.stringify(config);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const hits = await collectHardStops({ base: range.from, head: range.to, cwd: root, config });
+      if (riskHits(hits, config).length > 0) return { code: 'opus-not-eligible', reason: 'hard-stop hit in the round range (not an ordinary later round, whichever file it is on)' };
+    }
+  } catch (err) {
+    return { code: 'opus-not-eligible', reason: `could not scan the round range for hard-stop hits: ${msgOf(err)}` };
+  }
+  return null;
+}
+
 // -> null (Opus may review) | { code, reason }. `inventory`: the round's own sensitive side paths (null = cannot be listed). code 'off-switch' is the apply side's off-switch-changed.
-function opusProblem(state, round, root, env, { scope, range, forcedFable, configs, inventory }) {
+async function opusProblem(state, round, root, env, { scope, range, forcedFable, configs, inventory }) {
   const facts = opusRoundProblem(state, round, { scope, range, forcedFable });
   if (facts) return facts;
   if (configs.problem !== null || configs.list.some((c) => c.review?.later_rounds_reviewer === 'fable')) {
@@ -552,10 +570,12 @@ function opusProblem(state, round, root, env, { scope, range, forcedFable, confi
   if (inventory === null) return { code: 'opus-not-eligible', reason: "git cannot list the round's files" };
   // The reviewer reads the direct fromHead..toHead patch, the inventory lists the merge-base diff: they are one diff only when fromHead is an ancestor of toHead (not after a history rewrite).
   if (!isAncestor(round.fromHead, round.toHead, { cwd: root })) return { code: 'opus-not-eligible', reason: "the previous round's head is not an ancestor of this round's head (a rebuilt branch)" };
-  if (inventory.length === 0) return null; // nothing sensitive in the range: what Fable read earlier cannot change the decision, so skip the historical diffs
-  const covered = fableCoverage(state, round, configs.list, root);
-  const missing = inventory.filter((file) => !covered.has(file));
-  return missing.length === 0 ? null : { code: 'opus-not-eligible', reason: `sensitive file(s) no Fable round read: ${missing.slice(0, 5).map(oneLine).join(', ')}${missing.length > 5 ? ` (+${missing.length - 5} more)` : ''}` };
+  if (inventory.length > 0) { // nothing sensitive in the range: what Fable read earlier cannot change the decision, so skip the historical diffs
+    const covered = fableCoverage(state, round, configs.list, root);
+    const missing = inventory.filter((file) => !covered.has(file));
+    if (missing.length > 0) return { code: 'opus-not-eligible', reason: `sensitive file(s) no Fable round read: ${missing.slice(0, 5).map(oneLine).join(', ')}${missing.length > 5 ? ` (+${missing.length - 5} more)` : ''}` };
+  }
+  return hardStopProblem(range, configs, root);
 }
 
 // A cached final that came from an Opus round is not inherited by a Fable round: reopened (the final and the fields a cache copy carries with it), so Fable rules on the item itself. The owner's and Claude's rulings stay.
@@ -657,7 +677,7 @@ async function neededLocked(values, n, root, ctx) {
   if (review) {
     const configs = await reviewerConfigs(round, root, anchor.sha);
     inventory = sensitiveInventory(root, range, configs.list, true);
-    const problem = opusProblem(state, round, root, ctx.env ?? process.env, { scope: diff.scope, range, forcedFable, configs, inventory });
+    const problem = await opusProblem(state, round, root, ctx.env ?? process.env, { scope: diff.scope, range, forcedFable, configs, inventory });
     reviewer = problem === null ? 'opus' : 'fable';
     reviewerReason = problem === null ? 'ordinary later round: the earlier whole-PR Fable review covers every sensitive file in its range' : problem.reason;
     if (reviewer === 'fable') {
@@ -859,7 +879,7 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
   if (expectation.modelPrefix === OPUS_PREFIX) {
     const configs = await reviewerConfigs(round, root, round.trustedConfigSha);
     const inventory = stored.range ? sensitiveInventory(root, stored.range, configs.list) : null;
-    const problem = opusProblem(state, round, root, env, { scope: stored.scope, range: stored.range, forcedFable: stored.forcedFable === true, configs, inventory });
+    const problem = await opusProblem(state, round, root, env, { scope: stored.scope, range: stored.range, forcedFable: stored.forcedFable === true, configs, inventory });
     if (problem !== null) {
       const code = problem.code === 'off-switch' ? 'off-switch-changed' : problem.code;
       failApply(code, `round ${n} may not be proven by an Opus pass: ${problem.reason}`, 'run `arbiter needed` again: it picks the reviewer from the round and the configs now (`--reviewer fable` forces the Fable arbiter)');
