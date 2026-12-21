@@ -7658,6 +7658,21 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = name === 'mv' ? destsOf(wordsOf(c), name)[0] : undefined;
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, dirs, 'holder'));
   };
+  // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
+  // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
+  // its options, so the last operand that is no option's value, as for a contents merge below): a holder that is only READ as the source (a backup of it) stays open.
+  const rsyncEmptiesHolder = (c, f) => {
+    if (tooMany || opts._writesOnly === true) return false;
+    if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, dirs, 'holder'));
+    return [true, false].some((split) => {
+      const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
+      for (let i = r.pos.length - 1; i >= 1; i--) {
+        if (m.pathHit(r.pos[i], dirs, 'holder')) return true;
+        if (!r.maybe.has(i)) break;
+      }
+      return false;
+    });
+  };
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {
     const name = baseOf(c.argv[0] ?? '');
@@ -7669,7 +7684,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (usesLast(c)) return true; // (T1.7 b)
       if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
-      if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if ((f.del || f.rm || f.unknown) && wordsOf(c).some(tokenHitAll)) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
+      if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
       // (#111: `cp x .review/{state,y}.json` -- the parser keeps only the last expansion as the destination, but a brace form is a family of targets: each expansion is judged as one)
       const bw = braceWordsOf(rawOfCmd(c));
       return (bw.over && ctx.hasReviewDir()) || bw.words.some(tokenHitAll);

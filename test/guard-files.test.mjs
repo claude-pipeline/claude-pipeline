@@ -2574,6 +2574,32 @@ test('#1598 the link-target walk polls the evaluation deadline between link chec
   assert.ok(fast.reads >= 300, `${fast.reads} link checks`);
 });
 
+// #1606: failure caught = `rsync -a --delete /tmp/empty/ .setup/` empties the folder that holds a linked script (memory-sync.sh), so the protected link dangles and the next scheduled run loses its script. The rsync
+// branch judged its words with the holder-blind check, so only an rm / rmdir / mv of the holder was refused. A deleting rsync into (or over) a holder is refused; the same copy without a deletion flag, a deleting rsync
+// elsewhere, and a deleting rsync that only READS a holder as its source stay open.
+test('#1606 a deleting rsync whose destination is or holds the folder of a link target is refused; non-deleting and unrelated rsyncs keep their verdict', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'rsync -a --delete /tmp/empty/ .setup/', // the issue's command, from the repo
+    `rsync -a --delete /tmp/empty/ ${M}/.setup/`,
+    `rsync -a --delete /tmp/empty/ ${M}/.setup`,
+    `rsync -a --delete /tmp/new/ ${M}/`, // a destination that holds the holder
+    'rsync -a --delete-before /tmp/empty/ .setup/', 'rsync -a --delete-during /tmp/empty/ .setup/', 'rsync -a --delete-after /tmp/empty/ .setup/',
+    'rsync -a --delete-delay /tmp/empty/ .setup/', 'rsync -a --delete-excluded /tmp/empty/ .setup/', 'rsync -a --del /tmp/empty/ .setup/',
+    'rsync -a /tmp/empty/ .setup/ --delete', // rsync permutes its options
+    'rsync -a --remove-source-files .setup/ /tmp/out/', // the sources are removed file by file
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'rsync -a --delete /tmp/empty/ /tmp/other/', // a deleting rsync elsewhere
+    `rsync -a --delete /tmp/empty/ ${M}/home/`,
+    'rsync -a --delete .setup/ /tmp/backup/', // the holder is only read
+    'rsync -a /tmp/src/ .setup/', // no deletion flag: copies in, removes nothing
+    'rsync -a --delete /tmp/empty/ ~/work/',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';
