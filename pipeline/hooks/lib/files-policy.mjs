@@ -2657,13 +2657,16 @@ const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--prin
 // #1603: the English word `let` / `integer` inside a quoted argument (`agent-log publish --line '… let Claude close …'`) is prose, not the shell builtin. Only that alternative, and only when ALL hold (else the line is read as written): the parse is complete;
 // the raw line has no `$`, backtick, backslash, `<<`, process substitution or unquoted `#` and its quotes pair up (a simple scan, as for the node -e rewrite above); and EVERY command is known not to evaluate its argument text as shell code: the installed pipeline CLI (`node <…>/pipeline.mjs`, no `job`, `--` or
 // `--test-cmd`, which run their words), a read-only lister or a plain `cd DIR` / `cd -- DIR` (#1621), plain (no env prefix, wrapper, pager / preprocessor option, group or substitution). The word is rewritten in place (`lXt`), so the length and every other alternative of ARITH_CONTEXT are unchanged.
+// #1642: a literal `$HOME/` / `${HOME}/` is the home folder, as ~ is (the R19 home rule below): it does not count as the `$` that turns the mask off, so `rg -F "… 'let x=1'" "$HOME/.claude/pipeline"` is read like
+// its ~ spelling. No command on such a line can set HOME (an env prefix or an assignment is no no-evaluator). Any other name, `${HOME…}` with an operator, `$HOME` with no `/` after it, and every other expansion keep the mask off.
 const QUOTED_LET = /(?<![\w])(let|integer)(?=\s)/g;
+const HOME_PREFIX = /\$(?:HOME|\{HOME\})(?=\/)/g;
 const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
   (c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx) && c.argv[2] !== 'job' && !c.argv.slice(2).some((w) => w === '--' || w === '--test-cmd' || w.startsWith('--test-cmd=')))
   || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w)))
   || plainCd(c)); // (R1-B1 #1621: a plain `cd DIR` evaluates nothing, so `cd DIR && rg 'let '` keeps its quoted word masked)
 function maskQuotedLet(raw, cmds, ctx) {
-  if (!/(?:let|integer)\s/.test(raw) || /[$`\\]|<<|[<>]\(/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
+  if (!/(?:let|integer)\s/.test(raw) || /[$`\\]|<<|[<>]\(/.test(raw.replace(HOME_PREFIX, '')) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
   let out = '';
   for (let i = 0; i < raw.length;) {
     const q = raw[i];

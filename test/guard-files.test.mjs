@@ -2381,6 +2381,30 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
   }
 });
 
+// cp #1642: failure caught = a read-only search whose quoted pattern mentions a shell example (`rg -F "example: bash -c 'let x=1'" "$HOME/.claude/pipeline"`) refused as "holds an arithmetic context":
+// the `$` of `$HOME` turned the #1603 prose mask off for the whole line. A literal `$HOME/` / `${HOME}/` is the home folder, as ~ is (see the R19 home rule); any other expansion still keeps the refusal.
+// cp #1649: `bash -o 'pipefail' -c 'let x=1'` (a quoted option value before -c) must reach the same arithmetic rule as the unquoted spelling.
+test('#1642 #1649 a quoted let word in a search under $HOME/ is prose; another expansion, an evaluating command or a quoted shell option value keeps the arithmetic refusal', () => {
+  const P = '~/.codex/sessions/2026/11/20/a.jsonl';
+  for (const cmd of [
+    `rg -F "example: bash -c 'let x=1'" "$HOME/.claude/pipeline"`, `rg -F "note: let x=1" \${HOME}/.claude/pipeline`, `grep -rn 'integer n' "$HOME/.claude/pipeline/hooks"`,
+    `cat "$HOME/.codex/sessions/2026/11/20/a.jsonl" | grep 'let x'`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    // (the expansion is no plain home folder: another name, a longer name, an operator form, a substitution, a bare $HOME with no slash after it)
+    `rg -F 'let x=1' "$X/.claude/pipeline"`, `rg -F 'let x=1' "$HOMEX/.claude/pipeline"`, `rg -F 'let x=1' "\${HOME:-/x}/.claude/pipeline"`, `rg -F 'let x=1' "\${HOME/x/y}/.claude/pipeline"`,
+    `rg -F 'let x=1' "$HOME/.claude/pipeline" "$(id)"`, `rg -F 'let x=1' "$HOME"; cat ${P}`,
+    // (an evaluating command on the line)
+    `eval 'let x=1'; rg -F x "$HOME/.claude/pipeline"`, `bash -c 'let x=1'; rg -F x "$HOME/.claude/pipeline"`, `rg -F 'let x=1' "$HOME/.claude/pipeline"; sh -c 'let y=1'`,
+    // #1649 (a quoted option value before -c)
+    `bash -o 'pipefail' -c 'let x=1'; cat ${P}`, `bash -o "pipefail" -c "let x=1"; cat ${P}`, `bash -o 'pipefail' -c 'a; let x=1'; cat ${P}`,
+  ]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /arithmetic context/, cmd);
+  }
+});
+
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
 // Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
