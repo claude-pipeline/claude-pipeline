@@ -2377,7 +2377,8 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
     assert.match(r.reason, /arithmetic context/, cmd);
   }
   // the shell forms the quote lead-in is for: an option cluster with `c` (also after other options), a path to the shell, `builtin` / `command` before eval
-  for (const cmd of [`sh -ec 'let x=1' ${P}`, `zsh -l -c "let x=1" ${P}`, `/bin/bash -c 'integer x=1' ${P}`, `command eval 'let x=1'; cat ${P}`, `builtin eval " let x=1"; cat ${P}`]) {
+  for (const cmd of [`sh -ec 'let x=1' ${P}`, `zsh -l -c "let x=1" ${P}`, `/bin/bash -c 'integer x=1' ${P}`, `command eval 'let x=1'; cat ${P}`, `builtin eval " let x=1"; cat ${P}`,
+    `bash -o pipefail -c 'let x=1'; cat ${P}`, `zsh --norc -o errexit -c "integer x=1"; cat ${P}`]) { // (R2-B2: an option that takes a separate value, or any other word, between the shell and its -c)
     const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
     assert.equal(r.decision, 'deny', cmd);
     assert.match(r.reason, /arithmetic context/, cmd);
@@ -2427,6 +2428,16 @@ for (const [interp, script] of [['perl', 'x.pl'], ['ruby', 'x.rb']]) {
     assert.ok(long - short < 1500, `30 zeros took ${Math.round(long)} ms vs ${Math.round(short)} ms for 2`);
   });
 }
+
+// cp #1644 (R2-F2 on #1638): failure caught = the shell -c alternative of the arithmetic pattern looped over `-\S*\s+` words from every `sh` start, so a long `x/sh -/sh -/sh …` line took quadratic time, past the hook timeout, which lets the command through.
+test('#1644 a long crafted shell-word line that names a protected file is judged as fast as a short one (the shell -c option span is capped)', () => {
+  const cmd = (n) => `cat ~/.codex/sessions/2026/11/20/a.jsonl '${'x/sh -'.repeat(n)}'`; // (one quoted word: the line stays under the word cap that refuses a long line before the arithmetic pattern runs)
+  const timed = (n) => { const t0 = performance.now(); assert.equal(bash(cmd(n)), 'allow', 'a read of the file with no arithmetic stays open'); return performance.now() - t0; };
+  timed(2); // (warm-up: the first evaluation in a file loads and compiles the guard)
+  const short = timed(2);
+  const long = timed(20000);
+  assert.ok(long - short < 1500, `20000 words took ${Math.round(long)} ms vs ${Math.round(short)} ms for 2`);
+});
 
 // cp #648: failure caught = an agent that keeps hitting outbound-scan-blocked deletes or repoints the scan config, and every later write goes out unscanned.
 test('#648 the outbound-scan config folder (~/.claude/pipeline-local) is protected from every write, move and delete, in every account config dir; reading it stays open', () => {
