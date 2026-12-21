@@ -1109,6 +1109,6 @@ test('#1565 a scheduled run moves a retired folder in the account\'s own .claude
   const mine = await run(own);
   assert.equal(mine.exitCode, 0);
   assert.deepEqual(mine.output.trashedVersions, [retired]);
-  assert.equal(existsSync(join(own, 'pipeline-versions', '.trash', retired)), true);
+  assert.equal(readdirSync(join(own, 'pipeline-versions', '.trash')).filter((n) => n.startsWith(`${retired}.`)).length, 1, 'the moved folder is .trash/<name>.<random>');
   assert.equal(existsSync(join(own, 'pipeline-versions', current)), true);
 });
