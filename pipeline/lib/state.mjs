@@ -46,8 +46,10 @@ const STRAY_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 // could complete the review after any ordinary round without ever asking about the merge fix.
 // Version 16: the state is REDACTED (`redacted: true`, #1424: the triage comment's embedded state with the reviewers' free text replaced by a stand-in, hashing as the full state through `fullHash`): a pipeline of version 15 reads the stand-ins as the findings' text, hashes the redacted rounds directly
 // and would quarantine a full local copy on `state show`.
+// Version 17: a round carries `testOnly` (#728: the one free small test-only round of a PR, not counted): a pipeline of version 16 counts it, so its ordinal k is one higher, a grant it consumes is stored with that k and
+// fails verification here, and a normal round at the cap reads there as an unadmitted past-cap round.
 // A writer picks the HIGHEST version any feature of the state needs (requiredStateVersion).
-export const SUPPORTED_STATE_VERSION = 16;
+export const SUPPORTED_STATE_VERSION = 17;
 export const STATE_VERSION_CLAUDE = 2;
 export const STATE_VERSION_DEFERRAL = 3;
 export const STATE_VERSION_SUBSTITUTE = 4;
@@ -68,6 +70,9 @@ export const stateNeedsRedactedVersion = (state) => state?.redacted === true;
 // Does any item of the state carry implementedVia 'base-merge'? Then the writer lifts the state to STATE_VERSION_BASE_MERGE (and only then).
 export const stateNeedsBaseMergeVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => (Array.isArray(r?.items) ? r.items : []).some((i) => i?.implementedVia === 'base-merge'));
 export const STATE_VERSION_CATCH_UP = 14;
+export const STATE_VERSION_TEST_ONLY = 17;
+// Does any round of the state hold the free test-only round (testOnly: true)? Then the writer lifts the state to STATE_VERSION_TEST_ONLY (and only then).
+export const stateNeedsTestOnlyVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.testOnly === true);
 // Does any round of the state hold a catch-up round (catchUp: true)? Then the writer lifts the state to STATE_VERSION_CATCH_UP (and only then).
 export const stateNeedsCatchUpVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.catchUp === true);
 // Did review.max_rounds get lowered under this state (lowerCapTo recorded the higher cap it ran under)? Then the writer lifts the state to STATE_VERSION_CAP_LOWERED (and only then).
@@ -102,6 +107,7 @@ const isSubstituteSecondReview = (item) => typeof item?.secondReview?.by === 'st
 // The lowest version that may hold this state, the HIGHEST any feature in it needs: 16 when the state is a redacted copy (stateNeedsRedactedVersion), 15 when an item is marked fixed by a base merge (stateNeedsBaseMergeVersion), 14 when a round is a catch-up round (stateNeedsCatchUpVersion), 13 when an arbiter round is an Opus one (stateNeedsOpusVersion), 12 when the cap was lowered after the state was created (stateNeedsCapLoweredVersion), 11 when a round's review base is 'conflict' (stateNeedsConflictVersion), 10 when a final carries the cap-low rule (stateNeedsCapLowVersion), 9 when a final carries the same-on-base mark, 8 when a round's owner grant carries the click-dialog variant (stateNeedsClickDialogVersion), 7 when a final carries the owner-deferral mark, 6 when a final carries the post-max marker, 5 when a final carries the out-of-model marker (stateNeedsOutOfModelVersion), else
 // 4 when it holds a substitute round / second review or a governor / budget decision, else 1.
 export function requiredStateVersion(state) {
+  if (stateNeedsTestOnlyVersion(state)) return STATE_VERSION_TEST_ONLY;
   if (stateNeedsRedactedVersion(state)) return STATE_VERSION_REDACTED;
   if (stateNeedsBaseMergeVersion(state)) return STATE_VERSION_BASE_MERGE;
   if (stateNeedsCatchUpVersion(state)) return STATE_VERSION_CATCH_UP;
@@ -290,6 +296,7 @@ export function newerFormatInComment(body) {
 // fableRefresh: the round only re-runs the Fable pass on a head whose Fable proof is below MIN_FABLE (commands/state.mjs fable-refresh): no Codex, no items of its own
 // until Fable raises findings, and it never counts toward the round cap. Its Fable pass reviews the whole PR (arbiter.mjs#writeFableDiff).
 // catchUp (#716): a fully reviewed 'conflict' round that only caught the PR up with the base branch (no own commit since the last reviewed head); like resolutionOnly it never counts toward the cap.
+// testOnly (#728): the PR's ONE free small test-only round (review-round.mjs#isFreeTestRound: its own changes touch integrity.test_globs files only, at most review.effort.small_fix_lines lines): reviewed in full, never counted, lifts the state to STATE_VERSION_TEST_ONLY.
 // Unlike fableRefresh it lifts the state to STATE_VERSION_CATCH_UP: an older installation that ignored the key would count the round, and its ordinal k (owner grants, the gate) would then disagree with this one's.
 // fableRequired: the round's second reviewer is the Fable pass (triage.mjs#fablePendingRounds), with fableReasons and the
 // sensitivePaths it was told to attack. forkPoint: the PR's merge base at this round (the whole-PR range starts there).
@@ -313,12 +320,12 @@ export function newerFormatInComment(body) {
 // trustedConfigSha: the commit whose committed .claude/pipeline.yml is the TRUSTED config of this round (the default branch's fork point, risk.mjs#trustedBase), which
 // review.threat_models are read from; null = pinned as unavailable (no model applies). Absent only on a round written before it existed (arbiter needed then pins it once).
 export function addRound(state, {
-  n, fromHead, toHead, contentHashAtToHead, items, reviewBase, reviewBaseKind, baseOnly, resolutionOnly, conflicted, conflictedCount, records, blocks, blockCount, blocksWithDrops, droppedTheirsTotal, forkPoint, codexModel, promptSha256, fableRequired, fableReasons, sensitivePaths, admission, ownerGrant, confirmFixed, fableRefresh, catchUp,
+  n, fromHead, toHead, contentHashAtToHead, items, reviewBase, reviewBaseKind, baseOnly, resolutionOnly, conflicted, conflictedCount, records, blocks, blockCount, blocksWithDrops, droppedTheirsTotal, forkPoint, codexModel, promptSha256, fableRequired, fableReasons, sensitivePaths, admission, ownerGrant, confirmFixed, fableRefresh, catchUp, testOnly,
   firstReviewer, substitute, wholePr, patchSha256, risk, governor, budget, effort, trustedConfigSha, resolutionIneligible, escalated,
 }) {
   if (!Array.isArray(items)) throw new Error(`round ${n}: items must be an array`);
   if (state.rounds.some((r) => r.n === n)) throw new Error(`round ${n} already exists in the review state`);
-  const counted = baseOnly !== true && resolutionOnly !== true && fableRefresh !== true && catchUp !== true;
+  const counted = baseOnly !== true && resolutionOnly !== true && fableRefresh !== true && catchUp !== true && testOnly !== true;
   const how = ownerGrant === undefined ? admission : 'owner';
   // maxRisk: what the state knew (legacy states: maxRiskOf, fail toward high) raised by this round; a brand-new state with no risk anywhere records none.
   const seen = state.rounds.length > 0 || isRisk(state.maxRisk) || isRisk(state.risk) ? maxRiskOf(state) : undefined;
@@ -344,6 +351,7 @@ export function addRound(state, {
       ...(baseOnly === true ? { baseOnly: true } : {}),
       ...(fableRefresh === true ? { fableRefresh: true } : {}),
       ...(catchUp === true ? { catchUp: true } : {}),
+      ...(testOnly === true ? { testOnly: true } : {}),
       ...(Array.isArray(confirmFixed) && confirmFixed.length > 0 ? { confirmFixed: [...confirmFixed] } : {}),
       ...(counted && how !== undefined ? { admission: how } : {}),
       ...(counted && ownerGrant !== undefined ? { ownerGrant: structuredClone(ownerGrant) } : {}),

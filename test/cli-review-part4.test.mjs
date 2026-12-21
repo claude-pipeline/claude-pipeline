@@ -106,6 +106,44 @@ test('codex-review: a catch-up round is admitted at the cap (max_rounds 1) inste
   assert.equal(w.state().rounds[1].catchUp, true);
 });
 
+// Failure caught (#728): a PR at its round cap could not take a few lines of test fix (the tests a review asked for) without the owner's extra-round click, so owners were asked for a grant over a handful of test lines;
+// and the waiver must not become a way around the cap: one per PR, test files only (integrity.test_globs), at most review.effort.small_fix_lines (40) changed lines.
+const testLines = (n, tag) => Array.from({ length: n }, (_, i) => `test('${tag}${i}', () => {});\n`).join('');
+test('codex-review: the first small test-only round is reviewed in full, admitted at the cap and not counted; a second one counts', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf()), 0);
+  w.repo.write('src/x.test.js', testLines(40, 'a'));
+  const head2 = w.repo.commit('add tests');
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(r, 0, r.stderr + r.stdout);
+  const round = w.state().rounds[1];
+  assert.deepEqual([round.testOnly, round.admission, r.json.testOnly], [true, undefined, true]);
+  assert.equal(w.state().version, 17);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 1, 'the free test round is uncounted');
+  assert.match(patchOf(w, 2), /src\/x\.test\.js/, 'still fully reviewed');
+  w.repo.write('src/y.test.js', testLines(2, 'b'));
+  const head3 = w.repo.commit('more tests');
+  const second = w.codex(3, findingsOf(), { from: head2, to: head3 });
+  assertExit(second, 2, second.stderr + second.stdout);
+  assert.equal(second.json.error, 'round-cap', 'only ONE free test round per PR');
+});
+
+test('codex-review: a test-only round of 41 lines, or one that also touches a non-test file, stays counted (round-cap at the cap)', (t) => {
+  const big = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(big.codex(1, findingsOf()), 0);
+  big.repo.write('src/x.test.js', testLines(41, 'a'));
+  const refused = big.codex(2, findingsOf(), { from: big.head, to: big.repo.commit('41 lines') });
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'round-cap');
+  const mixed = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(mixed.codex(1, findingsOf()), 0);
+  mixed.repo.write('src/x.test.js', testLines(2, 'a'));
+  mixed.repo.write('src/b.js', 'export const b = 1;\n');
+  const refusedMixed = mixed.codex(2, findingsOf(), { from: mixed.head, to: mixed.repo.commit('tests and code') });
+  assertExit(refusedMixed, 2, refusedMixed.stderr + refusedMixed.stdout);
+  assert.equal(refusedMixed.json.error, 'round-cap');
+});
+
 // Failure caught: the typed text of the merge is a bigger edit than a catch-up, and would go unbudgeted.
 test('codex-review: a conflict round whose patch adds more than 20 lines stays counted (no catch-up)', (t) => {
   const w = worldIgnoringReview(t);

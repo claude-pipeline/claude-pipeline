@@ -197,7 +197,7 @@ export const run = guarded(async (argv, ctx) => {
   const plan = adm.baseOnly ? null : planRound(adm, { env: ctx.env });
   if (planOnly) {
     // What the round reviews (display only): its kind, and why the free resolution-only round was refused when it was tried.
-    const kind = { reviewKind: adm.review.kind, ...(resolutionOnly ? { resolutionOnly: true } : {}), ...(adm.catchUp ? { catchUp: true } : {}), ...(resolutionIneligible === undefined ? {} : { resolutionIneligible }) };
+    const kind = { reviewKind: adm.review.kind, ...(resolutionOnly ? { resolutionOnly: true } : {}), ...(adm.catchUp ? { catchUp: true } : {}), ...(adm.testOnly ? { testOnly: true } : {}), ...(resolutionIneligible === undefined ? {} : { resolutionIneligible }) };
     return {
       exitCode: EXIT.OK,
       output: {
@@ -397,6 +397,7 @@ export const run = guarded(async (argv, ctx) => {
       ...(baseOnly ? { baseOnly: true } : {}),
       reviewKind: adm.review.kind,
       ...(adm.catchUp ? { catchUp: true } : {}),
+      ...(adm.testOnly ? { testOnly: true } : {}),
       ...(retried ? { retried } : {}),
       ...(modelNote === undefined ? {} : { modelNote }),
       ...(plan?.effortNote === undefined ? {} : { effortNote: plan.effortNote }),

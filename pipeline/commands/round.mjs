@@ -136,7 +136,7 @@ function reportFromState(root, state, round) {
     ok: true,
     codex: {
       counts: countsFromState(r), codexPath: roundDir(root, round), fromState: true,
-      ...(r.baseOnly ? { baseOnly: true } : {}), ...(r.resolutionOnly ? { resolutionOnly: true } : {}), ...(r.catchUp ? { catchUp: true } : {}),
+      ...(r.baseOnly ? { baseOnly: true } : {}), ...(r.resolutionOnly ? { resolutionOnly: true } : {}), ...(r.catchUp ? { catchUp: true } : {}), ...(r.testOnly ? { testOnly: true } : {}),
       ...(typeof r.reviewBaseKind === 'string' ? { reviewKind: r.reviewBaseKind } : {}), ...(typeof r.resolutionIneligible === 'string' ? { resolutionIneligible: r.resolutionIneligible } : {}),
     },
     reviewer: state.reviewer,
@@ -149,7 +149,7 @@ function reportFromOutput(json) {
     ok: true,
     codex: {
       counts: json.counts, codexPath: json.path,
-      ...(json.baseOnly ? { baseOnly: true } : {}), ...(json.resolutionOnly ? { resolutionOnly: true } : {}), ...(json.catchUp ? { catchUp: true } : {}),
+      ...(json.baseOnly ? { baseOnly: true } : {}), ...(json.resolutionOnly ? { resolutionOnly: true } : {}), ...(json.catchUp ? { catchUp: true } : {}), ...(json.testOnly ? { testOnly: true } : {}),
       ...(typeof json.reviewKind === 'string' ? { reviewKind: json.reviewKind } : {}), ...(typeof json.resolutionIneligible === 'string' ? { resolutionIneligible: json.resolutionIneligible.split(':')[0] } : {}),
     },
     reviewer: json.reviewer,
