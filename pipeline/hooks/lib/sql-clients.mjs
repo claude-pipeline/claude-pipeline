@@ -347,7 +347,7 @@ export function sqlClientPlan(family, words, env = {}, resolve = null) {
   const ws = words.map((w) => { const e = resolve && w.includes('$') ? resolve(w) : null; return typeof e === 'string' && e !== '' && !/[$`\s]/.test(e) ? e : w; });
   const a = sqlClientArgv(family, ws, env);
   const lines = [];
-  const files = [...a.files].filter((f) => !STDIN_FILES.has(f));
+  const files = [...a.files];
   if (a.modelled) {
     // (a text that starts with an expansion is only known at run time: it may be any meta-command)
     for (const t of a.texts) lines.push(...(/^\s*["']?[$`]/.test(t) ? [sqlUnknownLine(t)] : sqlShellEscapes(t, { family })));
@@ -361,5 +361,6 @@ export function sqlClientPlan(family, words, env = {}, resolve = null) {
   // stdinScript: the client reads its script from stdin (outside the allowlist, an input file that names stdin (`-f -`, `-f /dev/stdin`, sqlite3's `-init`), or no SQL text and no input file: `psql`, `mysql`, `sqlite3 db`); with `-c` / `-e` / sqlite3's SQL words, stdin only carries data (COPY rows)
   // (sqlite3: only its positional SQL words stop it reading stdin; `-cmd` and `-init` run first and it still reads stdin, and its other files are only `-init`)
   const stdinScript = !a.modelled || a.files.some((f) => STDIN_FILES.has(f)) || (family === 'sqlite' ? a.sql.length === 0 : a.texts.length === 0 && a.files.length === 0);
-  return { modelled: a.modelled, lines, files, rc: sqlRcFiles(family, a), stdinScript };
+  // (a name for stdin is the stream itself, never a second file: filtered after both paths have collected their candidates)
+  return { modelled: a.modelled, lines, files: files.filter((f) => !STDIN_FILES.has(f)), rc: sqlRcFiles(family, a), stdinScript };
 }

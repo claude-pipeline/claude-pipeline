@@ -17,7 +17,7 @@ import { resolve, dirname, basename } from 'node:path';
 import { evaluateGitCommand } from '../pipeline/hooks/lib/git-policy.mjs';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
 import { simpleCommands, startupFilesOf, wrapperOutputs, isSqlShellProgram } from '../pipeline/hooks/lib/shell-parse.mjs';
-import { sqlShellEscapes } from '../pipeline/hooks/lib/sql-clients.mjs';
+import { sqlShellEscapes, sqlClientPlan } from '../pipeline/hooks/lib/sql-clients.mjs';
 import { applySed } from '../pipeline/hooks/lib/sed-emulate.mjs';
 
 function fakeFs(root, files, dirs = []) {
@@ -615,6 +615,15 @@ test('#1629: an input file that names stdin (/dev/stdin, /dev/fd/0) reads the sc
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
     assert.match(gitOf(cmd).reason, LOOP_OUTPUT, cmd);
   }
+});
+
+// #1629 (unmodelled path): failure caught = with a pager setting in the environment the fallback pushed `/dev/stdin` back into the files to inspect, so the guard judged its own stdin as a second input file
+test('#1629: an unmodelled psql line (PAGER=cat) does not list /dev/stdin as a separate file, and still lists the named one', () => {
+  const plan = sqlClientPlan('psql', ['-X', '-f', '/dev/stdin'], { PAGER: 'cat' });
+  assert.equal(plan.modelled, false);
+  assert.equal(plan.stdinScript, true);
+  assert.deepEqual(plan.files.filter((f) => f === '/dev/stdin'), []);
+  assert.ok(sqlClientPlan('psql', ['-X', '-f', 'query.sql'], { PAGER: 'cat' }).files.includes('query.sql'));
 });
 
 // #1632: failure caught = perl `-x` / ruby `-W` read as taking the next word, so the named script was skipped and the stage was judged as code from stdin
