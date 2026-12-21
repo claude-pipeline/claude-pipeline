@@ -344,17 +344,21 @@ export const roundConfigs = (config, rated, root) => {
   return trusted.ok ? [config, trusted.config] : [];
 };
 export function isFreeTestRound({ state, review, conflict, largeBinaries = [], baseMergeOwed = [], head, configs }, o) {
-  if (!state || !['previous', 'synthetic'].includes(review.kind) || conflict || largeBinaries.length > 0 || baseMergeOwed.length > 0) return false;
+  if (!state || !['previous', 'synthetic', 'conflict'].includes(review.kind) || (review.kind === 'conflict') !== Boolean(conflict) || largeBinaries.length > 0 || baseMergeOwed.length > 0) return false;
+  // A 'conflict' round (the default branch merged in WITH conflicts): its range is the PR's own changes plus the resolution of each conflict. The lines are counted as a catch-up's are (added lines, and removals outside
+  // the conflict blocks), which is an UPPER bound of the own changes (a resolution line copied from a side is charged too), and a conflict that is not plain text, or blocks the parse could not locate, charge everything: unsure = counted.
   if (state.rounds.some((r) => r.testOnly === true) || !Array.isArray(configs) || configs.length === 0) return false;
   const limit = Math.min(...configs.map((c) => (Number.isInteger(c.review?.effort?.small_fix_lines) ? c.review.effort.small_fix_lines : DEFAULTS.review.effort.small_fix_lines)));
   try {
     const recs = git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${review.base}..${head}`], o).split('\0').filter(Boolean);
     let lines = 0;
+    if (conflict && conflict.records.length !== 0) return false;
     for (const rec of recs) {
       const [added, removed, ...rest] = rec.split('\t');
       if (added === '-' || removed === '-') return false;
-      if (!configs.every((c) => matchAny(rest.join('\t'), c.integrity?.test_globs ?? DEFAULTS.integrity.test_globs, { nocase: true }))) return false;
-      lines += Number(added) + Number(removed);
+      const file = rest.join('\t');
+      if (!configs.every((c) => matchAny(file, c.integrity?.test_globs ?? DEFAULTS.integrity.test_globs, { nocase: true }))) return false;
+      lines += Number(added) + (conflict ? removedOutsideBlocks(review.base, head, file, Number(removed), (conflict.spans ?? new Map()).get(file), o) : Number(removed));
     }
     return recs.length > 0 && lines <= limit;
   } catch (err) {

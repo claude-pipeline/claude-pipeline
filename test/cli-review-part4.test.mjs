@@ -144,6 +144,31 @@ test('codex-review: a test-only round of 41 lines, or one that also touches a no
   assert.equal(refusedMixed.json.error, 'round-cap');
 });
 
+// Failure caught (#728): a clean "Update branch" in the range silently turned the free test-only round into a counted one (its own changes are the commits after the merge only); and a merge that CONFLICTED
+// in a non-test file must not ride along free (the resolution touches a non-test file). The prediction (--plan) must say what admission does.
+test('codex-review: a clean merge of the default branch plus a small test-only commit is still the free round (plan agrees); a conflicted merge resolved in a non-test file stays counted', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf()), 0);
+  mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
+  w.repo.write('src/x.test.js', testLines(40, 'a'));
+  const head2 = w.repo.commit('add tests');
+  const plan = w.cli(['codex-review', '--pr', '7', '--round', '2', '--base', w.head, '--head', head2, '--plan']);
+  assertExit(plan, 0, plan.stderr + plan.stdout);
+  assert.deepEqual([plan.json.plan.reviewKind, plan.json.plan.testOnly], ['synthetic', true]);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([w.state().rounds[1].reviewBaseKind, w.state().rounds[1].testOnly], ['synthetic', true]);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 1);
+  assert.doesNotMatch(patchOf(w, 2), /from-main\.js/, 'what the merge brought in is not reviewed as the round\'s own change');
+  const c = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(c.codex(1, findingsOf()), 0);
+  typedMerge(c);
+  c.repo.write('src/x.test.js', testLines(2, 'a'));
+  const refused = c.codex(2, findingsOf(), { from: c.head, to: c.repo.commit('add tests after a conflicted merge') });
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'round-cap');
+});
+
 // Failure caught: the typed text of the merge is a bigger edit than a catch-up, and would go unbudgeted.
 test('codex-review: a conflict round whose patch adds more than 20 lines stays counted (no catch-up)', (t) => {
   const w = worldIgnoringReview(t);
