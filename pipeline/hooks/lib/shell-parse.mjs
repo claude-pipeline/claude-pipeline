@@ -10,7 +10,7 @@
 // A shell / source / eval fed script text from files (`bash < f.sh`, `cat f.sh | bash`, `eval "$(cat f.sh)"`) carries them in a
 // non-enumerable `feeds`; scriptFeedsOf turns it into script-file records for the callers.
 
-import { sqlShellEscapes, sqlFamilyOf, sqlClientPlan, SQL_CLIENT_NAMES, SQL_RC_MENTION } from './sql-clients.mjs';
+import { sqlShellEscapes, sqlFamilyOf, sqlClientPlan, SQL_CLIENT_NAMES, SQL_RC_MENTION, STDIN_FILES } from './sql-clients.mjs';
 import { posix } from 'node:path';
 const MAX_COMMANDS = 500;
 // (#352 R22-F1: a named-descriptor word `{fd}` before a redirect operator; bash >= 4.3 also takes an array element (`{a[0]}>f` assigns the number to a[0]), any subscript: a nested one too (`{a[b[0]]}`, R23-B1))
@@ -58,7 +58,6 @@ export const NAME_DISPATCHED = new Set(['find', 'tmux', 'watch', 'trap', 'eval',
 const TMUX_RUNNERS = new Set(['new-session', 'new', 'new-window', 'neww', 'split-window', 'splitw', 'respawn-pane', 'respawnp', 'respawn-window', 'respawnw', 'run-shell', 'run', 'pipe-pane', 'pipep', 'display-popup', 'popup', 'if-shell', 'if']);
 const TMUX_KEY_RE = /^(Enter|Space|Tab|Escape|BSpace|Up|Down|Left|Right|Home|End|PageUp|PageDown|[CMS]-.+|F[0-9]+|KP.+)$/;
 const PS_START_VALUED = ['workingdirectory', 'verb', 'windowstyle', 'redirectstandardinput', 'redirectstandardoutput', 'redirectstandarderror', 'credential', 'environment'];
-const STDIN_FILES = new Set(['-', '/dev/stdin', '/dev/fd/0', '/proc/self/fd/0']);
 const DYN_AFTER_DOLLAR = /[A-Za-z_{0-9@*#?!$[-]/;
 const WIN_PATH_RE = /[^\\]\\[^\\]|^\\\\/; // C:\Git\git.exe, .\git.exe, \\server\share\git.exe
 const ANSI_C = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
@@ -1240,8 +1239,10 @@ const SYSTEM_BIN = /^(?:\/usr)?(?:\/local)?\/(?:s?bin|libexec)\/|^\/opt\/homebre
 // Flags that make an interpreter run inline code, a module or a test runner instead of a file.
 const INLINE_FLAGS = new Set(['-e', '-E', '-p', '-c', '-m', '--eval', '--print', '--check', '--test']);
 const INTERP_VALUE_FLAGS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '-W', '-X', '-I', '-x', '--env-file', '--title', '--max-old-space-size', '--input-type']);
-// (python's -I and -x are plain flags: isolated mode, skip the first line; for perl and ruby they take a value. `--input-type=module` is one word; the bare spelling takes the next word)
-const takesValue = (name, t) => INTERP_VALUE_FLAGS.has(t) && !(/^python/.test(name) && (t === '-I' || t === '-x'));
+// (python's -I and -x are plain flags: isolated mode, skip the first line. perl and ruby list their short options here too, but only those in PERL_RUBY_SEPARATE take the NEXT word (perlrun / ruby man pages): perl `-I dir`; ruby `-C dir`, `-X dir`, `-I dir`, `-r lib`.
+// The rest are attached-only or plain for them: perl `-x[dir]`, `-W`, `-X`, `-C[n]`; ruby `-x[dir]`, `-W[level]`, so `perl -x script.pl` / `ruby -W script.rb` name their script. `--input-type=module` is one word; the bare spelling takes the next word)
+const PERL_RUBY_SEPARATE = { perl: new Set(['-I']), ruby: new Set(['-C', '-X', '-I', '-r']) };
+const takesValue = (name, t) => INTERP_VALUE_FLAGS.has(t) && !(/^python/.test(name) && (t === '-I' || t === '-x')) && (t.startsWith('--') || !PERL_RUBY_SEPARATE[name] || PERL_RUBY_SEPARATE[name].has(t));
 
 // Why: a command whose OPTIONS can make it run code (a shell's `-c` / `-s`, `source`, an interpreter, find -exec, sed -e / w, awk, make) and that has a word with a default / alternative
 // (`bash ${A:--c ./ev.sh}`): the word may be an option when A is unset, so the policies judge the line again with each reading (see spliceLines).
