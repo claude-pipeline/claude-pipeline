@@ -2370,6 +2370,12 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
     `printf %s 'a let x' ${P}`, `cat ${P} | sh -c 'a let x'`,
     `less '+!true; let n=1' ${P}`, // (a pager runs a `+` startup command through the shell: it is no read-only lister here)
   ]) assert.equal(bash(cmd), 'deny', cmd);
+  // #1621: a `let` right after the opening quote (nothing before it in the program word) is the builtin too: refused by the arithmetic rule itself, not incidentally by another one
+  for (const cmd of [`eval 'let x=1'; cat ${P}`, `bash -c 'let x=1' ${P}`, `eval "let x=1"; cat ${P}`, `bash -c "integer x=1" ${P}`]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /arithmetic context/, cmd);
+  }
 });
 
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
