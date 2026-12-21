@@ -1275,7 +1275,7 @@ test('auto: two enabled entries with the same repo: auto is off for both and Git
 test('the module exports only fixed-destination claims; hostile names stay inside their folders', async () => {
   // Failure caught: an export that lets a caller write an arbitrary protected file (the registry, a go record) through the history module.
   const auto = await import('../pipeline/hooks/lib/live-db-auto.mjs');
-  assert.deepEqual(Object.keys(auto).sort(), ['AFTER_DEPLOY_RE', 'AUTO_GH_TIMEOUT_MS', 'AUTO_MAX_AGE_MS', 'AUTO_MIN_CLAIM_MS', 'AUTO_MIN_START_MS', 'LIVE_DB_ATTEMPTS_REL', 'LIVE_DB_CONSUMED_REL', 'MAX_GENERATIONS', 'STEM_RE', 'autoApply', 'claimGoMarker', 'claimNext', 'history', 'importGoHistory', 'readAttemptLog']);
+  assert.deepEqual(Object.keys(auto).sort(), ['AFTER_DEPLOY_RE', 'AUTO_GH_TIMEOUT_MS', 'AUTO_MAX_AGE_MS', 'AUTO_MIN_CLAIM_MS', 'AUTO_MIN_START_MS', 'LIVE_DB_ATTEMPTS_REL', 'LIVE_DB_CONSUMED_REL', 'MAX_GENERATIONS', 'STEM_RE', 'afterDeployHint', 'autoApply', 'claimGoMarker', 'claimNext', 'history', 'importGoHistory', 'readAttemptLog']);
   const home = mkdtempSync(join(tmpdir(), 'cp-live-db-hostile-'));
   try {
     const seen = { name: { n: 0, at: 0 }, sql: { n: 0, at: 0 } };
@@ -1430,6 +1430,43 @@ test('after-deploy: a marked file whose newest and latest completed Production d
   const [old] = readAttemptLog({ home: plain.home }).events;
   assert.deepEqual([old.afterDeploy, old.deployEnv, old.deployedAt], [null, null, null]);
   assert.equal('afterDeploy' in body(gfile(plain, 'name', 1)), false);
+});
+
+test('after-deploy: a marked CRLF file is refused for its CRLF and still told to wait for the production deploy, registered or not; an unmarked CRLF file gets no deploy sentence (#1574)', async (t) => {
+  // Failure caught: the character refusal dropping the timing instruction, so the owner applies a CRLF-marked migration by hand before its code is deployed (or is told to wait on a file that is not marked).
+  const marked = MARKED.replace(/\n/g, '\r\n');
+  const plain = SQL.replace(/\n/g, '\r\n');
+  for (const [label, scene] of [['deploy not registered', () => autoScene(t)], ['deploy registered', () => deployScene(t)]]) {
+    const s = await scene();
+    s.answer = () => ghBase({ text: marked, head: COMMIT });
+    const r = apply(s, { query: marked });
+    assert.equal(r.decision, 'deny', label);
+    assert.match(r.reason, /carriage return/, label);
+    assert.match(r.reason, /marked apply-after-deploy.*only after the production deploy/, label);
+    assert.deepEqual(hist(s), [], label);
+    const u = await scene();
+    u.answer = () => ghBase({ text: plain });
+    const ur = apply(u, { query: plain });
+    assert.equal(ur.decision, 'deny', label);
+    assert.match(ur.reason, /carriage return/, label);
+    assert.doesNotMatch(ur.reason, /only after the production deploy/, label);
+    // R1-B1/R1-F1: a character the fold refuses (BOM, curly apostrophe) must not hide the plain ASCII marker, CRLF or LF; the same file without the marker still gets no deploy sentence
+    // (an LF file reaches the look-alike refusal, whose timing sentence #1572 words as "give the go only after the deploy"; a CRLF one says "only after the production deploy")
+    for (const [what, hold] of [['BOM + CRLF', (x) => `\uFEFF${x.replace(/\n/g, '\r\n')}`], ['BOM + LF', (x) => `\uFEFF${x}`], ['curly apostrophe + LF', (x) => `${x}-- don\u2019t\n`]]) {
+      const hm = hold(MARKED);
+      const hs = await scene();
+      hs.answer = () => ghBase({ text: hm, head: COMMIT });
+      const hr = apply(hs, { query: hm });
+      assert.equal(hr.decision, 'deny', `${label} ${what}`);
+      assert.match(hr.reason, /marked apply-after-deploy.*only after the (production )?deploy/, `${label} ${what}`);
+      const hp = hold(SQL);
+      const hu = await scene();
+      hu.answer = () => ghBase({ text: hp });
+      const hur = apply(hu, { query: hp });
+      assert.equal(hur.decision, 'deny', `${label} ${what} unmarked`);
+      assert.doesNotMatch(hur.reason, /only after the (production )?deploy/, `${label} ${what} unmarked`);
+    }
+  }
 });
 
 test('after-deploy N3: an entry with cutoff-era keys keeps the registry valid and another ref readable, claims nothing, stays unregistered after a label set and a server add, and a fresh after-deploy on registers only that ref', async (t) => {
