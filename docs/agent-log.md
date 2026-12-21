@@ -636,3 +636,4 @@ full record.
 - 2026-12-21 · #1634 · Guard: a let / integer word right after a quote is read as arithmetic (#1621) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 775 runs (277 high)
 - 2026-12-21 · #1635 · Old pipeline version folders move to a trash folder instead of piling up (#1565) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 4) · needs-human · Codex 7d: 786 runs (283 high)
 - 2026-12-21 · #1647 · Guard: SQL clients reading the pipe via -cmd or /dev/stdin are checked; perl/ruby -x and -W keep their script (#1628 #1629 #1632) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 793 runs (282 high)
+- 2026-12-21 · #1638 · Guard: perl/ruby digit switch groups and in-place backups tracked as writes; ruby timing test (#1619 #1627) · risk high · rounds 5 · arbiter 5 (opus 4) · awaiting-owner-merge · Codex 7d: 771 runs (282 high)
