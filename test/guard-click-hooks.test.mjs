@@ -645,6 +645,8 @@ test('R8: any interpreter fed on a line naming a hook file is refused (pipe, red
     'node scripts/dev/check.mjs; cat .claude/settings.json',
     'node ~/x.mjs; cat .claude/settings.json',
     'node ~/.claude/pipeline/bin/pipeline.mjs job wait x --run-id y | node -e \'let s="";process.stdin.on("data",d=>s+=d)\'',
+    // (R1-B2 #1621: the double-quoted twin, an expansion-free JavaScript program opening with `let`)
+    'node ~/.claude/pipeline/bin/pipeline.mjs job wait x --run-id y | node -e "let s=\'\';process.stdin.on(\'data\',d=>s+=d)"',
     'cat .claude/settings.json | jq .hooks',
     "awk '{print}' README.md > /dev/null",
     'cat .claude/settings.json | grep -c python',

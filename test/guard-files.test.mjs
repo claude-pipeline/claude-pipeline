@@ -2355,10 +2355,11 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
     `${CLI} agent-log publish --line '- 2026-12-18 · #12 · Let the integer field accept text (integer rules stay) · built'`,
     `${CLI} agent-log publish --line "- 2026-12-18 · #12 · Settings: let Claude close finished issues · built"`,
     `cat ${P} | grep 'let x'`,
+    `cd ~/.claude/pipeline && rg 'let '`, // (R1-B1 #1621: a plain cd is no evaluator, so the quoted search word stays prose)
     `tail -n +2 ${P} | grep 'please let me'`, // (`+2` is tail's line number, not a pager startup command: only the pager names run one)
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
-    // (a `let` right after a quote is no arithmetic word on its own; each row puts a blank before it, as the real line does)
+    // (a `let` right after a quote opens the word too (#1621, rows after this loop); the rows here put a blank before it, as the real line does)
     `eval 'a; let x=1'; cat ${P}`, `bash -c 'a; let x=1' ${P}`, `let x=1; cat ${P}`, `let 'x=1' ${P}`,
     `xargs 'a; let x=1' < ${P}`, `env sh -c 'a; let x=1' ${P}`, `X=1 ${CLI} agent-log publish --line 'a let x' ${P}`, `echo x | sh -c 'a; let x=1'; cat ${P}`,
     `${CLI} job start t -- sh -c 'a; let x=1' ${P}`, `${CLI} triage settle --test-cmd 'a; let x=1' ${P}`,
