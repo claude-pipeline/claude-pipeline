@@ -155,7 +155,10 @@ export const namesFile = (text, base) => new RegExp(`(?<![\\w.-])${base.replace(
 const CAN_WRITE = /write|append|rename|copy|\bcp\b|\bmv\b|\bln\b|truncate|symlink|open\s*\(|>>?|\btee\b|shutil|move|dump|save|\bsed\b|spawn|exec|system|subprocess|child_process|popen|Popen|require\(|import /i;
 const WRITER_NAMES = new Set(['cp', 'mv', 'ln', 'install', 'ditto', 'rsync', 'tee', 'dd', 'curl', 'wget', 'sed', 'gsed', 'tar', 'bsdtar', 'gtar', 'unzip', 'git', 'perl', 'ruby']);
 const PS_WRITERS = new Set(['set-content', 'add-content', 'out-file', 'new-item', 'copy-item', 'move-item', 'tee-object', 'export-csv', 'invoke-webrequest', 'invoke-restmethod', 'sc', 'ac', 'ni', 'cpi', 'mi', 'iwr', 'irm']);
-const INLINE_RUNNERS = { node: /^(?:-e|-p|--eval|--print)$/, nodejs: /^(?:-e|-p|--eval|--print)$/, deno: /^eval$/, bun: /^(?:-e|--eval)$/, python: /^-c$/, python3: /^-c$/, perl: /^-[A-Za-z]*e$/, ruby: /^-[A-Za-z]*e$/, php: /^-r$/ };
+// (#1619: a perl / ruby switch cluster with digits, `-0777ne` / `-W2pe` / `-l0pe` / `-0pi`, is one cluster as in shell-parse.mjs's DIGIT_INLINE_SWITCH: each digit run is taken whole, so it parses one way only: linear, no backtracking blow-up)
+const SWITCH_CLUSTER = '(?:[A-Za-z]*|(?=[^-]*\\d)(?:[adnpsSuUvwy]|W(?:[0-2]|(?![0-2]))|T\\d*(?!\\d)|0[0-7]*(?![0-7])|l[0-7]*(?![0-7]))*)';
+const PERL_IN_PLACE = new RegExp(`^-${SWITCH_CLUSTER}i`);
+const INLINE_RUNNERS = { node: /^(?:-e|-p|--eval|--print)$/, nodejs: /^(?:-e|-p|--eval|--print)$/, deno: /^eval$/, bun: /^(?:-e|--eval)$/, python: /^-c$/, python3: /^-c$/, perl: new RegExp(`^-${SWITCH_CLUSTER}e$`), ruby: new RegExp(`^-${SWITCH_CLUSTER}e$`), php: /^-r$/ };
 
 // curl: the short options that take a value (the rest are switches), the long options that name an output file, the long switches and value options we
 // know. Anything else (an unknown long option, a config file -K, `-:` groups) is not certain: null, the command is unmodelled.
@@ -625,7 +628,7 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
   if (name === 'sed' || name === 'gsed' || name === 'perl' || name === 'ruby') {
     const isSed = name === 'sed' || name === 'gsed';
     // (sed: any word that looks like -i, or a reading of the options that is in place or cannot be read; perl / ruby -I is an include path)
-    const inPlace = args.some((a) => (isSed ? sedInPlaceArg(a) : /^-[A-Za-z]*i/.test(a) || a === '--in-place' || a.startsWith('--in-place='))) || (isSed && sedReadings(args).some((r) => r.inPlace || r.unknown));
+    const inPlace = args.some((a) => (isSed ? sedInPlaceArg(a) : PERL_IN_PLACE.test(a) || a === '--in-place' || a.startsWith('--in-place='))) || (isSed && sedReadings(args).some((r) => r.inPlace || r.unknown));
     const wfiles = isSed ? sedWriteTargets(args) : [];
     if (!inPlace) return wfiles.length ? wfiles.map((d) => unknown(d)) : null; // `w FILE` / `s///w FILE` write a file too
     // Why: an in-place edit turns the file's old text into new text (`s/X/sh/` completes `git puX`), so the file is a piece the line cannot see: `edit` (see contentsIn)
@@ -1088,7 +1091,7 @@ const READ_ONLY_TOOLS = new Set(['shellcheck', 'od', 'strings', 'nl', 'fold', 'f
 // interpreter's options (node -r ok.sh, bash -o posix, python -W x) are not the script: they stay named.
 const WRAPPERS = new Set(['env', 'timeout', 'nice', 'nohup', 'time', 'command', 'exec', 'stdbuf', 'setsid', 'ionice', 'sudo', 'doas', 'builtin', 'xcrun', 'caffeinate']);
 // Per interpreter: the option that carries program text (then there is NO script operand: `node -e '...' ok.sh` runs the program, which may write ok.sh) and the options whose value is a module or a setting (skipped)
-const INTERP_CODE = { shell: /^-[A-Za-z]*c$/, node: /^(?:-[A-Za-z]*[ep]|--eval|--print)$/, perl: /^-[A-Za-z]*[eE]$/, python: /^(?:-[A-Za-z]*c|-m)$/, php: /^-[A-Za-z]*r$/ };
+const INTERP_CODE = { shell: /^-[A-Za-z]*c$/, node: /^(?:-[A-Za-z]*[ep]|--eval|--print)$/, perl: new RegExp(`^-${SWITCH_CLUSTER}[eE]$`), python: /^(?:-[A-Za-z]*c|-m)$/, php: /^-[A-Za-z]*r$/ };
 const INTERP_VALUE = { shell: /^(?:-o|-O|--rcfile|--init-file)$/, node: /^(?:-r|--require|--import|--loader|--experimental-loader)$/, perl: /^(?:-I|-M|-m)$/, python: /^(?:-W|-X)$/, php: /^(?:-d|-c)$/ };
 const interpFamily = (n) => (/^(?:bash|sh|zsh|dash|ksh|ash|fish|csh|tcsh|source|\.|exec)$/.test(n) ? 'shell' : /^(?:node|nodejs|deno|bun|tsx|ts-node)$/.test(n) ? 'node' : /^(?:perl|ruby)$/.test(n) ? 'perl' : /^python[\d.]*$/.test(n) ? 'python' : n === 'php' ? 'php' : 'shell');
 // -> { script, code }: the index of the script operand and of the program text (-1: none). With program text there is no script operand.

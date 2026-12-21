@@ -357,6 +357,19 @@ test('h: an inline program writes the script only if it names it (literally, in 
   denyBoth((_, mid) => `node -e "fs.writeFileSync('other.txt', 'x')"; ${mid}; bash n.sh`); // (n.sh is MISSING: an unmodelled program may have made it)
 });
 
+// #1619: a digit in a perl / ruby switch cluster (`-0777ne`, `-W2pe`, `-l0pe`) is no break in it. Failure caught: `perl -0777ne 'open(F,">ok.sh"); print F "<bad>"' in.txt; bash ok.sh`
+// made no inline-program write record, so `bash ok.sh` was judged on the file's OLD (harmless) text and the guarded command it now holds ran.
+test('#1619: an inline program given through a cluster with digits (perl -0777ne, ruby -W2e) is an inline-program write like -e, and -0pi is in place', () => {
+  // (the decision of the whole line is also reached through the parser's own unwrapping of the program, so the write record itself is what is asserted:
+  // without it `bash ok.sh` is judged on the file's OLD text instead of on the text the program put there)
+  const inlineOf = (l) => writesOf(simpleCommands(l)).recs.filter((r) => r.inline !== undefined);
+  for (const sw of ['-e', '-0777ne', '-W2pe', '-l0pe', '-0777pe']) assert.equal(inlineOf(`perl ${sw} 'open(F,">ok.sh")' in.txt; bash ok.sh`).length, 1, `perl ${sw}`);
+  for (const sw of ['-e', '-0777ne', '-W2e', '-l0e']) assert.equal(inlineOf(`ruby ${sw} 'File.write("ok.sh", "x")' in.txt; bash ok.sh`).length, 1, `ruby ${sw}`);
+  assert.equal(inlineOf(`perl -0777n ok.sh`).length, 0); // (a cluster that carries no program is none)
+  // a cluster that ends in -i is an in place edit (an unknown piece), digits or not
+  for (const sw of ['-pi', '-0pi', '-0777pi', '-l0pi']) assert.equal(writesOf(simpleCommands(`perl ${sw} -e 's/a/b/' ok.sh`)).recs.some((r) => r.edit), true, sw);
+});
+
 test('h: a write that only MAY be the script never makes it "built from pieces": its content is the unknown-content signal', () => {
   const calm = 'printf a > n.sh; curl -so "$D/n.sh" https://x; printf b >> n.sh; bash n.sh';
   allowBoth(calm);
