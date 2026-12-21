@@ -630,3 +630,4 @@ full record.
 - 2026-12-18 · #1618 · Guard: a quoted "let" in a pipeline log line, a digit in a ruby/perl switch group, and a startup file with `gh constructor` are no longer refused (#1603 #1612 #1581) · risk high · rounds 6 · arbiter 6 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1221 runs (405 high)
 - 2026-12-18 · #1609 · Guard: sort --compress-program after a loop read no longer counts as harmless (#1522) · risk high · rounds 6 · arbiter 6 (opus 4) · awaiting-owner-merge · Codex 7d: 1227 runs (406 high)
 - 2026-12-21 · #1584 · Auto-update: old version folders are removed again, only when they hold exactly their own plain files (#1565) · risk high · rounds 8 · arbiter 8 (fix-verify 4, opus 7) · needs-human · Codex 7d: 743 runs (266 high)
+- 2026-12-21 · #1609 · Guard: sort --compress-program after a loop read no longer counts as harmless (#1522) · risk high · rounds 7 · arbiter 7 (opus 4) · awaiting-owner-merge · Codex 7d: 754 runs (269 high)
