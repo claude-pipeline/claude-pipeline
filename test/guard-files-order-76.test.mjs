@@ -382,14 +382,19 @@ test('carriedLoopNames reads a case after a continuation or a comment-ending new
   const loop = (open, close) => `for stage in build test; do ${open}case $stage in\ndone) true;;${close}esac; cp result "$previous"; previous=$stage; done`;
   assert.ok(carriedLoopNames(loop('\\\n ', '\n')).has('previous'));
   assert.ok(carriedLoopNames(loop('echo hi # note \\\n ', '\n')).has('previous'));
-  assert.ok(carriedLoopNames(loop('', ' \\\n ')).has('previous'));
+});
+// ... and the `esac` after `;; \<newline>` closes the case: the loop then ends at `done | cat`, so the name assigned AFTER it is not carried (R2-S1: with the esac skipped the case stays open, `done |` reads as a pattern label and `previous` counts as carried).
+test('carriedLoopNames reads an esac after a continuation', () => {
+  assert.ok(!carriedLoopNames('for stage in build test; do case $stage in\ndone) true;; \\\n esac; cp result "$previous"; done | cat; previous=$stage').has('previous'));
 });
 deny('previous=report; for stage in build test; do \\\n case $stage in\ndone) true;;\nesac; cp result "$previous"; previous=$stage; done');
 deny('previous=report; for stage in build test; do echo hi # note \\\n case $stage in\ndone) true;;\nesac; cp result "$previous"; previous=$stage; done');
-deny('previous=report; for stage in build test; do case $stage in\ndone) true;; \\\n esac; cp result "$previous"; previous=$stage; done');
-// (R1-B3: a bracket expression such as `[[:digit:]]` inside the test holds a `]]` that closes nothing)
-test('carriedLoopNames steps over a POSIX class in a [[ … ]] test', () => {
-  assert.ok(carriedLoopNames('for stage in build test; do if [[ $stage == *[[:digit:]]* ]] then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done').has('previous'));
+allow('previous=report; for stage in build test; do case $stage in\ndone) true;; \\\n esac; cp result "$previous"; done | cat; previous=$stage');
+// (R1-B3, R2-B1, R2-F1: only a STANDALONE `]]` / `}` (blank before, blank / separator / end after) ends the body of a `[[` / `{`: the `]]` of `[[:digit:]]` and `[A-F[:digit:]]`, the `}` of `{2}`, a nested `${a:-${b}}` and a quoted "}" are part of a word, so the real `]]` still starts the chain and `then case` opens a case)
+test('carriedLoopNames finds the real closing word after a bracket expression, a brace or a nested expansion in a [[ … ]] test', () => {
+  for (const cond of ['$stage == *[[:digit:]]*', '$stage == *[A-F[:digit:]]*', '$stage =~ ^v[0-9]{2}$', '-n ${FOO:-${BAR}}', '-n ${map[${key}]}', '$stage == *"}"*']) {
+    assert.ok(carriedLoopNames(`for stage in build test; do if [[ ${cond} ]] then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done`).has('previous'), cond);
+  }
 });
 // ... and a closing-word chain right after the newline that ends a comment (a `\` there is no continuation) is command position too, inside `$(…)`.
 deny('previous=report; for stage in build test; do x=$(if true; then :; # note \\\n fi if case $stage in a) :;;\ndone) :;; esac; then :; fi); cp result "$previous"; previous=$stage; done');
