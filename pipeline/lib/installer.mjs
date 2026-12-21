@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalPath, samePath, toPosix } from './paths.mjs';
 import { VERSIONS_DIR } from './seams.mjs';
+import { release, tryAcquire } from './locks.mjs';
 
 // Kept exported from here: callers have imported it from the installer.
 export { canonicalPath };
@@ -857,7 +858,7 @@ export function computeDrift({ home, plan, manifest, settings, settingsProblem, 
 // Why: the versioned install layout. Each install puts the whole pipeline unit into <home>/pipeline-versions/<id>/ and <home>/pipeline is a link to the
 // current one (a symlink; a directory junction on Windows). Node resolves the real path of a main module and of every import, so a process that started through the
 // link keeps loading ITS version after the link moves, and an update no longer has to wait for running commands and detached jobs to end. This section knows the layout:
-// which kind of thing <home>/pipeline is and the link switch. Old version folders are kept: nothing removes them automatically (#1565).
+// which kind of thing <home>/pipeline is and the link switch. The installer keeps old version folders; `pipeline update` moves them into .trash/ (below, #1565).
 //   layout kinds: 'missing' (nothing there), 'dir' (the old layout: a real directory, what every install made before this), 'ours' (a link into pipeline-versions/<id>), 'foreign'
 //   (any other link, one that cannot be resolved, or one beside a pipeline-versions/ that is itself a link: the owner's, never followed as ours).
 
@@ -911,6 +912,103 @@ export function switchLink(home, versionDir, { rename = fs.renameSync, platform 
 // the manifest read through <home>/pipeline then vouches for different files than the ones this process executes. Every layout compares the real locations (R5-B4).
 export function isCurrentVersionDir(home, dir) {
   return samePath(canonicalPath(dir), canonicalPath(pipelineLink(home)));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Retired version folders move to pipeline-versions/.trash/ (#1565)
+// Nothing here deletes anything: a retired folder goes, whole, in ONE rename inside pipeline-versions/ to .trash/<name>, and the owner empties .trash/ by hand. A rename keeps every
+// byte (an owner edit inside the folder included), so no manifest or identity check is needed; the checks that remain stop a move from breaking the install (never the current
+// version, never through a link). Called by `pipeline update` after the installer has exited, never by the installer itself.
+export const TRASH_DIR = '.trash';
+export const RETIRE_AFTER_QUIET_MS = 60 * 60 * 1000; // owner decision (#1541): a retired folder goes after 1 hour when no live work is found ...
+export const RETIRE_AFTER_MS = 3 * 24 * 60 * 60 * 1000; // ... after 3 days whatever runs
+const VERSION_STAMP = /^[A-Za-z0-9]+-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-\d+)?$/; // <sha12|local>-<safeTimestamp>[-n], as the installer names a version folder
+
+const isRealDir = (p) => { try { return fs.lstatSync(p).isDirectory(); } catch { return false; } };
+
+// When the version folder `name` was installed (ms), or null when its name carries no readable stamp.
+function installedAtOf(name) {
+  const m = VERSION_STAMP.exec(name);
+  if (!m) return null;
+  const [y, mo, d, h, mi, s] = m.slice(1).map(Number);
+  const at = Date.UTC(y, mo - 1, d, h, mi, s);
+  return Number.isFinite(at) ? at : null;
+}
+
+// -> { moved: [name], kept: [{ name, reason }], warnings: [string], trash }. Never throws. `scan` -> [entry] of live work (an empty list = nothing runs; it may throw) and `lock` ->
+// { acquired, lock } are the seams for `scanLiveWork` and the install write lock; `rename` is the retrying rename.
+// The clock is the time the CURRENT version was installed (every other folder was retired at or before it); a current name without a readable stamp, or one in the future, moves nothing.
+export function moveRetiredVersions(home, { now = Date.now(), scan, lock, env = process.env, rename = renameWithRetry } = {}) {
+  const trash = path.join(versionsRoot(home), TRASH_DIR);
+  const result = { moved: [], kept: [], warnings: [], trash };
+  let held = null;
+  try {
+    const layout = pipelineLayout(home);
+    if (layout.kind === 'foreign') { result.warnings.push('old pipeline versions were not moved: <home>/pipeline is a link that claude-pipeline did not make'); return result; }
+    if (layout.kind !== 'ours') return result;
+    const installedAt = installedAtOf(path.basename(layout.dir));
+    if (installedAt === null || installedAt > now) return result;
+    const age = now - installedAt;
+
+    const candidates = [];
+    for (const name of fs.readdirSync(versionsRoot(home)).filter((n) => FOLDER_NAME.test(n)).sort(byCodeUnit)) {
+      const dir = path.join(versionsRoot(home), name);
+      let st;
+      try { st = fs.lstatSync(dir); } catch { continue; }
+      if (st.isSymbolicLink()) { result.warnings.push(`${name} in pipeline-versions/ is a link, so it was left alone`); result.kept.push({ name, reason: 'link' }); continue; }
+      if (!st.isDirectory() || isCurrentVersionDir(home, dir)) continue;
+      candidates.push(name);
+    }
+    if (candidates.length === 0) return result;
+
+    let allowed = age >= RETIRE_AFTER_MS;
+    if (!allowed && age >= RETIRE_AFTER_QUIET_MS) {
+      let live = null;
+      try { live = typeof scan === 'function' ? scan() : null; } catch { live = null; } // a scan that throws or overruns = live
+      allowed = Array.isArray(live) && live.length === 0;
+    }
+    if (!allowed) {
+      const reason = age < RETIRE_AFTER_QUIET_MS ? 'too-new' : 'live-work';
+      for (const name of candidates) result.kept.push({ name, reason });
+      return result;
+    }
+
+    const got = typeof lock === 'function' ? lock() : tryAcquire(installLockName(home), { dir: env.PIPELINE_LOCK_DIR || installLockDir(home) });
+    if (!got?.acquired) return result; // another install holds the write lock: nothing is moved, this run says nothing
+    held = got.lock;
+
+    let trashReady = false;
+    for (const name of candidates) {
+      const src = path.join(versionsRoot(home), name);
+      // Right before the rename, under the lock: still our layout, still not the current version, still a real directory.
+      if (pipelineLayout(home).kind !== 'ours' || isCurrentVersionDir(home, src) || !isRealDir(src)) { result.kept.push({ name, reason: 'changed' }); continue; }
+      if (!trashReady) {
+        try { fs.mkdirSync(trash); } catch (err) { if (err?.code !== 'EEXIST') { result.warnings.push(`could not make ${trash}: ${err?.code ?? err?.message}`); return result; } }
+        if (!isRealDir(trash)) { result.warnings.push(`${trash} is not a real folder, so nothing was moved`); return result; }
+        trashReady = true;
+      }
+      let dest = path.join(trash, name);
+      for (let n = 1; lexists(dest) && n <= 99; n++) dest = path.join(trash, `${name}.${n}`);
+      if (lexists(dest)) { result.warnings.push(`${name} was not moved: ${trash} already holds ${name} and 99 numbered copies`); result.kept.push({ name, reason: 'trash-name-taken' }); continue; }
+      try {
+        rename(src, dest);
+        result.moved.push(name);
+      } catch (err) {
+        result.warnings.push(`${name} was not moved to ${TRASH_DIR}/: ${err?.code ?? String(err?.message ?? err).slice(0, 120)}`);
+        result.kept.push({ name, reason: 'rename-failed' });
+      }
+    }
+    // Cannot happen with the checks above; the line makes a regression visible instead of silent.
+    if (result.moved.length > 0) {
+      const after = pipelineLayout(home);
+      if (after.kind !== 'ours') result.warnings.push(`after moving old pipeline versions, <home>/pipeline reads as "${after.kind}", not as our link into pipeline-versions/`);
+    }
+  } catch (err) {
+    result.warnings.push(`old pipeline versions were not fully moved: ${String(err?.message ?? err).slice(0, 200)}`);
+  } finally {
+    if (held) { try { release(held); } catch { /* the lock goes stale on its own */ } }
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------------------------------------

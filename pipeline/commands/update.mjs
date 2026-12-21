@@ -13,9 +13,10 @@ import path from 'node:path';
 import { runScheduled } from '../lib/auto-update.mjs';
 import { EXIT, UsageError, parseCommandArgs } from '../lib/cli.mjs';
 import { installedIdentity, isClean as clean } from '../lib/identity.mjs';
-import { readManifest } from '../lib/installer.mjs';
+import { moveRetiredVersions, readManifest } from '../lib/installer.mjs';
+import { scanLiveWork } from '../lib/live-work-scan.mjs';
 import { insideClaudeCode } from '../lib/owner-only.mjs';
-import { expandHome } from '../lib/paths.mjs';
+import { canonicalPath, expandHome, samePath } from '../lib/paths.mjs';
 import { runSchedule } from '../lib/update-schedule.mjs';
 import { SEAM_VARS, isInstalledCopy } from '../lib/seams.mjs';
 import { run as runProcess } from '../lib/proc.mjs';
@@ -33,6 +34,8 @@ export const meta = {
     '                     the install is complete, unmodified and identical to main (allowed inside Claude Code)',
     '  --json             no progress text on stderr (the result is always one JSON object on stdout)',
     '  Refuses inside Claude Code (run it in your own terminal) unless --check or PIPELINE_ADMIN=1.',
+    '  Afterwards (also for --scheduled) old version folders in <home>/pipeline-versions/ move, whole, into <home>/pipeline-versions/.trash/: after 1 hour when no live work is',
+    '  found, after 3 days whatever runs. Nothing is deleted; empty .trash/ by hand whenever you like.',
     'pipeline update --scheduled [--claude-home DIR] [--json]',
     '  What the unattended auto-update job runs (also refused inside Claude Code): nothing when current (silent); when behind, downloads',
     '  main and installs it only if no pipeline command or detached job is running right then (a session between steps does not wait the update;',
@@ -166,6 +169,30 @@ async function verifyInstalled({ home, main, env }) {
   }
 }
 
+// Moves the retired pipeline-versions/ folders into .trash/ (#1565; nothing is deleted). The live-work scan is asked only when it can change an answer, and a scan that
+// fails or overruns counts as live. `accountHome` (the scheduled run): only the account's own claude-home, the one the unattended installer accepts; any other home is left alone.
+function moveOldVersions({ home, env, accountHome: account }) {
+  if (account) {
+    const mine = canonicalPath(home);
+    const own = canonicalPath(path.join(account, '.claude'));
+    // samePath reads a backslash as a separator, but in a POSIX folder name it is part of the name: there the native spelling must match too.
+    if (path.sep === '/' && (mine.includes('\\') || own.includes('\\')) && mine !== own) return { moved: [], kept: [], warnings: [] };
+    if (!samePath(mine, own)) return { moved: [], kept: [], warnings: [] };
+  }
+  return moveRetiredVersions(home, { env, scan: () => scanLiveWork({ env, deadlineAt: Date.now() + 30_000 }) });
+}
+
+// The manual update's tail: the same move after the install step, whatever it ended in. Prints what was moved and each warning; never changes the exit code.
+function withMovedVersions(outcome, { home, env, say }) {
+  let moves;
+  try { moves = moveOldVersions({ home, env }); } catch { return outcome; }
+  const warnings = moves.warnings.map((w) => String(w).slice(0, 400));
+  if (moves.moved.length) say(`moved ${moves.moved.length} old pipeline version folder(s) to ${moves.trash}; delete that folder by hand whenever you like`);
+  for (const w of warnings) say(`warning: ${w}`);
+  if (!moves.moved.length && !warnings.length) return outcome;
+  return { ...outcome, output: { ...outcome.output, ...(moves.moved.length ? { trashedVersions: moves.moved } : {}), ...(warnings.length ? { trashWarnings: warnings } : {}) } };
+}
+
 export async function run(argv, ctx = {}) {
   if (argv[0] === 'schedule') return runSchedule(argv.slice(1), ctx);
   const env = ctx.env ?? process.env;
@@ -188,7 +215,12 @@ export async function run(argv, ctx = {}) {
   }
 
   const home = path.resolve(expandHome(values['claude-home'] || path.join(os.homedir(), '.claude')));
-  if (values.scheduled) return runScheduled({ home, env, ctx, say, deps: { mainSha, installedIdentity, relate, performUpdate, verifyInstalled } });
+  if (values.scheduled) return runScheduled({ home, env, ctx, say, deps: { mainSha, installedIdentity, relate, performUpdate, verifyInstalled, moveVersions: moveOldVersions } });
+  const outcome = await runOnce({ home, env, values, say });
+  return values.check ? outcome : withMovedVersions(outcome, { home, env, say });
+}
+
+async function runOnce({ home, env, values, say }) {
   const main = mainSha({ timeoutMs: NETWORK_TIMEOUT_MS, env, home });
   const before = installedIdentity(home);
 

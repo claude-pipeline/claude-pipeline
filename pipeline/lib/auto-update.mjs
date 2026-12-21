@@ -24,7 +24,8 @@
 //
 // Rollout (PR B): the first install of this code is the owner's manual `pipeline update`. From then on every pipeline command is a fresh
 // process running the installed code, and (#1525) one that is still running from the previous install keeps that install's own folder, so the job needs no restart.
-// Old version folders in pipeline-versions/ are KEPT: nothing here removes them (their automatic removal is filed as #1565).
+// Old version folders in pipeline-versions/ are never deleted. After every run (deps.moveVersions) the ones retired for 1 hour with no live work found, or for 3 days
+// whatever runs, are MOVED into pipeline-versions/.trash/ (#1565); the owner empties that folder by hand. Moves and warnings ride in the run's result.
 //
 // STATUS FILE  <accountHome>/.claude/pipeline-state/update-status.json   (accountHome(): the passwd home, never $HOME). Written atomically
 // (a private temp file, then rename) on every run; a write that fails never fails the run. Read by the SessionStart hook, which must stay
@@ -196,11 +197,32 @@ export function describeLive(by) {
   return by.length > 5 ? `${shown}; and ${by.length - 5} more` : shown;
 }
 
-// One scheduled run. `deps` = { mainSha, installedIdentity, relate, performUpdate, verifyInstalled } from commands/update.mjs. `ctx.auto` overrides any of them and
+// One scheduled run. `deps` = { mainSha, installedIdentity, relate, performUpdate, verifyInstalled, moveVersions } from commands/update.mjs. `ctx.auto` overrides any of them and
 // also { notify(text), now(), accountHome, statusFile, stateFile } (tests never fetch, install, notify or touch the real home).
 // -> { exitCode, compact: true, silent?, output }. Exit 0 for every outcome the owner does not have to fix at once (current, updated,
 // deferred, paused); 1 for a failure.
-export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }) {
+export async function runScheduled(args) {
+  const result = await runScheduledCore(args);
+  const { home, env, ctx = {}, say = () => {}, deps } = args;
+  const auto = { ...deps, ...(ctx.auto ?? {}) };
+  // Retired pipeline-versions/ folders move into .trash/ after every run, whatever this run decided (#1565); after the install step, so the clock is the install just made.
+  // Never fails the run. A moved folder or a warning rides in the result (the installed job runs with --json, where `say` writes nothing), so a run that would be silent is not.
+  try {
+    const moves = await auto.moveVersions?.({ home, env, accountHome: auto.accountHome ?? accountHome() });
+    const moved = (Array.isArray(moves?.moved) ? moves.moved : []).map((n) => String(n).slice(0, 200));
+    const all = (Array.isArray(moves?.warnings) ? moves.warnings : []).map((w) => String(w).slice(0, 400));
+    const warnings = all.length > 10 ? [...all.slice(0, 10), `(+${all.length - 10} more)`] : all;
+    if (moved.length) say(`scheduled update: moved ${moved.length} old pipeline version folder(s) to ${moves.trash}`);
+    for (const w of warnings) say(`scheduled update: ${w}`);
+    if (moved.length || warnings.length) {
+      const { silent, ...rest } = result;
+      return { ...rest, output: { ...result.output, ...(moved.length ? { trashedVersions: moved } : {}), ...(warnings.length ? { trashWarnings: warnings } : {}) } };
+    }
+  } catch { /* a failed move is retried by the next run */ }
+  return result;
+}
+
+async function runScheduledCore({ home, env, ctx = {}, say = () => {}, deps }) {
   const auto = { ...deps, now: () => new Date(), ...(ctx.auto ?? {}) };
   const stateDir = pipelineStateDir(auto.accountHome ?? accountHome());
   const statusPath = auto.statusFile ?? path.join(stateDir, STATUS_FILE);

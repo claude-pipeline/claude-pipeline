@@ -7,7 +7,7 @@
 // session (an agent must not be able to reinstall or remove its own guards) unless PIPELINE_ADMIN=1. "Inside" means
 // CLAUDECODE=1 in the environment OR a Claude Code ancestor process (the variable can be stripped, the parent cannot).
 // Layout (#1525): the pipeline unit installs into <home>/pipeline-versions/<id>/ and <home>/pipeline is a link to the current one (pipeline/lib/installer.mjs), so a
-// process still running from the previous install keeps its own files. Old version folders are KEPT (removing them automatically: #1565).
+// process still running from the previous install keeps its own files. The installer never touches old version folders: `pipeline update` later moves them into pipeline-versions/.trash/ (#1565).
 // All decisions live in pipeline/lib/installer.mjs; this file does the disk work, the report and the exit code.
 // PIPELINE_INSTALL_NO_PROBES=1 skips the claude/codex/gh version probes (tests and CI).
 // PIPELINE_INSTALL_RETIRED_SKILLS=a,b (a test seam: honoured only with PIPELINE_TEST_MODE=1, like the other seams) adds skill names to I.RETIRED_SKILLS.
@@ -198,7 +198,7 @@ function refuseForeignVersionsRoot(home) {
 
 // The pipeline unit goes in as a new folder pipeline-versions/<id>/ and <home>/pipeline is switched to it (#1525, pipeline/lib/installer.mjs): a process already running keeps
 // loading its own version's files. A real directory (the old layout) or a link that is not ours is moved aside first, exactly like swapIn does (kept in backups/ under keepOld),
-// and that one swap is the only one with a gap. A link of ours is replaced in one step; the old version folder stays (nothing removes it: #1565).
+// and that one swap is the only one with a gap. A link of ours is replaced in one step; the old version folder stays here (`pipeline update` moves it into pipeline-versions/.trash/ later: #1565).
 function swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha }) {
   refuseForeignVersionsRoot(home);
   const target = I.unitTarget(home, unit);
@@ -559,7 +559,7 @@ function doUninstall(ctx) {
   }
   if (manifest && !throughForeignLink(I.MANIFEST_REL)) removeInstalledFile(home, I.MANIFEST_REL, keep);
   // The versioned layout (#1525): our link and the CURRENT version folder go, as the installed pipeline unit does in a real directory. Every other folder in pipeline-versions/
-  // stays (old versions are kept: their removal is #1565), and so does pipeline-versions/ while it holds anything. What the owner added to the current version stays too: then that
+  // stays (old versions, and the .trash/ that `pipeline update` moves them into, are the owner's to delete by hand: #1565), and so does pipeline-versions/ while it holds anything. What the owner added to the current version stays too: then that
   // folder and the link stay (reported below). pipelineLayout only says 'ours' when pipeline-versions/ is a real directory of this home, so the rmdirs below stay inside it.
   if (layout.kind === 'ours') {
     try {
@@ -574,7 +574,7 @@ function doUninstall(ctx) {
   for (const left of ['pipeline', ...(layout.kind === 'ours' ? ['pipeline-versions'] : []), ...I.SKILLS.map((s) => `skills/${s}`)]) {
     if (!I.lexists(I.fromRel(home, left))) continue;
     warnings.push(left === 'pipeline-versions'
-      ? 'left pipeline-versions/ in place: it holds old pipeline versions (kept, see #1565) or files that claude-pipeline did not install'
+      ? 'left pipeline-versions/ in place: it holds old pipeline versions and .trash/ (delete them by hand when you like) or files that claude-pipeline did not install'
       : `left ${left}/ in place: it holds files that claude-pipeline did not install`);
   }
   return {
