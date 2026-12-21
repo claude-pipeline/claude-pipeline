@@ -727,8 +727,9 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
       }
     }
     // The free test-only round rests on the state (no other free test-only round) and on the trusted config's globs and limit: both are read again, and the very range it was shown must still qualify (#728).
-    if (adm.testOnly && !isTestOnlyRound({ state: fresh, review: adm.review, baseMergeOwed: baseMergeConfirmItems(fresh, head, o), largeBinaries: adm.largeBinaries, head, ...testOnlyBounds(root, config, adm.rated.trustedFork) }, o)) {
-      throw new Fail(EXIT.USAGE, { ok: false, error: 'test-only-changed', message: 'the round no longer qualifies as a test-only round (another free test-only round was recorded, or the trusted config changed while Codex was reviewing); run the round again' });
+    if (adm.testOnly && (!isTestOnlyRound({ state: fresh, review: adm.review, baseMergeOwed: baseMergeConfirmItems(fresh, head, o), largeBinaries: adm.largeBinaries, head, ...testOnlyBounds(root, config, adm.rated.trustedFork) }, o)
+      || !decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh }))) {
+      throw new Fail(EXIT.USAGE, { ok: false, error: 'test-only-changed', message: 'the round no longer qualifies as a test-only round (another free test-only round was recorded, a published decision changed, or the trusted config changed while Codex was reviewing); run the round again' });
     }
     if (!fresh && adm.slug === undefined) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'state-changed', message: '.review/state.json disappeared while Codex was reviewing; run the round again' });

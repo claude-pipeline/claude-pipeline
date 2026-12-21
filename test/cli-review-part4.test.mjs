@@ -1487,3 +1487,30 @@ test('codex-review: an item marked fixed by a base merge while the test-only rev
   assert.equal(r.json.error, 'test-only-changed');
   assert.equal(w.state().rounds.length, 2, 'no round recorded');
 });
+
+// Failure caught (#728 R2-B1): the decisions comparison ignored implementedVia, so a copy holding an ordinary fix mark read as "published" while the PR held the same item as fixed through other files (a confirmation owed), and the round was free.
+test('codex-review: a test-only round stays counted when the published copy of an implemented item says it was fixed through other files', (t) => {
+  const w = acceptedWorld(t);
+  editState(w, (s) => { Object.assign(s.rounds[0].items[0], { implemented: true, implementedAfterRound: 1 }); });
+  const published = structuredClone(w.state());
+  published.rounds[0].items[0].implementedVia = 'other-files';
+  w.setGh([...GH, commentsEntry([triageNote(published)])]);
+  const head2 = testCommit(w, 5);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  assert.equal(w.state().rounds[1].testOnly, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#728 R2-B2): the record-time re-check read only the local state, so a decision that stopped matching the published ones while Codex ran still recorded a free round.
+test('codex-review: a decision that no longer matches the published ones while the test-only reviewer runs is refused under the lock (test-only-changed), nothing recorded', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  deferRound1(w);
+  w.setGh([...GH, commentsEntry([triageNote(structuredClone(w.state()))])]);
+  const head2 = testCommit(w, 5);
+  const during = `node "${join(here, 'helpers', 'reaccept-during.mjs')}" "${join(w.repo.dir, '.review', 'state.json')}"`;
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head2, env: { FAKE_CODEX_DURING: during } });
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'test-only-changed');
+  assert.equal(w.state().rounds.length, 1, 'no round recorded');
+});
