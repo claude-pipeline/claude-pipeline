@@ -1189,6 +1189,8 @@ pipeline update [--claude-home DIR] [--check] [--json]
                      the install is complete, unmodified and identical to main (allowed inside Claude Code)
   --json             no progress text on stderr (the result is always one JSON object on stdout)
   Refuses inside Claude Code (run it in your own terminal) unless --check or PIPELINE_ADMIN=1.
+  Afterwards (also for --scheduled) old version folders in <home>/pipeline-versions/ move, whole, into <home>/pipeline-versions/.trash/: after 1 hour when no live work is
+  found, after 3 days whatever runs. Nothing is deleted; empty .trash/ by hand whenever you like.
 pipeline update --scheduled [--claude-home DIR] [--json]
   What the unattended auto-update job runs (also refused inside Claude Code): nothing when current (silent); when behind, downloads
   main and installs it only if no pipeline command or detached job is running right then (a session between steps does not wait the update;
