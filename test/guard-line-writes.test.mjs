@@ -376,6 +376,11 @@ test('#1619: an inline program given through a cluster with digits (perl -0777ne
   for (const l of ["perl -0777pi.bak -e 's/a/b/' n.sh", "perl -pi.bak -e 's/a/b/' n.sh", "ruby -pi.bak -e 'x' n.sh", "perl --in-place=.bak -pe 's/a/b/' n.sh"]) assert.deepEqual(bakOf(l), ['n.sh.bak'], l);
   assert.equal(writesOf(simpleCommands("perl -0777pi'*.bak' -e 's/a/b/' n.sh")).unmodelled.has(0), true);
   assert.deepEqual(bakOf("perl -0777pi -e 's/a/b/' n.sh"), []); // (no suffix: no copy)
+  // R2-B1: a suffix that ends in `e` (`.save`) is no `-e` option taking the file name: the edit and the backup are still recorded (failure: targets empty, command "modelled" with no record)
+  const editOf = (l) => writesOf(simpleCommands(l)).recs.filter((r) => r.edit).map((r) => r.dest);
+  for (const l of ["perl -0777i.save -pe 's/a/b/' n.sh", "perl -pe 's/a/b/' -0777i.save n.sh", "ruby -pi.save -e 'x' n.sh"]) { assert.deepEqual(editOf(l), ['n.sh'], l); assert.deepEqual(bakOf(l), ['n.sh.save'], l); }
+  // lock (passes without a change): perl's -E program word is not taken as a target (`-E` is no value option here, so the program is the first operand that is dropped)
+  assert.deepEqual(editOf("perl -i -E 'say 1' n.sh m.sh"), ['n.sh', 'm.sh']);
 });
 
 test('h: a write that only MAY be the script never makes it "built from pieces": its content is the unknown-content signal', () => {

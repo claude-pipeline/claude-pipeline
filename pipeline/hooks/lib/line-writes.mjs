@@ -641,7 +641,9 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
       const copies = targets.flatMap((dest) => bk.sufs.map((suf) => ({ idx, dest: dest + suf, backup: true, items: [{ file: dest }] })));
       return orAnywhere([...targets.map((dest) => unknown(dest, { edit: true, sed: { args, word: dest, posix: Object.keys({ ...cmd.env, ...lineEnv }).includes('POSIXLY_CORRECT') } })), ...wfiles.map((dest) => unknown(dest)), ...copies], idx, bk.odd);
     }
-    const { pos, opts } = getopt(args, 'eIlF', ['expression', 'file', 'line-length']);
+    // Why: the rest of an in-place word after its `i` is the backup suffix, not more switches (`-0777i.save`: the `e` of `.save` is no -e taking the file name), so getopt sees the word only up to its `i`
+    const cut = args.map((a) => (PERL_IN_PLACE.test(a) ? a.slice(0, a.indexOf('i') + 1) : a));
+    const { pos, opts } = getopt(cut, 'eIlF', ['expression', 'file', 'line-length']);
     const hasProgram = hasOpt(opts, 'e', 'f', 'expression', 'file');
     const targets = hasProgram ? pos : pos.slice(1);
     // Why: perl / ruby -i[SUF] / --in-place=SUF first copies the file's ORIGINAL text to FILE+SUF, as sed does (`perl -0777pi.bak -e 's/a/b/' n.sh; bash n.sh.bak`): a record that holds the pre-edit text.
