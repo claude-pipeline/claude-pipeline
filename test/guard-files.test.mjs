@@ -2376,6 +2376,24 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
     assert.equal(r.decision, 'deny', cmd);
     assert.match(r.reason, /arithmetic context/, cmd);
   }
+  // the shell forms the quote lead-in is for: an option cluster with `c` (also after other options), a path to the shell, `builtin` / `command` before eval
+  for (const cmd of [`sh -ec 'let x=1' ${P}`, `zsh -l -c "let x=1" ${P}`, `/bin/bash -c 'integer x=1' ${P}`, `command eval 'let x=1'; cat ${P}`, `builtin eval " let x=1"; cat ${P}`]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /arithmetic context/, cmd);
+  }
+  // R1-B2 / R1-F1: a quote before `let` is no arithmetic where no evaluating command opens it: a regex search for declarations, a node -e program that starts with `let`, a lister behind a `cd`.
+  // Failure caught: `rg -n 'let \w+' ~/.claude/pipeline` and `… | node -e "let s='';process.stdin.on('data',d=>s+=d)"` refused as "arithmetic context" (they pass on the merge base)
+  for (const cmd of [
+    `rg -n 'let \\w+' ~/.claude/pipeline`,
+    `node ~/.claude/pipeline/bin/pipeline.mjs job wait x --run-id y | node -e "let s='';process.stdin.on('data',d=>s+=d)"`,
+    `grep -h '"round"' .review/state.json | node -e 'let s="";process.stdin.on("data",d=>s+=d)'`,
+    `node -e "let n=0;const r=require('./.review/state.json');console.log(n)"`,
+    `cd /repo && grep -n 'let x' ${P}`, `rg -n "let x" ${P}`,
+  ]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.doesNotMatch(r.reason ?? '', /arithmetic context/, cmd);
+  }
 });
 
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
