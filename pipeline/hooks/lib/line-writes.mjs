@@ -158,7 +158,7 @@ const PS_WRITERS = new Set(['set-content', 'add-content', 'out-file', 'new-item'
 // (#1619: a perl / ruby switch cluster with digits, `-0777ne` / `-W2pe` / `-l0pe` / `-0pi`, is one cluster as in shell-parse.mjs's DIGIT_INLINE_SWITCH: each digit run is taken whole, so it parses one way only: linear, no backtracking blow-up)
 const SWITCH_CLUSTER = '(?:[A-Za-z]*|(?=[^-]*\\d)(?:[adnpsSuUvwy]|W(?:[0-2]|(?![0-2]))|T\\d*(?!\\d)|0[0-7]*(?![0-7])|l[0-7]*(?![0-7]))*)';
 const PERL_IN_PLACE = new RegExp(`^-${SWITCH_CLUSTER}i`);
-const INLINE_RUNNERS = { node: /^(?:-e|-p|--eval|--print)$/, nodejs: /^(?:-e|-p|--eval|--print)$/, deno: /^eval$/, bun: /^(?:-e|--eval)$/, python: /^-c$/, python3: /^-c$/, perl: new RegExp(`^-${SWITCH_CLUSTER}e$`), ruby: new RegExp(`^-${SWITCH_CLUSTER}e$`), php: /^-r$/ };
+const INLINE_RUNNERS = { node: /^(?:-e|-p|--eval|--print)$/, nodejs: /^(?:-e|-p|--eval|--print)$/, deno: /^eval$/, bun: /^(?:-e|--eval)$/, python: /^-c$/, python3: /^-c$/, perl: new RegExp(`^-${SWITCH_CLUSTER}[eE]$`), ruby: new RegExp(`^-${SWITCH_CLUSTER}e$`), php: /^-r$/ };
 
 // curl: the short options that take a value (the rest are switches), the long options that name an output file, the long switches and value options we
 // know. Anything else (an unknown long option, a config file -K, `-:` groups) is not certain: null, the command is unmodelled.
@@ -643,7 +643,19 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
     }
     const { pos, opts } = getopt(args, 'eIlF', ['expression', 'file', 'line-length']);
     const hasProgram = hasOpt(opts, 'e', 'f', 'expression', 'file');
-    return (hasProgram ? pos : pos.slice(1)).map((dest) => unknown(dest, { edit: true }));
+    const targets = hasProgram ? pos : pos.slice(1);
+    // Why: perl / ruby -i[SUF] / --in-place=SUF first copies the file's ORIGINAL text to FILE+SUF, as sed does (`perl -0777pi.bak -e 's/a/b/' n.sh; bash n.sh.bak`): a record that holds the pre-edit text.
+    // The suffix is what follows the first `i` of the word; one with a * or / (or only known at run time) puts the copy where we cannot tell: it may be anywhere
+    const sufs = new Set();
+    let odd = false;
+    for (const a of args) {
+      const v = a.startsWith('--in-place=') ? a.slice('--in-place='.length) : PERL_IN_PLACE.test(a) ? a.replace(/^-[^i]*i/, '') : '';
+      if (v === '') continue;
+      if (dynamic(v) || !PLAIN_SUFFIX.test(v)) odd = true;
+      else sufs.add(v);
+    }
+    const copies = targets.flatMap((dest) => [...sufs].map((suf) => ({ idx, dest: dest + suf, backup: true, items: [{ file: dest }] })));
+    return orAnywhere([...targets.map((dest) => unknown(dest, { edit: true })), ...copies], idx, odd);
   }
   if (name === 'tar' || name === 'bsdtar' || name === 'gtar') {
     const first = args[0] ?? '';

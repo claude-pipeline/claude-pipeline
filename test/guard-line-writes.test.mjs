@@ -368,6 +368,14 @@ test('#1619: an inline program given through a cluster with digits (perl -0777ne
   assert.equal(inlineOf(`perl -0777n ok.sh`).length, 0); // (a cluster that carries no program is none)
   // a cluster that ends in -i is an in place edit (an unknown piece), digits or not
   for (const sw of ['-pi', '-0pi', '-0777pi', '-l0pi']) assert.equal(writesOf(simpleCommands(`perl ${sw} -e 's/a/b/' ok.sh`)).recs.some((r) => r.edit), true, sw);
+  // R1-B3: perl's -E is -e with features, so `-0777nE` / `-E` carry a program too (ruby's -E takes an encoding value, so it does not)
+  for (const sw of ['-E', '-0777nE']) assert.equal(inlineOf(`perl ${sw} 'open(F,">ok.sh")' in.txt; bash ok.sh`).length, 1, `perl ${sw}`);
+  assert.equal(inlineOf(`ruby -E 'File.write("ok.sh", "x")' in.txt`).length, 0);
+  // R1-B1: an in-place word with a suffix (`-0777pi.bak`, `-pi.bak`, ruby too) also copies the old text to FILE+SUF, as sed -i.SUF does: a backup record; a suffix that is a pattern may land anywhere
+  const bakOf = (l) => writesOf(simpleCommands(l)).recs.filter((r) => r.backup).map((r) => r.dest);
+  for (const l of ["perl -0777pi.bak -e 's/a/b/' n.sh", "perl -pi.bak -e 's/a/b/' n.sh", "ruby -pi.bak -e 'x' n.sh", "perl --in-place=.bak -pe 's/a/b/' n.sh"]) assert.deepEqual(bakOf(l), ['n.sh.bak'], l);
+  assert.equal(writesOf(simpleCommands("perl -0777pi'*.bak' -e 's/a/b/' n.sh")).unmodelled.has(0), true);
+  assert.deepEqual(bakOf("perl -0777pi -e 's/a/b/' n.sh"), []); // (no suffix: no copy)
 });
 
 test('h: a write that only MAY be the script never makes it "built from pieces": its content is the unknown-content signal', () => {
