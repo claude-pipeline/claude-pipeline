@@ -2550,6 +2550,30 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   assert.equal(bash('npm ci', { ...nm, cwd: '/home/u/other' }), 'allow', 'npm ci elsewhere');
 });
 
+// #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
+// treated the hook as allowing. A clock that jumps past the deadline at the first link check must end the evaluation in the fail-closed "took too long" denial, with no further link check.
+test('#1598 the link-target walk polls the evaluation deadline between link checks: a deadline passing mid-walk denies (never allows) and the walk stops reading', () => {
+  const S = '/home/u/.claude/scripts';
+  const names = Array.from({ length: 300 }, (_, i) => `f${i}.sh`);
+  const run = (clockStep) => {
+    let t = 1_000;
+    let reads = 0;
+    const r = evaluateBashForFiles('echo hi', {
+      ...LINUX, cwd: '/repo', now: () => t, cpu: () => t, wall0: 0, // (the injected clock: every cheap line costs nothing, a link check costs `clockStep`)
+      readDir: (d) => (d === S ? names : null),
+      readlink: () => { reads++; t += clockStep; return null; },
+    });
+    return { r, reads };
+  };
+  const slow = run(60_000);
+  assert.equal(slow.r.decision, 'deny', slow.r.reason);
+  assert.match(slow.r.reason, /took too long/);
+  assert.ok(slow.reads <= 2, `the walk went on after the deadline: ${slow.reads} link checks`);
+  const fast = run(0); // (the same tree on a clock that stands still is walked in full and allowed)
+  assert.equal(fast.r.decision, 'allow', fast.r.reason);
+  assert.ok(fast.reads >= 300, `${fast.reads} link checks`);
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';

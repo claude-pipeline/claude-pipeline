@@ -252,10 +252,11 @@ const WALK_DEPTH = 3;
 const WALK_ENTRIES = 512;
 const WALK_FIRST = new Set(['scripts', 'hooks', 'pipeline-local', 'settings.json', 'settings.local.json']);
 const MAX_LINK_HOPS = 8; // (as realResolve)
-function linkTargetRoots(lexRoots, api, readDir) {
+function linkTargetRoots(lexRoots, api, readDir, budget) {
   const out = [];
   let left = WALK_ENTRIES;
-  const readLink = (p) => { try { const l = api.readlink(p); return typeof l === 'string' && l ? l : null; } catch { return null; } };
+  // (#1598: the evaluation's deadline is read before each lookup of the disk, so a slow disk ends the walk with the usual GuardLimit denial instead of running past the hook timeout; the throw is never swallowed by the catch below)
+  const readLink = (p) => { checkDeadline(budget); try { const l = api.readlink(p); return typeof l === 'string' && l ? l : null; } catch { return null; } };
   const ordered = [...lexRoots.filter((r) => WALK_FIRST.has(posix.basename(r))), ...lexRoots.filter((r) => !WALK_FIRST.has(posix.basename(r)))];
   const follow = (entry) => {
     let cur = entry;
@@ -264,20 +265,23 @@ function linkTargetRoots(lexRoots, api, readDir) {
       if (link === null) return;
       const l = toPosix(link).replace(DEVICE_PREFIX, '');
       // (R1-B1: a relative link is read from the folder the link file really sits in: its folder may itself be a link, and `..` climbs out of the real one)
-      const target = pathsFor().normalize(isAbs(l) ? l : pathsFor().join(realResolve(pathsFor().dirname(cur), api), l));
+      const target = pathsFor().normalize(isAbs(l) ? l : pathsFor().join(realResolve(pathsFor().dirname(cur), api, 0, budget), l));
       // the spelling as written; where the link file really sits (its folder resolved, the name kept: a hop is a file that must not be retargeted); and, at the end of the chain, the resolved target
-      out.push(target, pathsFor().join(realResolve(pathsFor().dirname(target), api), posix.basename(target)));
-      if (readLink(target) === null) { out.push(realResolve(target, api)); return; }
+      out.push(target, pathsFor().join(realResolve(pathsFor().dirname(target), api, 0, budget), posix.basename(target)));
+      if (readLink(target) === null) { out.push(realResolve(target, api, 0, budget)); return; }
       cur = target;
     }
   };
   for (const root of ordered) {
-    let level = Array.isArray(readDir(root)) ? [root] : [];
+    const top = readDir(root);
+    if (Array.isArray(top)) checkDeadline(budget); // (a folder that is not there costs nothing, so no clock reading for it)
+    let level = Array.isArray(top) ? [root] : [];
     for (let depth = 0; depth < WALK_DEPTH && level.length && left > 0; depth++) {
       const next = [];
       for (const dir of level) {
         const names = readDir(dir);
         if (!Array.isArray(names)) continue;
+        checkDeadline(budget);
         for (const name of names) {
           if (left-- <= 0) break;
           if (typeof name !== 'string') continue;
@@ -326,6 +330,7 @@ function defaultReadBytes(file) {
 }
 
 function makeCtx(opts) {
+  const budget = opts._budget ?? newEvalBudget(opts.now, opts.cpu, opts.wall0); // (made first: the link walk below reads its deadline)
   const platform = opts.platform ?? process.platform;
   drivePaths = platform === 'win32';
   const homeNative = opts.home || os.homedir();
@@ -353,7 +358,7 @@ function makeCtx(opts) {
   const lexAncestors = ANCESTOR_REL.map((r) => `${base}/${r}`);
   // (a caller that fakes the file system without a directory reader gets no walk of the real disk, as for lstat above)
   // (R1-F1: one walk per evaluation, not per frame of it: kept on the evaluation's budget, by the roots and the platform, and only where the disk is read as is; an injected reader is never cached)
-  const walk = () => unique(linkTargetRoots(lexRoots, api, opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir)));
+  const walk = () => unique(linkTargetRoots(lexRoots, api, opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir), budget));
   const cacheable = opts._budget && !opts.readDir && !opts.readlink && !opts.existsSync && !opts.realpath;
   let linked;
   if (cacheable) {
@@ -533,7 +538,7 @@ function makeCtx(opts) {
     readHead: opts.readHead ?? defaultReadHead, // the first bytes of a file readText refused (over the cap)
     ignoreUnmodelled: opts._ignoreUnmodelled === true, // inside a real-home startup file's judgment: see judgeStartupFile
     frames: opts._frames ?? [], // the files each command list being evaluated writes (see line-writes.mjs), outermost first
-    budget: opts._budget ?? newEvalBudget(opts.now, opts.cpu, opts.wall0), // script reads, deadline and expansion allowance of this evaluation (shared with nested calls)
+    budget, // script reads, deadline and expansion allowance of this evaluation (shared with nested calls)
     readDir: opts.readDir ?? defaultReadDir,
     nodePrefix: opts.nodePrefix, // #89 t3: where this node binary's npm keeps its global configuration; undefined: from process.execPath, null: none (tests)
     admin: (opts.env ?? process.env).PIPELINE_ADMIN === '1',
