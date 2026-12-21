@@ -80,15 +80,15 @@ export const decisionsPublished = ({ gh, pr, state }) => {
 };
 
 // Is the next round's catch-up prediction the one admission would make (#716)? The prediction (round-status.mjs#predictNextRound) models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
-// assumes the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok: admission's free test round needs it, roundConfigs) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
+// assumes, for a free test round only (`testOnly`: admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
 // unreadable is false (the ask then stays, worded as conditional). Reads git and GitHub, writes nothing.
-export async function catchUpIsCertain({ root, config, gh, pr, state, head }) {
+export async function catchUpIsCertain({ root, config, gh, pr, state, head, testOnly = false }) {
   try {
     const view = gh.prView(pr, ['baseRefName']);
     const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
     const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
     const escalated = state.rounds.length > 0 && state.reviewer === 'judge' && rated.reviewer === 'fable';
-    return prBase === rated.defaultBranch && rated.untrusted === null && rated.baseConfig?.ok === true && !escalated && decisionsArePublished({ gh, pr, state });
+    return prBase === rated.defaultBranch && rated.untrusted === null && (!testOnly || rated.baseConfig?.ok === true) && !escalated && decisionsArePublished({ gh, pr, state });
   } catch {
     return false;
   }

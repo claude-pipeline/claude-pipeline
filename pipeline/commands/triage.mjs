@@ -1228,7 +1228,7 @@ async function roundRequest(rest, ctx) {
       warnings.push(`the next-round prediction could not be computed (${asciiLine(err?.message, 160)})`);
     }
     // Only when admission would see it the same way (the real base branch, no escalation, the published decisions): otherwise the round may be a counted one, and the ask stays (its prediction line is worded as conditional).
-    if ((nextRound?.catchUp === true || nextRound?.testOnly === true) && await catchUpIsCertain({ root, config, gh, pr, state, head })) return refuse(`round ${n} is a ${nextRound.catchUp === true ? 'catch-up' : 'free test-only'} round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
+    if ((nextRound?.catchUp === true || nextRound?.testOnly === true) && await catchUpIsCertain({ root, config, gh, pr, state, head, testOnly: nextRound.catchUp !== true })) return refuse(`round ${n} is a ${nextRound.catchUp === true ? 'catch-up' : 'free test-only'} round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
     const line = `🔁 Extra review round needed #${pr}: round ${k} · head ${head.slice(0, 12)} · repo ${slug}`;
     let shown = {};
     let longReview = null; // counted round 6 or later: the last rounds' findings and the blocking-loop flag (round-ask.mjs#longReviewOf)
