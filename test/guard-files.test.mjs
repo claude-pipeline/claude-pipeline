@@ -2572,6 +2572,17 @@ test('#1598 the link-target walk polls the evaluation deadline between link chec
   const fast = run(0); // (the same tree on a clock that stands still is walked in full and allowed)
   assert.equal(fast.r.decision, 'allow', fast.r.reason);
   assert.ok(fast.reads >= 300, `${fast.reads} link checks`);
+  // R1-B1: a tree of ordinary files (no link, so a failed folder read for each of up to 512 entries) is polled too: the disk calls stop within a few reads of the deadline
+  let dirReads = 0;
+  let t = 1_000;
+  const plain = evaluateBashForFiles('echo hi', {
+    ...LINUX, cwd: '/repo', now: () => t, cpu: () => t, wall0: 0,
+    readDir: (d) => { if (d.startsWith(`${S}/`)) { dirReads++; t += 60_000; } return d === S ? names : null; }, // (the slow reads are the failed ones: each ordinary file)
+    readlink: () => null,
+  });
+  assert.equal(plain.decision, 'deny', plain.reason);
+  assert.match(plain.reason, /took too long/);
+  assert.ok(dirReads <= 3, `${dirReads} folder reads after the deadline`);
 });
 
 // #1606: failure caught = `rsync -a --delete /tmp/empty/ .setup/` empties the folder that holds a linked script (memory-sync.sh), so the protected link dangles and the next scheduled run loses its script. The rsync

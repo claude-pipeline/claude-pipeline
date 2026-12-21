@@ -273,15 +273,14 @@ function linkTargetRoots(lexRoots, api, readDir, budget) {
     }
   };
   for (const root of ordered) {
-    const top = readDir(root);
-    if (Array.isArray(top)) checkDeadline(budget); // (a folder that is not there costs nothing, so no clock reading for it)
-    let level = Array.isArray(top) ? [root] : [];
+    checkDeadline(budget); // (#1598 R1-B1: the clock is read before each folder read, a missing root or an ordinary file included: each is a disk call)
+    let level = Array.isArray(readDir(root)) ? [root] : [];
     for (let depth = 0; depth < WALK_DEPTH && level.length && left > 0; depth++) {
       const next = [];
       for (const dir of level) {
+        checkDeadline(budget);
         const names = readDir(dir);
         if (!Array.isArray(names)) continue;
-        checkDeadline(budget);
         for (const name of names) {
           if (left-- <= 0) break;
           if (typeof name !== 'string') continue;
@@ -358,7 +357,8 @@ function makeCtx(opts) {
   const lexAncestors = ANCESTOR_REL.map((r) => `${base}/${r}`);
   // (a caller that fakes the file system without a directory reader gets no walk of the real disk, as for lstat above)
   // (R1-F1: one walk per evaluation, not per frame of it: kept on the evaluation's budget, by the roots and the platform, and only where the disk is read as is; an injected reader is never cached)
-  const walk = () => unique(linkTargetRoots(lexRoots, api, opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir), budget));
+  // (R1-B2 of #1598: the owner's admin switch allows everything and is answered before any judgement, so it must not meet the walk's deadline refusal first: no walk then, as the MCP entry point reads the flag before it builds a context)
+  const walk = () => ((opts.env ?? process.env).PIPELINE_ADMIN === '1' ? [] : unique(linkTargetRoots(lexRoots, api, opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir), budget)));
   const cacheable = opts._budget && !opts.readDir && !opts.readlink && !opts.existsSync && !opts.realpath;
   let linked;
   if (cacheable) {
