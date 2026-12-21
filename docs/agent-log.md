@@ -634,3 +634,4 @@ full record.
 - 2026-12-21 · #1616 · Live-DB auto-apply: a marked file with Windows line endings is still told to wait for the deploy (#1574) · risk high · rounds 4 · arbiter 4 (opus 1) · awaiting-owner-merge · Codex 7d: 755 runs (269 high)
 - 2026-12-21 · #1617 · Merge question: the What was done line survives a template quoted in a code block (#1568) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 4) · awaiting-owner-merge · Codex 7d: 770 runs (274 high)
 - 2026-12-21 · #1634 · Guard: a let / integer word right after a quote is read as arithmetic (#1621) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 775 runs (277 high)
+- 2026-12-21 · #1635 · Old pipeline version folders move to a trash folder instead of piling up (#1565) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 4) · needs-human · Codex 7d: 786 runs (283 high)
