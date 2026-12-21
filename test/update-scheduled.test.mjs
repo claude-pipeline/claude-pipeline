@@ -1070,3 +1070,20 @@ test('R2-F1: with a short, fixed-length status path the whole pointer fits (comm
   assert.ok(n.banner.length <= BANNER_MAX, `${n.banner.length}`);
   assert.ok(n.banner.endsWith(`Fix that: run: ${cmd} (or see ${statusPath}).`), n.banner);
 });
+
+// #1565: failure caught = the installed job (--json, where `say` writes nothing) moving or failing to move old version folders with no trace in its log, and a failed move failing the run.
+test('#1565 a scheduled run that moved folders or got warnings says so in its --json result (capped at 10 warnings), and a move that throws changes nothing', async () => {
+  const t = rig({ id: pristine(SHA_A), main: { ok: true, sha: SHA_A, via: 'gh' } });
+  const quiet = await t.go({ moveVersions: () => ({ moved: [], kept: [], warnings: [], trash: '/t' }) });
+  assert.equal(quiet.silent, true, 'nothing moved, nothing said: still the silent current run');
+  assert.equal('trashedVersions' in quiet.output, false);
+  const warnings = Array.from({ length: 12 }, (_, i) => `warning ${i}`);
+  const loud = await t.go({ moveVersions: () => ({ moved: ['v1', 'v2'], kept: [], warnings, trash: '/t' }) });
+  assert.equal(loud.exitCode, 0);
+  assert.equal(loud.silent, undefined, 'a run that moved something is not silent');
+  assert.deepEqual(loud.output.trashedVersions, ['v1', 'v2']);
+  assert.deepEqual(loud.output.trashWarnings, [...warnings.slice(0, 10), '(+2 more)']);
+  assert.equal(loud.output.action, 'none');
+  const broken = await t.go({ moveVersions: () => { throw new Error('disk gone'); } });
+  assert.deepEqual([broken.exitCode, broken.silent, broken.output.action], [0, true, 'none']);
+});

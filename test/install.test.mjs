@@ -7,14 +7,14 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, cpSync,
-  realpathSync, symlinkSync, lstatSync, chmodSync, statSync,
+  realpathSync, symlinkSync, lstatSync, chmodSync, statSync, renameSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname, delimiter, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tryAcquire, release, inspect } from '../pipeline/lib/locks.mjs';
-import { switchLink } from '../pipeline/lib/installer.mjs';
+import { moveRetiredVersions, switchLink } from '../pipeline/lib/installer.mjs';
 import {
   mergeSettings, removeOurSettings, isOurHandler, ourAllowEntries, renameWithRetry, collectDiagnostics,
   installLockName, shellRcPaths, parseArgs, buildPlan, walkFiles, safeManifestKey, GUARD_FILES_MATCHER, GUARD_GIT_MATCHER, HOOK_LOADER, joinNative,
@@ -2360,7 +2360,7 @@ test('#1525 a link at <home>/pipeline that does not point into pipeline-versions
   assert.equal(existsSync(join(elsewhere, 'INSTALLED.json')), true, 'what it pointed at was not touched');
 });
 
-// Failure caught: an uninstall (or an install) deleting an OLD version folder: a process may still run from it, or the owner may have restored a backup into it; their removal is #1565.
+// Failure caught: an uninstall (or an install) deleting an OLD version folder: a process may still run from it, or the owner may have restored a backup into it; their removal is the owner's, by hand (#1565).
 test('#1525 --uninstall removes the link and the current version folder only: an old version folder stays, with a warning that names it kept', () => {
   const home = newHome();
   assert.equal(install(home, ['--json']).status, 0);
@@ -2373,12 +2373,16 @@ test('#1525 --uninstall removes the link and the current version folder only: an
   const oldName = ids.find((n) => n !== current);
   const oldDir = join(home, 'pipeline-versions', oldName);
   const oldFiles = listTree(oldDir);
+  // #1565: what `pipeline update` moved into .trash/ is the owner's to delete by hand; an uninstall leaves it as it leaves old folders.
+  mkdirSync(join(home, 'pipeline-versions', '.trash', 'older-version'), { recursive: true });
+  writeFileSync(join(home, 'pipeline-versions', '.trash', 'older-version', 'notes.txt'), 'x\n');
   const u = install(home, ['--uninstall', '--json']);
   assert.equal(u.status, 0, u.stderr + u.stdout);
   assert.equal(existsSync(pipelineLinkOf(home)), false);
-  assert.deepEqual(readdirSync(join(home, 'pipeline-versions')), [oldName], 'the current folder is gone, the old one is not');
+  assert.deepEqual(readdirSync(join(home, 'pipeline-versions')).sort(), ['.trash', oldName], 'the current folder is gone, the old one and .trash/ are not');
   assert.deepEqual(listTree(oldDir), oldFiles, 'and it is untouched');
-  assert.ok(JSON.parse(u.stdout).warnings.some((w) => /left pipeline-versions\/ in place.*old pipeline versions.*#1565/.test(w)));
+  assert.deepEqual(listTree(join(home, 'pipeline-versions', '.trash')), ['older-version/notes.txt']);
+  assert.ok(JSON.parse(u.stdout).warnings.some((w) => /left pipeline-versions\/ in place.*old pipeline versions.*\.trash\/.*by hand/.test(w)));
 });
 
 test('#1525 --uninstall with only the current version folder removes the link, the folder and pipeline-versions/ itself, with no warning', () => {
@@ -2605,4 +2609,116 @@ test('#1525 the CLI still runs its command in the junction gap when its entry pa
   const r = run(['version'], { script: cased, lead: ['--import', pathToFileURL(gap).href] });
   assert.equal(existsSync(link), false, 'the link was gone while the command started');
   assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
+});
+
+// ---- #1565: retired version folders move to pipeline-versions/.trash/ (moveRetiredVersions; nothing is ever deleted) ----------------------------------------------------
+const CURRENT_NAME = 'abc123def456-20261215T100000Z';
+const RETIRED_NAME = '111111111111-20261201T000000Z';
+const CURRENT_AT = Date.UTC(2026, 11, 15, 10, 0, 0);
+const HOUR_MS = 3600 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+// A home with a current version behind the <home>/pipeline link and one retired folder holding an owner-added file.
+function trashRig({ extra = [] } = {}) {
+  const home = scratch('cp-trash');
+  const versions = join(home, 'pipeline-versions');
+  for (const name of [CURRENT_NAME, RETIRED_NAME, ...extra]) {
+    mkdirSync(join(versions, name), { recursive: true });
+    writeFileSync(join(versions, name, 'INSTALLED.json'), '{}\n');
+  }
+  writeFileSync(join(versions, RETIRED_NAME, 'owner-notes.txt'), 'kept by the owner\n');
+  symlinkSync(join(versions, CURRENT_NAME), join(home, 'pipeline'), linkKind);
+  const lockDir = join(scratch('cp-trash-locks'), 'locks');
+  const move = (opts = {}) => moveRetiredVersions(home, { now: CURRENT_AT + 4 * DAY_MS, env: { PIPELINE_LOCK_DIR: lockDir }, ...opts });
+  return { home, versions, trash: join(versions, '.trash'), lockDir, move };
+}
+
+// Failure caught: an update that deletes a retired folder (or its owner-added files), or moves the folder the link points at.
+test('#1565 a retired folder past 3 days moves whole into .trash/ byte for byte, owner-added file included; the current folder and the link stay', () => {
+  const t = trashRig();
+  const before = listTree(join(t.versions, RETIRED_NAME));
+  assert.ok(before.includes('owner-notes.txt'));
+  const r = t.move();
+  assert.deepEqual([r.moved, r.warnings, r.trash], [[RETIRED_NAME], [], t.trash]);
+  assert.equal(existsSync(join(t.versions, RETIRED_NAME)), false);
+  assert.deepEqual(listTree(join(t.trash, RETIRED_NAME)), before);
+  assert.equal(readFileSync(join(t.trash, RETIRED_NAME, 'owner-notes.txt'), 'utf8'), 'kept by the owner\n');
+  assert.equal(realpathSync(join(t.home, 'pipeline')), join(t.versions, CURRENT_NAME));
+  assert.deepEqual(listTree(join(t.versions, CURRENT_NAME)), ['INSTALLED.json']);
+  assert.deepEqual(t.move().moved, [], 'a second run finds nothing left to move, and the trash folder is never a candidate');
+});
+
+// Failure caught: a running review losing the files its process loads later (the folder moved while work started from it still runs).
+test('#1565 under 1 hour a retired folder stays; between 1 hour and 3 days it moves only when the live-work scan comes back empty (a scan that lists work or throws = live)', () => {
+  const t = trashRig();
+  let asked = 0;
+  const young = t.move({ now: CURRENT_AT + 30 * 60 * 1000, scan: () => { asked += 1; return []; } });
+  assert.deepEqual([young.moved, young.kept], [[], [{ name: RETIRED_NAME, reason: 'too-new' }]]);
+  assert.equal(asked, 0, 'the scan is not asked when the answer cannot change');
+  const at = CURRENT_AT + 2 * HOUR_MS;
+  for (const scan of [() => [{ kind: 'review-lease' }], () => { throw new Error('scan overran'); }]) {
+    const r = t.move({ now: at, scan });
+    assert.deepEqual([r.moved, r.kept], [[], [{ name: RETIRED_NAME, reason: 'live-work' }]]);
+  }
+  assert.equal(existsSync(join(t.versions, RETIRED_NAME, 'owner-notes.txt')), true);
+  assert.deepEqual(t.move({ now: at, scan: () => [] }).moved, [RETIRED_NAME]);
+  const old = trashRig();
+  assert.deepEqual(old.move({ scan: () => { throw new Error('not asked'); } }).moved, [RETIRED_NAME], 'past 3 days it goes whatever runs, without asking');
+});
+
+// Failure caught: a move racing a link switch of an install that is writing right now.
+test('#1565 another install holding the write lock: nothing is moved, nothing is said; once it is released the move happens', () => {
+  const t = trashRig();
+  const held = tryAcquire(installLockName(t.home), { dir: t.lockDir });
+  assert.equal(held.acquired, true);
+  try {
+    const r = t.move();
+    assert.deepEqual([r.moved, r.warnings], [[], []]);
+    assert.equal(existsSync(t.trash), false);
+    assert.equal(existsSync(join(t.versions, RETIRED_NAME)), true);
+  } finally { release(held.lock); }
+  assert.deepEqual(t.move().moved, [RETIRED_NAME]);
+});
+
+// Failure caught: moving the owner's content (or a folder of another home) elsewhere by following a link in pipeline-versions/.
+test('#1565 a link at a folder name, and a link at .trash: nothing moves through it, a warning says so', () => {
+  const elsewhere = scratch('cp-elsewhere');
+  writeFileSync(join(elsewhere, 'mine.txt'), 'x\n');
+  const a = trashRig();
+  symlinkSync(elsewhere, join(a.versions, '222222222222-20261202T000000Z'), linkKind);
+  const ra = a.move();
+  assert.deepEqual(ra.moved, [RETIRED_NAME], 'the real folder still moves');
+  assert.ok(ra.warnings.some((w) => /222222222222-20261202T000000Z.*link/.test(w)), ra.warnings.join('|'));
+  assert.equal(lstatSync(join(a.versions, '222222222222-20261202T000000Z')).isSymbolicLink(), true, 'the link stays where it is');
+  assert.deepEqual(readdirSync(elsewhere), ['mine.txt']);
+  const b = trashRig();
+  const outside = scratch('cp-trash-target');
+  symlinkSync(outside, b.trash, linkKind);
+  const rb = b.move();
+  assert.deepEqual(rb.moved, []);
+  assert.ok(rb.warnings.some((w) => /not a real folder/.test(w)), rb.warnings.join('|'));
+  assert.deepEqual(readdirSync(outside), [], 'nothing went through the link');
+  assert.equal(existsSync(join(b.versions, RETIRED_NAME, 'owner-notes.txt')), true);
+});
+
+// Failure caught: a rename that replaces a folder trashed earlier under the same name.
+test('#1565 a name already taken in .trash: the folder goes to <name>.1 and the earlier one is untouched', () => {
+  const t = trashRig();
+  mkdirSync(join(t.trash, RETIRED_NAME), { recursive: true });
+  writeFileSync(join(t.trash, RETIRED_NAME, 'earlier.txt'), 'earlier\n');
+  const r = t.move();
+  assert.deepEqual(r.moved, [RETIRED_NAME]);
+  assert.deepEqual(listTree(join(t.trash, RETIRED_NAME)), ['earlier.txt']);
+  assert.equal(readFileSync(join(t.trash, `${RETIRED_NAME}.1`, 'owner-notes.txt'), 'utf8'), 'kept by the owner\n');
+});
+
+// Failure caught: a move that fails (a process holds the folder on Windows, another volume) failing or aborting the update.
+test('#1565 a rename that fails: that folder stays with one warning, the others still move, and nothing throws', () => {
+  const second = '333333333333-20261203T000000Z';
+  const t = trashRig({ extra: [second] });
+  const r = t.move({ rename: (from, to) => { if (from.endsWith(RETIRED_NAME)) throw Object.assign(new Error('busy'), { code: 'EXDEV' }); renameSync(from, to); } });
+  assert.deepEqual(r.moved, [second]);
+  assert.deepEqual(r.kept, [{ name: RETIRED_NAME, reason: 'rename-failed' }]);
+  assert.equal(r.warnings.length, 1);
+  assert.match(r.warnings[0], new RegExp(`${RETIRED_NAME}.*EXDEV`));
+  assert.equal(existsSync(join(t.versions, RETIRED_NAME, 'owner-notes.txt')), true);
 });
