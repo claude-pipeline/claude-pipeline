@@ -1067,8 +1067,15 @@ test('whatWasDoneOf: heading look-alikes inside certain top-level fences no long
   assert.equal(whatWasDoneOf('~~~\n~~~ <!-- literal -->\n## In plain English\nExample only.\n## Notes\n~~~'), null);
   assert.equal(whatWasDoneOf('x\r~~~\n## In plain English\nExample\n~~~'), null);
   assert.equal(whatWasDoneOf('a <!--\n~~~\n-->\n## In plain English\nExample\n~~~'), null);
-  // an ordinary comment elsewhere (or inside the section) still leaves the real row
-  assert.equal(whatWasDoneOf('<!-- template note -->\n## In plain English\nReal. <!-- hint -->\n\n## Tests\nx'), 'Real.');
+  // owner rule (cp #1617 round 4): a comment anywhere, closed or not, in code or not, means no row (a missing row is safe, a wrong one is not)
+  assert.equal(whatWasDoneOf('<!-- template note -->\n## In plain English\nReal. <!-- hint -->\n\n## Tests\nx'), null);
+  // failure caught (R4-B1): a multi-line comment closed by `-->~~~` put a fence at column 0 in the stripped text, so the summary ran past `## Notes`
+  assert.equal(whatWasDoneOf('## In plain English\nReal. <!-- note\n-->~~~\n## Notes\nUnrelated.'), null);
+  // failure caught (R4-B2): a `<!--` inside an inline code span was stripped through the `-->` after it, hiding the `<pre>` that holds the literal heading
+  assert.equal(whatWasDoneOf('Example: `<!--`\n\n<pre>\n-->\n## In plain English\nExample only.\n## Notes\n</pre>'), null);
+  // and a `<` line anywhere (also after the heading, also in a fence) means no row
+  assert.equal(whatWasDoneOf('## In plain English\nReal.\n\n## Notes\n<div>x</div>'), null);
+  assert.equal(whatWasDoneOf('## In plain English\nReal.\n\n```html\n<div>x</div>\n```'), null);
   // failure caught (R1-B2): fence markers inside HTML blocks paired up as one fence across a real heading; a line outside the fences that starts with `<` makes the fences uncertain
   assert.equal(whatWasDoneOf('<pre>\n~~~\n</pre>\n\n## In plain English\nFirst.\n\n<pre>\n~~~\n</pre>\n\n## In plain English\nSecond.'), null);
   // failure caught (R1-B3): a lone carriage return is a line ending the scanner does not split on, hiding a closing fence; a lone CR makes the fences uncertain
