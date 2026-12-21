@@ -200,7 +200,7 @@ export function resolutionSection(resolution, { base, head }) {
 // Why the base of a resolution round is not a commit of the branch, as lines (what the reviewer is looking at).
 export function resolutionBaseNote(resolution) {
   return [
-    `The base of this range is NOT a commit of the branch: it is the last reviewed head (${oneLine(resolution.from)}) trial-merged with the base branch as it is now (${oneLine(resolution.forkPoint)}), with git's conflict markers left in the conflicted files. So this diff is exactly how each merge conflict was resolved, and nothing else (a '-' line is a marker or the side of a conflict that was not chosen).`,
+    `The base of this range is NOT a commit of the branch: it is the last reviewed head (${oneLine(resolution.from)}) trial-merged with the base branch as it is now (${oneLine(resolution.forkPoint)}), with git's conflict markers left in the conflicted files. So this diff is exactly how each merge conflict was resolved, and nothing else (a '-' line is a marker or the side of a conflict that was not chosen). A '+' line may differ from the chosen side's line by end-of-line whitespace only (trailing spaces or tabs, CRLF vs LF); check where that matters: a line ending in a backslash continuation, shell, Makefile and Dockerfile lines, here-docs, Markdown hard breaks.`,
     'For each conflict block, check that the resolution keeps the intent of BOTH sides and adds nothing else. You may read the whole of each conflicted file and report problems anywhere in those files, not only in the diff: both sides are available as `git show ' + oneLine(resolution.from) + ':<path>` (the reviewed branch) and `git show ' + oneLine(resolution.forkPoint) + ':<path>` (the base branch).',
   ];
 }
