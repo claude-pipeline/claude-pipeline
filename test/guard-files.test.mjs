@@ -2415,7 +2415,7 @@ test('#1648 ruby -E / --encoding takes its value and the script after it is judg
     `perl -E "${BAD.replaceAll('"', '\\"')}"`, // (perl's `-E` is still the program-text switch)
   ]) assert.equal(bash(cmd, opts), 'deny', cmd);
   // (R1-B1: `-c` only checks the syntax, so a `-cE` cluster runs nothing: its file and a piped program are not judged, as with `-c -E`)
-  for (const cmd of ['ruby -cE UTF-8 bad.rb', 'ruby -c -E UTF-8 bad.rb', 'cat bad.rb | ruby -cE UTF-8']) assert.equal(bash(cmd, opts), 'allow', cmd);
+  for (const cmd of ['ruby -cE UTF-8 bad.rb', 'ruby -c -E UTF-8 bad.rb', 'cat bad.rb | ruby -cE UTF-8', 'ruby -cEUTF-8 bad.rb', 'ruby -wcEUTF-8 bad.rb', 'ruby -wcE UTF-8 bad.rb', 'cat bad.rb | ruby -cEUTF-8', 'cat bad.rb | ruby -wcEUTF-8']) assert.equal(bash(cmd, opts), 'allow', cmd);
   // (the protected path in the inline rows above is refused by its own text; these pipe rows are what tell inline code from a stdin program: inline code reads no program from the pipe, so a clean one passes)
   for (const cmd of ['cat bad.rb | ruby -E UTF-8 -e "puts 1"', 'cat bad.rb | ruby -wE UTF-8 -e "puts 1"', 'cat bad.rb | perl -E "say 1"', 'cat bad.rb | perl -wE "say 1"']) assert.equal(bash(cmd, opts), 'allow', cmd);
 });
