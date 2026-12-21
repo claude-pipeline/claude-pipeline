@@ -128,6 +128,25 @@ test('codex-review: the first small test-only round is reviewed in full, admitte
   assert.equal(second.json.error, 'round-cap', 'only ONE free test round per PR');
 });
 
+// Failure caught (#728 R2-F1): the free test-only round ended the walk back to an earlier accept, so a round recorded while an accept was still unfixed hid it: its later fix then found no automatic extra round and the owner was asked.
+// The round is refused (round-cap) until every earlier accept is fixed; fixing both together is the one automatic extra round.
+test('codex-review: a small test-only round is not free while an earlier accept is still unfixed; fixing both is the automatic extra round', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  w.repo.write('src/x.test.js', testLines(2, 'a'));
+  const head2 = w.repo.commit('add tests');
+  const early = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(early, 2, early.stderr + early.stdout);
+  assert.equal(early.json.error, 'round-cap', 'the accept in src/a.js is not fixed yet');
+  w.repo.write('src/a.js', aFile(true).replace('compute(x.y)', 'compute(x?.y)'));
+  const head3 = w.repo.commit('fix');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head3 });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([w.state().rounds[1].testOnly, w.state().rounds[1].admission], [undefined, 'auto-extra']);
+});
+
 test('codex-review: a test-only round of 41 lines, or one that also touches a non-test file, stays counted (round-cap at the cap)', (t) => {
   const big = worldIgnoringReview(t, { yml: MAX1 });
   assertExit(big.codex(1, findingsOf()), 0);

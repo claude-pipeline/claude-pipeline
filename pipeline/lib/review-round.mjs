@@ -348,6 +348,10 @@ export function isFreeTestRound({ state, review, conflict, largeBinaries = [], b
   // A 'conflict' round (the default branch merged in WITH conflicts): its range is the PR's own changes plus the resolution of each conflict. The lines are counted as a catch-up's are (added lines, and removals outside
   // the conflict blocks), which is an UPPER bound of the own changes (a resolution line copied from a side is charged too), and a conflict that is not plain text, or blocks the parse could not locate, charge everything: unsure = counted.
   if (state.rounds.some((r) => r.testOnly === true) || !Array.isArray(configs) || configs.length === 0) return false;
+  // An earlier accept that is not fixed yet (or a ruling still owed) would be hidden by this round, which ends the walk back to the accepts a round reviewed the fix of (triage.mjs#reviewedOwnChanges): its later fix would find no automatic extra round.
+  // An implemented test fix waiting for its review is this round's use case, so newAccepted is not read.
+  const outcome = roundOutcome(state);
+  if (outcome.pending.length > 0 || outcome.needsHuman.length > 0 || outcome.unimplemented.length > 0) return false;
   const limit = Math.min(...configs.map((c) => (Number.isInteger(c.review?.effort?.small_fix_lines) ? c.review.effort.small_fix_lines : DEFAULTS.review.effort.small_fix_lines)));
   try {
     const recs = git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '-z', `${review.base}..${head}`], o).split('\0').filter(Boolean);
