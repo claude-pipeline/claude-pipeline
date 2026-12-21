@@ -4,7 +4,7 @@
 // what the manifest looks like, and what counts as drift. Nothing here prints or exits.
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalPath, samePath, toPosix } from './paths.mjs';
 import { VERSIONS_DIR } from './seams.mjs';
@@ -916,7 +916,7 @@ export function isCurrentVersionDir(home, dir) {
 
 // ---------------------------------------------------------------------------------------------------------
 // Retired version folders move to pipeline-versions/.trash/ (#1565)
-// Nothing here deletes anything: a retired folder goes, whole, in ONE rename inside pipeline-versions/ to .trash/<name>, and the owner empties .trash/ by hand. A rename keeps every
+// Nothing here deletes anything: a retired folder goes, whole, in ONE rename inside pipeline-versions/ to .trash/<name>.<random>, and the owner empties .trash/ by hand. A rename keeps every
 // byte (an owner edit inside the folder included), so no manifest or identity check is needed; the checks that remain stop a move from breaking the install (never the current
 // version, never through a link). Called by `pipeline update` after the installer has exited, never by the installer itself.
 export const TRASH_DIR = '.trash';
@@ -995,21 +995,22 @@ export function moveRetiredVersions(home, { now = Date.now(), scan, lock, env = 
       }
       // Checked before EVERY rename: something outside the install lock may swap .trash for a link in the middle of a batch.
       if (!isRealDir(trash)) { result.warnings.push(`${trash} is not a real folder, so nothing more was moved`); return result; }
+      // The destination is a randomly named path that does not exist yet (and is not created beforehand: a made folder could be swapped before the rename): nobody can have planted anything
+      // under a name that was only just drawn, so the rename replaces nothing.
+      let dest = null;
+      for (let tries = 0; tries < 5 && dest === null; tries++) {
+        const candidate = path.join(trash, `${name}.${randomBytes(8).toString('hex')}`);
+        if (!lexists(candidate)) dest = candidate;
+      }
+      if (dest === null) { result.warnings.push(`${name} was not moved: no free name could be drawn in ${trash}`); result.kept.push({ name, reason: 'trash-name-taken' }); continue; }
       // Node has no renameat, so the rename resolves `trash` again: .trash swapped for a link after the check above would take the folder elsewhere. Detect it after the rename and undo it.
-      // The destination is a fresh, randomly named, empty folder made right here, never a name that may already exist elsewhere: a rename onto an existing empty folder replaces it,
-      // and nobody can have planted a folder under a name that did not exist a moment ago.
       const trashId = idOf(trash);
       const srcId = idOf(src);
-      let dest = null;
-      let madeId = null;
       try {
-        dest = fs.mkdtempSync(path.join(trash, `${name}.`));
-        madeId = idOf(dest);
-        if (process.platform === 'win32') fs.rmdirSync(dest); // Windows cannot rename onto an existing folder: there is a gap here in which the name is free; the checks below still catch a redirect
         rename(src, dest);
         const destId = idOf(dest);
         if (!sameId(destId, srcId)) { // dest holds something other than the folder that was moved: touch nothing there, rolling back would move an unrelated folder
-          result.warnings.push(`${name}: where it landed could not be confirmed (${trash}/ changed during the move); nothing at that location was touched, look for ${name} in pipeline-versions/ and its .trash/, and nothing more was moved`);
+          result.warnings.push(`${name}: where it landed could not be confirmed (${trash}/ changed during the move). The folder's location is unknown and may be outside pipeline-versions/: look for a folder named ${path.basename(dest)} (the path tried was ${dest}). Nothing at that path was touched, and nothing more was moved`);
           result.kept.push({ name, reason: 'redirected' });
           return result;
         }
@@ -1022,7 +1023,6 @@ export function moveRetiredVersions(home, { now = Date.now(), scan, lock, env = 
         }
         result.moved.push(name);
       } catch (err) {
-        if (dest !== null && madeId !== null && sameId(idOf(dest), madeId)) { try { fs.rmdirSync(dest); } catch { /* only our own empty folder is ever removed; a leftover one is harmless */ } }
         result.warnings.push(`${name} was not moved to ${TRASH_DIR}/: ${err?.code ?? String(err?.message ?? err).slice(0, 120)}`);
         result.kept.push({ name, reason: 'rename-failed' });
       }

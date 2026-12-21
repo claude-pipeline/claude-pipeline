@@ -2760,10 +2760,10 @@ test('#1565 .trash replaced by a link just before the rename: the folder is put 
 test('#1565 the destination holds another folder after the rename: nothing is renamed back, the warning says the location is not confirmed', () => {
   const t = trashRig();
   let landed = null;
-  const r = t.move({ rename: (from, to) => { landed = to; renameSync(from, join(t.home, 'aside-retired')); rmSync(to, { recursive: true }); mkdirSync(to); writeFileSync(join(to, 'other.txt'), 'not ours\n'); } });
+  const r = t.move({ rename: (from, to) => { landed = to; renameSync(from, join(t.home, 'aside-retired')); mkdirSync(to); writeFileSync(join(to, 'other.txt'), 'not ours\n'); } });
   assert.deepEqual(r.moved, []);
   assert.deepEqual(r.kept, [{ name: RETIRED_NAME, reason: 'redirected' }]);
-  assert.ok(r.warnings.some((w) => /could not be confirmed/.test(w) && !/put back/.test(w)), r.warnings.join('|'));
+  assert.ok(r.warnings.some((w) => /could not be confirmed/.test(w) && !/put back/.test(w) && /location is unknown/.test(w) && /outside pipeline-versions/.test(w) && w.includes(basename(landed))), r.warnings.join('|'));
   assert.equal(existsSync(join(t.versions, RETIRED_NAME)), false, 'the unrelated folder was not moved into pipeline-versions/');
   assert.equal(readFileSync(join(landed, 'other.txt'), 'utf8'), 'not ours\n', 'the destination is untouched');
 });
