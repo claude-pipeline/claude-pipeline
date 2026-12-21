@@ -2383,6 +2383,11 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
     assert.equal(r.decision, 'deny', cmd);
     assert.match(r.reason, /arithmetic context/, cmd);
   }
+  // R3-B2: the words between a shell and its -c stop at `&&` `;` `|`: `bash && rg -c 'let x='` is a search for text, not a bash -c program (failure: refused as "arithmetic context")
+  for (const cmd of [`command -v bash && rg -c 'let x=' "$HOME/.claude/pipeline"`, `bash && rg -c 'let x=' ${P}`, `sh; grep -c 'integer x' ${P}`]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.doesNotMatch(r.reason ?? '', /arithmetic context/, cmd);
+  }
   // R1-B2 / R1-F1: a quote before `let` is no arithmetic where no evaluating command opens it: a regex search for declarations, a node -e program that starts with `let`, a lister behind a `cd`.
   // Failure caught: `rg -n 'let \w+' ~/.claude/pipeline` and `… | node -e "let s='';process.stdin.on('data',d=>s+=d)"` refused as "arithmetic context" (they pass on the merge base)
   for (const cmd of [

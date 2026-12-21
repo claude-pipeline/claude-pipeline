@@ -642,7 +642,10 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
       return orAnywhere([...targets.map((dest) => unknown(dest, { edit: true, sed: { args, word: dest, posix: Object.keys({ ...cmd.env, ...lineEnv }).includes('POSIXLY_CORRECT') } })), ...wfiles.map((dest) => unknown(dest)), ...copies], idx, bk.odd);
     }
     // Why: the rest of an in-place word after its `i` is the backup suffix, not more switches (`-0777i.save`: the `e` of `.save` is no -e taking the file name), so getopt sees the word only up to its `i`
-    const cut = args.map((a) => (PERL_IN_PLACE.test(a) ? a.slice(0, a.indexOf('i') + 1) : a));
+    // (only the words before a `--`: after it they are file names, `-- -input.txt`)
+    const dd = args.indexOf('--');
+    const optEnd = dd < 0 ? args.length : dd;
+    const cut = args.map((a, i) => (i < optEnd && PERL_IN_PLACE.test(a) ? a.slice(0, a.indexOf('i') + 1) : a));
     const { pos, opts } = getopt(cut, 'eIlF', ['expression', 'file', 'line-length']);
     const hasProgram = hasOpt(opts, 'e', 'f', 'expression', 'file');
     const targets = hasProgram ? pos : pos.slice(1);
@@ -650,7 +653,7 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
     // The suffix is what follows the first `i` of the word; one with a * or / (or only known at run time) puts the copy where we cannot tell: it may be anywhere
     const sufs = new Set();
     let odd = false;
-    for (const a of args) {
+    for (const a of args.slice(0, optEnd)) {
       const v = a.startsWith('--in-place=') ? a.slice('--in-place='.length) : PERL_IN_PLACE.test(a) ? a.replace(/^-[^i]*i/, '') : '';
       if (v === '') continue;
       if (dynamic(v) || !PLAIN_SUFFIX.test(v)) odd = true;
