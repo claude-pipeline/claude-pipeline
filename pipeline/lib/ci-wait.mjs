@@ -128,15 +128,16 @@ export function gatedJobNames(text) {
   const names = [];
   for (const [id, job] of Object.entries(doc.jobs)) {
     if (id === '<<' || !isMap(job) || '<<' in job) return null;
+    if (job.uses !== undefined) return null; // a reusable-workflow call, gated or not: the called workflow can hold `needs:`-gated jobs whose `caller / job` runs do not exist yet (R1-B2)
     if (job.needs === undefined || job.needs === null || (Array.isArray(job.needs) && job.needs.length === 0)) continue; // no needs: its check run is already visible
-    if (job.strategy !== undefined || job.uses !== undefined) return null;
+    if (job.strategy !== undefined) return null;
     const name = job.name === undefined ? id : job.name;
     if (typeof name !== 'string' || name === '' || name.includes('${{')) return null;
     names.push(name);
   }
   return names;
 }
-const WORKFLOW_FILE = /^\.github\/workflows\/[^@\s]+\.ya?ml$/;
+const WORKFLOW_FILE = /^\.github\/workflows\/[^@]+\.ya?ml$/;
 
 const keyOf = (i) => `${i.name}\u0000${i.appId ?? ''}`;
 const byIdDesc = (a, b) => Number(b.id) - Number(a.id);
@@ -202,7 +203,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   let runStartMemo = new Map(); // Actions run id -> ms the run started (number) | null (no readable start time, no reader, or not an Actions run) | undefined (the read threw: never normalise it to null); per poll, like markerAtMemo
   let lastOthersSignature = null; // the running non-required checks last reported as progress
   let headRunsMemo = null; // the head's workflow runs read for a failed status's supersession check (#1158) and the running-others check (#743): an array, or undefined when unreadable; null until read; per poll
-  const definitionMemo = new Map(); // `${head}\0${path}` -> the gated job names of a workflow definition read at the head (#1594); a read that could not be made is never stored, so it is retried
+  const definitionMemo = new Map(); // `${ref}\0${path}` -> the gated job names of a workflow definition read at the head or the base (#1594), or null when read but not confidently readable; a read that could not be made is never stored, so it is retried
   let held = null; // the run that last kept an absent required check waiting past --appear-timeout
   let heldSignature = null;
   let mergeRetried = false; // the one extra read of a mergeability GitHub had not computed yet
@@ -560,22 +561,29 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   };
 
   // Is every job of this workflow run known to be advisory (#1594)? Its visible check runs are advisory already (the caller checked); what the suite cannot show is a `needs:`-gated job with no check run yet.
-  // True only when the definition at the head was read and each gated job's literal check-run name is advisory. No reader, a read error, an absent file or any doubt is false: the run stays in the wait.
-  const workflowKnownAdvisory = async (w, advisoryNames) => {
-    if (typeof readers.workflowDefinition !== 'function' || typeof w.path !== 'string' || !WORKFLOW_FILE.test(w.path)) return false;
-    const key = `${head}\u0000${w.path}`;
-    let names = definitionMemo.get(key);
-    if (names === undefined) {
-      try {
-        const text = await readers.workflowDefinition(w.path, head);
-        names = typeof text === 'string' ? gatedJobNames(text) : null;
-      } catch {
-        return false;
-      }
-      if (names === null) return false;
-      definitionMemo.set(key, names);
+  // GitHub lists a pull_request run under the PR head sha but runs the workflow file of the merge commit (pull_request_target: the base branch's), and the run carries no merge sha: so the definition is read at the head AND at the
+  // base branch, and the run is dropped only when both reads are confident and every gated job of both is advisory (R1-B1). No reader, a read error, an absent file or any doubt is false: the run stays in the wait.
+  // A read that was made is memoized whatever it showed (a null = not confidently readable, so it is not re-read every poll, R1-F1); one that threw is not, so it is retried.
+  const gatedNamesAt = async (path, ref) => {
+    const key = `${ref}\u0000${path}`;
+    if (definitionMemo.has(key)) return definitionMemo.get(key);
+    let names;
+    try {
+      const text = await readers.workflowDefinition(path, ref);
+      names = typeof text === 'string' ? gatedJobNames(text) : null;
+    } catch {
+      return null;
     }
-    return names.every((n) => advisoryNames.has(n));
+    definitionMemo.set(key, names);
+    return names;
+  };
+  const workflowKnownAdvisory = async (w, advisoryNames) => {
+    if (typeof readers.workflowDefinition !== 'function' || typeof w.path !== 'string' || !WORKFLOW_FILE.test(w.path) || typeof base !== 'string' || base === '') return false;
+    for (const ref of [head, base]) {
+      const names = await gatedNamesAt(w.path, ref);
+      if (names === null || !names.every((n) => advisoryNames.has(n))) return false;
+    }
+    return true;
   };
 
   // The head's checks that nobody requires (not an identity) and that are still running or not green, on every PR (#743). A check run is judged by its latest NON-skipped

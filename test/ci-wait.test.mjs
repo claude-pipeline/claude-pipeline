@@ -47,9 +47,10 @@ function sim(world, options = {}) {
       return at(world.headRuns ?? [], t / 1000);
     },
     ...(world.workflowDefinition === undefined ? {} : {
-      workflowDefinition: async (path, head) => {
-        reads.definitions.push([path, head]);
-        return at(world.workflowDefinition, t / 1000, path);
+      workflowDefinition: async (path, ref) => {
+        reads.definitions.push([path, ref]);
+        const v = world.workflowDefinition;
+        return typeof v === 'function' ? v(t / 1000, path, ref) : v;
       },
     }),
     timeline: async () => at(world.timeline ?? [], t / 1000),
@@ -2334,7 +2335,7 @@ test('#1594: an active workflow run whose only visible check run is advisory sta
   const r = await s.run();
   assert.deepEqual(r.output.others.map((o) => o.name), ['Claude review'], JSON.stringify(r.output));
   assert.equal(s.elapsed(), 60_000, 'kept waiting until --timeout instead of passing at once');
-  assert.deepEqual(s.reads.definitions, [['.github/workflows/review.yml', HEAD]], 'the definition is read once at the head sha, not on every poll');
+  assert.deepEqual(s.reads.definitions, [['.github/workflows/review.yml', HEAD]], 'the definition is read once, not on every poll (the head read already shows the gated job, so the base is not needed)');
 });
 
 test('#1594 (R5-B1 kept): a workflow whose every job is advisory or ungated (definition confirms) is still dropped and the wait passes at once', async () => {
@@ -2343,6 +2344,10 @@ test('#1594 (R5-B1 kept): a workflow whose every job is advisory or ungated (def
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
   assert.deepEqual(r.output.others, []);
   assert.equal(s.elapsed(), 0);
+  assert.deepEqual(s.reads.definitions.map(([, ref]) => ref), [HEAD, 'main'], 'read at the head and at the base branch');
+  const spaced = sim(advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, headRuns: [{ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: '.github/workflows/Claude review.yml' }] }), { timeoutMs: 60_000 });
+  assert.equal((await spaced.run()).output.verdict, 'passed', 'a space in the workflow file name does not make the definition unreadable (R1-B3)');
+  assert.equal(spaced.elapsed(), 0);
 });
 
 // Catches: an unreadable / unparseable / dynamic definition read as "all advisory", passing before a gated job runs (fail toward waiting).
@@ -2357,6 +2362,8 @@ test('#1594: a workflow definition that cannot be read with confidence keeps the
     'templated name': advisoryOnlyWorld({ workflowDefinition: gated(['    name: ${{ matrix.arm }}']) }),
     'matrix on a gated job': advisoryOnlyWorld({ workflowDefinition: gated(['    name: claude-review-summary', '    strategy:', '      matrix: { a: [1, 2] }']) }),
     'reusable gated job': advisoryOnlyWorld({ workflowDefinition: gated(['    uses: ./.github/workflows/x.yml']) }),
+    'ungated reusable-workflow caller': advisoryOnlyWorld({ workflowDefinition: ['jobs:', '  claude-review:', '    uses: ./.github/workflows/called.yml'].join('\n') }),
+    'head lacks a gated job the base has (R1-B1)': advisoryOnlyWorld({ workflowDefinition: (t, path, ref) => (ref === HEAD ? ALL_ADVISORY_YML : GATED_YML) }),
     'gated job id not advisory': advisoryOnlyWorld({ workflowDefinition: gated([]) }),
     'run path outside .github/workflows': advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, headRuns: [{ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: 'dynamic/x' }] }),
   };
