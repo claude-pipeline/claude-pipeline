@@ -3966,8 +3966,8 @@ const PROC_KEYWORD = String.raw`(?:do|then|else|if|elif|while|until|time(?:(?:[ 
 const PROC_KEYWORDS = String.raw`(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*`;
 const PROC_AFTER_CLOSING = String.raw`(?:(?<![^\s;&|(){!])(?:\]\]|\})|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|(?<![^\s;&|(){!])(?:\]\]|\})(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac))(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
 const PROC_CASE = new RegExp(String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS}|${PROC_AFTER_CLOSING}))case\s`, 'y');
-// (#1558: the same command position after the newline that ends a comment, which PROC_BREAK misses when a `\` ends the comment: `# note \<nl> if case …` opens a case as `; if case …` does)
-const AFTER_COMMENT_CASE = new RegExp(String.raw`^${PROC_BLANKS}${PROC_KEYWORDS}$`);
+// (#1558: the same command position after the newline that ends a comment, which PROC_BREAK misses when a `\` ends the comment: `# note \<nl> if case …` opens a case as `; if case …` does; #1625: a chain of closing words may start there too: `# note \<nl> fi if case …`)
+const AFTER_COMMENT_CASE = new RegExp(String.raw`^${PROC_BLANKS}(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*$`);
 const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
 // (#1520: a `case` followed by `)` or `|` has no word to test, so it opens no case: in bash and zsh it is a case PATTERN (`case )`, `( case )`, `case | other)`) and as a command a syntax error.
 // `at` is the index just after the word `case`. #1544 R1-B1/B2/F1: likewise an `esac` after a single `|` or an opening `(` closes no case: it is a pattern (`case | esac)`, `( esac )`), and
