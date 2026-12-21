@@ -2400,15 +2400,18 @@ test('#1612 a digit inside a ruby / perl switch cluster still reads as the inlin
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
-// cp #1620 (CodeQL on #1618): failure caught = the digit grammar split a run of `0`s every possible way, so `-000…0x` (30 zeros) took ~20 s per match, past the hook timeout, which lets the command through.
-test('#1620 a long run of zeros in a perl switch word is judged as fast as a short one (the digit grammar is linear)', () => {
-  const cmd = (n) => `perl -${'0'.repeat(n)}x ~/.claude/pipeline/hooks/x.pl`;
-  const timed = (n) => { const t0 = performance.now(); assert.equal(bash(cmd(n)), 'deny', cmd(n)); return performance.now() - t0; };
-  timed(2); // (warm-up: the first evaluation in a file loads and compiles the guard)
-  const short = timed(2);
-  const long = timed(30);
-  assert.ok(long - short < 1500, `30 zeros took ${Math.round(long)} ms vs ${Math.round(short)} ms for 2`);
-});
+// cp #1620 (CodeQL on #1618), #1627: failure caught = the digit grammar split a run of `0`s every possible way, so `-000…0x` (30 zeros) took ~20 s per match, past the hook timeout, which lets the command through.
+// perl and ruby have separate switch regexes (live-db-guard.mjs isScriptText), so each is timed: reverting only the ruby lookahead must fail here too.
+for (const [interp, script] of [['perl', 'x.pl'], ['ruby', 'x.rb']]) {
+  test(`#1620 a long run of zeros in a ${interp} switch word is judged as fast as a short one (the digit grammar is linear)`, () => {
+    const cmd = (n) => `${interp} -${'0'.repeat(n)}x ~/.claude/pipeline/hooks/${script}`;
+    const timed = (n) => { const t0 = performance.now(); assert.equal(bash(cmd(n)), 'deny', cmd(n)); return performance.now() - t0; };
+    timed(2); // (warm-up: the first evaluation in a file loads and compiles the guard)
+    const short = timed(2);
+    const long = timed(30);
+    assert.ok(long - short < 1500, `30 zeros took ${Math.round(long)} ms vs ${Math.round(short)} ms for 2`);
+  });
+}
 
 // cp #648: failure caught = an agent that keeps hitting outbound-scan-blocked deletes or repoints the scan config, and every later write goes out unscanned.
 test('#648 the outbound-scan config folder (~/.claude/pipeline-local) is protected from every write, move and delete, in every account config dir; reading it stays open', () => {
