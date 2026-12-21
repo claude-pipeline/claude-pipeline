@@ -2647,19 +2647,21 @@ const WRITE_OPS = new Set(['>', '>>', '>|', '>&', '&>', '&>>', '<>']);
 const LAST_WORD_RE = /\$(?:_|\{_)(?![A-Za-z0-9_])/; // `$_` / `${_}`: the last word of the previous command (not `$_x`)
 // R7-F3 (#266): an arithmetic context on a line that names a protected file: `$((`, `((`, `$[`, a `let` word, a numeric test operator word (`-eq`, `-lt` ...), an integer declaration (`typeset -i`, `declare -i`, `local -i`, `integer`) and a lone `_` in ANY spelling (bare, quoted, escaped or assigned:
 // `${x:_}`, `$a[_]`, `printf %d "_"`, `n=_`, `[ "_" -gt 0 ]` read it as arithmetic; any `_` not touching a letter, digit or `_` fails closed; `$_` and `${_}` are expansions of the last word, not a name, and are judged by LAST_WORD_RE). Each alternative is a literal, a lookaround or a one-class run, so the scan is linear.
-const ARITH_CONTEXT = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|\s-(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u; // (#685: the operator word also ends at `;` `&` `|` `)` or the line end: `printf %d 1 -lt; ls …` hands zsh printf the word `-lt` to evaluate)
+// #1621: a quote opens the let / integer word too (`eval 'let x=1'; cat <protected file>` was allowed): `'` and `"` join the lead-in class of that alternative only, here and in ARITH_CONTEXT_NO_TEST (fail closed; maskQuotedLet still turns the prose word of a known-safe line into `lXt` first).
+const ARITH_CONTEXT = /\(\(|\$\[|(?:^|[\s;&|(){`'"])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|\s-(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u; // (#685: the operator word also ends at `;` `&` `|` `)` or the line end: `printf %d 1 -lt; ls …` hands zsh printf the word `-lt` to evaluate)
 // Items 5b/10 (guard false refusals): the line as the arithmetic gate reads it. The JavaScript of `node -e` / `-p` PROGRAM, when PROGRAM is the whole of one word, written at command position with nothing before it
 // that can open a quote, a comment, an expansion or a heredoc (no quote, `#`, `$`, backslash, backtick or `<<`: `node -e …` first on the line, or after `cd /repo && `), is not shell code: in a SINGLE-quoted program `((` and a `let` word are no arithmetic, in a DOUBLE-quoted
-// program with no `$` and no backtick in it (so no expansion can run) a `((` is none. Only those two spellings are rewritten: `$((`, `$[`, a lone `_`, `((` / let in shell code, a program word with an
+// program with no `$` and no backtick in it (so no expansion can run) and no backslash (one makes the word be read as written) a `((` and a `let` word (#1621) are none. Only those spellings are rewritten: `$((`, `$[`, a lone `_`, `((` / let in shell code, a program word with an
 // unquoted part and every other match of ARITH_CONTEXT are read as written.
 const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--print)\s+(?:'([^']*)'|"((?:[^"\\$`]|\\[^$`])*)")(?=\s|$|[;&|)])/g;
 // #1603: the English word `let` / `integer` inside a quoted argument (`agent-log publish --line '… let Claude close …'`) is prose, not the shell builtin. Only that alternative, and only when ALL hold (else the line is read as written): the parse is complete;
 // the raw line has no `$`, backtick, backslash, `<<`, process substitution or unquoted `#` and its quotes pair up (a simple scan, as for the node -e rewrite above); and EVERY command is known not to evaluate its argument text as shell code: the installed pipeline CLI (`node <…>/pipeline.mjs`, no `job`, `--` or
-// `--test-cmd`, which run their words) or a read-only lister, plain (no env prefix, wrapper, pager / preprocessor option, group or substitution). The word is rewritten in place (`lXt`), so the length and every other alternative of ARITH_CONTEXT are unchanged.
+// `--test-cmd`, which run their words), a read-only lister or a plain `cd DIR` / `cd -- DIR` (#1621), plain (no env prefix, wrapper, pager / preprocessor option, group or substitution). The word is rewritten in place (`lXt`), so the length and every other alternative of ARITH_CONTEXT are unchanged.
 const QUOTED_LET = /(?<![\w])(let|integer)(?=\s)/g;
 const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
   (c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx) && c.argv[2] !== 'job' && !c.argv.slice(2).some((w) => w === '--' || w === '--test-cmd' || w.startsWith('--test-cmd=')))
-  || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w))));
+  || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w)))
+  || plainCd(c)); // (R1-B1 #1621: a plain `cd DIR` evaluates nothing, so `cd DIR && rg 'let '` keeps its quoted word masked)
 function maskQuotedLet(raw, cmds, ctx) {
   if (!/(?:let|integer)\s/.test(raw) || /[$`\\]|<<|[<>]\(/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
   let out = '';
@@ -2682,7 +2684,7 @@ function arithView(line, cmds, ctx) {
     const head = all.slice(0, all.search(/['"]/));
     if (single !== undefined) return `${head}'${single.replace(/\((?=\()/g, '( ').replace(/(?<!\w)let(?=\s)/g, 'lXt')}'`;
     if (double.includes('\\')) return all;
-    return `${head}"${double.replace(/\((?=\()/g, '( ')}"`;
+    return `${head}"${double.replace(/\((?=\()/g, '( ').replace(/(?<!\w)let(?=\s)/g, 'lXt')}"`; // (R1-B2 #1621: the same `let` mask as the single-quoted program; this branch already has no `$`, backtick or backslash)
   });
 }
 // #685 (guard false refusal): `ls -lt ~/.codex/sessions/…` was refused because ls's option cluster `-lt` reads as the numeric test operator. ONLY that one alternative of ARITH_CONTEXT is skipped (ARITH_CONTEXT_NO_TEST is the
@@ -2691,7 +2693,7 @@ function arithView(line, cmds, ctx) {
 // evaluates a %d argument as arithmetic), a plain `cd DIR` / `cd -- DIR`, or a `find` with no -exec/-delete/-fprint word (FIND_UNSAFE). Any other line, a wrapper, a path or an unknown command keeps the operator alternative.
 // #1505 / #1506: the allowlist was widened for `cd -- DIR && ls -lt` and `find DIR -name '*.jsonl' | …; ls -lt` (a `| xargs …` stage on a protected path is still refused by the separate fan-out gate below). Quotes are fine: every command is judged from the parser's de-quoted argv (`'printf'`, `pr''intf` and `"test"` are still printf / test, so
 // still no lister), `$` and backtick are refused anywhere (a double-quoted body cannot expand) and a single-quoted body is literal; xargs is unwrapped by the parser, so its inner command is the one judged (`xargs ls -lt` is `ls`, `xargs test 1` is `test`).
-const ARITH_CONTEXT_NO_TEST = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u;
+const ARITH_CONTEXT_NO_TEST = /\(\(|\$\[|(?:^|[\s;&|(){`'"])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u;
 // #1506: the end-of-word alternative of the operator (`printf %d 1 -lt;`: the word stands last before `;` `&` `|` `)` or the line end) can only mean a numeric test where a command that evaluates operators (test, [, [[, printf, let, eval, a shell,
 // a wrapper that runs another command) or a run-time word (`$` / backtick / backslash, a parser that gave up) can be on the line; elsewhere `ls DIR -lt` is an option cluster, as on the merge base (whitespace after the operator still counts everywhere).
 const ARITH_CONTEXT_SPACE_ONLY = new RegExp(ARITH_CONTEXT.source.replace('(?=[\\s;&|)]|$)', '(?=\\s)'), 'u');

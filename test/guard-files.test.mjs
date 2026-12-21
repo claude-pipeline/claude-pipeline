@@ -2355,10 +2355,11 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
     `${CLI} agent-log publish --line '- 2026-12-18 · #12 · Let the integer field accept text (integer rules stay) · built'`,
     `${CLI} agent-log publish --line "- 2026-12-18 · #12 · Settings: let Claude close finished issues · built"`,
     `cat ${P} | grep 'let x'`,
+    `cd ~/.claude/pipeline && rg 'let '`, // (R1-B1 #1621: a plain cd is no evaluator, so the quoted search word stays prose)
     `tail -n +2 ${P} | grep 'please let me'`, // (`+2` is tail's line number, not a pager startup command: only the pager names run one)
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
-    // (a `let` right after a quote is no arithmetic word on its own; each row puts a blank before it, as the real line does)
+    // (a `let` right after a quote opens the word too (#1621, rows after this loop); the rows here put a blank before it, as the real line does)
     `eval 'a; let x=1'; cat ${P}`, `bash -c 'a; let x=1' ${P}`, `let x=1; cat ${P}`, `let 'x=1' ${P}`,
     `xargs 'a; let x=1' < ${P}`, `env sh -c 'a; let x=1' ${P}`, `X=1 ${CLI} agent-log publish --line 'a let x' ${P}`, `echo x | sh -c 'a; let x=1'; cat ${P}`,
     `${CLI} job start t -- sh -c 'a; let x=1' ${P}`, `${CLI} triage settle --test-cmd 'a; let x=1' ${P}`,
@@ -2370,6 +2371,14 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
     `printf %s 'a let x' ${P}`, `cat ${P} | sh -c 'a let x'`,
     `less '+!true; let n=1' ${P}`, // (a pager runs a `+` startup command through the shell: it is no read-only lister here)
   ]) assert.equal(bash(cmd), 'deny', cmd);
+  // #1621: failure caught = a quote right before the word (`eval 'let x=1'`) is no lead-in of the let / integer alternative, so the arithmetic rule did not fire; assert it is THIS rule that refuses (not another one)
+  for (const cmd of [
+    `eval 'let x=1'; cat ${P}`, `bash -c 'let x=1' ${P}`, `eval "let x=1"; cat ${P}`, `bash -c "let x=1" ${P}`, `eval 'integer n=a[0]'; cat ${P}`,
+  ]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /arithmetic context/, cmd);
+  }
 });
 
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
