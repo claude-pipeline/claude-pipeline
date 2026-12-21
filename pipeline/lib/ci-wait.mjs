@@ -56,7 +56,7 @@
 // A `passed` result on EVERY PR (no label needed; `options.e2eLabel` / config ci.e2e_label is no longer read) also reports
 // `others: [{name, status, url}]`, the head's NON-required check runs / statuses that are still running or not green (path-triggered
 // suites such as EW's SQL arms / Playwright), so a green required set never hides a pending one (#743); an unfinished workflow run of the
-// head (`readers.headRuns`) counts as a running entry too (a `needs:`-gated job has no check run yet). A running entry keeps the wait open
+// head (`readers.headRuns`) counts as a running entry too (a `needs:`-gated job has no check run yet). An active run whose visible check runs are all advisory is dropped only when its definition at the head (`readers.workflowDefinition(path, head)`) shows every `needs:`-gated job advisory too; unreadable or uncertain keeps it waiting (#1594). A running entry keeps the wait open
 // until --timeout (then `passed` with the entry in `others`: start ci-wait again within the restart cap, see the hand-off guide). `options.waitOthers` (--wait-others) is no longer read: waiting is the default.
 // A CURRENT failed one never reaches `others` (see the next paragraph), so a red entry there is a failure that is not current (it predates
 // the ready event and was never re-run, or a newer run that is still running superseded it): it does not change the verdict and is named to the owner in the hand-off.
@@ -94,6 +94,7 @@
 import { EXIT } from './cli.mjs';
 import { requiredFromRules } from './protection.mjs';
 import { REVIEW_CONTEXT, parseReviewRecord } from './review-marker.mjs';
+import { parseYaml } from './yaml.mjs';
 
 // The bot a status of an app's check comes from. Statuses carry no app id, only creator.login, so a pinned identity accepts a
 // status only from its app's known bot (15368 = GitHub Actions; 8329 = Vercel, seen as `vercel[bot]` on EW heads). An app
@@ -110,6 +111,32 @@ const isBad = (s) => s === 'fail' || s === 'cancelled';
 // A workflow run / check run that has not finished (GitHub's statuses: queued, in_progress, waiting, pending, requested).
 const ACTIVE_WORKFLOW_RUN = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
 const isWaiting = (s) => s === 'pending' || s === 'missing' || s === 'stale-skip' || s === 'stale-fail' || s === 'superseded';
+
+// The check-run names a workflow definition's `needs:`-gated jobs will get, or null when the definition cannot be read with confidence (#1594).
+// A gated job has no check run until its predecessor finishes, so the visible runs of a workflow's suite cannot prove the whole workflow advisory;
+// the definition can, but only for a name known literally: `name:` (else the job id) without an expression, no matrix, no reusable-workflow call
+// (its runs are named `caller / called`). Anything else (bad YAML, no `jobs` map, a YAML merge key, a job that is not a map) is null: unknown, never advisory.
+export function gatedJobNames(text) {
+  let doc;
+  try {
+    doc = parseYaml(text);
+  } catch {
+    return null;
+  }
+  const isMap = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!isMap(doc) || !isMap(doc.jobs) || Object.keys(doc.jobs).length === 0) return null;
+  const names = [];
+  for (const [id, job] of Object.entries(doc.jobs)) {
+    if (id === '<<' || !isMap(job) || '<<' in job) return null;
+    if (job.needs === undefined || job.needs === null || (Array.isArray(job.needs) && job.needs.length === 0)) continue; // no needs: its check run is already visible
+    if (job.strategy !== undefined || job.uses !== undefined) return null;
+    const name = job.name === undefined ? id : job.name;
+    if (typeof name !== 'string' || name === '' || name.includes('${{')) return null;
+    names.push(name);
+  }
+  return names;
+}
+const WORKFLOW_FILE = /^\.github\/workflows\/[^@\s]+\.ya?ml$/;
 
 const keyOf = (i) => `${i.name}\u0000${i.appId ?? ''}`;
 const byIdDesc = (a, b) => Number(b.id) - Number(a.id);
@@ -175,6 +202,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   let runStartMemo = new Map(); // Actions run id -> ms the run started (number) | null (no readable start time, no reader, or not an Actions run) | undefined (the read threw: never normalise it to null); per poll, like markerAtMemo
   let lastOthersSignature = null; // the running non-required checks last reported as progress
   let headRunsMemo = null; // the head's workflow runs read for a failed status's supersession check (#1158) and the running-others check (#743): an array, or undefined when unreadable; null until read; per poll
+  const definitionMemo = new Map(); // `${head}\0${path}` -> the gated job names of a workflow definition read at the head (#1594); a read that could not be made is never stored, so it is retried
   let held = null; // the run that last kept an absent required check waiting past --appear-timeout
   let heldSignature = null;
   let mergeRetried = false; // the one extra read of a mergeability GitHub had not computed yet
@@ -531,6 +559,25 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     return advisoryMemo;
   };
 
+  // Is every job of this workflow run known to be advisory (#1594)? Its visible check runs are advisory already (the caller checked); what the suite cannot show is a `needs:`-gated job with no check run yet.
+  // True only when the definition at the head was read and each gated job's literal check-run name is advisory. No reader, a read error, an absent file or any doubt is false: the run stays in the wait.
+  const workflowKnownAdvisory = async (w, advisoryNames) => {
+    if (typeof readers.workflowDefinition !== 'function' || typeof w.path !== 'string' || !WORKFLOW_FILE.test(w.path)) return false;
+    const key = `${head}\u0000${w.path}`;
+    let names = definitionMemo.get(key);
+    if (names === undefined) {
+      try {
+        const text = await readers.workflowDefinition(w.path, head);
+        names = typeof text === 'string' ? gatedJobNames(text) : null;
+      } catch {
+        return false;
+      }
+      if (names === null) return false;
+      definitionMemo.set(key, names);
+    }
+    return names.every((n) => advisoryNames.has(n));
+  };
+
   // The head's checks that nobody requires (not an identity) and that are still running or not green, on every PR (#743). A check run is judged by its latest NON-skipped
   // run per app (every other `labeled` event on the head starts a no-op run whose jobs skip, with a higher id than the real suite's;
   // a name whose only runs are skipped is not listed); a status by its latest per context. Check runs and commit statuses are
@@ -852,7 +899,8 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
           const suiteRuns = w.check_suite_id === undefined || w.check_suite_id === null ? [] : obs.checkRuns.filter((r) => r?.check_suite?.id === w.check_suite_id);
           if (suiteRuns.length > 0) {
             const advisoryNames = await advisorySet();
-            if (suiteRuns.every((r) => advisoryNames.has(r?.name))) continue;
+            // ...but only when the whole workflow is: a `needs:`-gated job of it has no check run yet and must not be passed over (#1594)
+            if (suiteRuns.every((r) => advisoryNames.has(r?.name)) && (await workflowKnownAdvisory(w, advisoryNames))) continue;
           }
           anyActiveRun = true;
           others.push({ name: w.name ?? `workflow run ${w.id ?? '?'}`, status: w.status, url: w.html_url ?? null });

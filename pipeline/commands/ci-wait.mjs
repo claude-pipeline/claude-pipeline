@@ -81,6 +81,7 @@ export const run = guarded(async (argv, ctx) => {
     reviewMarkers: async () => gh.listComments(pr), // the PR's issue comments (paginated); only read to date a `Cross-model review` failure
     workflowRun: async (id) => gh.workflowRunOf(id), // one Actions run (run_started_at); read to date a `Cross-model review` failure and a passing status posted at/after ready (an unreadable run reports predatesReady: null)
     suiteRuns: async (suiteId) => gh.workflowRunsOfSuite(suiteId),
+    workflowDefinition: async (path, head) => { const f = gh.fileAt(path, head); return f?.found === true ? f.text : null; }, // a workflow file at the head sha (#1594); absent = null, a read that could not look throws (the wait then keeps the run)
     headRuns: async (head) => gh.workflowRunsOfHead(head), // no fallback: a gh without it must fail the read, not silently end the late-aggregate hold
   };
   const result = await waitForCi({

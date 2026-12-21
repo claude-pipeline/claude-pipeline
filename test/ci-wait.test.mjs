@@ -23,7 +23,7 @@ const at = (v, t, n) => (typeof v === 'function' ? v(t, n) : v);
 function sim(world, options = {}) {
   let t = 0;
   const calls = [];
-  const reads = { classic: [], rules: [], statuses: 0, checkRuns: 0, headRuns: [], markers: 0, runs: [], mergeable: 0, labels: 0, advisory: [] }; // the base each policy read asked for
+  const reads = { classic: [], rules: [], statuses: 0, checkRuns: 0, headRuns: [], markers: 0, runs: [], mergeable: 0, labels: 0, advisory: [], definitions: [] }; // the base each policy read asked for
   const readers = {
     pr: async () => at(world.pr ?? PR, t / 1000),
     classic: async (base) => {
@@ -46,6 +46,12 @@ function sim(world, options = {}) {
       reads.headRuns.push(head);
       return at(world.headRuns ?? [], t / 1000);
     },
+    ...(world.workflowDefinition === undefined ? {} : {
+      workflowDefinition: async (path, head) => {
+        reads.definitions.push([path, head]);
+        return at(world.workflowDefinition, t / 1000, path);
+      },
+    }),
     timeline: async () => at(world.timeline ?? [], t / 1000),
     ...(world.reviewMarkers === undefined ? {} : {
       reviewMarkers: async () => {
@@ -2291,8 +2297,8 @@ test('#1211 + #743: a still-running advisory check is neither waited on nor list
 
 // Catches (R5-B1): an advisory job that is the only job of its own still-running Actions workflow put back into `others` through that workflow run, hanging the wait until --timeout.
 test('#1211 + #743 (R5-B1): an active workflow run whose only check runs are advisory is not waited on; one that also holds a non-advisory check run still is', async () => {
-  const run = (extra) => ({ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, ...extra });
-  const world = (checkRuns) => ({ classic: present('A'), timeline: readyTimeline, advisory: ['claude-review'], headRuns: [run()], checkRuns: [cr('A', 'success', { id: 1 }), ...checkRuns] });
+  const run = (extra) => ({ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: '.github/workflows/review.yml', ...extra });
+  const world = (checkRuns) => ({ classic: present('A'), timeline: readyTimeline, advisory: ['claude-review'], workflowDefinition: 'jobs:\n  claude-review:\n    runs-on: x', headRuns: [run()], checkRuns: [cr('A', 'success', { id: 1 }), ...checkRuns] });
   const only = sim(world([cr('claude-review', null, { id: 2, check_suite: { id: 7 } })]), { timeoutMs: 60_000 });
   const r = await only.run();
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
@@ -2302,6 +2308,64 @@ test('#1211 + #743 (R5-B1): an active workflow run whose only check runs are adv
   const b = await beside.run();
   assert.deepEqual(b.output.others.map((o) => o.name), ['SQL arms', 'Claude review']);
   assert.equal(beside.elapsed(), 60_000);
+});
+
+// Catches (#1594): a visible advisory job (`claude-review`) hiding its workflow run, so a downstream `needs:`-gated non-advisory job (`SQL arms`, no check run yet) is not waited on and the wait returns `passed` with `others: []` before it even starts.
+const GATED_YML = [
+  'name: Claude review',
+  'jobs:',
+  '  claude-review:',
+  '    runs-on: ubuntu-latest',
+  '  sql:',
+  '    name: SQL arms',
+  '    needs: claude-review',
+  '    runs-on: ubuntu-latest',
+].join('\n');
+const ALL_ADVISORY_YML = ['jobs:', '  claude-review:', '    runs-on: ubuntu-latest', '  summary:', '    name: claude-review-summary', '    needs: claude-review', '    runs-on: ubuntu-latest'].join('\n');
+const advisoryOnlyWorld = (extra = {}) => ({
+  classic: present('A'), timeline: readyTimeline, advisory: ['claude-review', 'claude-review-summary'],
+  headRuns: [{ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: '.github/workflows/review.yml' }],
+  checkRuns: [cr('A', 'success', { id: 1 }), cr('claude-review', null, { id: 2, check_suite: { id: 7 } })],
+  ...extra,
+});
+
+test('#1594: an active workflow run whose only visible check run is advisory stays in the wait while its definition has a non-advisory job gated by needs:', async () => {
+  const s = sim(advisoryOnlyWorld({ workflowDefinition: GATED_YML }), { timeoutMs: 60_000 });
+  const r = await s.run();
+  assert.deepEqual(r.output.others.map((o) => o.name), ['Claude review'], JSON.stringify(r.output));
+  assert.equal(s.elapsed(), 60_000, 'kept waiting until --timeout instead of passing at once');
+  assert.deepEqual(s.reads.definitions, [['.github/workflows/review.yml', HEAD]], 'the definition is read once at the head sha, not on every poll');
+});
+
+test('#1594 (R5-B1 kept): a workflow whose every job is advisory or ungated (definition confirms) is still dropped and the wait passes at once', async () => {
+  const s = sim(advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML }), { timeoutMs: 60_000 });
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.deepEqual(r.output.others, []);
+  assert.equal(s.elapsed(), 0);
+});
+
+// Catches: an unreadable / unparseable / dynamic definition read as "all advisory", passing before a gated job runs (fail toward waiting).
+test('#1594: a workflow definition that cannot be read with confidence keeps the run in the wait (no reader, reader error, file absent, bad YAML, templated name, matrix or reusable gated job, odd path)', async () => {
+  const gated = (extra) => ['jobs:', '  claude-review:', '    runs-on: x', '  next:', '    needs: claude-review', ...extra].join('\n');
+  const worlds = {
+    'no reader': advisoryOnlyWorld(),
+    'reader error': advisoryOnlyWorld({ workflowDefinition: () => { throw new Error('HTTP 503'); } }),
+    'file absent': advisoryOnlyWorld({ workflowDefinition: () => null }),
+    'bad YAML': advisoryOnlyWorld({ workflowDefinition: 'jobs: [unclosed' }),
+    'no jobs map': advisoryOnlyWorld({ workflowDefinition: 'name: x' }),
+    'templated name': advisoryOnlyWorld({ workflowDefinition: gated(['    name: ${{ matrix.arm }}']) }),
+    'matrix on a gated job': advisoryOnlyWorld({ workflowDefinition: gated(['    name: claude-review-summary', '    strategy:', '      matrix: { a: [1, 2] }']) }),
+    'reusable gated job': advisoryOnlyWorld({ workflowDefinition: gated(['    uses: ./.github/workflows/x.yml']) }),
+    'gated job id not advisory': advisoryOnlyWorld({ workflowDefinition: gated([]) }),
+    'run path outside .github/workflows': advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, headRuns: [{ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: 'dynamic/x' }] }),
+  };
+  for (const [name, world] of Object.entries(worlds)) {
+    const s = sim(world, { timeoutMs: 30_000 });
+    const r = await s.run();
+    assert.deepEqual(r.output.others?.map((o) => o.name), ['Claude review'], `${name}: ${JSON.stringify(r.output)}`);
+    assert.equal(s.elapsed(), 30_000, name);
+  }
 });
 
 test('#1211 (deny): a red non-required check NOT listed as advisory still ends the wait failed, even beside an advisory one; no advisory list read = none', async () => {
