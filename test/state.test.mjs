@@ -407,6 +407,7 @@ test('stateExtends: equal and extra trailing rounds extend; any change to a publ
   for (const fn of [
     (r) => { r.toHead = 'z'; },
     (r) => { r.contentHashAtToHead = 'z'; },
+    (r) => { r.testOnly = true; }, // a copy that marks the round free is not the copy that counted it (#728: a second free round could be admitted)
     (r) => { r.items[0].final.decision = 'REJECT'; },
     (r) => { r.items[0].implemented = true; },
     (r) => { r.items[1].followupIssue = 'https://x.test/1'; },

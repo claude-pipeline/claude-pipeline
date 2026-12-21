@@ -1515,6 +1515,17 @@ test('roundOutcome: a resolution-only round neither uses up the cap nor the extr
   assert.deepEqual([used.reachedMax, used.effectiveMaxRounds], [true, 4]);
 });
 
+// Failure caught (#728): the free test-only round (uncounted) that reviewed round 1's accepted test fix left round 1's ACCEPT as "new", so the review could never read clean and the retry on the same head hit empty-range.
+test('roundOutcome / reviewValidFor: a clean free test-only round that reviewed the accepted fix confirms it (clean, no newAccepted); a catch-up round between does not', () => {
+  const accepted = item({ id: 'R1-B1', bucket: 'BLOCKING', final: settled('ACCEPT', 'judge'), implemented: true, implementedAfterRound: 1 });
+  const s = stateOf([round(1, [accepted], 'h-old'), round(2, [], 'h-final', { testOnly: true })]);
+  const o = roundOutcome(s);
+  assert.deepEqual([o.clean, o.newAccepted, o.reachedMax], [true, [], false]);
+  assert.equal(reviewValidFor(s, 'h-final'), true);
+  const caughtUp = roundOutcome(stateOf([round(1, [accepted], 'h-old'), round(2, [], 'h-final', { catchUp: true })], { currentContentHash: 'h-new' }));
+  assert.deepEqual(caughtUp.newAccepted, ['R1-B1'], 'a catch-up round reviewed none of the PR\'s own fix');
+});
+
 test('roundOutcome / reviewValidFor: an ACCEPT in a resolution-only round is newAccepted (needs a fix round); it is not skipped like a base-only round', () => {
   const accept = item({ id: 'R2-B1', bucket: 'BLOCKING', final: settled('ACCEPT', 'judge'), implemented: false });
   const s = stateOf([round(1, []), round(2, [accept], 'h-final', { resolutionOnly: true })]);

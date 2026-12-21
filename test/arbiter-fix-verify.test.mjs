@@ -584,6 +584,9 @@ test('fix-verify lib: expectations, accepted efforts and the state-only conditio
   assert.deepEqual(previousAccepts(state, 4)?.round, 1, 'uncounted rounds in between are skipped');
   assert.equal(previousAccepts(state, 4)?.accepted.length, 1);
   assert.equal(previousAccepts(state, 1), null);
+  // Failure caught (#728): the free test-only round reviews the PR's own commits and can accept items; the round after it was briefed with the earlier counted round's accepts instead of the free round's.
+  const free = { rounds: [{ n: 1, items: [acc] }, { n: 2, testOnly: true, items: [{ ...acc, id: 'B' }] }, { n: 3, items: [] }] };
+  assert.deepEqual([previousAccepts(free, 3)?.round, previousAccepts(free, 3)?.accepted[0]?.id], [2, 'B']);
   assert.equal(previousAccepts({ rounds: [{ n: 1, items: [{ final: { decision: 'ACCEPT', needsHuman: true } }] }] }, 2)?.accepted.length, 0, 'an ACCEPT still waiting for a human is not a fix');
   const next = { n: 4 };
   assert.equal(fixRoundCandidate(state, next, { scope: 'round' }).ok, true);

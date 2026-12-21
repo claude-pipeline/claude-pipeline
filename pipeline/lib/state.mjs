@@ -296,8 +296,8 @@ export function newerFormatInComment(body) {
 // fableRefresh: the round only re-runs the Fable pass on a head whose Fable proof is below MIN_FABLE (commands/state.mjs fable-refresh): no Codex, no items of its own
 // until Fable raises findings, and it never counts toward the round cap. Its Fable pass reviews the whole PR (arbiter.mjs#writeFableDiff).
 // catchUp (#716): a fully reviewed 'conflict' round that only caught the PR up with the base branch (no own commit since the last reviewed head); like resolutionOnly it never counts toward the cap.
-// testOnly (#728): the PR's ONE free small test-only round (review-round.mjs#isFreeTestRound: its own changes touch integrity.test_globs files only, at most review.effort.small_fix_lines lines): reviewed in full, never counted, lifts the state to STATE_VERSION_TEST_ONLY.
 // Unlike fableRefresh it lifts the state to STATE_VERSION_CATCH_UP: an older installation that ignored the key would count the round, and its ordinal k (owner grants, the gate) would then disagree with this one's.
+// testOnly (#728): the PR's ONE free small test-only round (review-round.mjs#isFreeTestRound: its own changes touch integrity.test_globs files only, at most review.effort.small_fix_lines lines): reviewed in full, never counted, lifts the state to STATE_VERSION_TEST_ONLY.
 // fableRequired: the round's second reviewer is the Fable pass (triage.mjs#fablePendingRounds), with fableReasons and the
 // sensitivePaths it was told to attack. forkPoint: the PR's merge base at this round (the whole-PR range starts there).
 // codexModel: the model Codex was run with. promptSha256: sha256 (hex) of the exact prompt bytes sent to Codex (the round's prompt.md).

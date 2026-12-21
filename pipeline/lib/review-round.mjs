@@ -80,7 +80,7 @@ export const decisionsPublished = ({ gh, pr, state }) => {
 };
 
 // Is the next round's catch-up prediction the one admission would make (#716)? The prediction (round-status.mjs#predictNextRound) models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
-// reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
+// assumes the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok: admission's free test round needs it, roundConfigs) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
 // unreadable is false (the ask then stays, worded as conditional). Reads git and GitHub, writes nothing.
 export async function catchUpIsCertain({ root, config, gh, pr, state, head }) {
   try {
@@ -88,7 +88,7 @@ export async function catchUpIsCertain({ root, config, gh, pr, state, head }) {
     const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
     const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
     const escalated = state.rounds.length > 0 && state.reviewer === 'judge' && rated.reviewer === 'fable';
-    return prBase === rated.defaultBranch && rated.untrusted === null && !escalated && decisionsArePublished({ gh, pr, state });
+    return prBase === rated.defaultBranch && rated.untrusted === null && rated.baseConfig?.ok === true && !escalated && decisionsArePublished({ gh, pr, state });
   } catch {
     return false;
   }
@@ -336,7 +336,7 @@ export function catchUpLines(from, to, spans, o) {
 }
 // #728: the PR's ONE free small test-only round. Its OWN changes since the last reviewed head (review.base..head: the previous head, or the previous head with the default branch merged in cleanly,
 // so what that merge brought is out) touch only files every given config calls a test (integrity.test_globs; both paths of a deletion), at most the smallest review.effort.small_fix_lines changed lines,
-// no binary. Not for a 'conflict' / resolution / whole-PR range, a large binary, a base-merge confirmation or when an earlier round of the state already was the free one (a second counts normally, so it cannot
+// no binary. A 'conflict' range qualifies only when every conflict is plain text (its lines are counted as a catch-up's are: added lines plus removals outside the conflict blocks). Not for a resolution / whole-PR range, a large binary, a base-merge confirmation or when an earlier round of the state already was the free one (a second counts normally, so it cannot
 // loop). Reviewed in full like any round; only the cap does not count it. A range git cannot measure, or no config to judge by, is no free round.
 export const roundConfigs = (config, rated, root) => {
   if (rated?.baseConfig?.ok !== true || typeof rated.trustedFork !== 'string') return [];
@@ -350,14 +350,14 @@ export function isFreeTestRound({ state, review, conflict, largeBinaries = [], b
   if (state.rounds.some((r) => r.testOnly === true) || !Array.isArray(configs) || configs.length === 0) return false;
   const limit = Math.min(...configs.map((c) => (Number.isInteger(c.review?.effort?.small_fix_lines) ? c.review.effort.small_fix_lines : DEFAULTS.review.effort.small_fix_lines)));
   try {
-    const recs = git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${review.base}..${head}`], o).split('\0').filter(Boolean);
+    const recs = git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '-z', `${review.base}..${head}`], o).split('\0').filter(Boolean);
     let lines = 0;
     if (conflict && conflict.records.length !== 0) return false;
     for (const rec of recs) {
       const [added, removed, ...rest] = rec.split('\t');
       if (added === '-' || removed === '-') return false;
       const file = rest.join('\t');
-      if (!configs.every((c) => matchAny(file, c.integrity?.test_globs ?? DEFAULTS.integrity.test_globs, { nocase: true }))) return false;
+      if (!configs.every((c) => matchAny(file, c.integrity?.test_globs ?? DEFAULTS.integrity.test_globs))) return false;
       lines += Number(added) + (conflict ? removedOutsideBlocks(review.base, head, file, Number(removed), (conflict.spans ?? new Map()).get(file), o) : Number(removed));
     }
     return recs.length > 0 && lines <= limit;

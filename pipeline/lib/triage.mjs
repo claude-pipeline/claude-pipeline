@@ -1080,6 +1080,9 @@ export function markLightLane(items) {
 // whose Fable proof is older than MIN_FABLE; it asks Codex nothing). Nor does a catch-up round (catchUp, #716: a fully reviewed 'conflict' round with no own commit, no non-text conflict,
 // no accepted item waiting for its fix and at most 20 added lines: review-round.mjs#isCatchUp). Only the other rounds are counted by the cap.
 export const countsTowardCap = (r) => r?.baseOnly !== true && r?.resolutionOnly !== true && r?.fableRefresh !== true && r?.catchUp !== true && r?.testOnly !== true;
+// The rounds that reviewed the PR's OWN commits (so the accepts before them have had their fix checked): the counted ones and the free test-only round (#728), which is reviewed in full but not counted.
+// NOT the cap's predicate: a baseOnly / resolutionOnly / fableRefresh / catchUp round reviewed nothing of the PR's own.
+export const reviewedOwnChanges = (r) => countsTowardCap(r) || r?.testOnly === true;
 export const reviewedRoundCount = (state) => (state?.rounds ?? []).filter(countsTowardCap).length;
 
 // ---- owner-granted rounds (the pure side; the owner's records are looked up by the caller and INJECTED) ---------------------------
@@ -1119,14 +1122,14 @@ export function autoExtraOrdinal(state) {
 
 // The rounds whose new accepts still wait for a round that reviews their fixes: from the end back through the rounds that
 // reviewed nothing of their own (baseOnly, skipped) and the resolution-only ones (their own accepts count, and so do the
-// earlier round's, which a conflict resolved before the fix was made must not hide), up to the first round that counts toward
-// the cap. Without that, a resolution round recorded between an accept and its fix would strand the confirm round.
+// earlier round's, which a conflict resolved before the fix was made must not hide), up to the first round that reviewed the PR's own commits (a counted one, or the free
+// test-only round: reviewedOwnChanges). Without that, a resolution round recorded between an accept and its fix would strand the confirm round.
 const roundsAwaitingFixReview = (rounds) => {
   const out = [];
   for (let i = rounds.length - 1; i >= 0; i -= 1) {
     if (rounds[i]?.baseOnly === true) continue;
     out.push(rounds[i]);
-    if (countsTowardCap(rounds[i])) break;
+    if (reviewedOwnChanges(rounds[i])) break;
   }
   return out;
 };
@@ -1656,9 +1659,9 @@ export function itemSeverity(item, { state, config, files, baseConfig } = {}) {
 }
 
 const idList = (ids) => ids.join(', ');
-// Was this implemented item's fix made before the last counted round? `implementedAfterRound` (the newest round number when it was marked) is below that round's number.
+// Was this implemented item's fix made before the last round that reviewed the PR's own commits (reviewedOwnChanges)? `implementedAfterRound` (the newest round number when it was marked) is below that round's number.
 const markedBefore = (item, rounds) => {
-  const counted = rounds.filter(countsTowardCap).at(-1);
+  const counted = rounds.filter(reviewedOwnChanges).at(-1);
   return Number.isInteger(item.implementedAfterRound) && counted !== undefined && counted.n > item.implementedAfterRound;
 };
 

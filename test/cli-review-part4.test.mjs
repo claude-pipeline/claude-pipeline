@@ -144,6 +144,27 @@ test('codex-review: a test-only round of 41 lines, or one that also touches a no
   assert.equal(refusedMixed.json.error, 'round-cap');
 });
 
+// Failure caught (#728): the free-round test-file match was case-insensitive while the integrity checker's is not, so a change to src/TESTS/x.js (production code to the checker) rode the cap waiver;
+// and a submodule pointer change hidden by diff.ignoreSubmodules=all left only the test file in the inventory, so a code change rode along as test-only.
+test('codex-review: a small change under src/TESTS/ (not a test path to the integrity checker), or one hiding a submodule pointer change, stays counted', (t) => {
+  const upper = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(upper.codex(1, findingsOf()), 0);
+  upper.repo.write('src/TESTS/service.js', testLines(2, 'a'));
+  const refusedCase = upper.codex(2, findingsOf(), { from: upper.head, to: upper.repo.commit('uppercase dir') });
+  assertExit(refusedCase, 2, refusedCase.stderr + refusedCase.stdout);
+  assert.equal(refusedCase.json.error, 'round-cap');
+  const sub = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(sub.codex(1, findingsOf()), 0);
+  sub.repo.git(['config', 'diff.ignoreSubmodules', 'all']);
+  sub.repo.write('src/x.test.js', testLines(2, 'a'));
+  sub.repo.git(['add', 'src/x.test.js']);
+  sub.repo.git(['update-index', '--add', '--cacheinfo', `160000,${sub.head},vendor/lib`]);
+  sub.repo.git(['commit', '-q', '-m', 'test plus a submodule pointer']); // (repo.commit would `add -A` the missing vendor/lib away again)
+  const refusedSub = sub.codex(2, findingsOf(), { from: sub.head, to: sub.repo.git(['rev-parse', 'HEAD']).trim() });
+  assertExit(refusedSub, 2, refusedSub.stderr + refusedSub.stdout);
+  assert.equal(refusedSub.json.error, 'round-cap');
+});
+
 // Failure caught (#728): a clean "Update branch" in the range silently turned the free test-only round into a counted one (its own changes are the commits after the merge only); and a merge that CONFLICTED
 // in a non-test file must not ride along free (the resolution touches a non-test file). The prediction (--plan) must say what admission does.
 test('codex-review: a clean merge of the default branch plus a small test-only commit is still the free round (plan agrees); a conflicted merge resolved in a non-test file stays counted', (t) => {
