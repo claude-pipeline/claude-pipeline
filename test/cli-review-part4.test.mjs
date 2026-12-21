@@ -147,6 +147,36 @@ test('codex-review: a small test-only round is not free while an earlier accept 
   assert.deepEqual([w.state().rounds[1].testOnly, w.state().rounds[1].admission], [undefined, 'auto-extra']);
 });
 
+// Failure caught (#728 R3-B1): the free test-only round rests on the local item decisions (no accepted or unruled item) but, unlike the catch-up waiver, did not check them against the PR's published ones: a checkout holding a stale dismissal
+// recorded an uncounted round over an ACCEPT another checkout had published, still unfixed.
+test('codex-review: a small test-only round whose local decisions are not the published ones (a published ACCEPT this copy lacks) stays counted', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  deferRound1(w);
+  const published = structuredClone(w.state());
+  published.rounds[0].items[0].final = { ...published.rounds[0].items[0].final, decision: 'ACCEPT' };
+  w.setGh([...GH, commentsEntry([triageNote(published)])]);
+  w.repo.write('src/x.test.js', testLines(2, 'a'));
+  const head2 = w.repo.commit('add tests');
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'round-cap', 'the published ACCEPT is unfixed: not free');
+  assert.equal(w.state().rounds.length, 1);
+});
+
+// Failure caught (#728 R3-B2): a round still owing its Fable pass (zero Codex items, so nothing else pending) did not stop the free test-only round, which ended the walk back to the accepts Fable would add to that round:
+// their later fix found no automatic extra round.
+test('codex-review: a small test-only round is not free while an earlier round still owes its Fable pass', (t) => {
+  const w = worldIgnoringReview(t, { yml: `${SENSITIVE_YML}  max_rounds: 1\n` });
+  assertExit(w.codex(1, findingsOf()), 0);
+  assert.deepEqual(w.cli(['state', 'outcome']).json.fablePending, [1]);
+  w.repo.write('src/x.test.js', testLines(2, 'a'));
+  const head2 = w.repo.commit('add tests');
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head2 });
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'round-cap', 'round 1 still owes its Fable pass: not free');
+});
+
 test('codex-review: a test-only round of 41 lines, or one that also touches a non-test file, stays counted (round-cap at the cap)', (t) => {
   const big = worldIgnoringReview(t, { yml: MAX1 });
   assertExit(big.codex(1, findingsOf()), 0);

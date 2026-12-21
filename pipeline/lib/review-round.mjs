@@ -351,7 +351,8 @@ export function isFreeTestRound({ state, review, conflict, largeBinaries = [], b
   // An earlier accept that is not fixed yet (or a ruling still owed) would be hidden by this round, which ends the walk back to the accepts a round reviewed the fix of (triage.mjs#reviewedOwnChanges): its later fix would find no automatic extra round.
   // An implemented test fix waiting for its review is this round's use case, so newAccepted is not read.
   const outcome = roundOutcome(state);
-  if (outcome.pending.length > 0 || outcome.needsHuman.length > 0 || outcome.unimplemented.length > 0) return false;
+  // A round still owing its Fable pass can gain accepts after this round, which would be hidden the same way.
+  if (outcome.pending.length > 0 || outcome.needsHuman.length > 0 || outcome.unimplemented.length > 0 || outcome.fablePending.length > 0) return false;
   const limit = Math.min(...configs.map((c) => (Number.isInteger(c.review?.effort?.small_fix_lines) ? c.review.effort.small_fix_lines : DEFAULTS.review.effort.small_fix_lines)));
   try {
     const recs = git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '-z', `${review.base}..${head}`], o).split('\0').filter(Boolean);
@@ -472,8 +473,8 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
     });
   }
   const catchUp = isCatchUp({ state, review, conflict, largeBinaries, head, baseMergeOwed }, o) && decisionsPublished({ gh, pr, state });
-  // #728: the PR's one free small test-only round (never together with a catch-up, which has no own commit); measured here from git against the working-tree AND the fork-point config.
-  const testOnly = !baseOnly && !resolutionOnly && !catchUp && isFreeTestRound({ state, review, conflict, largeBinaries, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o);
+  // #728: the PR's one free small test-only round (never together with a catch-up, which has no own commit); measured here from git against the working-tree AND the fork-point config. Like the catch-up, it rests on the local item decisions, so they must be the published ones.
+  const testOnly = !baseOnly && !resolutionOnly && !catchUp && isFreeTestRound({ state, review, conflict, largeBinaries, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o) && decisionsPublished({ gh, pr, state });
   const preAdmission = checkCap(c, state, { baseOnly, resolutionOnly, catchUp, testOnly });
   checkPublished({ gh, pr, state, flags: { baseOnly, resolutionOnly, catchUp, testOnly } });
   const resolutionView = resolutionOnly ? resolutionSummary(resolution) : null;
@@ -730,7 +731,8 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
       }
     }
     // The free test-only waiver rests on git (the round's own changes) and on the fresh state (at most one per PR): both are measured again here, on the very range it was shown.
-    if (adm.testOnly && !isFreeTestRound({ state: fresh, review: adm.review, conflict: adm.conflict, largeBinaries: adm.largeBinaries, head, configs: roundConfigs(config, adm.rated, root) }, o)) {
+    if (adm.testOnly && !(isFreeTestRound({ state: fresh, review: adm.review, conflict: adm.conflict, largeBinaries: adm.largeBinaries, head, configs: roundConfigs(config, adm.rated, root) }, o)
+      && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh }))) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'test-only-changed', message: 'the round no longer qualifies as the free test-only round (the state or the range changed while Codex was reviewing); run the round again' });
     }
     if (!fresh && adm.slug === undefined) {
