@@ -2527,6 +2527,15 @@ test('#1525 a root inside pipeline-versions/ is an installed copy even after its
   assert.equal(isInstalledCopy(scratch('cp-checkout')), false, 'a checkout is still not one');
 });
 
+// R1-B5 (#1565): failure caught = a moved copy without its INSTALLED.json, started from pipeline-versions/.trash/, honouring test seams as a checkout would.
+test('#1565 a root directly inside pipeline-versions/.trash/ is an installed copy even without INSTALLED.json (seams off); a .trash elsewhere is not', async () => {
+  const { isInstalledCopy, seamValue } = await import('../pipeline/lib/seams.mjs');
+  const moved = join(scratch('cp-moved'), 'pipeline-versions', '.trash', 'abc123-2026');
+  assert.equal(isInstalledCopy(moved), true);
+  assert.equal(seamValue('PIPELINE_GH', { PIPELINE_GH: '/tmp/fake-gh' }, { root: moved, warn() {} }), undefined);
+  assert.equal(isInstalledCopy(join(scratch('cp-checkout'), '.trash', 'abc123-2026')), false);
+});
+
 // R2-B1 / R2-B2 / R2-F1: a home B whose pipeline-versions/ is a link into home A's, with B's pipeline link pointing at A's live version.
 function sharedRootHomes() {
   const a = newHome();
@@ -2711,6 +2720,18 @@ test('#1565 only installer-named folders move; a folder the owner made stays whe
   assert.deepEqual(r.moved, [RETIRED_NAME]);
   assert.equal(existsSync(join(t.versions, 'my-backup', 'INSTALLED.json')), true);
   assert.equal(existsSync(join(t.versions, 'keep', 'INSTALLED.json')), true);
+});
+
+// Failure caught (R1-B4): .trash swapped for a link between two renames of one batch, the second folder going through the link.
+test('#1565 .trash replaced by a link in the middle of a batch: the next folder is not moved through it, a warning says so', () => {
+  const second = '333333333333-20261203T000000Z';
+  const t = trashRig({ extra: [second] });
+  const outside = scratch('cp-trash-swap');
+  const r = t.move({ rename: (from, to) => { renameSync(from, to); rmSync(t.trash, { recursive: true }); symlinkSync(outside, t.trash, linkKind); } });
+  assert.deepEqual(r.moved, [RETIRED_NAME]);
+  assert.ok(r.warnings.some((w) => /not a real folder/.test(w)), r.warnings.join('|'));
+  assert.deepEqual(readdirSync(outside), [], 'nothing went through the link');
+  assert.equal(existsSync(join(t.versions, second, 'INSTALLED.json')), true);
 });
 
 // Failure caught: moving the owner's content (or a folder of another home) elsewhere by following a link in pipeline-versions/.

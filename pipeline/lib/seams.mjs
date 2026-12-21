@@ -33,8 +33,10 @@ export const VERSIONS_DIR = 'pipeline-versions';
 const inVersionFolder = (root) => path.basename(path.dirname(root)) === VERSIONS_DIR;
 // A root inside pipeline-versions/ is an installed copy even when its INSTALLED.json is gone (the owner removed the folder under a running process): that process must not
 // turn into a "checkout" that honours test seams from its environment. The same holds when `pipeline update` moved the folder into pipeline-versions/.trash/ (#1565):
-// a process still running from its old path keeps that path, and a copy inside .trash/ still carries its INSTALLED.json.
-export const isInstalledCopy = (dir = pipelineRoot()) => inVersionFolder(dir) || existsSync(path.join(dir, 'INSTALLED.json'));
+// a process still running from its old path keeps that path, and a copy inside .trash/ counts as installed whether or not it still carries its INSTALLED.json.
+// A moved copy whose INSTALLED.json is gone must not change trust because it moved: a root directly inside pipeline-versions/.trash/ counts too.
+const inTrash = (root) => path.basename(path.dirname(root)) === '.trash' && path.basename(path.dirname(path.dirname(root))) === VERSIONS_DIR;
+export const isInstalledCopy = (dir = pipelineRoot()) => inVersionFolder(dir) || inTrash(dir) || existsSync(path.join(dir, 'INSTALLED.json'));
 export const claudeHomeOf = (root = pipelineRoot()) => path.dirname(inVersionFolder(root) ? path.dirname(root) : root);
 export const stablePipelineRoot = (root = pipelineRoot()) => (inVersionFolder(root) ? path.join(path.dirname(path.dirname(root)), 'pipeline') : root);
 

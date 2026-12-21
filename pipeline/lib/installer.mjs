@@ -988,9 +988,10 @@ export function moveRetiredVersions(home, { now = Date.now(), scan, lock, env = 
       if (again.kind !== 'ours' || again.dir !== layout.dir || isCurrentVersionDir(home, src) || !isRealDir(src)) { result.kept.push({ name, reason: 'changed' }); continue; }
       if (!trashReady) {
         try { fs.mkdirSync(trash); } catch (err) { if (err?.code !== 'EEXIST') { result.warnings.push(`could not make ${trash}: ${err?.code ?? err?.message}`); return result; } }
-        if (!isRealDir(trash)) { result.warnings.push(`${trash} is not a real folder, so nothing was moved`); return result; }
         trashReady = true;
       }
+      // Checked before EVERY rename: something outside the install lock may swap .trash for a link in the middle of a batch.
+      if (!isRealDir(trash)) { result.warnings.push(`${trash} is not a real folder, so nothing more was moved`); return result; }
       let dest = path.join(trash, name);
       for (let n = 1; lexists(dest) && n <= 99; n++) dest = path.join(trash, `${name}.${n}`);
       if (lexists(dest)) { result.warnings.push(`${name} was not moved: ${trash} already holds ${name} and 99 numbered copies`); result.kept.push({ name, reason: 'trash-name-taken' }); continue; }
