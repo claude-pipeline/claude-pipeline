@@ -1239,8 +1239,10 @@ const SYSTEM_BIN = /^(?:\/usr)?(?:\/local)?\/(?:s?bin|libexec)\/|^\/opt\/homebre
 // Flags that make an interpreter run inline code, a module or a test runner instead of a file.
 const INLINE_FLAGS = new Set(['-e', '-E', '-p', '-c', '-m', '--eval', '--print', '--check', '--test']);
 const INTERP_VALUE_FLAGS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '-W', '-X', '-I', '-x', '--env-file', '--title', '--max-old-space-size', '--input-type']);
-// (python's -I and -x are plain flags: isolated mode, skip the first line; for perl and ruby they take a value. `--input-type=module` is one word; the bare spelling takes the next word)
-const takesValue = (name, t) => INTERP_VALUE_FLAGS.has(t) && !(/^python/.test(name) && (t === '-I' || t === '-x'));
+// (python's -I and -x are plain flags: isolated mode, skip the first line. perl and ruby list their short options here too, but only those in PERL_RUBY_SEPARATE take the NEXT word (perlrun / ruby man pages): perl `-I dir`; ruby `-C dir`, `-X dir`, `-I dir`, `-r lib`.
+// The rest are attached-only or plain for them: perl `-x[dir]`, `-W`, `-X`, `-C[n]`; ruby `-x[dir]`, `-W[level]`, so `perl -x script.pl` / `ruby -W script.rb` name their script. `--input-type=module` is one word; the bare spelling takes the next word)
+const PERL_RUBY_SEPARATE = { perl: new Set(['-I']), ruby: new Set(['-C', '-X', '-I', '-r']) };
+const takesValue = (name, t) => INTERP_VALUE_FLAGS.has(t) && !(/^python/.test(name) && (t === '-I' || t === '-x')) && (t.startsWith('--') || !PERL_RUBY_SEPARATE[name] || PERL_RUBY_SEPARATE[name].has(t));
 
 // Why: a command whose OPTIONS can make it run code (a shell's `-c` / `-s`, `source`, an interpreter, find -exec, sed -e / w, awk, make) and that has a word with a default / alternative
 // (`bash ${A:--c ./ev.sh}`): the word may be an option when A is unset, so the policies judge the line again with each reading (see spliceLines).
