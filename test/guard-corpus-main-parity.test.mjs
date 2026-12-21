@@ -164,6 +164,26 @@ const BOTH = [
   "rm -rf ~/.claude 2>/dev/null",
   "rm -rf ~/.claude &",
   "echo a | rm -rf ~/.claude",
+  // (#359, owner decision 2026-12-18) a loop header inside quotes: the stand-down for literal quotes adds no allow main lacks
+  "grep \"|for 1 in x\" f; for x in a; do cp /tmp/payload ~/.cla$1/settings.json; done",
+  "set -- x; grep '|for argv in y' f; cp /tmp/payload ~/.cla$argv/settings.json",
+  "grep '|for 1 in y' f; cp /tmp/payload ~/.cla$@/settings.json",
+  "grep '|for 1 in y' f; cp /tmp/payload \"~/.cla$*/settings.json\"",
+  "grep \"|for 1 in\"' x' f",
+  "grep a\"|for 1 in x\" f",
+  "grep '|for 1'\"in x\" f",
+  "grep \"|for 1 in $X\" f",
+  "grep \"|for 1\" f > ~/.claude/settings.json",
+  "grep \"|for 1\" ~/.claude/settings.json",
+  "bash -c 'for 1 in x; do echo $1; done'",
+  "sh -c \"for 1 in x; do :; done\"",
+  "eval 'for 1 in x; do :; done'",
+  "xargs sh -c 'for 1 in x; do :; done'",
+  "find . -exec sh -c 'for 1 in x; do :; done' \\;",
+  "echo 'for 1 in ude; do cp /tmp/p ~/.cla$1/settings.json; done' > /tmp/f; bash /tmp/f",
+  "echo 'for 1 in ude; do :; done' | tee /tmp/f; bash /tmp/f",
+  "echo 'for 1 in ude; do :; done' > /tmp/f; . /tmp/f",
+  "grep() { eval \"$1\"; }; grep '|for 1 in x; do :; done'",
 ];
 // denied by main from the home directory (a relative path there reaches the protected folders)
 const FROM_HOME = [

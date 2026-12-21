@@ -392,6 +392,16 @@ test('caps: a truncated parse with a protected reference is denied before any ea
   assert.equal(bash(`${'true; '.repeat(600)}e''cho x > ~/.cl""aude/settings.json`).decision, 'deny', 'quote-split names after the command cap');
 });
 
+// (#359, owner decision 2026-12-18) Failure caught: the loop-name stand-down for a literal quoted header returns an early verdict that hides a later refusal: a truncated parse or a live-database call on the same line
+test('#359: a literal quoted loop header does not hide a truncated parse or a live-database call', () => {
+  const cut = bash(`grep "|for 1" f; ${'true; '.repeat(600)}e''cho x > ~/.cl""aude/settings.json`);
+  assert.equal(cut.decision, 'deny', 'the truncated parse is refused whatever the quoted header says');
+  assert.doesNotMatch(cut.reason, /a loop variable/, 'the truncation reason stays first');
+  const live = bash('supabase db query "(select a, b from t)"');
+  assert.equal(live.decision, 'deny');
+  assert.match(live.reason, /live database/, 'the live-database rule decides, not the loop rule');
+});
+
 test('caps: a command only known at run time is denied when a protected reference exists (parser dynamic flag)', () => {
   assert.equal(simpleCommands('$CMD push').dynamic, true, 'fixture must be dynamic');
   assert.equal(bash('cat ~/.claude/settings.json; $CMD').decision, 'deny');
