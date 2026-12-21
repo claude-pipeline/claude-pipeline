@@ -2715,11 +2715,12 @@ test('#1565 the current version changes between the age check and the lock: noth
 
 // Failure caught: a folder the owner put in pipeline-versions/ swept into .trash/ with the old versions and deleted with them.
 test('#1565 only installer-named folders move; a folder the owner made stays where it is', () => {
-  const t = trashRig({ extra: ['my-backup', 'keep'] });
+  const t = trashRig({ extra: ['my-backup', 'keep', 'backup-20261201T000000Z'] });
   const r = t.move();
   assert.deepEqual(r.moved, [RETIRED_NAME]);
   assert.equal(existsSync(join(t.versions, 'my-backup', 'INSTALLED.json')), true);
   assert.equal(existsSync(join(t.versions, 'keep', 'INSTALLED.json')), true);
+  assert.equal(existsSync(join(t.versions, 'backup-20261201T000000Z', 'INSTALLED.json')), true, 'a timestamped owner folder stays too');
 });
 
 // Failure caught (R1-B4): .trash swapped for a link between two renames of one batch, the second folder going through the link.

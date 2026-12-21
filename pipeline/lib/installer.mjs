@@ -922,7 +922,7 @@ export function isCurrentVersionDir(home, dir) {
 export const TRASH_DIR = '.trash';
 export const RETIRE_AFTER_QUIET_MS = 60 * 60 * 1000; // owner decision (#1541): a retired folder goes after 1 hour when no live work is found ...
 export const RETIRE_AFTER_MS = 3 * 24 * 60 * 60 * 1000; // ... after 3 days whatever runs
-const VERSION_STAMP = /^[A-Za-z0-9]+-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-\d+)?$/; // <sha12|local>-<safeTimestamp>[-n], as the installer names a version folder
+const VERSION_STAMP = /^(?:[0-9a-f]{1,12}|local)-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-\d+)?$/; // <sha12|local>-<safeTimestamp>[-n], as the installer names a version folder
 
 const isRealDir = (p) => { try { return fs.lstatSync(p).isDirectory(); } catch { return false; } };
 
