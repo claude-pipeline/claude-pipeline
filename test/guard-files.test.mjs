@@ -2404,6 +2404,8 @@ test('#1637 prose let / local / typeset words in quoted read-only arguments, sor
     `grep 'x' ${P} | node -e 'let n=0; process.stdin.on("data", d => n += d.length)'`,
     `rg 'let \\w+' ${LIB}`, `rg -n 'let x' ${LIB} | sort`, `rg -n 'let x' ${LIB} | sort | uniq -c`, `rg 'local' -i ${LIB}`, `rg -n 'typeset -i' ${LIB}`,
     `grep "it's" ${P} | node -e '((1))'`, `rg -n 'let x' ${LIB} | jq .`, `rg -n 'let x' ${LIB} | sort -u`,
+    // (R1-B1: a `$HOME` path word gives the mask up, but every command is a no-evaluator, so the quote-stripped second look has nothing to find; R1-B2: sort --check runs no program)
+    'rg -w \'let\' "$HOME/.claude/pipeline/lib"', `rg 'let' ${LIB} | sort --check`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     ...[`rg 'let x' ${P} | sort --compress-program=sh`, `rg 'let x' ${P} | sort --comp=sh`, `rg "let \\w" ${P}`, `rg 'let x' ${P} | awk '{print}'`, `rg 'let x' ${P} | sed -n p`, `grep 'a" | node -e '((1))' ${P}`],
