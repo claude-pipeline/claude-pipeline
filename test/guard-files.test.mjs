@@ -2414,6 +2414,8 @@ test('#1648 ruby -E / --encoding takes its value and the script after it is judg
     `ruby -E UTF-8 -e "${BAD.replaceAll('"', '\\"')}"`, `ruby -wE UTF-8 -e "${BAD.replaceAll('"', '\\"')}"`, // (ruby's own `-e` is still inline code)
     `perl -E "${BAD.replaceAll('"', '\\"')}"`, // (perl's `-E` is still the program-text switch)
   ]) assert.equal(bash(cmd, opts), 'deny', cmd);
+  // (the protected path in the inline rows above is refused by its own text; these pipe rows are what tell inline code from a stdin program: inline code reads no program from the pipe, so a clean one passes)
+  for (const cmd of ['cat bad.rb | ruby -E UTF-8 -e "puts 1"', 'cat bad.rb | ruby -wE UTF-8 -e "puts 1"', 'cat bad.rb | perl -E "say 1"', 'cat bad.rb | perl -wE "say 1"']) assert.equal(bash(cmd, opts), 'allow', cmd);
 });
 
 // cp #1620 (CodeQL on #1618): failure caught = the digit grammar split a run of `0`s every possible way, so `-000…0x` (30 zeros) took ~20 s per match, past the hook timeout, which lets the command through.
