@@ -26,7 +26,7 @@ import { createGitHub } from './github.mjs';
 import { assertPublishedHistory, decisionsArePublished } from './review-publish.mjs';
 import { isRateLimited } from './gh-retry.mjs';
 import { GhError } from './proc.mjs';
-import { matchAny } from './glob.mjs';
+import { isTestFile } from './integrity.mjs';
 import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase } from './risk.mjs';
 import { DEFAULTS, EFFORTS, EFFORT_LANES, baseConfigAt } from './config.mjs';
 import { addRound, emptyState, higherRisk, loadState, lowerCapTo, maxRiskOf, saveState } from './state.mjs';
@@ -352,10 +352,10 @@ export function isCatchUp({ state, review, conflict, largeBinaries = [], head, b
 // range, a round that confirms a fix made through other files or a base merge (a counted confirm round), or a range with a large binary left out. AT MOST ONE per PR: once a round of the state is a testOnly round,
 // the next qualifying one counts. An empty range is no test-only round.
 export function isTestOnlyRound({ state, review, baseMergeOwed = [], largeBinaries = [], head, configs, limit }, o) {
-  if (!state || state.rounds.length === 0 || (review.kind !== 'previous' && review.kind !== 'synthetic')) return false;
+  if (!configs || !state || state.rounds.length === 0 || (review.kind !== 'previous' && review.kind !== 'synthetic')) return false;
   if (baseMergeOwed.length > 0 || largeBinaries.length > 0 || state.rounds.some((r) => r?.testOnly === true)) return false;
   if (allItems(state).some((i) => i.implementedVia === 'other-files' && !confirmedAfterMark(state.rounds, i))) return false;
-  const isTest = (p) => configs.every((c) => matchAny(p, c.integrity?.test_globs ?? DEFAULTS.integrity.test_globs, { nocase: true }));
+  const isTest = (p) => configs.every((c) => isTestFile(p, c));
   try {
     const { paths, changedLines } = rangeNumstat(review.base, head, o);
     return paths.length > 0 && changedLines <= limit && paths.every(isTest);
@@ -364,10 +364,12 @@ export function isTestOnlyRound({ state, review, baseMergeOwed = [], largeBinari
     throw err;
   }
 }
-// The configs and the line limit isTestOnlyRound reads: the working tree's AND the trusted one's (the default branch's, at the fork point; the built-in defaults when it cannot be read), stricter wins, as planRound's routing.
+// The configs and the line limit isTestOnlyRound reads: the working tree's AND the trusted one's (the default branch's, at the fork point), stricter wins, as planRound's routing. When the trusted config cannot
+// be read (a default_branch mismatch, no base config) there is no waiver (null: fail closed, as routing's `sensitive`), never the built-in defaults, which could be wider than the trusted ones.
 export function testOnlyBounds(root, config, forkPoint) {
   const trusted = trustedBaseOf(root, config, forkPoint);
-  return { configs: trusted.ok ? [config, trusted.config] : [config, DEFAULTS], limit: strictestRouteConfig(config, trusted).smallFixLines };
+  if (!trusted.ok) return null;
+  return { configs: [config, trusted.config], limit: strictestRouteConfig(config, trusted).smallFixLines };
 }
 
 // Phase one. `base` and `head` are full SHAs (head is the checked-out HEAD). Returns the admitted round (opaque to the caller except
@@ -461,7 +463,8 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   }
   const catchUp = isCatchUp({ state, review, conflict, largeBinaries, head, baseMergeOwed }, o) && decisionsPublished({ gh, pr, state });
   // #728: a small test-only round (never also a catch-up round: that one is a 'conflict' range, this one a plain or clean-merge range).
-  const testOnly = !baseOnly && !resolutionOnly && !catchUp && isTestOnlyRound({ state, review, baseMergeOwed, largeBinaries, head, ...testOnlyBounds(root, config, rated.trustedFork) }, o);
+  const testOnly = !baseOnly && !resolutionOnly && !catchUp && isTestOnlyRound({ state, review, baseMergeOwed, largeBinaries, head, ...testOnlyBounds(root, config, rated.trustedFork) }, o)
+    && decisionsPublished({ gh, pr, state }); // (the waiver reads the local items' implementedVia marks: a copy whose decisions are not the published ones counts, as a catch-up round)
   const preAdmission = checkCap(c, state, { baseOnly, resolutionOnly, catchUp, testOnly });
   checkPublished({ gh, pr, state, flags: { baseOnly, resolutionOnly, catchUp, testOnly } });
   const resolutionView = resolutionOnly ? resolutionSummary(resolution) : null;
@@ -521,7 +524,7 @@ export const roundPrompt = (adm) => buildReviewPrompt({
 
 // The paths and changed lines (added + deleted; binary = unbounded) of from..to; renames count as delete + add. Throws GitError.
 export function rangeNumstat(from, to, o) {
-  const stat = git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`], o).split('\0').filter(Boolean);
+  const stat = git(['diff', '--numstat', '--ignore-submodules=none', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`], o).split('\0').filter(Boolean);
   let changedLines = 0;
   const paths = [];
   for (const rec of stat) {
@@ -537,7 +540,7 @@ export function rangeNumstat(from, to, o) {
 // config cannot answer for is "not small" (fail toward the normal effort and Codex). Renames count as delete + add.
 export function rangeFacts(from, to, config, o) {
   const configs = Array.isArray(config) ? config : [config];
-  const flags = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`];
+  const flags = ['--ignore-submodules=none', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`];
   try {
     const { paths, changedLines } = rangeNumstat(from, to, o);
     const status = git(['diff', '--name-status', ...flags], o).split('\0').filter(Boolean);
@@ -724,7 +727,7 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
       }
     }
     // The free test-only round rests on the state (no other free test-only round) and on the trusted config's globs and limit: both are read again, and the very range it was shown must still qualify (#728).
-    if (adm.testOnly && !isTestOnlyRound({ state: fresh, review: adm.review, largeBinaries: adm.largeBinaries, head, ...testOnlyBounds(root, config, adm.rated.trustedFork) }, o)) {
+    if (adm.testOnly && !isTestOnlyRound({ state: fresh, review: adm.review, baseMergeOwed: baseMergeConfirmItems(fresh, head, o), largeBinaries: adm.largeBinaries, head, ...testOnlyBounds(root, config, adm.rated.trustedFork) }, o)) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'test-only-changed', message: 'the round no longer qualifies as a test-only round (another free test-only round was recorded, or the trusted config changed while Codex was reviewing); run the round again' });
     }
     if (!fresh && adm.slug === undefined) {

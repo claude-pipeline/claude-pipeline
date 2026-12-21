@@ -1423,3 +1423,67 @@ test('codex-review: a PR that widens integrity.test_globs in its own pipeline.ym
   assert.equal(w.state().rounds[1].testOnly, undefined);
   assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
 });
+
+// Failure caught (#728 R1-B5): the waiver matched test globs case-insensitively while the integrity check and `state mark-implemented` are case-sensitive, so TESTS/x.js (not a test file to them) got a free round.
+test('codex-review: a path that differs from the test globs only by case is source: the round stays counted', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const head2 = testCommit(w, 5, 'TESTS/runtime.js');
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  assert.equal(w.state().rounds[1].testOnly, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#728 R1-B2): a working-tree default_branch that differs from the trusted one made the trusted config unreadable, and the waiver then fell back to the built-in (wider) limits and globs instead of declining.
+test('codex-review: a PR that moves default_branch in its own config gets no test-only waiver (the trusted limits cannot be read)', (t) => {
+  const w = worldIgnoringReview(t, { featFiles: { '.claude/pipeline.yml': `${pipelineYml()}default_branch: release\n` } });
+  w.repo.git(['update-ref', 'refs/remotes/origin/main', w.base]);
+  w.repo.git(['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main']);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const head2 = testCommit(w, 5);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  assert.equal(w.state().rounds[1].testOnly, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#728 R1-B6): a diff.ignoreSubmodules setting hid a submodule pointer change from the numstat, so a round that moved a production submodule plus one small test was free.
+test('codex-review: a submodule pointer change in the range keeps the round counted even when git is set to ignore submodules', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  w.repo.git(['config', 'diff.ignoreSubmodules', 'all']);
+  w.repo.write('src/new.test.js', testLines(5));
+  w.repo.git(['add', 'src/new.test.js']);
+  w.repo.git(['update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},vendor/sub`]);
+  w.repo.git(['commit', '-q', '-m', 'a test and a submodule pointer']);
+  const head2 = w.repo.git(['rev-parse', 'HEAD']).trim();
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  assert.equal(w.state().rounds[1].testOnly, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#728 R1-B4): the waiver reads the local items' implementedVia marks, so a checkout whose decisions are not the published ones (here an ACCEPT the PR holds and this copy lacks) got a free round.
+test('codex-review: a test-only round needs the local decisions to be the published ones: a published ACCEPT this copy lacks keeps the round counted', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  deferRound1(w);
+  const published = structuredClone(w.state());
+  published.rounds[0].items[0].final = { ...published.rounds[0].items[0].final, decision: 'ACCEPT' };
+  w.setGh([...GH, commentsEntry([triageNote(published)])]);
+  const head2 = testCommit(w, 5);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  assert.equal(w.state().rounds[1].testOnly, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#728 R1-B3): the record-time re-check passed no baseMergeOwed, so an item marked fixed by a default-branch merge while Codex ran (a counted confirm round) still recorded a free round.
+test('codex-review: an item marked fixed by a base merge while the test-only reviewer runs is refused under the lock (test-only-changed), nothing recorded', (t) => {
+  const w = acceptedWorld(t);
+  const m1 = mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
+  assert.equal(w.codex(2, findingsOf(), { from: w.head, to: m1 }).json.baseOnly, true);
+  const head3 = testCommit(w, 5);
+  const during = `node "${join(here, 'helpers', 'base-merge-mark-during.mjs')}" "${join(w.repo.dir, '.review', 'state.json')}" ${m1}`;
+  const r = w.codex(3, findingsOf(), { from: m1, to: head3, env: { FAKE_CODEX_DURING: during } });
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'test-only-changed');
+  assert.equal(w.state().rounds.length, 2, 'no round recorded');
+});
