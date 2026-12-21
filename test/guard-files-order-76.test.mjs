@@ -344,6 +344,14 @@ deny('previous=report; for stage in build test; do x=$(case $stage in b) :;; esa
 deny('previous=report; for stage in build test; do x=$(while false; do :; done if case $stage in a) :;;\ndone) :;; esac; then :; fi); cp result "$previous"; previous=$stage; done');
 // ... while a `}` that ends `${pat}` is no closing word inside `$(…)` either: `rg -l ${pat} if case notes` opens no case.
 allow('dest=report; for stage in build test; do x=$(rg -l ${pat} if case notes); echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// Failure caught (#1625): `fi` / `done` / `esac` counted as a closing word after any whitespace, so the ARGUMENT words in `$(printf '%s\n' fi if case esac)` opened a case, the substitution's `)` did not close the `$(`, the loop's `done` was
+// missed and the harmless copy after the loop was refused. A closing word counts only in command position (after a separator or at the start), in `$(…)` and in the loop-level reader alike.
+allow('dest=report; for stage in build test; do echo "$dest"; x=$(printf \'%s\\n\' fi if case esac); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; x=$(rg -l fi if case notes); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do rg -l fi if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do rg -l done if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// ... while a closing word after a real separator still opens a case (the #1604 shapes), at the loop level too.
+deny('previous=report; for stage in build test; do if true; then :; fi if case $stage in\ndone) true;;\nesac; then :; fi; cp result "$previous"; previous=$stage; done');
 // Failure caught (#1558): after a comment that ends in `\`, only a bare `case` on the next line opened a case, so in `if case` / `then case` the pattern's `)` closed the `<(` early, the apostrophe in the
 // next comment opened a quote, the loop's `done` was missed and the harmless copy after the loop was refused. A keyword chain after that comment's newline is command position, as after a `;`.
 allow('dest=report; for stage in build test; do echo "$dest"; cat <(# note \\\n if case $stage in item)# don\'t expand this\n echo ok;; esac; then :; fi); done; dest=$stage; cp result "$dest"');
