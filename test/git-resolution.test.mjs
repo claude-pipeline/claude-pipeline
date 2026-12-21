@@ -216,7 +216,8 @@ test('resolutionReviewBase: a side whose file has no final newline (either side)
   isOk(noEol('o', 't\n', 't\n'));
   isOk(noEol('o\n', 't', 't'));
   isOk(noEol('o\n', 't', 'o\n'));
-  isNo(noEol('o', 't\n', 'o\n'), 'not-selection'); // a newline the editor added is text nobody reviewed
+  isOk(noEol('o', 't\n', 'o\n')); // a line ending the editor added to a selected line is forgiven inside a block (#728; it was not-selection before)
+  isNo(noEol('o', 't\n', ' o\n'), 'not-selection'); // an indentation is text nobody reviewed
 });
 
 test('resolutionReviewBase: a later CLEAN merge of main after the conflict merge keeps the round eligible', () => {
@@ -467,7 +468,7 @@ test('parseConflictBlocks fast path (R2-B1): a side ending the blob without a ne
   assert.deepEqual(p.blocks, [{ ours: ['o'], theirs: l('t') }]);
   // picking ours unchanged is a selection; adding a newline to it is not
   assert.equal(checkSelection(p, S2).ok, true);
-  assert.equal(checkSelection(p, l('o', 'a', 'b', 'c', 'd', 'o')).ok, false);
+  assert.equal(checkSelection(p, l('o', 'a', 'b', 'c', 'd', ' o')).ok, false, 'indentation is still an edit (a missing final newline alone is forgiven inside a block, #728)');
 });
 
 test('parseConflictBlocks fast path with labels: only markers carrying the trial merge labels (alone or with ":<path>") open and close a block', () => {
@@ -1590,4 +1591,44 @@ test('renderConflictSides (R1-B4, R1-B7): a recorded conflict that no longer con
   assert.ok(ok.text?.includes('ours:2| o'), JSON.stringify(ok).slice(0, 200));
   const huge = renderConflictSides({ ...round, conflicted: ['big.txt'] }, s.o);
   assert.match(huge.unavailable ?? '', /byte cap/, JSON.stringify(huge).slice(0, 200));
+});
+
+// ---- whitespace-only selection (#728) -----------------------------------------------------------------------------------------------------------------------------------------
+// Failure caught: an editor that strips trailing spaces or rewrites CRLF on the lines of a resolved conflict made the whole resolution "not a selection", so a PR at its cap paid a counted round for a resolution that chose lines.
+const wsBlock = (oursLines, theirsLines) => parseConflictBlocks(
+  ['top\n', '<<<<<<< x\n', ...oursLines, '=======\n', ...theirsLines, '>>>>>>> y\n', 'bottom\n'], ['top\n', ...oursLines, 'bottom\n'], ['top\n', ...theirsLines, 'bottom\n'], makeBudget(), { ours: 'x', theirs: 'y' },
+);
+test('checkSelection (#728): a selected line may differ by trailing spaces / tabs, CRLF or a missing final newline, and nothing else', () => {
+  const p = wsBlock(['  keep(a);\n', 'b = 1;\n'], ['other\n']);
+  const pick = (...lines) => checkSelection(p, ['top\n', ...lines, 'bottom\n']);
+  assert.deepEqual(pick('  keep(a);\n', 'b = 1;\n'), { ok: true, droppedTheirs: [1] }, 'exact');
+  assert.equal(pick('  keep(a);   \n', 'b = 1;\t\n').ok, true, 'trailing spaces and a tab');
+  assert.equal(pick('  keep(a);\r\n', 'b = 1;\r\n').ok, true, 'CRLF for LF');
+  assert.equal(pick('  keep(a);  \r\n', 'b = 1;\n').ok, true, 'trailing spaces before CRLF');
+  assert.equal(checkSelection(p, ['top\n', '  keep(a);\n', 'b = 1;', 'bottom\n']).ok, true, 'a missing line ending on a selected line');
+  assert.equal(checkSelection(wsBlock(['ours\n'], ['t\n']), ['top\n', 'ours  \n', 'bottom\n']).ok, true, 'trailing space ADDED to the selected line');
+  assert.equal(checkSelection(wsBlock(['ours  \n'], ['t\n']), ['top\n', 'ours\n', 'bottom\n']).ok, true, 'trailing space REMOVED from the selected line');
+  assert.equal(checkSelection(wsBlock(['ours\r\n'], ['t\n']), ['top\n', 'ours\n', 'bottom\n']).ok, true, 'CRLF side, LF resolution');
+  // each of these is a real edit of a selected line
+  assert.equal(pick('keep(a);\n', 'b = 1;\n').ok, false, 'indentation removed');
+  assert.equal(pick('    keep(a);\n', 'b = 1;\n').ok, false, 'indentation added');
+  assert.equal(pick('  keep(a);\n', 'b  = 1;\n').ok, false, 'internal whitespace');
+  assert.equal(pick('  keep( a);\n', 'b = 1;\n').ok, false, 'internal whitespace (2)');
+  assert.equal(pick('  keep(a);\r', 'b = 1;\n').ok, false, 'a lone CR is no line ending');
+  assert.equal(pick('  keep(a);;\n', 'b = 1;\n').ok, false, 'any other change');
+});
+// Failure caught: the tolerance leaked outside the conflict blocks, so a PR could edit (re-indent, strip) the agreed-on lines around a block in a free resolution round.
+test('checkSelection (#728): trailing whitespace OUTSIDE a conflict block is still an outside-edit', () => {
+  const p = wsBlock(['ours\n'], ['t\n']);
+  assert.deepEqual(checkSelection(p, ['top  \n', 'ours\n', 'bottom\n']), { ok: false, reason: 'outside-edit' }, 'before the block');
+  assert.deepEqual(checkSelection(p, ['top\n', 'ours\n', 'bottom  \n']), { ok: false, reason: 'outside-edit' }, 'after the block');
+  assert.deepEqual(checkSelection(p, ['top\r\n', 'ours\n', 'bottom\n']), { ok: false, reason: 'outside-edit' }, 'a CRLF before the block');
+});
+// Failure caught: normalising each line in a loop of its own, or with a backtracking regex, made a long run of spaces inside a line cost quadratic time.
+test('checkSelection (#728): a line of 200k inner spaces is trimmed in linear time and the step budget is unchanged', () => {
+  const wide = `a${' '.repeat(200000)}b\n`;
+  const p = wsBlock([wide], ['t\n']);
+  const started = Date.now();
+  assert.equal(checkSelection(p, ['top\n', wide, 'bottom\n']).ok, true);
+  assert.ok(Date.now() - started < 2000);
 });

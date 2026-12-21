@@ -3,9 +3,11 @@
 //
 // The inputs are three blobs of one conflicted file: the marker blob (git's trial merge with conflict markers left in,
 // merge style: no base section), the two sides' blobs (stages 2 and 3 of that merge), and the resolved
-// file from the branch head. Everything is compared as byte-exact lines that KEEP their terminators ("a\r\n" and "a\n" are different lines, a
-// last line without "\n" keeps its missing terminator), so an editor that rewrites EOLs, trailing spaces or a final newline
-// makes the answer "no". Any doubt is "no": the caller treats it as a counted whole-PR round, which is today's behaviour.
+// file from the branch head. Lines KEEP their terminators and everything OUTSIDE the conflict blocks is compared byte for byte ("a\r\n" and "a\n"
+// are different lines there, a last line without "\n" keeps its missing terminator), so an editor that rewrites EOLs, trailing spaces or a final
+// newline outside a block makes the answer "no". INSIDE a block a resolved line may differ from the selected side's line by END-OF-LINE whitespace
+// only (#728, equalLine): trailing spaces / tabs and the line ending (\r\n vs \n, a missing final newline). Indentation, leading and internal
+// whitespace and every other change stay "no". Any doubt is "no": the caller treats it as a counted whole-PR round, which is today's behaviour.
 
 // Thrown when a search would take more than its budget of steps; the caller maps it to "ineligible".
 export class SearchCap extends Error {
@@ -28,6 +30,19 @@ export function makeBudget(steps = DEFAULT_BUDGET) {
     left -= n;
     if (left < 0) throw new SearchCap();
   };
+}
+
+// A line without its end-of-line whitespace: the terminator (\n or \r\n) and the spaces / tabs before it. A manual scan from the end, linear in what
+// it strips (a regex such as /[ \t]+$/ backtracks quadratically on a long run of inner spaces). Two lines are the same line inside a conflict block
+// (#728) when their `trimEol` are equal: nothing else (not a leading or an inner space, not a lone \r) is forgiven.
+export function trimEol(line) {
+  let end = line.length;
+  if (end > 0 && line.charCodeAt(end - 1) === 10) {
+    end -= 1;
+    if (end > 0 && line.charCodeAt(end - 1) === 13) end -= 1;
+  }
+  while (end > 0 && (line.charCodeAt(end - 1) === 32 || line.charCodeAt(end - 1) === 9)) end -= 1;
+  return end === line.length ? line : line.slice(0, end);
 }
 
 // "a\nb" -> ["a\n", "b"]; "a\n" -> ["a\n"]; "" -> []. Splits on \n only, so \r stays in its line and a regex-style
@@ -235,12 +250,16 @@ export function blockSpans(parsed, lineCount) {
   return pos === lineCount ? spans : null;
 }
 
-// line -> ascending positions, for both sides of a block. Charged one step per line.
+// line -> ascending positions, for both sides of a block. Charged one step per line. The key is the line without its end-of-line whitespace (trimEol), so a resolved
+// line that differs from a side's line by trailing spaces / tabs or the line ending finds it (#728).
 export function positionMaps(ours, theirs, tick = makeBudget()) {
   tick(ours.length + theirs.length + 1);
   const positions = (side) => {
     const m = new Map();
-    side.forEach((l, i) => (m.has(l) ? m.get(l).push(i) : m.set(l, [i])));
+    side.forEach((l, i) => {
+      const k = trimEol(l);
+      return m.has(k) ? m.get(k).push(i) : m.set(k, [i]);
+    });
     return m;
   };
   return { oursAt: positions(ours), theirsAt: positions(theirs) };
@@ -251,7 +270,8 @@ export function positionMaps(ours, theirs, tick = makeBudget()) {
 // works as b and a from theirs and the last b from ours (giving the first b to ours strands the a). So this is a layered search over (next ours, next theirs)
 // pointers; handing a line to a side always takes that side's EARLIEST matching line, which dominates any later one.
 // The cost of a path is the number of lines it takes from `theirs`; the cheapest path gives the most lines of theirs that
-// can have been dropped (the number the reviewer is asked to justify), so an identical line is credited to ours.
+// can have been dropped (the number the reviewer is asked to justify), so an identical line is credited to ours. A line of R is a line of a side when
+// they are equal up to end-of-line whitespace (trimEol, #728); no step is added for it (the lookup already costs one per line).
 // `at` is the line -> positions maps of the two sides (positionMaps); a caller that asks about one block many times builds them
 // once. Without it they are built here, and charged.
 // -> { ok: false } | { ok: true, droppedTheirs }
@@ -273,7 +293,8 @@ export function interleave(R, ours, theirs, tick = makeBudget(), at = null) {
   };
   const width = theirs.length + 1;
   let layer = new Map([[0, 0]]); // i * width + j -> fewest lines taken from theirs
-  for (const line of R) {
+  for (const raw of R) {
+    const line = trimEol(raw);
     const out = new Map();
     for (const [key, cost] of layer) {
       tick();
