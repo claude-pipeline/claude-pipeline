@@ -1949,23 +1949,83 @@ function loopCheckText(text, cmds) {
   }
   return asWritten(out + text.slice(at));
 }
-function loopNameRefusedText(text, cmds) {
+// The headers the text pass refuses: the text it read (`m`, offsets are into it) and, for each bad header, [the keyword's start, the end of the first bad name]; `long` when a header is longer than its window
+// (its names cannot be read). Empty `heads` and no `long`: the text pass refuses nothing.
+function loopTextHeaders(text, cmds) {
   const m = loopCheckText(text, cmds);
+  const heads = [];
+  let long = false;
   for (const h of m.matchAll(LOOP_HEAD_TEXT)) {
-    LOOP_HEADER_WINDOW.lastIndex = h.index + h[0].length;
-    const head = LOOP_HEADER_WINDOW.exec(m)[0].trim();
+    const from = h.index + h[0].length;
+    LOOP_HEADER_WINDOW.lastIndex = from;
+    const window = LOOP_HEADER_WINDOW.exec(m)[0];
+    const head = window.trim();
     if (head.startsWith('((')) continue;
-    const words = head.split(/\s+/).filter(Boolean);
+    const words = [...window.matchAll(/\S+/g)];
     for (let i = 0; i < words.length; i++) {
-      if (i > 0 && words[i] === 'in') break;
-      const p = words[i].indexOf('(');
-      const name = p < 0 ? words[i] : words[i].slice(0, p);
-      if (name !== '' && badLoopName(name)) return true;
+      const w = words[i][0];
+      if (i > 0 && w === 'in') break;
+      const p = w.indexOf('(');
+      const name = p < 0 ? w : w.slice(0, p);
+      if (name !== '' && badLoopName(name)) { heads.push([from - h[0].match(/[a-z]+$/)[0].length, from + words[i].index + name.search(/['"]|$/)]); break; }
       if (p >= 0) break;
-      if (i === words.length - 1 && head.length >= 1990) return true; // (a header longer than the window: its names cannot be read)
+      if (i === words.length - 1 && head.length >= 1990) { long = true; heads.push([from, from]); break; }
     }
   }
-  return false;
+  return { m, heads, long };
+}
+function loopNameRefusedText(text, cmds) {
+  return loopTextHeaders(text, cmds).heads.length > 0;
+}
+// (#359, owner decision 2026-12-18, option (a) "literal quotes only") Is EVERY bad header the text pass found inside a provably literal quoted argument? One linear scan of `m` (the text the check read):
+// outside quotes a backslash, a backtick, `$(` `${` `$'` `$"`, a heredoc `<<`, a process substitution `<(` `>(` `=(` or a `#` that starts a word (a comment: the quotes after it are no quotes) is doubt, and
+// inside a double-quoted span a backslash, a backtick, `$(` or `${` is; the span holding the header is single-quoted (any content) or double-quoted with no `$`, backtick or backslash in it at all, and
+// closes before the end of the text; every quoted span up to it is a whole word (opens where a word starts, closes where one ends: `a'b'`, `'x''y'` (zsh RC_QUOTES) and `{a,'b'}` are doubt). Any doubt
+// before a header, or a header outside such a span, keeps the refusal. A header the shell reads as code in ANOTHER frame (`bash -c '…'`, `eval '…'`, a script the line writes and runs) is judged again there,
+// unquoted, and refused there.
+function loopHeadersLiteral({ m, heads, long }) {
+  if (long || heads.length === 0) return false;
+  const n = m.length;
+  const spans = []; // [open, close, whole word, double-quoted with a `$`, backtick or backslash]
+  let doubt = Infinity;
+  const wordStart = (k) => k === 0 || ' \t\n;|&()'.includes(m[k - 1]);
+  const wordEnd = (k) => k >= n || ' \t\n;|&()<>'.includes(m[k]);
+  const last = heads[heads.length - 1][1];
+  for (let i = 0; i < n && i < last + 1 && doubt === Infinity;) {
+    const ch = m[i];
+    if (ch === "'" || ch === '"') {
+      let close = -1;
+      let dirty = false;
+      for (let j = i + 1; j < n; j++) {
+        if (m[j] === ch) { close = j; break; }
+        if (ch === '"') {
+          if (m[j] === '\\' || m[j] === '`') { dirty = true; doubt = Math.min(doubt, j); }
+          else if (m[j] === '$') { dirty = true; if (m[j + 1] === '(' || m[j + 1] === '{') doubt = Math.min(doubt, j); }
+        }
+      }
+      spans.push([i, close, close >= 0 && wordStart(i) && wordEnd(close + 1), dirty]);
+      if (close < 0) break;
+      i = close + 1;
+      continue;
+    }
+    if (ch === '\\' || ch === '`' || (ch === '$' && m[i + 1] !== undefined && "({'\"".includes(m[i + 1])) || ((ch === '<' || ch === '>' || ch === '=') && (m[i + 1] === '(' || (ch === '<' && m[i + 1] === '<'))) || (ch === '#' && wordStart(i))) doubt = i;
+    i++;
+  }
+  return heads.every(([s, e]) => {
+    if (s >= doubt) return false;
+    const at = spans.findIndex(([open, close]) => open < s && close >= e);
+    if (at < 0 || (spans[at][3] && m[spans[at][0]] === '"')) return false;
+    return spans.slice(0, at + 1).every((sp) => sp[2]);
+  });
+}
+// (#359 rev 4 item 3) The stand-down above is no use when what the line runs is only known at run time: `for 1` / `for argv` bind `$1 $@ $* $argv`, which a later word can spell
+// (`set -- safe; for argv in ude; do :; done; rm -rf ~/.cla$1/pipeline` in zsh). Any run-time part in the argv or env words of a command that is not read-only (a cd counts as one here), in a redirect
+// target, or in a word naming a script the line runs keeps the refusal.
+function loopStandDownUnsafe(cmds, ctx) {
+  return cmds.some((c) => {
+    const words = [...(isReadOnly(c, ctx) && !CD_CMDS.has(baseOf(c.argv[0] ?? '')) ? [] : [...c.argv, ...Object.values(c.env ?? {})]), ...(c.redirects ?? []).map((r) => r.target ?? ''), scriptFileOf(c.argv)?.file ?? ''];
+    return words.some((w) => runTime(String(w)));
+  });
 }
 function loopNameRefused(cmds) {
   return cmds.some((c) => {
@@ -6492,7 +6552,15 @@ function evaluateBashForFilesFrame(command, opts) {
   const LOOP_NAME_REASON = 'a loop variable that is a positional parameter, argv, or a subscripted name cannot be followed by the guard; use a plain name';
   if (loopNameRefused(cmds)) return deny(LOOP_NAME_REASON);
   // (#746 A': the text pass also reads quoted SQL whose line starts with `select`; the refusal stays, it says how to pass such text)
-  if (loopNameRefusedText(raw, cmds)) return deny(`${LOOP_NAME_REASON}. If this is SQL or other text inside quotes whose line starts with select / for / foreach, pass it from a file instead (e.g. -f query.sql).`);
+  // (#359, owner decision 2026-12-18: the same refusal stands down for a header inside a provably literal quoted argument when nothing on the line can reach a protected path; the last part of that
+  // judgement waits for insideRoot / protectedAnywhere below, which decide it: no verdict is given on this line before then)
+  let loopHeld = null;
+  const loopText = loopTextHeaders(raw, cmds);
+  if (loopText.heads.length > 0) {
+    const loopMsg = `${LOOP_NAME_REASON}. If this is SQL or other text inside quotes whose line starts with select / for / foreach, pass it from a file instead (e.g. -f query.sql).`;
+    if (opts._writesOnly === true || !loopHeadersLiteral(loopText) || loopStandDownUnsafe(cmds, ctx)) return deny(loopMsg);
+    loopHeld = loopMsg;
+  }
   // prose flags: what a commit message, PR body or test name says is not a reference (the values come out of every scan)
   const prose = new Map(cmds.map((c) => [c, proseWords(c.argv)]));
   const proseValues = [...prose.values()].flatMap((p) => p.values);
@@ -6898,6 +6966,8 @@ function evaluateBashForFilesFrame(command, opts) {
   // (post-push 3 of #288) protectedInRaw reads the line with prose values (a commit message, a PR body) masked out: right for the prose exemption itself (a literal mention in a message stays allowed: `unaccounted` below).
   // A gate about a name resolved at RUN TIME ($_ / ${_} carry the last word of the previous command, which may be that prose value; a scan cut short) reads the UNMASKED line too: protectedAnywhere.
   const protectedAnywhere = protectedInRaw || m.rawHit(raw, dirs);
+  // (#359) the held loop refusal: kept when the line can reach a protected path or names a file that can declare hooks (the stripped view spells `.cl""aude` and `e''cho` as written without quotes)
+  if (loopHeld !== null && (insideRoot || protectedAnywhere || m.rawHit(raw.replace(/['"\\]/g, ''), dirs) || HOOK_SURFACE_TEXT.test(raw) || cmds.some((c) => [...c.argv, ...Object.values(c.env ?? {}), ...(c.redirects ?? []).map((r) => r.target ?? '')].some((w) => HOOK_SURFACE_TEXT.test(String(w)))))) return deny(loopHeld);
 
   // The PowerShell tool only, decided once for the whole line (R10-B1 / F1 / F3): the commands the Bash parser cut the line into are not what PowerShell runs when the text holds anything PowerShell reads
   // differently, so neither a command's read-only judgement nor the destination-only filter of cp / rsync / install (which never asks it) can be relied on. A line that names a protected path (in the raw text,
