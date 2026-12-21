@@ -599,7 +599,7 @@ test('#1522 R5-B3: node --input-type only picks the module format, so the progra
 const LOOP_OUTPUT = /assigned more than once/;
 // #1628: failure caught = sqlite3's `-cmd` text counted as the SQL to run, so a loop's output piped into it was taken for data and its body was never checked
 test('#1628: sqlite3 -cmd / -init run first, then stdin is still the script; positional SQL keeps stdin as data', () => {
-  for (const s of [`sqlite3 -cmd '.timeout 5000' :memory:`, 'sqlite3 -init /dev/stdin :memory:']) {
+  for (const s of [`sqlite3 -cmd '.timeout 5000' :memory:`, 'sqlite3 -init /dev/stdin :memory:', `sqlite3 -init /dev/stdin :memory: 'SELECT 1'`]) {
     const cmd = `while read f; do cat "$f"; done < files | ${s}`;
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
     assert.match(gitOf(cmd).reason, LOOP_OUTPUT, cmd);
