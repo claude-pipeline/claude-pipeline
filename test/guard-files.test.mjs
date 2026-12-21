@@ -2381,6 +2381,40 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
   }
 });
 
+// cp #1636: failure caught = a quote in front of, inside or right after the integer-declaration / let word hid it from the arithmetic rule (`eval 'typeset -i n=y'; cat <protected>` evaluated `y` as arithmetic and read the file);
+// assert it is THIS rule that refuses. The second look strips every quote and backslash from the line and tests the let / integer / integer-declaration alternatives only.
+test('#1636 a quote or backslash in front of, inside or right after the let / integer-declaration word does not hide it from the arithmetic rule', () => {
+  const P = '~/.codex/sessions/2026/11/20/a.jsonl';
+  for (const cmd of [
+    `eval 'typeset -i n=y'; cat ${P}`, `bash -c 'declare -i n=y' ${P}`, `eval 'let' x=1; cat ${P}`, `eval let\\ x=1; cat ${P}`, `eval l''et x=1; cat ${P}`,
+    `eval 'typeset' -i n=y; cat ${P}`, `eval "local" -i n=y; cat ${P}`, `eval typeset\\ -i n=y; cat ${P}`, `eval 'integer' n=1; cat ${P}`,
+  ]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /arithmetic context/, cmd);
+  }
+});
+
+// cp #1637: failure caught = harmless reads refused as "holds an arithmetic context" where the two masks of #1621 gave up: a search word with a backslash in single quotes, a `| sort` / `| uniq` stage, a quote before a `node -e` stage, and prose `local` / `typeset -i` in a quoted search word.
+// Deny side: the single-quote exemption is only for `$` / backtick / backslash INSIDE single quotes; a double-quoted backslash, an evaluating stage (sort's --compress-program and its abbreviations, sed, awk) and an unpaired quote keep the refusal.
+test('#1637 prose let / local / typeset words in quoted read-only arguments, sort / uniq / jq stages and a paired quote before node -e stay allowed; evaluating stages keep the refusal', () => {
+  const P = '~/.codex/sessions/2026/11/20/a.jsonl';
+  const LIB = '~/.claude/pipeline/lib';
+  for (const cmd of [
+    `grep 'x' ${P} | node -e 'let n=0; process.stdin.on("data", d => n += d.length)'`,
+    `rg 'let \\w+' ${LIB}`, `rg -n 'let x' ${LIB} | sort`, `rg -n 'let x' ${LIB} | sort | uniq -c`, `rg 'local' -i ${LIB}`, `rg -n 'typeset -i' ${LIB}`,
+    `grep "it's" ${P} | node -e '((1))'`, `rg -n 'let x' ${LIB} | jq .`, `rg -n 'let x' ${LIB} | sort -u`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    ...[`rg 'let x' ${P} | sort --compress-program=sh`, `rg 'let x' ${P} | sort --comp=sh`, `rg "let \\w" ${P}`, `rg 'let x' ${P} | awk '{print}'`, `rg 'let x' ${P} | sed -n p`, `grep 'a" | node -e '((1))' ${P}`],
+    // (an unquoted, evaluating or expanded word next to the exempt spans keeps the refusal)
+    `rg 'let \\w+' ${P} $HOME`, `rg 'let x' ${P} | sort -o 'a'; let y=1`, `rg 'let x' ${P} | sort --compress-program sh`, `rg 'let x' ${P} | sort -S1 -T x --c=sh`,
+    `grep 'x' ${P} | node -e "let n=\${y}"`, `echo "a" ${P} | node -e '((1))' | sh -c 'let x=1'`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  const r = evaluateBashForFiles(`rg 'let x' ${P} | sort --comp=sh`, { ...LINUX, cwd: '/repo' });
+  assert.match(r.reason, /arithmetic context/);
+});
+
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
 // Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
