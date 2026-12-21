@@ -3,9 +3,9 @@
 //
 // The inputs are three blobs of one conflicted file: the marker blob (git's trial merge with conflict markers left in,
 // merge style: no base section), the two sides' blobs (stages 2 and 3 of that merge), and the resolved
-// file from the branch head. Everything is compared as byte-exact lines that KEEP their terminators ("a\r\n" and "a\n" are different lines, a
+// file from the branch head. Everything outside a conflict block is compared as byte-exact lines that KEEP their terminators ("a\r\n" and "a\n" are different lines, a
 // last line without "\n" keeps its missing terminator), so an editor that rewrites EOLs, trailing spaces or a final newline
-// makes the answer "no". Any doubt is "no": the caller treats it as a counted whole-PR round, which is today's behaviour.
+// there makes the answer "no". Inside a block a resolved line may differ from the selected side's line by trailing spaces or tabs and CRLF against LF only (looseLine, #728). Any doubt is "no": the caller treats it as a counted whole-PR round, which is today's behaviour.
 
 // Thrown when a search would take more than its budget of steps; the caller maps it to "ineligible".
 export class SearchCap extends Error {
@@ -235,12 +235,22 @@ export function blockSpans(parsed, lineCount) {
   return pos === lineCount ? spans : null;
 }
 
-// line -> ascending positions, for both sides of a block. Charged one step per line.
+// A block line as the resolution check compares it (#728): its trailing spaces and tabs dropped and a CRLF ending read as LF, nothing else. A resolved line may differ from the line it was taken from only
+// that way; indentation, every other difference, and a line that has a terminator against one that has none (a final newline the editor added) stay a different line. A scan from the end, not a regex,
+// so a long run of spaces costs one pass.
+export function looseLine(line) {
+  const eol = line.endsWith('\n');
+  let end = eol ? line.length - 1 : line.length;
+  while (end > 0 && (line[end - 1] === ' ' || line[end - 1] === '\t' || line[end - 1] === '\r')) end--;
+  return end === line.length ? line : `${line.slice(0, end)}${eol ? '\n' : ''}`;
+}
+
+// looseLine(line) -> ascending positions, for both sides of a block. Charged one step per line.
 export function positionMaps(ours, theirs, tick = makeBudget()) {
   tick(ours.length + theirs.length + 1);
   const positions = (side) => {
     const m = new Map();
-    side.forEach((l, i) => (m.has(l) ? m.get(l).push(i) : m.set(l, [i])));
+    side.forEach((l, i) => { const k = looseLine(l); if (m.has(k)) m.get(k).push(i); else m.set(k, [i]); });
     return m;
   };
   return { oursAt: positions(ours), theirsAt: positions(theirs) };
@@ -273,7 +283,8 @@ export function interleave(R, ours, theirs, tick = makeBudget(), at = null) {
   };
   const width = theirs.length + 1;
   let layer = new Map([[0, 0]]); // i * width + j -> fewest lines taken from theirs
-  for (const line of R) {
+  for (const resolved of R) {
+    const line = looseLine(resolved);
     const out = new Map();
     for (const [key, cost] of layer) {
       tick();
