@@ -995,13 +995,17 @@ export function moveRetiredVersions(home, { now = Date.now(), scan, lock, env = 
       }
       // Checked before EVERY rename: something outside the install lock may swap .trash for a link in the middle of a batch.
       if (!isRealDir(trash)) { result.warnings.push(`${trash} is not a real folder, so nothing more was moved`); return result; }
-      let dest = path.join(trash, name);
-      for (let n = 1; lexists(dest) && n <= 99; n++) dest = path.join(trash, `${name}.${n}`);
-      if (lexists(dest)) { result.warnings.push(`${name} was not moved: ${trash} already holds ${name} and 99 numbered copies`); result.kept.push({ name, reason: 'trash-name-taken' }); continue; }
       // Node has no renameat, so the rename resolves `trash` again: .trash swapped for a link after the check above would take the folder elsewhere. Detect it after the rename and undo it.
+      // The destination is a fresh, randomly named, empty folder made right here, never a name that may already exist elsewhere: a rename onto an existing empty folder replaces it,
+      // and nobody can have planted a folder under a name that did not exist a moment ago.
       const trashId = idOf(trash);
       const srcId = idOf(src);
+      let dest = null;
+      let madeId = null;
       try {
+        dest = fs.mkdtempSync(path.join(trash, `${name}.`));
+        madeId = idOf(dest);
+        if (process.platform === 'win32') fs.rmdirSync(dest); // Windows cannot rename onto an existing folder: there is a gap here in which the name is free; the checks below still catch a redirect
         rename(src, dest);
         const destId = idOf(dest);
         if (!sameId(destId, srcId)) { // dest holds something other than the folder that was moved: touch nothing there, rolling back would move an unrelated folder
@@ -1018,6 +1022,7 @@ export function moveRetiredVersions(home, { now = Date.now(), scan, lock, env = 
         }
         result.moved.push(name);
       } catch (err) {
+        if (dest !== null && madeId !== null && sameId(idOf(dest), madeId)) { try { fs.rmdirSync(dest); } catch { /* only our own empty folder is ever removed; a leftover one is harmless */ } }
         result.warnings.push(`${name} was not moved to ${TRASH_DIR}/: ${err?.code ?? String(err?.message ?? err).slice(0, 120)}`);
         result.kept.push({ name, reason: 'rename-failed' });
       }

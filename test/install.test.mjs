@@ -2626,6 +2626,12 @@ const RETIRED_NAME = '111111111111-20261201T000000Z';
 const CURRENT_AT = Date.UTC(2026, 11, 15, 10, 0, 0);
 const HOUR_MS = 3600 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+// The folder `pipeline update` moved: .trash/<name>.<random>, exactly one entry that starts with `<name>.`.
+function trashed(trash, name) {
+  const hits = readdirSync(trash).filter((n) => n.startsWith(`${name}.`));
+  assert.equal(hits.length, 1, `one moved folder for ${name}: ${hits.join('|')}`);
+  return join(trash, hits[0]);
+}
 // A home with a current version behind the <home>/pipeline link and one retired folder holding an owner-added file.
 function trashRig({ extra = [] } = {}) {
   const home = scratch('cp-trash');
@@ -2649,8 +2655,8 @@ test('#1565 a retired folder past 3 days moves whole into .trash/ byte for byte,
   const r = t.move();
   assert.deepEqual([r.moved, r.warnings, r.trash], [[RETIRED_NAME], [], t.trash]);
   assert.equal(existsSync(join(t.versions, RETIRED_NAME)), false);
-  assert.deepEqual(listTree(join(t.trash, RETIRED_NAME)), before);
-  assert.equal(readFileSync(join(t.trash, RETIRED_NAME, 'owner-notes.txt'), 'utf8'), 'kept by the owner\n');
+  assert.deepEqual(listTree(trashed(t.trash, RETIRED_NAME)), before);
+  assert.equal(readFileSync(join(trashed(t.trash, RETIRED_NAME), 'owner-notes.txt'), 'utf8'), 'kept by the owner\n');
   assert.equal(realpathSync(join(t.home, 'pipeline')), join(t.versions, CURRENT_NAME));
   assert.deepEqual(listTree(join(t.versions, CURRENT_NAME)), ['INSTALLED.json']);
   assert.deepEqual(t.move().moved, [], 'a second run finds nothing left to move, and the trash folder is never a candidate');
@@ -2753,12 +2759,13 @@ test('#1565 .trash replaced by a link just before the rename: the folder is put 
 // Failure caught (R3-B2): the rollback moving an unrelated folder that took the retired folder's place at the destination into pipeline-versions/ and reporting the retired one as put back.
 test('#1565 the destination holds another folder after the rename: nothing is renamed back, the warning says the location is not confirmed', () => {
   const t = trashRig();
-  const r = t.move({ rename: (from, to) => { renameSync(from, join(t.home, 'aside-retired')); mkdirSync(to, { recursive: true }); writeFileSync(join(to, 'other.txt'), 'not ours\n'); } });
+  let landed = null;
+  const r = t.move({ rename: (from, to) => { landed = to; renameSync(from, join(t.home, 'aside-retired')); rmSync(to, { recursive: true }); mkdirSync(to); writeFileSync(join(to, 'other.txt'), 'not ours\n'); } });
   assert.deepEqual(r.moved, []);
   assert.deepEqual(r.kept, [{ name: RETIRED_NAME, reason: 'redirected' }]);
   assert.ok(r.warnings.some((w) => /could not be confirmed/.test(w) && !/put back/.test(w)), r.warnings.join('|'));
   assert.equal(existsSync(join(t.versions, RETIRED_NAME)), false, 'the unrelated folder was not moved into pipeline-versions/');
-  assert.equal(readFileSync(join(t.trash, RETIRED_NAME, 'other.txt'), 'utf8'), 'not ours\n', 'the destination is untouched');
+  assert.equal(readFileSync(join(landed, 'other.txt'), 'utf8'), 'not ours\n', 'the destination is untouched');
 });
 
 // Failure caught: moving the owner's content (or a folder of another home) elsewhere by following a link in pipeline-versions/.
@@ -2783,14 +2790,28 @@ test('#1565 a link at a folder name, and a link at .trash: nothing moves through
 });
 
 // Failure caught: a rename that replaces a folder trashed earlier under the same name.
-test('#1565 a name already taken in .trash: the folder goes to <name>.1 and the earlier one is untouched', () => {
+test('#1565 a name already taken in .trash: the folder goes to its own fresh <name>.<random> folder and the earlier one is untouched', () => {
   const t = trashRig();
   mkdirSync(join(t.trash, RETIRED_NAME), { recursive: true });
   writeFileSync(join(t.trash, RETIRED_NAME, 'earlier.txt'), 'earlier\n');
   const r = t.move();
   assert.deepEqual(r.moved, [RETIRED_NAME]);
   assert.deepEqual(listTree(join(t.trash, RETIRED_NAME)), ['earlier.txt']);
-  assert.equal(readFileSync(join(t.trash, `${RETIRED_NAME}.1`, 'owner-notes.txt'), 'utf8'), 'kept by the owner\n');
+  assert.equal(readFileSync(join(trashed(t.trash, RETIRED_NAME), 'owner-notes.txt'), 'utf8'), 'kept by the owner\n');
+});
+
+// Failure caught (R3-B3): .trash swapped for a link whose target already holds empty folders under the old <name> / <name>.<n> names; the forward rename replaced one of them and the roll-back could not bring it back.
+test('#1565 .trash swapped for a link to a folder holding empty folders under the old destination names: none of them is replaced', () => {
+  const t = trashRig();
+  const outside = scratch('cp-trash-planted');
+  const planted = [RETIRED_NAME, ...Array.from({ length: 99 }, (_, i) => `${RETIRED_NAME}.${i + 1}`)];
+  for (const n of planted) mkdirSync(join(outside, n));
+  const r = t.move({ rename: (from, to) => { rmSync(t.trash, { recursive: true }); symlinkSync(outside, t.trash, linkKind); renameSync(from, to); } });
+  assert.deepEqual(r.moved, []);
+  assert.ok(r.warnings.some((w) => /landed somewhere other than/.test(w)), r.warnings.join('|'));
+  assert.deepEqual(readdirSync(outside).sort(), [...planted].sort(), 'every planted empty folder is still there');
+  for (const n of planted) assert.deepEqual(readdirSync(join(outside, n)), [], `${n} is still empty`);
+  assert.equal(readFileSync(join(t.versions, RETIRED_NAME, 'owner-notes.txt'), 'utf8'), 'kept by the owner\n', 'the retired folder is back where it was');
 });
 
 // Failure caught: a move that fails (a process holds the folder on Windows, another volume) failing or aborting the update.
