@@ -396,6 +396,13 @@ test('carriedLoopNames finds the real closing word after a bracket expression, a
     assert.ok(carriedLoopNames(`for stage in build test; do if [[ ${cond} ]] then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done`).has('previous'), cond);
   }
 });
+// Failure caught (#1655 R3-B1/R3-F1): a regex cannot see quoting or nesting, so a "no standalone ]] / } between" rule lost the real closing word to a space default, a quoted ' } ' / ' ]] ', awk text in a substitution, a nested zsh group or a continued line; `then case` opened no case, the `done)` label ended the loop scan and the carried `previous` was missed.
+test('carriedLoopNames finds the real closing word whatever text sits between the opener and it', () => {
+  const loop = (cond) => `for stage in build test; do if ${cond} then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done`;
+  for (const cond of ['[[ $line == ${separator:- } ]]', '[[ $line == *" } "* ]]', '[[ $line == *" ]] "* ]]', "[[ $(awk '{ print $1 } END { print NR }' f) == x ]]", '{ [[ -f x ]] && true }', '[[ -f x \\\n]]']) {
+    assert.ok(carriedLoopNames(loop(cond)).has('previous'), cond);
+  }
+});
 // ... and a closing-word chain right after the newline that ends a comment (a `\` there is no continuation) is command position too, inside `$(…)`.
 deny('previous=report; for stage in build test; do x=$(if true; then :; # note \\\n fi if case $stage in a) :;;\ndone) :;; esac; then :; fi); cp result "$previous"; previous=$stage; done');
 // Failure caught (#1558): after a comment that ends in `\`, only a bare `case` on the next line opened a case, so in `if case` / `then case` the pattern's `)` closed the `<(` early, the apostrophe in the
