@@ -1614,6 +1614,8 @@ export function pathRunRecord(argv) {
 // value-taking switch (i x C D F I M m E K r) before a digit makes it no match; `-0777p` (no program text, the next word is a script file) and `-W2` are no match either.
 const DIGIT_INLINE_SWITCH = /^-(?=[^-]*\d)(?:[adnpsSuUvwy]|W(?:[0-2]|(?![0-2]))|T\d*(?!\d)|0[0-7]*(?![0-7])|l[0-7]*(?![0-7]))*[eE]$/; // (#1620: each digit run is taken whole, so a cluster parses one way only: linear, no backtracking blow-up)
 const DIGIT_SWITCH_NAME = /^(?:ruby|perl)$/; // (python's `-W2e` is a warning filter: the digit grammar is ruby / perl only)
+// #1648: ruby's `-E ext[:int]` / `--encoding` name an encoding and take the next word as their value (perl's `-E` is program text, so this is ruby only). A bare `-E`, or one ending a no-value cluster (`-wE`, `-W2E`); the digit runs are taken whole, as above (linear)
+const RUBY_ENCODING_SWITCH = /^-(?:[acdlnpsSuUvwy]|W(?:[0-2]|(?![0-2]))|0[0-7]*(?![0-7]))*E$|^--encoding$/;
 function scriptFileOfArgv(argv) {
   if (!argv.length) return null;
   const name = base(argv[0]);
@@ -1644,6 +1646,7 @@ function scriptFileOfArgv(argv) {
     for (; i < argv.length; i++) {
       const t = argv[i];
       if (t === '--') { i++; break; }
+      if (name === 'ruby' && RUBY_ENCODING_SWITCH.test(t)) { i++; continue; } // (#1648)
       if (INLINE_FLAGS.has(t.split('=')[0]) || ((/^-[A-Za-z]*[ecEmp]$/.test(t) || (DIGIT_SWITCH_NAME.test(name) && DIGIT_INLINE_SWITCH.test(t))) && !t.startsWith('--') && name !== 'node')) return null; // (#1612: a digit in the cluster, `-W2pe`, is no break in it)
       if (t.length > 1 && t[0] === '-') { if (takesValue(name, t)) i++; continue; }
       break;
@@ -1679,6 +1682,7 @@ function interpReadsStdin(argv) {
   for (; i < argv.length; i++) {
     const t = argv[i];
     if (t === '--') { i++; break; }
+    if (name === 'ruby' && RUBY_ENCODING_SWITCH.test(t)) { i++; continue; } // (#1648)
     if (INLINE_FLAGS.has(t.split('=')[0]) || ((/^-[A-Za-z]*[ecEmp]$/.test(t) || (DIGIT_SWITCH_NAME.test(name) && DIGIT_INLINE_SWITCH.test(t))) && !t.startsWith('--') && name !== 'node')) return false; // (#1612)
     if (/^(?:-v|-V|-h|--version|--help|--v8-options)$/.test(t)) return false; // prints and exits
     if (t.length > 1 && t[0] === '-') { if (takesValue(name, t)) i++; continue; }

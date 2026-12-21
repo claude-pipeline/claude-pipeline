@@ -2400,6 +2400,22 @@ test('#1612 a digit inside a ruby / perl switch cluster still reads as the inlin
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
+// cp #1648: failure caught = ruby's `-E ext[:int]` / `--encoding` name an encoding and take the next word as their value, but `-E` was read as perl's program-text switch, so `ruby -E UTF-8 script.rb` never had script.rb judged
+// (the encoding name was taken for the script). Allow side: the script that runs is judged, so a clean one passes; deny side: a protected-writing one is refused, a program read from stdin and inline code (`-e`, perl's `-E`) stay refused.
+test('#1648 ruby -E / --encoding takes its value and the script after it is judged; no script still reads stdin; -e and perl -E stay inline code', () => {
+  const files = { '/repo/ok.rb': 'puts 1', '/repo/bad.rb': "File.write('/home/u/.claude/settings.json', '{}')" };
+  const opts = { existsSync: (p) => p in files, readText: (p) => files[p] ?? null };
+  const BAD = "File.write('/home/u/.claude/settings.json', '{}')";
+  const forms = ['ruby -E UTF-8', 'ruby -wE UTF-8', 'ruby -W2E UTF-8', 'ruby --encoding UTF-8', 'ruby -EUTF-8', 'ruby --encoding=UTF-8', 'ruby -w -E UTF-8:UTF-8'];
+  for (const f of forms) assert.equal(bash(`${f} ok.rb`, opts), 'allow', `${f} ok.rb`);
+  for (const f of forms) assert.equal(bash(`${f} bad.rb`, opts), 'deny', `${f} bad.rb`);
+  for (const cmd of [
+    'cat bad.rb | ruby', 'cat bad.rb | ruby -E UTF-8', 'cat bad.rb | ruby -wE UTF-8', 'cat bad.rb | ruby --encoding UTF-8', // (no script operand: the program comes from the pipe, as for a bare `ruby`)
+    `ruby -E UTF-8 -e "${BAD.replaceAll('"', '\\"')}"`, `ruby -wE UTF-8 -e "${BAD.replaceAll('"', '\\"')}"`, // (ruby's own `-e` is still inline code)
+    `perl -E "${BAD.replaceAll('"', '\\"')}"`, // (perl's `-E` is still the program-text switch)
+  ]) assert.equal(bash(cmd, opts), 'deny', cmd);
+});
+
 // cp #1620 (CodeQL on #1618): failure caught = the digit grammar split a run of `0`s every possible way, so `-000…0x` (30 zeros) took ~20 s per match, past the hook timeout, which lets the command through.
 test('#1620 a long run of zeros in a perl switch word is judged as fast as a short one (the digit grammar is linear)', () => {
   const cmd = (n) => `perl -${'0'.repeat(n)}x ~/.claude/pipeline/hooks/x.pl`;
