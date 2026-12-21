@@ -564,7 +564,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   // Is every job of this workflow run known to be advisory (#1594)? Its visible check runs are advisory already (the caller checked); what the suite cannot show is a `needs:`-gated job with no check run yet.
   // GitHub lists a pull_request run under the PR head sha but runs the three-way MERGE of the workflow file (pull_request_target: the base branch's), which neither the head's nor the base's copy alone shows, and the base moves.
   // So the run is dropped only when the merged file provably equals the head's: (1) the head's file text equals the file at the merge-base of head and base, (2) no commit on the base branch after the merge-base touched the path
-  // (readers.workflowForkPoint: { mergeBase, baseUntouched }), and (3) the head's gated jobs are all advisory. A `push` run needs only (3); a pull_request run also only when every PR it lists targets this PR's base. No reader, a read error, an absent file or any doubt is false: the run stays in the wait.
+  // (readers.workflowForkPoint: { mergeBase, baseUntouched }), and (3) the head's gated jobs are all advisory. A `push` run needs only (3); a pull_request / pull_request_target run also only when every PR it lists targets this PR's base; any other event, or none, is never known advisory. No reader, a read error, an absent file or any doubt is false: the run stays in the wait.
   // File reads are keyed by an immutable sha and memoized for the wait (a null = absent there); a read that threw is not stored, so it is retried.
   const fileTextAt = async (path, sha) => {
     const key = `${sha}\u0000${path}`;
@@ -580,11 +580,11 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       const headText = await fileTextAt(w.path, head);
       const names = headText === null ? null : gatedJobNames(headText);
       if (names === null || !names.every((n) => advisoryNames.has(n))) return false;
+      // An allowlist of events (R4-B1): any other event, or none, executes a file this proof does not cover.
       if (w.event === 'push') return true; // a push run executes the file at the pushed sha, which is the head: its own gated jobs are all there is (R3-B3)
+      if (w.event !== 'pull_request' && w.event !== 'pull_request_target') return false;
       // readers.headRuns lists the runs of EVERY PR with this head sha, and the fork-point proof is made against THIS PR's base only: a pull_request run counts only when every PR it lists targets this base; none listed = cannot be shown (R3-B1)
-      if (w.event === 'pull_request' || w.event === 'pull_request_target') {
-        if (!Array.isArray(w.pull_requests) || w.pull_requests.length === 0 || !w.pull_requests.every((x) => x?.base?.ref === base)) return false;
-      }
+      if (!Array.isArray(w.pull_requests) || w.pull_requests.length === 0 || !w.pull_requests.every((x) => x?.base?.ref === base)) return false;
       if (!forkMemo.has(w.path)) forkMemo.set(w.path, await readers.workflowForkPoint(w.path, head, base));
       const fork = forkMemo.get(w.path);
       if (fork?.baseUntouched !== true || typeof fork.mergeBase !== 'string' || !/^[0-9a-f]{40}$/.test(fork.mergeBase)) return false;
