@@ -3947,3 +3947,24 @@ test('#1562: a command or gh group named like an Object.prototype member is judg
     assert.equal(v.decision, 'allow', `${l}: ${v.reason ?? ''}`);
   }
 });
+
+// #1598 R1-B2 / R2-S1: failure caught = the link walk runs while the context is built, before the admin switch is answered, so on a slow disk the walk's
+// "took too long" refusal denied the owner's admin-mode edit that main allowed. With the admin switch on, the same slow tree allows a file-tool edit and a Bash
+// write; without it, they are denied. (Owner-written: the guard refuses Claude writes that name the admin switch.)
+test('#1598 admin mode is answered before the link walk: a walk past the deadline never denies an admin-mode edit', () => {
+  const S = '/home/u/.claude/scripts';
+  const names = Array.from({ length: 300 }, (_, i) => `f${i}.sh`);
+  const slowOpts = (env) => {
+    let t = 1_000;
+    return {
+      env, now: () => t, cpu: () => t, wall0: 0,
+      readDir: (d) => (d === S ? names : null),
+      readlink: () => { t += 60_000; return null; },
+    };
+  };
+  const admin = { PIPELINE_ADMIN: '1' };
+  assert.equal(file('Edit', { file_path: '/tmp/notes.txt', old_string: 'a', new_string: 'b' }, slowOpts(admin)), 'allow');
+  assert.equal(bash('echo x > /tmp/notes.txt', slowOpts(admin)), 'allow');
+  assert.equal(file('Edit', { file_path: '/tmp/notes.txt', old_string: 'a', new_string: 'b' }, slowOpts({})), 'deny');
+  assert.equal(bash('echo x > /tmp/notes.txt', slowOpts({})), 'deny');
+});
