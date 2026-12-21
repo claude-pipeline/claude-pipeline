@@ -75,8 +75,8 @@ function foldMarkerSafe(query) {
 const AFTER_DEPLOY_FOLDED_RE = /pipeline[:-][ \t]*apply[:-]after[:-]deploy/i;
 const markedAfterDeploy = (query, folded) => AFTER_DEPLOY_RE.test(query) || AFTER_DEPLOY_FOLDED_RE.test(folded);
 // #1574: the timing sentence (starting "; ") for a refusal that returns before the marker is read: '' unless the file reads as marked apply-after-deploy.
-// The plain ASCII marker counts on its own (it is unambiguous whatever else the file holds, a BOM or a character the fold refuses included); the folded look-alike form counts only when the fold is clean, and a file is read
-// with CR / CRLF as line ends. Reads no more files as marked than the main path does, and never makes a file more eligible: a missing hint is acceptable, a wrong "wait" on an unmarked file is not.
+// The plain ASCII marker counts on its own (it is unambiguous whatever else the file holds, a BOM or a character the fold refuses included); the folded look-alike form counts whatever the fold refused, exactly as the look-alike refusal
+// reads it (#1572/#1633), and a file is read with CR / CRLF as line ends. A spurious "wait" on a file whose refused character happens to join fragments into the marker is the trade-off that refusal already makes: a wait only delays the go, a missing wait on a marked file is the failure #1574 names.
 export function afterDeployHint(query) {
   if (typeof query !== 'string') return '';
   // neither marker regex matches across a CR or LF, so CRLF / CR files need no line-end copy
@@ -84,7 +84,7 @@ export function afterDeployHint(query) {
   // the fold copies the text a character at a time: a file over the migration size cap (already refused for its size) is never folded
   if (!marked && query.length <= MIGRATION_MAX_BYTES) {
     const fold = foldMarkerSafe(query);
-    marked = !fold.char && AFTER_DEPLOY_FOLDED_RE.test(fold.folded);
+    marked = AFTER_DEPLOY_FOLDED_RE.test(fold.folded);
   }
   return marked ? '; the file is marked apply-after-deploy: apply it only after the production deploy' : '';
 }
