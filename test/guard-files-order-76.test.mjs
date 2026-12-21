@@ -350,6 +350,8 @@ allow('dest=report; for stage in build test; do echo "$dest"; x=$(printf \'%s\\n
 allow('dest=report; for stage in build test; do echo "$dest"; x=$(rg -l fi if case notes); done; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do rg -l fi if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do rg -l done if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// ... a `\<newline>` continuation before the argument `fi` is no command end either.
+allow('dest=report; for stage in build test; do echo "$dest"; x=$(rg -l \\\n fi if case notes); done; dest=$stage; cp result "$dest"');
 // ... while a closing word after a real separator still opens a case (the #1604 shapes), at the loop level too.
 deny('previous=report; for stage in build test; do if true; then :; fi if case $stage in\ndone) true;;\nesac; then :; fi; cp result "$previous"; previous=$stage; done');
 // Failure caught (#1558): after a comment that ends in `\`, only a bare `case` on the next line opened a case, so in `if case` / `then case` the pattern's `)` closed the `<(` early, the apostrophe in the
