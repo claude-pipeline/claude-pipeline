@@ -3966,7 +3966,10 @@ const PROC_BLANKS = String.raw`(?:[ \t]|\\\r?\n)*`;
 // #1604: the same shapes as carriedLoopNames reads (#1559): `time` may take `-p` / `--`, and a keyword chain also counts after a closing word (`]]`, a standalone `}`, `fi` / `done` / `esac`, not preceded by a non-separator, so the `}` of `${pat}` is none) that has no `;` of its own: `if { true; } then case …`)
 const PROC_KEYWORD = String.raw`(?:do|then|else|if|elif|while|until|time(?:(?:[ \t]|\\\r?\n)+(?:-p|--))*)`;
 const PROC_KEYWORDS = String.raw`(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*`;
-const PROC_AFTER_CLOSING = String.raw`(?:(?<![^\s;&|(){!])(?:\]\]|\})|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|(?<![^\s;&|(){!])(?:\]\]|\})(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac))(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
+// (#1655: a `]]` / `}` is a closing word only when it is in command position itself (after a separator: `{ true; }`) or closes a `[[` / `{` opened in command position with no `]]` or `}` between (`[[ -f x ]]`, the zsh `{ echo a }`; a `${…}` between is part of a word).
+// A `]]` that is only an argument (`printf '%s\n' ]] if case notes`) closes nothing, so the `if case` after it opens no case)
+const PROC_CLOSER = String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})|(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*(?:\[\[|\{)(?:\$\{[^}\n]*\}|(?!\]\]|\})[^])*[ \t]))(?:\]\]|\})`;
+const PROC_AFTER_CLOSING = String.raw`(?:${PROC_CLOSER}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac))(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
 const PROC_CASE = new RegExp(String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS}|${PROC_AFTER_CLOSING}))case\s`, 'y');
 // (#1558: the same command position after the newline that ends a comment, which PROC_BREAK misses when a `\` ends the comment: `# note \<nl> if case …` opens a case as `; if case …` does; #1625: a chain of closing words may start there too: `# note \<nl> fi if case …`)
 const AFTER_COMMENT_CASE = new RegExp(String.raw`^${PROC_BLANKS}(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*$`);
@@ -4150,7 +4153,9 @@ function quoteLevels(text, literal) {
   }
   return level;
 }
-function carriedLoopNames(text) {
+// (#1656: the separators of the loop reader skip an escaped newline as PROC_BREAK does: after a `\<newline>` continuation a `fi` / `if` / `done` is an argument, so `rg -l \<nl> fi if case notes` opens no case. #1655: a `]]` / `}` closing word is read as PROC_CLOSER reads it)
+const LOOP_TOKENS = new RegExp(String.raw`(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=(?:[;&|(){]|${PROC_BREAK})[ \t]*)(done)(?=$|[\s;&|)<>'"\`])|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})[ \t]*(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)*|${PROC_CLOSER}[ \t]+(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)+|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})[ \t]*|${PROC_CLOSER}[ \t]+)(?:(?:\]\]|\}|fi|done|esac|(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*))[ \t]+)*)(?:fi|done|esac)[ \t]+(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)+))(case)\s|(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})[ \t]*)(esac)(?=$|[\s;&|)<>'"\`])`, 'g');
+export function carriedLoopNames(text) { // (exported for test/guard-files-order-76.test.mjs, which reads the loop and `$(…)` readers directly; #1673)
   const out = new Set();
   const found = [...text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)];
   if (found.length > MAX_CARRIED_LOOPS) return null;
@@ -4171,7 +4176,7 @@ function carriedLoopNames(text) {
     // (#1291: only a `done` in command position, after `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
     // No line-start case: `rest` begins in the loop's word list, so `for s in done b` would close at once. A closing quote or backtick may follow (`bash -c '…; done'`).
     // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer. #1559: a keyword before `case` counts only in command position: after `; & | newline ( ) { !`, or after a closing word (`]]`, a standalone `}`, `fi` / `done` / `esac`) that has no `;` of its own (#1625: `fi` / `done` / `esac` count only in command position, after a separator, after a `]]` / `}` word, or after a run of closing words / keywords that starts at one of them (#1625 R2): `rg -l fi if case notes` has the word `fi` as an argument), and `time` may take `-p` / `--`. So `rg -l if case notes` opens no case, nor does `rg -l ${pat} if case notes` (that `}` ends a `${…}`). PROC_CASE (inside `$(…)` / `<(…)`) reads the same shapes since #1604)
-    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){!][ \t]*(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)*|(?<![^\s;&|(){!])(?:\]\]|\})[ \t]+(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)+|(?<=(?:[;&|\n(){!][ \t]*|(?<![^\s;&|(){!])(?:\]\]|\})[ \t]+)(?:(?:\]\]|\}|fi|done|esac|(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*))[ \t]+)*)(?:fi|done|esac)[ \t]+(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)+))(case)\s|(?<=(?:[;&\n){]|\|\||;\|)[ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
+    for (const t of rest.matchAll(LOOP_TOKENS)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
       // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
       // command position, so the word in `echo "test case passed"` opens no case)

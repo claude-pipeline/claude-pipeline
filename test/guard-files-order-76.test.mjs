@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve, dirname, basename } from 'node:path';
-import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
+import { evaluateBashForFiles, carriedLoopNames } from '../pipeline/hooks/lib/files-policy.mjs';
 
 const PROJ = '/home/u/proj';
 const CL = '.cl' + 'aude';
@@ -352,8 +352,26 @@ allow('dest=report; for stage in build test; do rg -l fi if case notes; echo "$d
 allow('dest=report; for stage in build test; do rg -l done if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
 // ... a `\<newline>` continuation before the argument `fi` is no command end either.
 allow('dest=report; for stage in build test; do echo "$dest"; x=$(rg -l \\\n fi if case notes); done; dest=$stage; cp result "$dest"');
+// Failure caught (#1655): a printed `]]` argument counted as a closing word after any blank, so `printf '%s\n' ]] if case notes` in a substitution opened a fictitious case, the substitution's `)` was missed, the loop's `done` with it, and the harmless copy after the loop was refused.
+// A `]]` / `}` closes a word only when a `[[` / `{` was opened in command position before it.
+allow('dest=report; for stage in build test; do echo "$dest"; x=$(printf \'%s\\n\' ]] if case notes); done; dest=$stage; cp result "$dest"');
+// Failure caught (#1656): the loop-level reader read the newline of a `\<newline>` continuation as a command separator, so `fi` after it (an argument of `rg`) made `if case` open a fictitious case, `done |` read as a pattern label and the copy after the loop was refused.
+allow('dest=report; for stage in build test; do rg -l \\\n fi if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
 // ... while a closing word after a real separator still opens a case (the #1604 shapes), at the loop level too.
 deny('previous=report; for stage in build test; do if true; then :; fi if case $stage in\ndone) true;;\nesac; then :; fi; cp result "$previous"; previous=$stage; done');
+// (#1673: a `]]` / `}` that closes a `[[` / `{` opened in command position still starts a closing-word chain, in `$(…)` and in the loop-level reader alike: without that alternative the real `case` was hidden, the `done)` label ended the loop scan and the name carried
+// across passes (`previous`) was missed, a protected script run by the second pass went unjudged. At evaluateBashForFiles these rows pass with or without the alternative (other parser paths refuse them), so carriedLoopNames is read directly.)
+test('carriedLoopNames sees `previous` as carried after a `[[ … ]] fi if case` in $(…) and a zsh `{ cmd } fi if case` in the loop body', () => {
+  const tail = ' $stage in a) :;;\ndone) :;; esac; then :; fi';
+  assert.ok(carriedLoopNames('for stage in build test; do x=$(if [[ -f x ]] fi if case' + tail + '); cp result "$previous"; previous=$stage; done').has('previous'));
+  assert.ok(carriedLoopNames('for stage in build test; do { echo a } fi if case' + tail + '; cp result "$previous"; previous=$stage; done').has('previous'));
+});
+// ... while a `]]` / `}` that is only an argument (#1655) or a `\<newline>` continuation before `fi` (#1656) opens no case, so the loop ends at its own `done` and `previous` is not carried.
+test('carriedLoopNames reads no case after an argument `]]` or after a continued line', () => {
+  const tail = ' $stage in a) :;;\ndone) :;; esac; then :; fi';
+  assert.ok(!carriedLoopNames('for stage in build test; do x=$(printf %s ]] if case' + tail + '); cp result "$previous"; done; previous=$stage').has('previous'));
+  assert.ok(!carriedLoopNames('for stage in build test; do rg -l \\\n fi if case' + tail + '; cp result "$previous"; done; previous=$stage').has('previous'));
+});
 // ... and a closing-word chain right after the newline that ends a comment (a `\` there is no continuation) is command position too, inside `$(…)`.
 deny('previous=report; for stage in build test; do x=$(if true; then :; # note \\\n fi if case $stage in a) :;;\ndone) :;; esac; then :; fi); cp result "$previous"; previous=$stage; done');
 // Failure caught (#1558): after a comment that ends in `\`, only a bare `case` on the next line opened a case, so in `if case` / `then case` the pattern's `)` closed the `<(` early, the apostrophe in the
