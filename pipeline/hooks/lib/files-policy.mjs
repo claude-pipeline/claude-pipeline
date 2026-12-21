@@ -7651,7 +7651,8 @@ function evaluateBashForFilesFrame(command, opts) {
   const arith = protectedAnywhere ? arithView(raw, cmds, ctx) : '';
   // R1-B1 (#1660): the second look (quotes stripped) is skipped when the parse is complete and EVERY command is a no-evaluator (the same test maskQuotedLet applies): `rg -w 'let' "$HOME/…"` gives the mask up on the `$`, but no command can run the word, so it is data. eval / bash -c / a quoted `let` command word are never no-evaluators, so they keep the look.
   // R2-B1: the `<<` / `<(` / `>(` test looks only OUTSIDE quoted spans (`rg -F -e 'let' -e '<<' DIR` searches for the literal text, quoteSpans); an unpaired quote (quoteSpans null) keeps the gate off, so it fails closed.
-  const quotedSpans = quoteSpans(raw);
+  // R3-B1: a raw line with no such marker at all never runs the scan (quoteSpans ignores backslashes, so `rg -F -e 'let' -e \" DIR` reads as unpaired and would switch the gate off for a plain search).
+  const quotedSpans = /<<|[<>]\(/.test(raw) ? quoteSpans(raw) : [];
   const outsideQuotes = quotedSpans && quotedSpans.reduceRight((s, [a, b]) => s.slice(0, a) + ' ' + s.slice(b + 1), raw);
   const noEvaluators = outsideQuotes != null && !/<<|[<>]\(/.test(outsideQuotes) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => evaluatesNoText(c, ctx));
   if (protectedAnywhere && ((listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arith) || (!noEvaluators && ARITH_SECOND_LOOK.test(arith.replace(/['"\\]/g, ''))))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);

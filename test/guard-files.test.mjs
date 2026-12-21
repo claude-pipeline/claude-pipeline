@@ -2408,6 +2408,8 @@ test('#1637 prose let / local / typeset words in quoted read-only arguments, sor
     'rg -w \'let\' "$HOME/.claude/pipeline/lib"', `rg 'let' ${LIB} | sort --check`,
     // (R2-B1: a `<<` / `<(` that sits inside a quoted search word is data, not a heredoc, so it does not switch the no-evaluator gate off)
     `rg -F -e 'let' -e '<<' ${LIB}`, `rg -F -e 'let' -e '<(' ${LIB}`,
+    // (R3-B1: a backslash-escaped quote is an unpaired quote to the scan, but a raw line with no `<<` / `<(` marker never needs the scan)
+    `rg -F -e 'let' -e \\" ${LIB}`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     ...[`rg 'let x' ${P} | sort --compress-program=sh`, `rg 'let x' ${P} | sort --comp=sh`, `rg "let \\w" ${P}`, `rg 'let x' ${P} | awk '{print}'`, `rg 'let x' ${P} | sed -n p`, `grep 'a" | node -e '((1))' ${P}`],
@@ -2416,9 +2418,13 @@ test('#1637 prose let / local / typeset words in quoted read-only arguments, sor
     `grep 'x' ${P} | node -e "let n=\${y}"`, `echo "a" ${P} | node -e '((1))' | sh -c 'let x=1'`,
     // (R2-B1: an UNQUOTED heredoc / process substitution keeps the second look; an unpaired quote keeps it too)
     `rg 'let x' ${P} <<EOF`, `rg 'let x' ${P} <(echo y)`, `rg -e 'let x' -e '<<' ${P} <<EOF`, `rg -e 'let x' -e '<< ${P}`,
+    // (R3-S1: the quoted `'let'` has no space after it, so only the quote-stripped second look refuses these: it must still see the UNQUOTED heredoc / process substitution)
+    `rg -e 'let' -e '<<' ${P} <<EOF`, `rg -e 'let' -e '<(' ${P} <(echo y)`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
   const r = evaluateBashForFiles(`rg 'let x' ${P} | sort --comp=sh`, { ...LINUX, cwd: '/repo' });
   assert.match(r.reason, /arithmetic context/);
+  const r2 = evaluateBashForFiles(`rg -e 'let' -e '<<' ${P} <<EOF`, { ...LINUX, cwd: '/repo' });
+  assert.match(r2.reason, /arithmetic context/);
 });
 
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
