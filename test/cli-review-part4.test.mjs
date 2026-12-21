@@ -1413,10 +1413,13 @@ test('codex-review: a test-only round of 41 changed lines stays counted (the lim
 // Failure caught: the working-tree integrity.test_globs decided, so a PR could list src/** as tests in its own config and get free source rounds.
 test('codex-review: a PR that widens integrity.test_globs in its own pipeline.yml does not make source files test files', (t) => {
   const w = worldIgnoringReview(t);
-  assertExit(w.codex(1, findingsOf()), 0);
-  writeFileSync(join(w.repo.dir, '.claude/pipeline.yml'), `${readFileSync(join(w.repo.dir, '.claude/pipeline.yml'), 'utf8')}integrity:\n  test_globs: ['src/**', '.claude/**']\n`);
+  // The widened globs are reviewed in round 1, so round 2's own range is ONE source file that only the PR's own config calls a test.
+  writeFileSync(join(w.repo.dir, '.claude/pipeline.yml'), `${readFileSync(join(w.repo.dir, '.claude/pipeline.yml'), 'utf8')}integrity:\n  test_globs: ['src/**']\n`);
+  const head1 = w.repo.commit('widen the globs');
+  assertExit(w.codex(1, findingsOf(), { to: head1 }), 0);
   w.repo.write('src/c.js', 'export const c = 1;\n');
-  const head2 = w.repo.commit('widen the globs and add source');
-  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  const head2 = w.repo.commit('add source');
+  assertExit(w.codex(2, findingsOf(), { from: head1, to: head2 }), 0);
   assert.equal(w.state().rounds[1].testOnly, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
 });
