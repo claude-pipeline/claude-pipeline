@@ -595,6 +595,41 @@ test('#1522 R5-B3: node --input-type only picks the module format, so the progra
   assert.equal(gitOf('while read f; do cat "$f"; done < fragments | node --input-type=module -e "1"').decision, 'allow');
 });
 
+// (the loop-output refusal: the body's `$f` is assigned in the loop, so what the stage runs from the pipe cannot be verified; the stdin-file spellings otherwise fail on another rule's words)
+const LOOP_OUTPUT = /assigned more than once/;
+// #1628: failure caught = sqlite3's `-cmd` text counted as the SQL to run, so a loop's output piped into it was taken for data and its body was never checked
+test('#1628: sqlite3 -cmd / -init run first, then stdin is still the script; positional SQL keeps stdin as data', () => {
+  for (const s of [`sqlite3 -cmd '.timeout 5000' :memory:`, 'sqlite3 -init /dev/stdin :memory:']) {
+    const cmd = `while read f; do cat "$f"; done < files | ${s}`;
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+    assert.match(gitOf(cmd).reason, LOOP_OUTPUT, cmd);
+  }
+  const data = `while read f; do cat "$f"; done < files | sqlite3 -cmd '.timeout 5000' :memory: '.import /dev/stdin t'`;
+  assert.equal(gitOf(data).decision, 'allow', `${data}: ${gitOf(data).reason}`);
+});
+
+// #1629: failure caught = psql's `-f /dev/stdin` (or --file=/dev/fd/0) was read as a separate script file, so the piped loop output went unchecked
+test('#1629: an input file that names stdin (/dev/stdin, /dev/fd/0) reads the script from the pipe like `-f -`', () => {
+  for (const s of ['psql -X -f /dev/stdin', 'psql --file=/dev/fd/0']) {
+    const cmd = `while read f; do cat "$f"; done < files | ${s}`;
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+    assert.match(gitOf(cmd).reason, LOOP_OUTPUT, cmd);
+  }
+});
+
+// #1632: failure caught = perl `-x` / ruby `-W` read as taking the next word, so the named script was skipped and the stage was judged as code from stdin
+test('#1632: perl -x, ruby -W / -x are plain flags; perl -I still takes its value', () => {
+  for (const s of ['perl -x script.pl', 'perl -W script.pl', 'ruby -W script.rb', 'ruby -x script.rb', 'ruby -I lib script.rb']) {
+    const cmd = `while read f; do wc -l < "$f"; done < files | ${s}`;
+    assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  }
+  for (const s of ['perl -I lib', 'ruby -r set', 'ruby -C dir']) {
+    const cmd = `while read f; do cat "$f"; done < fragments | ${s}`;
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+    assert.match(gitOf(cmd).reason, LOOP_OUTPUT, cmd);
+  }
+});
+
 test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal text in a gh comment', () => {
   const opts = fakeFs(GIT_ROOT, { '/lit/x.md': 'plain\n' }, DIRS);
   for (const cmd of ['gh issue create -R o/r --title "cost +\\$0.29" --body-file /lit/x.md', 'gh issue comment 1 -R o/r --body "saw \\`sh x.sh\\` refused"']) {
