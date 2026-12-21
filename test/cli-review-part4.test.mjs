@@ -1501,6 +1501,25 @@ test('codex-review: a test-only round stays counted when the published copy of a
   assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
 });
 
+// Failure caught (#728 R3-B1): the decisions comparison ignored each round's confirmFixed, so a copy holding the confirmation a round-2 prompt asked for that the PR lacks read the round-1 other-files mark as confirmed and recorded a free round.
+test('codex-review: a test-only round stays counted when this copy holds a confirmFixed entry the published copy of that round lacks', (t) => {
+  const w = worldIgnoringReview(t, { yml: `${pipelineYml()}review:\n  max_rounds: 5\n` });
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  editState(w, (s) => { Object.assign(s.rounds[0].items[0], { implemented: true, implementedVia: 'other-files', implementedAfterRound: 1 }); });
+  w.repo.write('src/other.js', 'export const other = 2;\n');
+  const head2 = w.repo.commit('code');
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  assert.deepEqual(w.state().rounds[1].confirmFixed, ['R1-B1'], 'round 2 asked for the confirmation');
+  const published = structuredClone(w.state());
+  delete published.rounds[1].confirmFixed;
+  w.setGh([...GH, commentsEntry([triageNote(published)])]);
+  const head3 = testCommit(w, 5);
+  assertExit(w.codex(3, findingsOf(), { from: head2, to: head3 }), 0);
+  assert.equal(w.state().rounds[2].testOnly, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 3);
+});
+
 // Failure caught (#728 R2-B2): the record-time re-check read only the local state, so a decision that stopped matching the published ones while Codex ran still recorded a free round.
 test('codex-review: a decision that no longer matches the published ones while the test-only reviewer runs is refused under the lock (test-only-changed), nothing recorded', (t) => {
   const w = worldIgnoringReview(t);

@@ -367,12 +367,14 @@ export function historyDiff(local, published) {
 /**
  * Do the item decisions of `local` match the PUBLISHED ones? The history comparison above ignores them on purpose (a publication is for changing them); a waiver that rests on the local decisions
  * (review-round.mjs#isCatchUp: no item waits for a ruling or a fix) must not rest on ones the PR's triage comment does not hold. Compared per (round, item id) over both sides: the final decision, who
- * must still look at it, whether it was implemented (and how: implementedVia, implementedAfterRound, baseMergeSha, which decide whether a confirmation is owed) and whether an ACCEPT came from the cache (an ACCEPT from the cache is not a new accept: triage.mjs#isNewAccept; provenance of a dismissal does not matter). -> { same, differing: ['R1-B1', ...] } (an item only one side holds differs).
+ * must still look at it, whether it was implemented (and how: implementedVia, implementedAfterRound, baseMergeSha, which decide whether a confirmation is owed), each round's confirmFixed (which says whether it was asked) and whether an ACCEPT came from the cache (an ACCEPT from the cache is not a new accept: triage.mjs#isNewAccept; provenance of a dismissal does not matter). -> { same, differing: ['R1-B1', ...] } (an item only one side holds differs).
  */
 export function decisionsDiff(local, published) {
   const key = (r, i) => `${r.n}:${i.id}`;
   const view = (i) => canonicalJson({ decision: i.final?.decision ?? null, needsHuman: i.final?.needsHuman === true, implemented: i.implemented === true, via: i.implementedVia ?? null, after: i.implementedAfterRound ?? null, mergeSha: i.baseMergeSha ?? null, cached: i.final?.decision === 'ACCEPT' && i.final.by === 'cache' });
-  const index = (st) => new Map((st?.rounds ?? []).flatMap((r) => (r.items ?? []).map((i) => [key(r, i), { id: i.id, view: view(i) }])));
+  // A round's own confirmFixed (the ids its prompt asked Codex to confirm) is decided history too: the test-only waiver reads it (triage.mjs#confirmedAfterMark), so a copy that holds one the PR lacks differs.
+  const confirmed = (r) => (Array.isArray(r.confirmFixed) && r.confirmFixed.length > 0 ? [[`${r.n}:confirmFixed`, { id: `R${r.n} confirmFixed`, view: canonicalJson([...r.confirmFixed].sort()) }]] : []);
+  const index = (st) => new Map((st?.rounds ?? []).flatMap((r) => [...(r.items ?? []).map((i) => [key(r, i), { id: i.id, view: view(i) }]), ...confirmed(r)]));
   const mine = index(local);
   const theirs = index(published);
   const differing = [...new Set([...mine.keys(), ...theirs.keys()])].filter((k) => mine.get(k)?.view !== theirs.get(k)?.view).map((k) => (mine.get(k) ?? theirs.get(k)).id);
