@@ -633,3 +633,4 @@ full record.
 - 2026-12-21 · #1609 · Guard: sort --compress-program after a loop read no longer counts as harmless (#1522) · risk high · rounds 7 · arbiter 7 (opus 4) · awaiting-owner-merge · Codex 7d: 754 runs (269 high)
 - 2026-12-21 · #1616 · Live-DB auto-apply: a marked file with Windows line endings is still told to wait for the deploy (#1574) · risk high · rounds 4 · arbiter 4 (opus 1) · awaiting-owner-merge · Codex 7d: 755 runs (269 high)
 - 2026-12-21 · #1617 · Merge question: the What was done line survives a template quoted in a code block (#1568) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 4) · awaiting-owner-merge · Codex 7d: 770 runs (274 high)
+- 2026-12-21 · #1634 · Guard: a let / integer word right after a quote is read as arithmetic (#1621) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 775 runs (277 high)
