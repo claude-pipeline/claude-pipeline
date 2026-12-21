@@ -641,3 +641,4 @@ full record.
 - 2026-12-21 · #1660 · Guard: quote-split let / typeset words are caught; harmless quoted searches piped to sort / node -e no longer refused (#1636 #1637) · risk high · rounds 4 · arbiter 4 (opus 3) · awaiting-owner-merge · Codex 7d: 750 runs (272 high)
 - 2026-12-21 · #1641 · Review rounds: a small test-only round is free, and a whitespace-only pick still counts as resolution-only (#728) · risk high · rounds 5 · arbiter 5 (fix-verify 1, opus 2) · substitute 1 · awaiting-owner-merge · Codex 7d: 748 runs (272 high)
 - 2026-12-21 · #1651 · Guard: a printed fi/done inside a command no longer makes an ordinary loop refused (#1625) · risk high · rounds 4 · arbiter 4 (opus 3) · awaiting-owner-merge · Codex 7d: 747 runs (272 high)
+- 2026-12-21 · #1659 · Guard: ruby -E UTF-8 script.rb is judged by its script, not refused as inline code (#1648) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 747 runs (272 high)
