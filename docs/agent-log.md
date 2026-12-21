@@ -631,3 +631,4 @@ full record.
 - 2026-12-18 · #1609 · Guard: sort --compress-program after a loop read no longer counts as harmless (#1522) · risk high · rounds 6 · arbiter 6 (opus 4) · awaiting-owner-merge · Codex 7d: 1227 runs (406 high)
 - 2026-12-21 · #1584 · Auto-update: old version folders are removed again, only when they hold exactly their own plain files (#1565) · risk high · rounds 8 · arbiter 8 (fix-verify 4, opus 7) · needs-human · Codex 7d: 743 runs (266 high)
 - 2026-12-21 · #1609 · Guard: sort --compress-program after a loop read no longer counts as harmless (#1522) · risk high · rounds 7 · arbiter 7 (opus 4) · awaiting-owner-merge · Codex 7d: 754 runs (269 high)
+- 2026-12-21 · #1616 · Live-DB auto-apply: a marked file with Windows line endings is still told to wait for the deploy (#1574) · risk high · rounds 4 · arbiter 4 (opus 1) · awaiting-owner-merge · Codex 7d: 755 runs (269 high)
