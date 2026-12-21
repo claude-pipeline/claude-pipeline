@@ -388,7 +388,7 @@ test('#1565 a manual update moves a retired folder into .trash/ after the instal
   const r = await update(['--claude-home', home], { env: envFor(ghFor(sha, cmp('identical', sha, sha))) });
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
   assert.deepEqual(r.output.trashedVersions, [retired]);
-  assert.equal(existsSync(join(versions, '.trash', retired)), true);
+  assert.equal(readdirSync(join(versions, '.trash')).filter((n) => n.startsWith(`${retired}.`)).length, 1, 'the moved folder is .trash/<name>.<random>');
   assert.equal(existsSync(join(versions, old)), true, 'the current folder stays');
 });
 
