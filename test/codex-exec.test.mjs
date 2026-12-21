@@ -17,7 +17,8 @@ const MANILA = 'Asia/Manila';
 
 const scratch = (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-exec-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Windows keeps the folder busy for a moment after a killed child exits (EPERM): retry the removal (#1611)
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
   return dir;
 };
 
