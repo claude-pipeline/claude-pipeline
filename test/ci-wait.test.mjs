@@ -2356,6 +2356,12 @@ test('#1594 (R5-B1 kept): a workflow whose every job is advisory or ungated (def
   const spaced = sim(advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, headRuns: [{ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: '.github/workflows/Claude review.yml' }] }), { timeoutMs: 60_000 });
   assert.equal((await spaced.run()).output.verdict, 'passed', 'a space in the workflow file name does not make the definition unreadable (R1-B3)');
   assert.equal(spaced.elapsed(), 0);
+  const prRun = { id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: '.github/workflows/review.yml', event: 'pull_request', pull_requests: [{ number: 5, base: { ref: 'main' } }] };
+  assert.equal((await sim(advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, headRuns: [prRun] })).run()).output.verdict, 'passed', 'a pull_request run listing only this PR\'s base is still dropped');
+  // R3-B3: a push run executes the file at the head, so a PR that edited the workflow file (head text != merge-base text, base touched it) does not hold the wait
+  const push = sim(advisoryOnlyWorld({ workflowDefinition: (t, path, ref) => (ref === HEAD ? ALL_ADVISORY_YML : null), forkPoint: { mergeBase: MERGE_BASE, baseUntouched: false }, headRuns: [{ ...prRun, event: 'push', pull_requests: [] }] }), { timeoutMs: 60_000 });
+  assert.equal((await push.run()).output.verdict, 'passed');
+  assert.equal(push.elapsed(), 0, 'an advisory-only push run is dropped at once');
 });
 
 // Catches: an unreadable / unparseable / dynamic definition read as "all advisory", passing before a gated job runs (fail toward waiting).
@@ -2373,6 +2379,8 @@ test('#1594: a workflow definition that cannot be read with confidence keeps the
     'ungated reusable-workflow caller': advisoryOnlyWorld({ workflowDefinition: ['jobs:', '  claude-review:', '    uses: ./.github/workflows/called.yml'].join('\n') }),
     'head file differs from the merge-base file though each is advisory-only (R2-B1: the merge of the two can hold a gated non-advisory job)': advisoryOnlyWorld({ workflowDefinition: (t, path, ref) => (ref === HEAD ? ALL_ADVISORY_YML : 'jobs:\n  claude-review:\n    runs-on: x') }),
     'a base commit after the merge-base touched the file, even if the base tip equals the merge-base file (R2-B2)': advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, forkPoint: { mergeBase: MERGE_BASE, baseUntouched: false } }),
+    'pull_request run listing a PR that targets another base (R3-B1)': advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, headRuns: [{ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: '.github/workflows/review.yml', event: 'pull_request', pull_requests: [{ number: 5, base: { ref: 'release' } }] }] }),
+    'pull_request run listing no PR (R3-B1)': advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, headRuns: [{ id: 20, workflow_id: 9, name: 'Claude review', status: 'in_progress', check_suite_id: 7, path: '.github/workflows/review.yml', event: 'pull_request', pull_requests: [] }] }),
     'fork point unreadable': advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, forkPoint: () => { throw new Error('HTTP 503'); } }),
     'no fork-point reader': advisoryOnlyWorld({ workflowDefinition: ALL_ADVISORY_YML, forkPoint: undefined }),
     'merge-base file absent': advisoryOnlyWorld({ workflowDefinition: (t, path, ref) => (ref === HEAD ? ALL_ADVISORY_YML : null) }),
