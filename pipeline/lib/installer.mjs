@@ -922,7 +922,7 @@ export function isCurrentVersionDir(home, dir) {
 export const TRASH_DIR = '.trash';
 export const RETIRE_AFTER_QUIET_MS = 60 * 60 * 1000; // owner decision (#1541): a retired folder goes after 1 hour when no live work is found ...
 export const RETIRE_AFTER_MS = 3 * 24 * 60 * 60 * 1000; // ... after 3 days whatever runs
-const VERSION_STAMP = /^(?:[0-9a-f]{1,12}|local)-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-\d+)?$/; // <sha12|local>-<safeTimestamp>[-n], as the installer names a version folder
+const VERSION_STAMP = /^(?:[0-9a-f]{12}|local)-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-[1-9]\d*)?$/; // <sha12|local>-<safeTimestamp>[-n], as the installer names a version folder
 
 const isRealDir = (p) => { try { return fs.lstatSync(p).isDirectory(); } catch { return false; } };
 // dev+ino of a real directory (not a link), or null.
@@ -1004,7 +1004,12 @@ export function moveRetiredVersions(home, { now = Date.now(), scan, lock, env = 
       try {
         rename(src, dest);
         const destId = idOf(dest);
-        if (!sameId(idOf(trash), trashId) || !sameId(destId, srcId)) {
+        if (!sameId(destId, srcId)) { // dest holds something other than the folder that was moved: touch nothing there, rolling back would move an unrelated folder
+          result.warnings.push(`${name}: where it landed could not be confirmed (${trash}/ changed during the move); nothing at that location was touched, look for ${name} in pipeline-versions/ and its .trash/, and nothing more was moved`);
+          result.kept.push({ name, reason: 'redirected' });
+          return result;
+        }
+        if (!sameId(idOf(trash), trashId)) {
           let back = false;
           try { fs.renameSync(dest, src); back = true; } catch { /* reported below */ }
           result.warnings.push(`${name} landed somewhere other than ${trash}/ (the folder was replaced during the move); ${back ? 'it was put back where it was' : `it could NOT be put back: look for ${name} outside pipeline-versions/`}, and nothing more was moved`);

@@ -2715,12 +2715,14 @@ test('#1565 the current version changes between the age check and the lock: noth
 
 // Failure caught: a folder the owner put in pipeline-versions/ swept into .trash/ with the old versions and deleted with them.
 test('#1565 only installer-named folders move; a folder the owner made stays where it is', () => {
-  const t = trashRig({ extra: ['my-backup', 'keep', 'backup-20261201T000000Z'] });
+  const t = trashRig({ extra: ['my-backup', 'keep', 'backup-20261201T000000Z', 'decaf-20261201T000000Z', 'local-20261201T000000Z-01'] });
   const r = t.move();
   assert.deepEqual(r.moved, [RETIRED_NAME]);
   assert.equal(existsSync(join(t.versions, 'my-backup', 'INSTALLED.json')), true);
   assert.equal(existsSync(join(t.versions, 'keep', 'INSTALLED.json')), true);
   assert.equal(existsSync(join(t.versions, 'backup-20261201T000000Z', 'INSTALLED.json')), true, 'a timestamped owner folder stays too');
+  assert.equal(existsSync(join(t.versions, 'decaf-20261201T000000Z', 'INSTALLED.json')), true, 'a short all-hex owner folder stays too');
+  assert.equal(existsSync(join(t.versions, 'local-20261201T000000Z-01', 'INSTALLED.json')), true, 'a suffix the installer cannot make stays too');
 });
 
 // Failure caught (R1-B4): .trash swapped for a link between two renames of one batch, the second folder going through the link.
@@ -2746,6 +2748,17 @@ test('#1565 .trash replaced by a link just before the rename: the folder is put 
   assert.ok(r.warnings.some((w) => /landed somewhere other than/.test(w) && /put back/.test(w)), r.warnings.join('|'));
   assert.equal(readFileSync(join(t.versions, RETIRED_NAME, 'owner-notes.txt'), 'utf8'), 'kept by the owner\n', 'the folder is back where it was');
   assert.deepEqual(readdirSync(outside), [], 'nothing is left outside');
+});
+
+// Failure caught (R3-B2): the rollback moving an unrelated folder that took the retired folder's place at the destination into pipeline-versions/ and reporting the retired one as put back.
+test('#1565 the destination holds another folder after the rename: nothing is renamed back, the warning says the location is not confirmed', () => {
+  const t = trashRig();
+  const r = t.move({ rename: (from, to) => { renameSync(from, join(t.home, 'aside-retired')); mkdirSync(to, { recursive: true }); writeFileSync(join(to, 'other.txt'), 'not ours\n'); } });
+  assert.deepEqual(r.moved, []);
+  assert.deepEqual(r.kept, [{ name: RETIRED_NAME, reason: 'redirected' }]);
+  assert.ok(r.warnings.some((w) => /could not be confirmed/.test(w) && !/put back/.test(w)), r.warnings.join('|'));
+  assert.equal(existsSync(join(t.versions, RETIRED_NAME)), false, 'the unrelated folder was not moved into pipeline-versions/');
+  assert.equal(readFileSync(join(t.trash, RETIRED_NAME, 'other.txt'), 'utf8'), 'not ours\n', 'the destination is untouched');
 });
 
 // Failure caught: moving the owner's content (or a folder of another home) elsewhere by following a link in pipeline-versions/.
