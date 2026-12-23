@@ -2727,7 +2727,9 @@ test('#1598 the link-target walk polls the evaluation deadline between link chec
 // #1606: failure caught = `rsync -a --delete /tmp/empty/ .setup/` empties the folder that holds a linked script (memory-sync.sh), so the protected link dangles and the next scheduled run loses its script. The rsync
 // branch judged its words with the holder-blind check, so only an rm / rmdir / mv of the holder was refused. A deleting rsync into (or over) a holder is refused; the same copy without a deletion flag, a deleting rsync
 // elsewhere, and a deleting rsync that only READS a holder as its source stay open.
-test('#1606 a deleting rsync whose destination is or holds the folder of a link target is refused; non-deleting and unrelated rsyncs keep their verdict', () => {
+// #1696: failure caught = `rsync -a /tmp/backup/ .setup/` (no deletion flag) merges a folder's contents into the holder and replaces memory-sync.sh, though `cp -a /tmp/backup/. .setup/` is refused (#1607). A source
+// that is, or may be, a contents form (or a wildcard, or a named folder that lands as the holder) is refused; one plain file, a folder that lands as a subfolder, and a preview stay open.
+test('#1606 #1696 an rsync that empties or overwrites the folder of a link target is refused; a single file, a subfolder copy, previews and unrelated rsyncs stay open', () => {
   const S = '/home/u/.claude/scripts';
   const M = '/home/u/claude-memory';
   const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
@@ -2740,12 +2742,25 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
     'rsync -a --delete-delay /tmp/empty/ .setup/', 'rsync -a --delete-excluded /tmp/empty/ .setup/', 'rsync -a --del /tmp/empty/ .setup/',
     'rsync -a /tmp/empty/ .setup/ --delete', // rsync permutes its options
     'rsync -a --remove-source-files .setup/ /tmp/out/', // the sources are removed file by file
+    // #1696: no deletion flag, and the script is overwritten all the same
+    'rsync -a /tmp/src/ .setup/', 'rsync -a /tmp/backup/ .setup/', 'rsync -a /tmp/backup/ .setup', 'rsync -a /tmp/backup/. .setup/', 'rsync -a /tmp/x/sub/.. .setup/',
+    'rsync -a /tmp/backup/ ~/claude-memory/', // a destination that holds the holder
+    'rsync -a /tmp/backup/* .setup/', 'rsync -a staging/memory-*.sh .setup/', // a wildcard can expand to the protected name
+    'rsync -a "$SRC" .setup/', // a source only known at run time may end in a slash
+    'rsync -a --files-from=list /tmp/x .setup/',
+    'rsync -a /tmp/x/.setup .', // lands as the holder
+    'rsync -a /tmp/backup/ .setup/ --timeout 30',
+    '[ -n "$DRY" ] && N=-n; rsync -a $N /tmp/src/ .setup/', // no sure preview
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'rsync -a --delete /tmp/empty/ /tmp/other/', // a deleting rsync elsewhere
     `rsync -a --delete /tmp/empty/ ${M}/home/`,
     'rsync -a --delete .setup/ /tmp/backup/', // the holder is only read
-    'rsync -a /tmp/src/ .setup/', // no deletion flag: copies in, removes nothing
+    'rsync -a /tmp/notes.md .setup/', // one plain file that is not the protected name
+    'rsync -a /tmp/backup .setup/', // lands as .setup/backup
+    'rsync -a .setup/ /tmp/out/', 'rsync -a /tmp/src/ /tmp/other/', `rsync -a /tmp/src/ ${M}/home/`, // the holder is only read, or not the destination
+    'rsync -an /tmp/src/ .setup/', 'rsync -a --dry-run /tmp/src/ .setup/', 'rsync -a /tmp/src/ .setup/ -n', // previews
+    'cd /tmp/staging && rsync -a /tmp/template/ ./', // the sync runs in the folder the cd moved to
     'rsync -a --delete /tmp/empty/ ~/work/',
     // #1664: failure caught = a preview that deletes nothing was refused as the deletion it previews
     'rsync -an --delete /tmp/empty/ .setup/', 'rsync -a --dry-run --delete /tmp/empty/ .setup/', 'rsync -a --delete /tmp/empty/ .setup/ -n', 'rsync -an --remove-source-files .setup/ /tmp/out/',
@@ -2768,7 +2783,8 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
 // destination it reports is `.setup/`, which (R3-B3) is no longer judged as a holder. A contents copy (source `/.`, or a trailing slash on macOS, or -T) into a holder, or a folder that holds one, is refused; a copy of one
 // plain file into it, a folder copy that lands as a named subfolder, and a contents copy elsewhere stay open.
-test('#1607 a contents copy (cp -a SRC/. DEST/) into the folder of a link target is refused; a single-file copy into it and unrelated copies stay open', () => {
+// #1695: failure caught = `cp /tmp/backup/* .setup/` or `mv -f "staging/$F" .setup/` lands on memory-sync.sh, but a source known only as a wildcard or a run-time name was no landing to the check.
+test('#1607 #1695 a copy or move that can replace the script in the folder of a link target is refused; a single-file copy into it and unrelated copies stay open', () => {
   const S = '/home/u/.claude/scripts';
   const M = '/home/u/claude-memory';
   const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
@@ -2784,6 +2800,10 @@ test('#1607 a contents copy (cp -a SRC/. DEST/) into the folder of a link target
     'cp -a /tmp/backup/sub/.. .setup/', // a `..` source is the parent folder's contents
     'cp -r /tmp/x/.setup .', // a folder named like the holder lands as the holder
     `cp -r /tmp/x/.setup ${M}/`,
+    // #1695: a wildcard or run-time source can carry the protected name
+    'cp /tmp/backup/* .setup/', 'cp -r /tmp/backup/* .setup/', 'cp staging/memory-*.sh .setup/', 'mv -f staging/* .setup/', 'install -m 755 staging/* .setup/', 'cp -t .setup/ staging/*',
+    'cp "staging/$F" .setup/', 'mv -f "staging/$F" .setup/', 'cp "$(ls -t staging/x)" .setup/',
+    'cp -r /tmp/x/.* .', `cp -r /tmp/x/.set* ${M}/`, // a dot wildcard can land as the holder
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'cp /tmp/notes.md .setup/', // one plain file that is not the protected name
@@ -2793,6 +2813,9 @@ test('#1607 a contents copy (cp -a SRC/. DEST/) into the folder of a link target
     'cp -r /tmp/backup .setup/', // lands as .setup/backup
     'cd /tmp/staging && cp -a /tmp/template/. .', // the copy runs in the folder the cd moved to, not in the repo the session started in
     'cd /tmp/staging && cp -a /tmp/template/. ./',
+    // #1695: a wildcard that cannot name the script, or a landing that is not in the script's own folder
+    'cp notes/*.md .setup/', 'cp notes/* .', 'cp notes/* archive/', 'mv notes/* archive/', 'cp "$f" /tmp/out/', 'cp "notes/$F" .', 'cp "notes/$F" home/', 'cp .setup/* /tmp/backup/',
+    'cp "$f" ~/', // the everyday copy of one file into home
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // a trailing slash on the source is a contents copy on macOS only (BSD cp), as for the home check
   assert.equal(bash('cp -R /tmp/backup/ .setup/', { ...MAC, ...fake }), 'deny', 'macOS: trailing slash');
@@ -2815,6 +2838,7 @@ test('#1605 git mv (and git rm) of the folder of a link target is refused; git a
     'git mv -f staging/memory-sync.sh .setup/', // lands as .setup/memory-sync.sh, the protected script
     'git mv staging/memory-sync.sh .setup', 'git mv a.sh staging/memory-sync.sh .setup/', 'git mv x/.setup .',
     'git mv -f staging/*.sh .setup/', 'git mv -f staging/* .setup/', 'git mv -f staging/memory-*.sh .setup', // a glob source can expand to the protected name
+    'git mv -f "staging/$F" .setup/', // #1695: so can a name only known at run time
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'git mv notes old-notes', 'git mv home/a.md home/b.md', 'git mv notes .setup/', // an unrelated folder; a file INTO the holder only lands there
