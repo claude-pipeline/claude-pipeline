@@ -1954,25 +1954,26 @@ function loopCheckText(text, cmds) {
 function loopTextHeaders(text, cmds) {
   const m = loopCheckText(text, cmds);
   const heads = [];
-  let long = false;
   for (const h of m.matchAll(LOOP_HEAD_TEXT)) {
     const from = h.index + h[0].length;
     LOOP_HEADER_WINDOW.lastIndex = from;
     const window = LOOP_HEADER_WINDOW.exec(m)[0];
     const head = window.trim();
     if (head.startsWith('((')) continue;
-    const words = [...window.matchAll(/\S+/g)];
-    for (let i = 0; i < words.length; i++) {
-      const w = words[i][0];
-      if (i > 0 && w === 'in') break;
-      const p = w.indexOf('(');
-      const name = p < 0 ? w : w.slice(0, p);
-      if (name !== '' && badLoopName(name)) { heads.push([from - h[0].match(/[a-z]+$/)[0].length, from + words[i].index + name.search(/['"]|$/)]); break; }
+    const words = /\S+/g; // (read one word at a time: the first bad name decides, a window of many words is not listed whole for each header)
+    let w = words.exec(window);
+    for (let i = 0; w !== null; i++) {
+      if (i > 0 && w[0] === 'in') break;
+      const p = w[0].indexOf('(');
+      const name = p < 0 ? w[0] : w[0].slice(0, p);
+      if (name !== '' && badLoopName(name)) { heads.push([from - h[0].match(/[a-z]+$/)[0].length, from + w.index + name.search(/['"]|$/)]); break; }
       if (p >= 0) break;
-      if (i === words.length - 1 && head.length >= 1990) { long = true; heads.push([from, from]); break; }
+      const next = words.exec(window);
+      if (next === null && head.length >= 1990) { heads.push([from, from]); return { m, heads, long: true }; } // (a header longer than its window: nothing more to learn, the refusal is settled)
+      w = next;
     }
   }
-  return { m, heads, long };
+  return { m, heads, long: false };
 }
 // (#359, owner decision 2026-12-18, option (a) "literal quotes only") Is EVERY bad header the text pass found inside a provably literal quoted argument? One linear scan of `m` (the text the check read):
 // outside quotes a backslash, a backtick, `$(` `${` `$'` `$"`, a heredoc `<<`, a process substitution `<(` `>(` `=(` or a `#` that starts a word (a comment: the quotes after it are no quotes) is doubt, and
