@@ -3752,15 +3752,15 @@ const SUBST_TEXT = /[`]|\$\(/;
 // R3-F1: zsh (the shell of the Bash tool here) does not split an unquoted name, so the caller reads the words BOTH ways (split = true / false) and calls the line a dry run only when both readings agree. The text of a
 // backtick or $( ) substitution is never cut up (what it prints is only known at run time: no dry run). R3-B1: the shell splits on space, tab and newline only (no \s: U+00A0 is no blank to it).
 function rsyncOperands(words, ctx, quoted, split = true) {
-  const items = []; // [as written (or the piece), as expanded]
-  for (const w of words.slice(1)) {
+  const items = []; // [as written (or the piece), as expanded, the index of its word]
+  for (const [n, w] of words.slice(1).entries()) {
     if (ctx.budget) checkDeadline(ctx.budget);
-    if (!RUNTIME_PART.test(w)) { items.push([w, w]); continue; }
+    if (!RUNTIME_PART.test(w)) { items.push([w, w, n]); continue; }
     const e = expandRefs(w, ctx);
-    if (e === w || quoted?.has(w)) items.push([w, e]);
-    else if (!split) { if (e !== '') items.push([w, e]); } // (zsh keeps the value whole, and drops an empty unquoted one)
-    else if (SUBST_TEXT.test(e)) items.push([w, e]);
-    else for (const piece of e.split(/[ \t\n]+/)) if (piece !== '') items.push([piece, piece]);
+    if (e === w || quoted?.has(w)) items.push([w, e, n]);
+    else if (!split) { if (e !== '') items.push([w, e, n]); } // (zsh keeps the value whole, and drops an empty unquoted one)
+    else if (SUBST_TEXT.test(e)) items.push([w, e, n]);
+    else for (const piece of e.split(/[ \t\n]+/)) if (piece !== '') items.push([piece, piece, n]);
   }
   const pos = [];
   const expanded = [];
@@ -3768,10 +3768,12 @@ function rsyncOperands(words, ctx, quoted, split = true) {
   let filesFrom = false;
   let relative = false; // (#464: the last of -R / --relative and --no-relative / --no-R wins; one that holds a substitution is only known at run time, so it sets and never clears)
   const maybe = new Set(); // (#465: the operands that follow an unknown or ambiguous long option: its value, or an operand, as far as can be told)
+  const values = new Set(); // (R1-B2 of #1693: the indexes of the words an option takes as its value)
   let after = false;
   let rest = false;
   for (let i = 0; i < items.length; i++) {
     const [w, e] = items[i];
+    const takeNext = () => { if (++i < items.length) values.add(items[i][2]); };
     const unsure = after; // (this word follows an unknown or ambiguous long option: it is never read as a dry-run flag, and it may be an operand)
     after = false;
     if (!rest && e === '--') { rest = true; continue; }
@@ -3781,19 +3783,19 @@ function rsyncOperands(words, ctx, quoted, split = true) {
         const eq = e.indexOf('=');
         const o = eq < 0 ? e.slice(2) : e.slice(2, eq);
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
-        if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) i++; } // (its value is the next word)
+        if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) takeNext(); } // (its value is the next word)
         else if (o === 'dry-run' && eq < 0 && !sub && !unsure) dry = true;
         else if (eq < 0 && o.length >= 3 && 'relative'.startsWith(o)) relative = true; // (#464: `--rel` is only relative)
         else if (eq < 0 && !sub && (o === 'no-R' || (o.length >= 6 && 'no-relative'.startsWith(o)))) relative = false;
         else if (eq < 0) { // (#465: rsync takes any unambiguous abbreviation, `--timeo 30`, `--exclud x`)
           const kind = rsyncLongKind(o);
-          if (kind === 'value') i++; // (the next word is its value, an option-looking one included)
+          if (kind === 'value') takeNext(); // (the next word is its value, an option-looking one included)
           else if (kind === null) after = true; // (unknown or ambiguous: the next word may be its value AND an operand, never a dry-run flag)
         }
       } else {
         for (let j = 1; j < e.length; j++) { // (linear: a cluster is read once, up to its first value letter)
           const ch = e[j];
-          if (RSYNC_VALUE_SHORT.has(ch)) { if (j === e.length - 1) i++; break; }
+          if (RSYNC_VALUE_SHORT.has(ch)) { if (j === e.length - 1) takeNext(); break; }
           if (!/[A-Za-z0-9@ \t\n-]/.test(ch)) break; // (a word held whole by zsh may hold the shell's blanks, `-a -n`; any other character, a U+00A0 included, is no option letter: no dry run in it)
           if (ch === ' ' || ch === '\t' || ch === '\n') { if (!sub && !unsure) dry = true; break; } // (#460: zsh passes `-a -n` as ONE word, and a cluster that reaches a blank before a value letter is a usage error: rsync writes nothing, as bash's real dry run does)
           if (ch === 'n' && !sub && !unsure) dry = true;
@@ -3806,14 +3808,16 @@ function rsyncOperands(words, ctx, quoted, split = true) {
     pos.push(w);
     expanded.push(e);
   }
-  return { pos, expanded, dry, filesFrom, relative, maybe };
+  // own: the words that may be an option of rsync: all but a quoted word that is an option's value, on its own (`--exclude "$P"`) or attached (`--exclude="$P"`): one argument whatever it holds
+  const own = words.slice(1).filter((w, n) => !(quoted?.has(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value')));
+  return { pos, expanded, dry, filesFrom, relative, maybe, own };
 }
 
 // R4-B1 / item 6 (#288): rsync's options as the shell passes them. A same-line name is replaced by its value (`D=--delete; rsync -a "$D" SRC ~/`) and a value that holds blanks is several words; a word that
 // can still be an option (it starts with `-`, `$` or a backtick) and holds a part only known at run time is a possible --delete / --remove-source-files, like a value the shell may split on other
 // characters (IFS). { del: deletes at the destination, rm: deletes its sources, unknown: either, as far as can be told }
 function rsyncFlags(argv, ctx, raw) {
-  const out = { del: false, rm: false, unknown: false };
+  const out = { del: false, rm: false, unknown: false, delay: false };
   const ifs = ifsMayBeSet(ctx);
   const globs = unquotedGlob(raw); // (R5-B3: a word with an unquoted glob character is matched against the files of the directory: `--[d]elete`, `*delete`)
   for (const a of argv.slice(1)) {
@@ -3825,7 +3829,8 @@ function rsyncFlags(argv, ctx, raw) {
     if (RUN_TIME.test(e) && /^[-$`]/.test(e)) out.unknown = true;
     for (const piece of e.split(/\s+/)) {
       if (e !== a && globWordMeets(piece, RSYNC_DELETE_PATTERNS)) out.unknown = true; // (R6-B1: a glob a variable holds is matched after the expansion, whatever the raw text says)
-      if (/^--del(?!a)/.test(piece)) out.del = true; // (#1665: `--dela…` is only --delay-updates, which deletes nothing)
+      if (/^--dela/.test(piece)) out.delay = true; // (#1665: only --delay-updates, which deletes nothing)
+      else if (/^--del/.test(piece)) out.del = true;
       else if (/^--remove-/.test(piece)) out.rm = true;
     }
   }
@@ -7585,8 +7590,11 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return false;
   };
-  // an rsync that surely only previews (see the home check below for the conditions); f: its rsyncFlags
-  const rsyncDryRun = (c, f) => !f.unknown && [true, false].every((split) => rsyncOperands(wordsOf(c), ctx, c.quotedWords, split).dry) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx);
+  // an rsync that surely only previews (see the home check below for the conditions; R1-B2 of #1693: a quoted option value only known at run time is no option word)
+  const rsyncDryRun = (c) => [true, false].every((split) => {
+    const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
+    return r.dry && !rsyncFlags([c.argv[0], ...r.own], ctx, c.raw).unknown;
+  }) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx);
   // The ordinary (short) path: a command that is not read-only and is given home or a parent of it as an operand (the command name itself is no operand: the parser reports the code of a glob
   // qualifier, `out(/)`, as a command named `/`). Read-only commands on home stay allowed (`ls ~`, `du -sh ~`, `find ~ -name x`), and a file directly in home is no ancestor. cp / install into home write
   // DIR/basename(SRC), which the scan below judges; rsync --delete into home or a parent of it also removes whatever the source lacks, the protected tree included.
@@ -7638,7 +7646,7 @@ function evaluateBashForFilesFrame(command, opts) {
         if (!f.del && !f.rm && !f.unknown) return false;
         // #460: a dry run (both readings of the words agree) deletes nothing at the destination and removes no source
         // (#478 R1-B2 / R1-F2: not when rsyncFlags cannot tell the words (a custom IFS, a run-time word before the -n); R1-F1: nor when a name that makes the flag may not hold it at run time)
-        if (rsyncDryRun(c, f)) return false;
+        if (rsyncDryRun(c)) return false;
         // R5-F2: --delete removes what the source lacks at the destination, --remove-source-files removes the sources; rsync permutes its options, so the last word can be the value of one
         // (`rsync -a --delete SRC ~/ --timeout 30`): with either flag, known or not, EVERY word (a positional or an option's value) is judged as a possible destination
         return operandsOf(c).some(hit);
@@ -7698,12 +7706,38 @@ function evaluateBashForFilesFrame(command, opts) {
   // its options, so the last operand that is no option's value, as for a contents merge below): a holder that is only READ as the source (a backup of it) stays open.
   const rsyncEmptiesHolder = (c, f) => {
     if (tooMany || opts._writesOnly === true) return false;
-    if (rsyncDryRun(c, f)) return false; // (#1664: a preview deletes nothing)
+    if (rsyncDryRun(c)) return false; // (#1664: a preview deletes nothing)
     if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, dirs, 'holder'));
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
       for (let i = r.pos.length - 1; i >= 1; i--) {
         if (m.pathHit(r.pos[i], dirs, 'holder')) return true;
+        if (!r.maybe.has(i)) break;
+      }
+      return false;
+    });
+  };
+  // R1-B1 of #1693: an rsync INTO a holder also replaces the link target when its source holds a file of that name (`rsync -a /tmp/src/ .setup/` with a memory-sync.sh in /tmp/src): the files on disk decide.
+  // What the disk cannot tell (a source only known at run time, a glob, a remote or missing one, --relative, --files-from) keeps the verdict of main: refused with --delay-updates, open without it.
+  const rsyncReplacesTarget = (c, f) => {
+    if (tooMany || opts._writesOnly === true || !ctx.holders.length || rsyncDryRun(c)) return false;
+    const absIn = (d, w) => { const e = toPosix(expandRefs(w, ctx)); return trimSlashes(isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e)); };
+    const replaces = (r, src, dest) => {
+      if (r.relative || r.filesFrom || [src, dest].some((w) => RUNTIME_PART.test(w) || /[*?[:]/.test(w))) return f.delay;
+      const contents = /(?:^|\/)\.{0,2}$/.test(toPosix(src)); // (`DIR/`, `.`, `DIR/.`, `..`: what the folder holds; any other source lands below its own name)
+      return dirs.some((d) => {
+        checkDeadline(ctx.budget);
+        const from = absIn(d, src);
+        if (f.delay && !ctx.api.existsSync(from)) return true;
+        const to = realResolve(absIn(d, dest), ctx.api, 0, ctx.budget);
+        const land = contents ? to : `${to}/${posix.basename(from)}`;
+        return ctx.roots.some((t) => t.length > land.length && isInside(t, land, ctx.platform) && ctx.api.existsSync(`${from}${t.slice(land.length)}`));
+      });
+    };
+    return [true, false].some((split) => {
+      const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
+      for (let i = r.pos.length - 1; i >= 1; i--) {
+        if (m.pathHit(r.pos[i], dirs, 'holder') && r.expanded.slice(0, i).some((src) => replaces(r, src, r.expanded[i]))) return true;
         if (!r.maybe.has(i)) break;
       }
       return false;
@@ -7720,7 +7754,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (usesLast(c)) return true; // (T1.7 b)
       if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
-      if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
+      if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if (((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) || rsyncReplacesTarget(c, f)) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
       // (#111: `cp x .review/{state,y}.json` -- the parser keeps only the last expansion as the destination, but a brace form is a family of targets: each expansion is judged as one)
       const bw = braceWordsOf(rawOfCmd(c));
       return (bw.over && ctx.hasReviewDir()) || bw.words.some(tokenHitAll);
