@@ -7918,7 +7918,8 @@ function evaluateBashForFilesFrame(command, opts) {
       const specs = pos.map(gitPathspec);
       if (specs.length && specs.every((s) => s.magic?.has('exclude'))) specs.push(gitPathspec('.')); // (exclusions alone: git takes everything else under `.`)
       if (flags.some((f) => /^--pathspec-fr/.test(f))) specs.push(gitPathspec(':/'));
-      return specs.some((s) => pathspecReaches(s, ds));
+      // (--literal-pathspecs turns magic off, so `:archive` is a file name: each word is read literally too)
+      return pos.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds));
     }
     const srcs = pos.slice(0, -1);
     const dest = pos[pos.length - 1];

@@ -2846,6 +2846,9 @@ test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks wh
   ]) assert.equal(bash(cmd, { ...fake, cwd }), 'allow', `${cwd}: ${cmd}`);
   // no repository found (or its root may be moved): every folder above the cwd may be the top
   assert.equal(bash('git rm -r :/.setup', { ...fake, cwd: `${M}/home`, existsSync: () => false }), 'deny');
+  // R1-B1: --literal-pathspecs turns magic off, so `:archive` is the folder of that name
+  const literal = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/:archive/memory-sync.sh` : null) };
+  assert.equal(bash('git --literal-pathspecs rm -r :archive', literal), 'deny');
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
