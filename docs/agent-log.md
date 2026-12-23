@@ -646,3 +646,4 @@ full record.
 - 2026-12-21 · #1661 · Guard: the folder scan stops at its time limit, and a deleting rsync can no longer empty a protected script's folder (#1598, #1606) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 711 runs (262 high)
 - 2026-12-21 · #1677 · Guard: a printed ]] or a continued line no longer makes the guard misread a loop (#1655 #1656 #1673) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 695 runs (252 high)
 - 2026-12-23 · #1675 · Live-db: the after-deploy reminder survives a Windows line-ending file with a look-alike marker and an accented letter (#1633) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 252 runs (93 high)
+- 2026-12-23 · #1659 · Guard: ruby -E UTF-8 script.rb is judged by its script, not refused as inline code (#1648) · risk high · rounds 4 · arbiter 4 (opus 2) · awaiting-owner-merge · Codex 7d: 253 runs (94 high)
