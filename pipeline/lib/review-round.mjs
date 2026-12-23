@@ -717,21 +717,23 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
     if (headSha(o) !== head) throw headMoved();
     // The cap waiver rests on the proof above. from (checkBase), head and forkPoint are pinned, but origin/<default> may have moved
     // while the reviewer ran, and it is one of the proof's inputs: prove it again, and only accept the very range it was shown.
-    if (adm.resolutionOnly && adm.tryResolution().base !== adm.review.base) {
+    // An item marked fixed by a base merge while the reviewer ran is a confirmation the fresh state owes (classifyReview refuses the free proof for it): the free rounds below are re-judged with it.
+    const baseMergeOwed = baseMergeConfirmItems(fresh, head, o);
+    if (adm.resolutionOnly && (adm.tryResolution().base !== adm.review.base || baseMergeOwed.length > 0)) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'resolution-changed', message: 'the conflict resolution can no longer be proven while Codex was reviewing; run the round again' });
     }
     // The catch-up waiver rests on facts of the local state (no accepted item waits for its fix) and on the conflict proof: both are read again on the fresh state and the fresh base branch, and the very range it was shown must still qualify.
     if (adm.catchUp) {
       const proven = adm.tryConflict();
       const again = proven.unavailable === undefined && proven.base === adm.review.base
-        && isCatchUp({ state: fresh, review: adm.review, conflict: proven, largeBinaries: adm.largeBinaries, head }, o)
+        && isCatchUp({ state: fresh, review: adm.review, conflict: proven, largeBinaries: adm.largeBinaries, head, baseMergeOwed }, o)
         && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh });
       if (!again) {
         throw new Fail(EXIT.USAGE, { ok: false, error: 'catch-up-changed', message: 'the round no longer qualifies as a catch-up round (a ruling or the base branch changed while Codex was reviewing); run the round again' });
       }
     }
     // The free test-only waiver rests on git (the round's own changes) and on the fresh state (at most one per PR): both are measured again here, on the very range it was shown.
-    if (adm.testOnly && !(isFreeTestRound({ state: fresh, review: adm.review, conflict: adm.conflict, largeBinaries: adm.largeBinaries, head, configs: roundConfigs(config, adm.rated, root) }, o)
+    if (adm.testOnly && !(isFreeTestRound({ state: fresh, review: adm.review, conflict: adm.conflict, largeBinaries: adm.largeBinaries, baseMergeOwed, head, configs: roundConfigs(config, adm.rated, root) }, o)
       && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh }))) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'test-only-changed', message: 'the round no longer qualifies as the free test-only round (the state or the range changed while Codex was reviewing); run the round again' });
     }
