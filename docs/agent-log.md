@@ -651,3 +651,4 @@ full record.
 - 2026-12-23 · #1676 · Guard: a quoted let word in a search under $HOME/ is prose, not arithmetic (#1642 #1649) · risk high · rounds 4 · arbiter 4 (fix-verify 2, opus 2) · awaiting-owner-merge · Codex 7d: 258 runs (96 high)
 - 2026-12-23 · #1684 · Guard: a quoted let search with one more harmless step, or an escaped quote by a heredoc marker, is no longer refused (#1669 #1672) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 261 runs (98 high)
 - 2026-12-23 · #1682 · Guard: quoted search patterns and SQL that only look like a loop header are no longer refused (#359 part A) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 261 runs (98 high)
+- 2026-12-23 · #1688 · Guard: a printed closing bracket after a finished test no longer makes the guard misread a loop (#1680) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 288 runs (107 high)
