@@ -3997,6 +3997,13 @@ const PROC_KEYWORDS = String.raw`(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*`;
 // (#1655: a `]]` / `}` is a closing word only when it is in command position itself (after a separator: `{ true; }`) or follows a blank or a `\<newline>` after ANY `[[` / `{` opened in command position (`[[ -f x ]]`, the zsh `{ echo a }`). The body between opener and closer is not read: quoting and nesting hide the real closer from a regex (`${a:- }`, `*" } "*`, `$(awk '{ print $1 } END …')`, a nested `{ [[ -f x ]] && true }`), and a miss is the unsafe side (a case unseen, a carried name missed) while an over-read only refuses an odd line.
 // A `]]` that is only an argument, with no opener before it (`printf '%s\n' ]] if case notes`), closes nothing, so the `if case` after it opens no case)
 const PROC_CLOSER = String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})|(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*(?:\[\[|\{)[^]*(?:[ \t]|\\\r?\n)))(?:\]\]|\})`;
+// (#1680: the loop reader's second look at a `case` that PROC_CLOSER let open, read on testShadow's text, where quoted text, `$(…)`, comments, here-document bodies, `${…}` and `\`-escaped characters are blanked.
+// There a `]]` closes a test only after a `[[` whose text up to it holds no `;` and no lone `&` before its first `(` or after its last `)` (one reading per text: a `(…)*` of groups backtracks exponentially): bash and zsh refuse both in a test, so in `[[ -n $s ]] || continue; printf '%s\n' ]] if case notes`
+// the printed `]]` closes nothing and `if case` opens no case. A `}` is read as PROC_CLOSER reads it (a brace group holds `;`). The `[[` may follow a chain of closing words and keywords, as loopCaseAfter reads one (`} then if [[ … ]]`).
+// (#1680 R1-B3: the body never holds a standalone `]]` that ends a test: a blank-preceded `]]` followed by blanks and `&&` / `||` / `|` or a newline (R2-B3: no `-X` operand exception: `[[ $stage == -d ]]` ends at its first `]]`). So `[[ -n $s ]] || continue<newline>printf '%s\n' ]] if case notes` pairs the printed `]]` with no finished test. Newlines inside a test are otherwise valid in zsh, so the body may cross them.)
+// Read only for a `case` that no closer-free reading admits (LOOP_FREE_CASE), so it can refuse only a case that PROC_CLOSER alone let open through a `]]` / `}`: a `case` in plain command position never meets the blanking, whatever `${…}`, `$[…]` or a bare `{` sits before it)
+const PROC_TEST_END = String.raw`(?!(?<=[ \t\n])\]\](?=(?:[ \t]|\\\r?\n)*(?:&&|\|\|?|\n)))`;
+const PROC_TEST_CLOSER = String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})(?:\]\]|\})|(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*(?:\[\[|\{)[^]*(?:[ \t]|\\\r?\n))\}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*\[\[(?:(?:${PROC_TEST_END}[^;&]|&&)*|(?:${PROC_TEST_END}[^;&(]|&&)*\([^]*\)(?:${PROC_TEST_END}[^;&)]|&&)*)(?:[ \t]|\\\r?\n))\]\])`;
 const PROC_AFTER_CLOSING = String.raw`(?:${PROC_CLOSER}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac))(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
 const PROC_CASE = new RegExp(String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS}|${PROC_AFTER_CLOSING}))case\s`, 'y');
 // (#1558: the same command position after the newline that ends a comment, which PROC_BREAK misses when a `\` ends the comment: `# note \<nl> if case …` opens a case as `; if case …` does; #1625: a chain of closing words may start there too: `# note \<nl> fi if case …`)
@@ -4182,13 +4189,54 @@ function quoteLevels(text, literal) {
   return level;
 }
 // (#1656: the loop reader reads its separators, gaps and keyword chains as the `$(…)` reader does: an escaped newline is no separator (PROC_BREAK) and a `\<newline>` is a blank (PROC_BLANKS), so after `rg -l \<nl> fi if case notes` the `fi` is an argument and in `; \<nl>done` the `done` is real. The newline that ends a comment ending in `\` is a boundary again: carriedLoopNames blanks that `\` before reading (R1-B2). #1655: a `]]` / `}` closing word is read as PROC_CLOSER reads it)
-const LOOP_TOKENS = new RegExp(String.raw`(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})(done)(?=$|[\s;&|)<>'\"\`])|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac)(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+))(case)\s|(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})(esac)(?=$|[\s;&|)<>'\"\`])`, 'g');
+const loopCaseAfter = (closer) => String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*|${closer}(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${closer}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac)(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+))`;
+const LOOP_TOKENS = new RegExp(String.raw`(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})(done)(?=$|[\s;&|)<>'\"\`])|${loopCaseAfter(PROC_CLOSER)}(case)\s|(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})(esac)(?=$|[\s;&|)<>'\"\`])`, 'g');
+const LOOP_FREE_CASE = new RegExp(String.raw`${loopCaseAfter('(?!)')}case\s`, 'y'); // (a `case` after a separator / keyword chain or a fi / done / esac chain, with no closing word to pair)
+const LOOP_TEST_CASE = new RegExp(String.raw`${loopCaseAfter(PROC_TEST_CLOSER)}case\s`, 'y');
+// (#1680: the loop text `loose` (from `off` in the full text) as LOOP_TEST_CASE reads it, same length: each character outside the loop's own quoting level `own`, each one that opens a frame (a quote, a `$(`, a comment's `#`),
+// each `\`-escaped character (not a `\<newline>`, which PROC_BLANKS reads), each `${…}` and each `$[…]` becomes `_`, so only the separators the shell itself sees at the loop's level are left)
+// (One pass each: `starts` is the set of frame starts of the whole text, built once per call; a `{` that is no `${` and a `}` that closes none are kept, an unclosed `${` or `$[` blanks nothing.
+// The `${…}` pass reads the characters before the frame starts are blanked, and the `{` after a `$` as written: quoteLevels gives that `{` a level of its own)
+function testShadow(loose, off, level, own, starts) {
+  const chars = loose.split('');
+  for (let k = 0; k < chars.length; k++) {
+    if (level[off + k] !== own) chars[k] = '_';
+    else if (chars[k] === '\\' && k + 1 < chars.length && !/^\r?\n/.test(loose.slice(k + 1, k + 3))) { chars[k] = '_'; chars[++k] = '_'; }
+  }
+  const open = []; // the open braces: the index of a `${`, -1 for any other `{`
+  let dollars = 0; // how many of them are `${`: an outermost `${…}` is blanked at its own `}`, the ones it holds with it
+  // (R3: the pairing is untrustworthy once a `}` is hidden from it (a `}` of another quoting level inside an open `${`: the ' #' of `${a%% #*}` reads as a comment) or a bare `{` is pushed inside an open `${` (`${a#{}`): a later `}` then
+  // closes the span too wide or never. `unclean` is the index of the first such `${` (or one still open at the end): the caller counts every case after it as the loop reader did before the second look, never refuses on a shadow it cannot trust)
+  let unclean = Infinity;
+  const firstDollar = () => open.find((o) => o >= 0);
+  for (let k = 0; k < chars.length; k++) {
+    if (chars[k] === '$' && loose[k + 1] === '{') { open.push(k); dollars++; k++; }
+    else if (chars[k] === '{') { if (dollars) unclean = Math.min(unclean, firstDollar()); open.push(-1); }
+    else if (chars[k] === '}' && open.length) {
+      const from = open.pop();
+      if (from >= 0 && --dollars === 0) chars.fill('_', from, k + 1);
+    } else if (loose[k] === '}' && dollars && level[off + k] !== own) unclean = Math.min(unclean, firstDollar());
+  }
+  if (dollars) unclean = Math.min(unclean, firstDollar());
+  // (`$[…]` is zsh's old arithmetic form: its `&` and `;` are no separators; nested `[` `]` are counted)
+  for (let k = 0; k < chars.length; k++) {
+    if (chars[k] !== '$' || loose[k + 1] !== '[') continue; // (read `[` as written: quoteLevels gives it a level of its own, as it does a `${`'s `{`)
+    let nest = 1;
+    for (let j = k + 2; j < chars.length; j++) {
+      if (chars[j] === '[') nest++;
+      else if (chars[j] === ']' && --nest === 0) { chars.fill('_', k, j + 1); k = j; break; }
+    }
+  }
+  for (let k = 0; k < chars.length; k++) if (starts.has(off + k)) chars[k] = '_';
+  return { text: chars.join(''), unclean };
+}
 export function carriedLoopNames(text) { // (exported for test/guard-files-order-76.test.mjs, which reads the loop and `$(…)` readers directly; #1673)
   const out = new Set();
   const found = [...text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)];
   if (found.length > MAX_CARRIED_LOOPS) return null;
   let tokens = 0;
   const literal = new Uint8Array(text.length);
+  let starts = null;
   const level = found.length ? quoteLevels(text, literal) : null;
   // (#1487 R3-B1/F1: a `for` written in here-document text is printed, not run: it opens no loop, so its quoted `for example in` and its printed `done` cannot make a later assignment look loop-carried.
   // Its keywords need no filter of their own: they sit at the body's level, never at a real loop's own level. Text inside a `$(` / backtick of an unquoted body has a level of its own and still counts)
@@ -4199,6 +4247,7 @@ export function carriedLoopNames(text) { // (exported for test/guard-files-order
     // (R1-B2: the `\` that ends a comment is comment text, so its newline ends the command: read it as a plain newline, same length)
     const loose = rest.replace(/\\(?=\r?\n)/g, (b, k) => (!literal[off + k] && text[level[off + k]] === '#' ? ' ' : b));
     const reads = new Set();
+    let shadow = null;
     let depth = 0;
     let cases = 0;
     // (#1386 R1-B4: a `done` closes the loop only at the loop's own quoting level, so the word in `echo "phase complete; done"` does not; inside a `case`, a `done` followed by `)` or `|`
@@ -4213,7 +4262,14 @@ export function carriedLoopNames(text) { // (exported for test/guard-files-order
       const own = !(t[3] || t[4] || t[5] || t[6]) || level[off + t.index] === level[m.index];
       if ((t[5] || t[6]) && inArrayLiteral(rest, t.index, level, off)) continue;
       if (t[3]) { if (own) depth++; }
-      else if (t[5]) { if (own && !caseIsPattern(rest, t.index + t[0].length - 1)) cases++; }
+      else if (t[5]) {
+        if (!own || caseIsPattern(rest, t.index + t[0].length - 1)) continue;
+        LOOP_FREE_CASE.lastIndex = t.index;
+        if (LOOP_FREE_CASE.test(loose)) { cases++; continue; }
+        shadow ??= testShadow(loose, off, level, level[m.index], (starts ??= new Set(level)));
+        LOOP_TEST_CASE.lastIndex = t.index;
+        if (t.index > shadow.unclean || LOOP_TEST_CASE.test(shadow.text)) cases++; // (R3: after a `${` the shadow could not pair, its blanking cannot be trusted: read the case as the loop reader did before the second look)
+      }
       else if (t[6]) { if (own && cases > 0) cases--; }
       else if (t[4]) {
         if (!own) continue;

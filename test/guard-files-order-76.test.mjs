@@ -403,6 +403,95 @@ test('carriedLoopNames finds the real closing word whatever text sits between th
     assert.ok(carriedLoopNames(loop(cond)).has('previous'), cond);
   }
 });
+// Failure caught (#1680): PROC_CLOSER pairs a `]]` with ANY earlier `[[`, so after a finished test (`[[ -n $stage ]] || continue;`) a printed `]]` "closed" it, the argument `if case` opened a case, `done |` read as
+// its pattern label, the loop never closed and `dest` (assigned after the loop) counted as carried. A test holds no `;` / lone `&` of its own, so that `]]` closes nothing (also after a zsh `{`).
+// (At evaluateBashForFiles these lines are refused anyway by the older "]] is an argument next to a [[" check, so carriedLoopNames is read directly, as for #1673)
+test('carriedLoopNames reads no case after a printed `]]` that follows a finished test', () => {
+  for (const body of ['[[ -n $stage ]] || continue;', '[[ -n $stage ]] &', '{ [[ -n $stage ]] || continue;']) {
+    const line = `dest=report; for stage in build test; do ${body} printf '%s\\n' ]] if case notes;${body.startsWith('{') ? ' };' : ''} echo "$dest"; done | cat; dest=$stage; cp result "$dest"`;
+    assert.ok(!carriedLoopNames(line).has('dest'), line);
+  }
+});
+// Failure caught (#1680, while building): a body of `(?:[^;&]|&&|\([^]*\))*` reads `( ) ( ) …` in exponentially many ways, so a `;` after the `[[` with 20 groups after it stalled the hook for ~6 s.
+test('carriedLoopNames judges a run of (…) groups after a test\'s `;` as fast as a short one', () => {
+  const line = (n) => 'for x in a; do [[ a ; ' + '( ) '.repeat(n) + 'x ]] if case x in y) :;; esac; done';
+  const timed = (n) => { const t0 = performance.now(); carriedLoopNames(line(n)); return performance.now() - t0; };
+  timed(2); // (warm-up)
+  const short = timed(2);
+  const long = timed(40);
+  assert.ok(long - short < 1500, `40 groups took ${Math.round(long)} ms vs ${Math.round(short)} ms for 2`);
+});
+// Failure caught (#1680 R1-B1): the bare `{` of `${stage#{}` was pushed as a brace of its own, so the group's `}` closed the `${` and blanked the real `case` after it: the second look refused a `case` in plain command position, `done)` ended the loop scan and `previous` was missed.
+// Failure caught (#1680 R1-F1): `${line%% #*}` reads ` #` as a comment, the `${` stayed open to the function's last `}` and blanked every `case` between: same miss.
+test('carriedLoopNames counts a case in plain command position whatever `${…}` text sits before it', () => {
+  assert.ok(carriedLoopNames('for stage in build test; do { name=${stage#{}; case $name in\ndone) :;; esac; }; echo "$previous"; previous=$stage; done').has('previous'));
+  assert.ok(carriedLoopNames('f() { for line in a b; do key=${line%% #*}\ncase $key in\ndone) :;; esac; echo "$prev"; prev=$line; done; }').has('prev'));
+});
+// Failure caught (#1680 R1-B3): after a finished test ended by a LINE BREAK (not `;`), the body of PROC_TEST_CLOSER crossed the real `]]` and the newline and paired a printed `]]` with that `[[`: `if case notes` opened a fictitious case, `done |` read as its pattern label and `dest` counted as carried.
+test('carriedLoopNames reads no case after a printed `]]` that follows a test ended by a line break', () => {
+  for (const end of ['||', '&&', '|']) {
+    const line = `dest=report; for stage in build test; do [[ -n $stage ]] ${end} continue\nprintf '%s\\n' ]] if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"`;
+    assert.ok(!carriedLoopNames(line).has('dest'), line);
+  }
+});
+// Failure caught (#1680 R2-B3): a `-X` operand exception in PROC_TEST_END read the `-d` of `[[ $stage == -d ]]` as a unary operator, so the body crossed that real `]]` and the line break and paired the printed `]]` with it: `dest` counted as carried.
+test('carriedLoopNames closes a test whose right operand looks like an option', () => {
+  const line = `dest=report; for stage in build test; do [[ $stage == -d ]] || continue\nprintf '%s\\n' ]] if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"`;
+  assert.ok(!carriedLoopNames(line).has('dest'), line);
+});
+// Failure caught (#1680 R1-B2): the `&` of zsh's `$[mask & 1]` stayed visible in the shadow, so the real `]]` was no test closer and `then case` opened no case: `done)` ended the loop scan and `previous` was missed.
+test('carriedLoopNames closes a test whose zsh `$[…]` arithmetic holds a `&`', () => {
+  assert.ok(carriedLoopNames('for stage in build test; do if [[ $[mask & 1] -eq 1 ]] then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done').has('previous'));
+});
+// Failure caught (#1680 R1-F2): a `[[` that follows a closing word and a keyword (`} then if [[`) was no test opener, so its real `]]` closed nothing and `then case` opened no case: `previous` was missed.
+test('carriedLoopNames closes a test that opens after a closing word and a keyword', () => {
+  for (const head of ['if { true; } then if', '{ :; fi then if']) {
+    assert.ok(carriedLoopNames(`for stage in build test; do ${head} [[ -f x ]] then case $stage in\ndone) :;; esac; fi; fi; echo "$previous"; previous=$stage; done`).has('previous'), head);
+  }
+});
+// Failure caught (#1680 R2-B1): the `[[` chain of PROC_TEST_CLOSER could start only after a separator, so after a zsh brace group without `;` (`if { true } then if [[ -f x ]] then case`) the `}` was no start: the real `]]` closed nothing,
+// `then case` opened no case, `done)` ended the loop scan and `previous` was missed (the merge base read it).
+test('carriedLoopNames closes a test that opens after a zsh brace group closed without a `;`', () => {
+  for (const head of ['if { true } then if [[ -f x ]]', 'if [[ -f a ]] && { true } then if [[ -f b ]]']) {
+    assert.ok(carriedLoopNames(`for stage in build test; do ${head} then case $stage in\ndone) :;; esac; fi; fi; echo "$previous"; previous=$stage; done`).has('previous'), head);
+  }
+});
+// Failure caught (#1680 R2-F1): a `${line%% #*}` (its ` #` read as a comment) or a `${stage#{}` before an `if [[ … ]] then case` left the `${` open to a later `}`, which blanked the real `case`: the second look refused it, `done)` ended the loop scan and `previous` was missed.
+test('carriedLoopNames counts a case after `]] then` whatever `${…}` text sits before it', () => {
+  assert.ok(carriedLoopNames('f() { for line in a b; do key=${line%% #*}\nif [[ -n $key ]] then case $key in\ndone) :;; esac; fi; echo "$prev"; prev=$line; done; }').has('prev'));
+  assert.ok(carriedLoopNames('for stage in build test; do { name=${stage#{}; if [[ -n $name ]] then case $name in\ndone) :;; esac; fi; }; echo "$previous"; previous=$stage; done').has('previous'));
+});
+// Failure caught (#1680 R3-B1, R3-F1, R2-F1): testShadow paired a `${` wrongly once its `}` was hidden (the ` #` of `${line%% #*}` reads as a comment) or mis-nested (the bare `{` of `${stage#{}`): a later `}` closed the span too wide and
+// blanked the brace group's own `; }` (the real closer), or the span never closed and a later `${…;…}` stayed visible: the second look refused a real `case`, `done)` ended the loop scan and `prev` / `previous` was missed (the merge base read it).
+test('carriedLoopNames counts a case that follows a `${…}` whose closing brace the shadow could not pair', () => {
+  const tail = (v) => `\ndone) :;; esac; fi; echo "$${v}"; ${v}=$stage; done`;
+  const rows = [
+    ['for line in a b; do if { key=${line%% #*}\n[[ -n $key ]]; } then case $key in\ndone) :;; esac; fi; echo "$prev"; prev=$line; done', 'prev'],
+    ['for stage in build test; do name=${stage#{}; if [[ ${name//;/,} == x ]] then case $stage in' + tail('previous'), 'previous'],
+    ['for stage in a b; do key=${stage%% #*}\nif [[ ${key//;/,} == x ]] then case $stage in' + tail('previous'), 'previous'],
+    ['for stage in a b; do q=${stage%% #*}\nif [[ ${q%%&*} == x ]] then case $stage in' + tail('previous'), 'previous'],
+    ['for stage in build test; do if { name=${stage#{}; true; } then case $name in' + tail('previous'), 'previous'],
+  ];
+  for (const [line, name] of rows) assert.ok(carriedLoopNames(line).has(name), line);
+});
+// ... while a clean `${…}` before the test (a `;` inside it, a nested one, a `$[…]`) leaves the second look in force: a printed `]]` after a finished test still opens no case.
+test('carriedLoopNames still reads no case after a printed `]]` when only clean `${…}` text precedes it', () => {
+  for (const pre of ['k=${stage//;/,};', 'k=${a:-${b}};', 'k=$[1 & 1];']) {
+    const line = `dest=report; for stage in build test; do ${pre} [[ -n $stage ]] || continue\nprintf '%s\\n' ]] if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"`;
+    assert.ok(!carriedLoopNames(line).has('dest'), line);
+  }
+});
+// ... while a real test whose `;` / `&` the shell never sees as a separator (quoted, in `$(…)` / `<(…)` / `${…}`, escaped, in a regex group, in a comment, after a `&&` line break) still closes, so `then case` opens a case
+// and the carried `previous` is seen.
+test('carriedLoopNames still reads the real closing word of a test that holds a quoted, nested or escaped `;` / `&`', () => {
+  const loop = (cond) => `for stage in build test; do if ${cond} then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done`;
+  for (const cond of ['[[ $line == *";"* ]]', "[[ $line == *';'* ]]", '[[ $line == *"&"* ]]', '[[ $(a; b) == x ]]', '[[ `a; b` == x ]]', '[[ -f <(a; b) ]]', '[[ ${line//;/,} == x ]]',
+    '[[ ${line:-${a//;/,}} == x ]]', '[[ $line == a\\;b ]]', '[[ $line =~ (b;c) ]]', '[[ -n x && \\\n -n y ]]', '[[ -n x &&\n -n y ]]', '[[ -n x # note; \n ]]']) {
+    assert.ok(carriedLoopNames(loop(cond)).has('previous'), cond);
+  }
+  assert.ok(carriedLoopNames('for stage in build test; do echo hi # note; \nif [[ -f x ]] then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done').has('previous'));
+  assert.ok(carriedLoopNames('for stage in build test; do [[ -n $stage ]] || continue; if [[ -f x ]] then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done').has('previous'));
+});
 // ... and a closing-word chain right after the newline that ends a comment (a `\` there is no continuation) is command position too, inside `$(…)`.
 deny('previous=report; for stage in build test; do x=$(if true; then :; # note \\\n fi if case $stage in a) :;;\ndone) :;; esac; then :; fi); cp result "$previous"; previous=$stage; done');
 // Failure caught (#1558): after a comment that ends in `\`, only a bare `case` on the next line opened a case, so in `if case` / `then case` the pattern's `)` closed the `<(` early, the apostrophe in the
