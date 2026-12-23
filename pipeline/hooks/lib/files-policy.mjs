@@ -153,6 +153,7 @@ const DEVICE_PREFIX = /^\/\/[?.]\/(?=[A-Za-z]:\/)/; // \\?\C:\ and \\.\C:\ forms
 // Whether a drive letter makes a path absolute (`D:/x`) depends on the platform of the evaluation (makeCtx sets it; the evaluation is synchronous): on macOS / Linux `D:/..` is a relative path
 // (a directory named `D:`, then the parent), not the root of a drive, and a guard that read it as a drive would see a write the shell makes into the working directory as one to another place.
 let drivePaths = false;
+let gnuInstall = false; // (#1702: whose `install` runs here, set by makeCtx: GNU on Linux and in Git Bash, BSD on macOS)
 const isAbs = (s) => s.startsWith('/') || (drivePaths && /^[A-Za-z]:\//.test(s));
 const pathsFor = () => (drivePaths ? drivePosix : posix);
 const DRIVE_RELATIVE = /^[A-Za-z]:(?![/\s])/; // D:foo or D: (a drive and no slash), not D:/foo
@@ -332,6 +333,7 @@ function makeCtx(opts) {
   const budget = opts._budget ?? newEvalBudget(opts.now, opts.cpu, opts.wall0); // (made first: the link walk below reads its deadline)
   const platform = opts.platform ?? process.platform;
   drivePaths = platform === 'win32';
+  gnuInstall = platform === 'linux' || platform === 'win32';
   const homeNative = opts.home || os.homedir();
   const homePosix = posixHome(homeNative);
   let cwd = toPosix(opts.cwd || process.cwd()).replace(DEVICE_PREFIX, '');
@@ -3815,6 +3817,17 @@ function operandReadings(argv, name) {
 const RSYNC_REMOTE = /^(?:rsync:\/\/[^/]*\/?|(?:[^/:[]*\[[^\]/]*\]|[^/:]*):(?::(?:[^/]*\/)?)?)/; // (an empty host: rsync lets a later source leave it out, `h:a :b`)
 const RSYNC_BARE_MODULE = /^(?:rsync:\/\/[^/]*\/|(?:[^/:[]*\[[^\]/]*\]|[^/:[]*)::)[^/]+$/i;
 const remoteSource = (s) => (RSYNC_REMOTE.test(s) ? `${s.replace(RSYNC_REMOTE, '') || './'}${RSYNC_BARE_MODULE.test(s) ? '/' : ''}` : s);
+// #1702: the value of install's -g / -o / -m (--group / --owner / --mode) is no source. It is dropped only while every word before it surely is an install option (BSD stops at the first operand, so after one `-g` is a
+// source; an option not listed may take the next `-g` as its own value), and only as a plain literal (an unquoted `$G` may be several words). BSD install's -D and -T take a value, so they are listed for GNU alone.
+const INSTALL_LITERAL = /^(?!-)[A-Za-z0-9_.,:+=-]+$/;
+const INSTALL_DIR = /^(?!-)[A-Za-z0-9_.,:+=\/-]+$/;
+const INSTALL_LONG = /^--(?:directory|compare|preserve-timestamps|verbose|no-target-directory|backup(?:=[A-Za-z0-9_.,:+=-]+)?|(?:mode|owner|group)=[A-Za-z0-9_.,:+=-]+|target-directory=(?!-)[A-Za-z0-9_.,:+=\/-]+)$/;
+function installOption(a, next = '') {
+  const flags = gnuInstall ? 'bcCdDpsTv' : 'bcCdpsv';
+  if (a === '-t' || a === '--target-directory') return INSTALL_DIR.test(next) ? 'flag' : null;
+  if (a === '--group' || a === '--owner' || a === '--mode' || new RegExp(`^-[${flags}]*[gom]$`).test(a)) return INSTALL_LITERAL.test(next) ? 'value' : null;
+  return INSTALL_LONG.test(a) || new RegExp(`^-(?:[${flags}]+|[${flags}]*[gom][A-Za-z0-9_.,:+=-]+|t(?!-)[A-Za-z0-9_.,:+=\\/-]+)$`).test(a) ? 'flag' : null;
+}
 // (R4 #288: the same split, with the sources too: rsync --remove-source-files deletes them)
 function splitOperands(argv, name, clusterTarget = false) {
   const args = argv.slice(1);
@@ -3823,9 +3836,16 @@ function splitOperands(argv, name, clusterTarget = false) {
   let clustered = false; // (a target was read from inside a cluster)
   let noTarget = false; // (#457: -T / --no-target-directory, GNU cp and install: the destination IS the copy, a folder source lands as its contents)
   const dirMode = name === 'install' && args.some((a) => a === '-d' || a === '--directory');
+  let sure = name === 'install'; // (#1702: every word so far is surely one of install's options)
+  const values = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--') { pos.push(...args.slice(i + 1)); break; }
+    if (sure) {
+      const kind = installOption(a, args[i + 1]);
+      if (kind === 'value') { values.push(args[++i]); continue; }
+      sure = kind === 'flag';
+    }
     if (a === '-t' || a === '--target-directory') { target = args[++i]; continue; }
     if (a.startsWith('--target-directory=')) { target = a.slice('--target-directory='.length); continue; }
     if (/^-t.+/.test(a) && !a.startsWith('--')) { target = a.slice(2); continue; }
@@ -3838,6 +3858,7 @@ function splitOperands(argv, name, clusterTarget = false) {
     if (a.length > 1 && a.startsWith('-')) continue;
     pos.push(a);
   }
+  if (!target && !dirMode && pos.length === 1) pos.unshift(...values); // (#1702: a lone operand may expand to several words, the last one the destination: read with the values, as before)
   let dests;
   let sources;
   if (target) { dests = [target]; sources = pos; } else if (dirMode) { dests = pos; sources = []; } else if (pos.length >= 2) { dests = [pos[pos.length - 1]]; sources = pos.slice(0, -1); } else { dests = []; sources = []; }

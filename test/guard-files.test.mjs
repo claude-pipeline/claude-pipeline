@@ -3005,6 +3005,31 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   assert.equal(bash('cp -R /tmp/backup/ .setup/', fake), 'allow', 'Linux: trailing slash');
 });
 
+// #1702: failure caught = `install -g deploy README.md .` is refused when `deploy/` holds a linked script: the value of -g was kept as a source, which invented the landing ./deploy. The value is dropped only where it
+// surely is one; a word that is, or may be, a source stays judged.
+test('#1702 the value of install -g / -o / -m is no source; a word that may be one is still judged', () => {
+  const S = '/home/u/.claude/scripts';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['job.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/job.sh` ? '/home/u/repo/deploy/job.sh' : null), cwd: '/home/u/repo' };
+  for (const cmd of [
+    'install -g deploy README.md .', 'install -m 644 -g deploy README.md .', 'install -o deploy README.md .', 'install -m deploy README.md .',
+    'install --group deploy README.md .', 'install --owner deploy --mode 644 README.md .', 'install -Dm 644 -g deploy README.md .', 'install -pg deploy README.md .',
+    'install -g deploy -t . README.md', 'install -m755 --group=staff --backup -g deploy README.md .', 'install --target-directory . -g deploy README.md', 'install -d -g deploy dir',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    'install -g staff x/deploy .', // a real source named like the holder
+    'install README.md -g deploy .', // BSD stops at the first operand: `deploy` is a source there
+    'install -S -g deploy README.md .', 'install --suffix -g deploy README.md .', 'install --strip-program -g deploy README.md .', 'install -B -g deploy README.md .', // the option before may take `-g`
+    'install $OPTS -g deploy README.md .', 'install -t ~/repo -g deploy README.md', 'install -m$M -g deploy README.md .',
+    'install -g deploy /tmp/x/job.sh deploy/', 'install -m 644 -g deploy /tmp/x/job.sh deploy/', // the script itself is still overwritten
+    'install -g $G deploy/', // a run-time value may hold more words
+    'cp -g deploy README.md .', // cp has no -g that takes a word
+    'install -g deploy deploy/*', 'install -g deploy deploy/j*', // one wildcard operand expands to sources and a destination
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // BSD install's -D and -T take a value (-D destdir, -T tags), so after one `-g` may be that value and `deploy` a source
+  for (const cmd of ['install -D -g deploy README.md .', 'install -T -g deploy README.md .', 'install -Dm 644 -g deploy README.md .']) assert.equal(bash(cmd, { ...MAC, ...fake }), 'deny', `macOS: ${cmd}`);
+  assert.equal(bash('install -m 644 -g deploy README.md .', { ...MAC, ...fake }), 'allow', 'macOS');
+});
+
 // #1605: failure caught = `git mv .setup .setup-old` moves the folder that holds a linked script (the scheduled link dangles) but movesHolder only judged commands named rm / rmdir / mv, and this one is named `git`.
 // The sources of a git mv (and the paths of git rm) are judged as for mv; git's own options and other git commands that merely name the folder stay open.
 test('#1605 git mv (and git rm) of the folder of a link target is refused; git add and unrelated git mv stay open', () => {
