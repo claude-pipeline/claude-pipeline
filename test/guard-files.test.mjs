@@ -2922,6 +2922,10 @@ test('#1715 a line that moves through more directories than the guard follows is
   const opts = { existsSync: (p) => p in files, readText: (p) => files[p] ?? null };
   assert.equal(bash('source fill.sh; echo x > a.mjs', opts), 'deny');
   assert.equal(bash('source fill.sh; ls', opts), 'allow');
+  // R4-F1: a full list is not a run-time cd: a chain of `&&` still pins the folder a command runs in, also in a script the line runs (failure: moving the home folder away from `/` is allowed)
+  const chain = `${Array.from({ length: 5 }, (_, i) => `cd ./d${i} && `).join('')}cd / && mv home /tmp/x`;
+  const run = { existsSync: (p) => p === '/repo/away.sh', readText: (p) => (p === '/repo/away.sh' ? `${chain}\n` : null) };
+  for (const l of [chain, `${abs(40)}bash /repo/away.sh`]) assert.equal(bash(l, run), 'deny', l);
 });
 
 // cp #1697: failure caught = `git rm -r :/.setup` (git's pathspec magic, or a pathspec list read from a file) deleted the folder of a link target, because every word was read as a plain path.
