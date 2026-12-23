@@ -3991,10 +3991,10 @@ const PROC_CLOSER = String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})
 // (#1680: the loop reader's second look at a `case` that PROC_CLOSER let open, read on testShadow's text, where quoted text, `$(…)`, comments, here-document bodies, `${…}` and `\`-escaped characters are blanked.
 // There a `]]` closes a test only after a `[[` whose text up to it holds no `;` and no lone `&` before its first `(` or after its last `)` (one reading per text: a `(…)*` of groups backtracks exponentially): bash and zsh refuse both in a test, so in `[[ -n $s ]] || continue; printf '%s\n' ]] if case notes`
 // the printed `]]` closes nothing and `if case` opens no case. A `}` is read as PROC_CLOSER reads it (a brace group holds `;`). The `[[` may follow a chain of closing words and keywords, as loopCaseAfter reads one (`} then if [[ … ]]`).
-// (#1680 R1-B3: the body never holds a standalone `]]` that ends a test: a blank-preceded `]]` followed by blanks and `&&` / `||` / `|` or a newline, unless it is the operand of a unary `-X` (zsh: `[[ -n ]] && x ]]`). So `[[ -n $s ]] || continue<newline>printf '%s\n' ]] if case notes` pairs the printed `]]` with no finished test. Newlines inside a test are otherwise valid in zsh, so the body may cross them.)
+// (#1680 R1-B3: the body never holds a standalone `]]` that ends a test: a blank-preceded `]]` followed by blanks and `&&` / `||` / `|` or a newline (R2-B3: no `-X` operand exception: `[[ $stage == -d ]]` ends at its first `]]`). So `[[ -n $s ]] || continue<newline>printf '%s\n' ]] if case notes` pairs the printed `]]` with no finished test. Newlines inside a test are otherwise valid in zsh, so the body may cross them.)
 // Read only for a `case` that no closer-free reading admits (LOOP_FREE_CASE), so it can refuse only a case that PROC_CLOSER alone let open through a `]]` / `}`: a `case` in plain command position never meets the blanking, whatever `${…}`, `$[…]` or a bare `{` sits before it)
-const PROC_TEST_END = String.raw`(?!(?<=[ \t\n])(?<![ \t\n]-[A-Za-z][ \t]+)\]\](?=(?:[ \t]|\\\r?\n)*(?:&&|\|\|?|\n)))`;
-const PROC_TEST_CLOSER = String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})(?:\]\]|\})|(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*(?:\[\[|\{)[^]*(?:[ \t]|\\\r?\n))\}|(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*\[\[(?:(?:${PROC_TEST_END}[^;&]|&&)*|(?:${PROC_TEST_END}[^;&(]|&&)*\([^]*\)(?:${PROC_TEST_END}[^;&)]|&&)*)(?:[ \t]|\\\r?\n))\]\])`;
+const PROC_TEST_END = String.raw`(?!(?<=[ \t\n])\]\](?=(?:[ \t]|\\\r?\n)*(?:&&|\|\|?|\n)))`;
+const PROC_TEST_CLOSER = String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})(?:\]\]|\})|(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*(?:\[\[|\{)[^]*(?:[ \t]|\\\r?\n))\}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*\[\[(?:(?:${PROC_TEST_END}[^;&]|&&)*|(?:${PROC_TEST_END}[^;&(]|&&)*\([^]*\)(?:${PROC_TEST_END}[^;&)]|&&)*)(?:[ \t]|\\\r?\n))\]\])`;
 const PROC_AFTER_CLOSING = String.raw`(?:${PROC_CLOSER}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac))(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
 const PROC_CASE = new RegExp(String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS}|${PROC_AFTER_CLOSING}))case\s`, 'y');
 // (#1558: the same command position after the newline that ends a comment, which PROC_BREAK misses when a `\` ends the comment: `# note \<nl> if case …` opens a case as `; if case …` does; #1625: a chain of closing words may start there too: `# note \<nl> fi if case …`)
@@ -4254,7 +4254,7 @@ export function carriedLoopNames(text) { // (exported for test/guard-files-order
         if (LOOP_FREE_CASE.test(loose)) { cases++; continue; }
         shadow ??= testShadow(loose, off, level, level[m.index], (starts ??= new Set(level)));
         LOOP_TEST_CASE.lastIndex = t.index;
-        if (LOOP_TEST_CASE.test(shadow)) cases++;
+        if (LOOP_TEST_CASE.test(shadow) || shadow[t.index] === '_') cases++; // (R2-F1: an own-level `case` the shadow blanked sits under a `${` span that a later `}` closed too wide: read it as the base did, never refuse on a shadow it cannot trust)
       }
       else if (t[6]) { if (own && cases > 0) cases--; }
       else if (t[4]) {
