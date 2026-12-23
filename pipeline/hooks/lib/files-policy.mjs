@@ -4288,8 +4288,9 @@ function testShadow(loose, off, level, own, starts) {
   }
   const open = []; // the open braces: the index of a `${`, -1 for any other `{`
   let dollars = 0; // how many of them are `${`: an outermost `${…}` is blanked at its own `}`, the ones it holds with it
-  // (R3: the pairing is untrustworthy once a `}` is hidden from it (a `}` of another quoting level inside an open `${`: the ' #' of `${a%% #*}` reads as a comment) or a bare `{` is pushed inside an open `${` (`${a#{}`): a later `}` then
-  // closes the span too wide or never. `unclean` is the index of the first such `${` (or one still open at the end): the caller counts every case after it as the loop reader did before the second look, never refuses on a shadow it cannot trust)
+  // (R3: the pairing is untrustworthy once a `}` is hidden from it inside an open `${` by a comment (the ' #' of `${a%% #*}` reads as one; so does any frame begun before `off`) or a bare `{` is pushed inside an open `${` (`${a#{}`): a later `}` then
+  // closes the span too wide or never. `unclean` is the index of the first such `${` (or one still open at the end): the caller counts every case after it as the loop reader did before the second look, never refuses on a shadow it cannot trust.
+  // #1698: a `}` hidden in quotes (`${a%'}'}`) is pattern text, the real `}` still pairs)
   let unclean = Infinity;
   const firstDollar = () => open.find((o) => o >= 0);
   for (let k = 0; k < chars.length; k++) {
@@ -4298,7 +4299,7 @@ function testShadow(loose, off, level, own, starts) {
     else if (chars[k] === '}' && open.length) {
       const from = open.pop();
       if (from >= 0 && --dollars === 0) chars.fill('_', from, k + 1);
-    } else if (loose[k] === '}' && dollars && level[off + k] !== own) unclean = Math.min(unclean, firstDollar());
+    } else if (loose[k] === '}' && dollars && level[off + k] !== own && (level[off + k] < off || loose[level[off + k] - off] === '#')) unclean = Math.min(unclean, firstDollar());
   }
   if (dollars) unclean = Math.min(unclean, firstDollar());
   // (`$[…]` is zsh's old arithmetic form: its `&` and `;` are no separators; nested `[` `]` are counted)
@@ -7829,7 +7830,8 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1669: on a fully parsed line with no heredoc / process substitution outside quotes the second look reads each command that can evaluate its words on its OWN text (c.raw, with the node -e program rewrite of arithView), not the whole line: `rg -w 'let' DIR || true` and `… | awk -F: '{print $1}'` hold the prose word only in a no-evaluator's text.
   // A command with no raw text, or any line that is not fully parsed, keeps the whole-line look (fail closed). A let hidden in an evaluating command (eval / sh -c / a quoted `let` word) or in a substitution inside a searcher's argument (its own command, depth > 0, so no no-evaluator) is still on its own look.
   const evaluating = fullyParsed ? cmds.filter((c) => !evaluatesNoText(c, ctx)) : [];
-  const secondLook = !protectedAnywhere || noEvaluators ? false : fullyParsed && evaluating.every((c) => typeof c.raw === 'string' && c.raw !== '')
+  // (#1689: a line that redefines a name can make a lister run its words (`functions[cat]='eval "$@"'`), so it keeps the whole-line look, as in isFlatLine)
+  const secondLook = !protectedAnywhere || noEvaluators ? false : fullyParsed && cmds.redef !== true && !(cmds.fns?.size > 0) && evaluating.every((c) => typeof c.raw === 'string' && c.raw !== '')
     ? evaluating.some((c) => ARITH_SECOND_LOOK.test(arithView(c.raw, cmds, ctx).replace(/['"\\]/g, '')))
     : ARITH_SECOND_LOOK.test(arith.replace(/['"\\]/g, ''));
   if (protectedAnywhere && ((listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arith) || secondLook)) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
@@ -7872,6 +7874,35 @@ function evaluateBashForFilesFrame(command, opts) {
       return b === '.' || b === '..' || (s.endsWith('/') && ctx.platform === 'darwin');
     });
   };
+  // #1697: `git rm` also reads magic at the head of a pathspec, long (`:(top,icase)x`) or short (`:/x`, `:!x`): top = from the repository's top folder, exclude = selects nothing, icase = any case. A list read from a file is
+  // not read: it may name anything in the repository, as `:/` does. -> { magic: Set | null (a plain path), rest }
+  const gitPathspec = (w) => {
+    const long = /^:\(([^)]*)\)(.*)$/s.exec(w);
+    const short = long ? null : /^:([/!^]*):?(.*)$/s.exec(w);
+    if (long) return { magic: new Set(long[1].split(',')), rest: long[2] };
+    return short ? { magic: new Set([...short[1]].map((ch) => (ch === '/' ? 'top' : 'exclude'))), rest: short[2] } : { magic: null, rest: w };
+  };
+  // the folders that may be the repository's top, seen from `d`: the one a `.git` walk finds; where that cannot be told, d and every folder above it
+  const gitTopsOf = (d) => {
+    const root = gitRootFrom(d, ctx);
+    if (typeof root === 'string') return [root];
+    const out = [d];
+    for (let up = pathsFor().dirname(d); up !== out.at(-1); up = pathsFor().dirname(up)) out.push(up);
+    return out;
+  };
+  // (a `*` that crosses `/` is matched as one pattern against the whole root: pathHit reads a root segment by segment)
+  const wholeReaches = (p, from) => p.includes('*') && from.some((d) => { const re = globToRe(isAbs(p) ? p : pathsFor().join(d, p), ctx.ci); return ctx.roots.some((r) => re.test(r)); });
+  const pathspecReaches = ({ magic, rest }, ds) => {
+    if (!magic) return m.pathHit(rest, ds, 'holder') || wholeReaches(rest.replace(/\*+/g, '**'), ds); // (git's `*` crosses `/`)
+    if (magic.has('exclude')) return false;
+    let p = rest || '.';
+    if (!magic.has('glob')) p = p.replace(/\*+/g, '**'); // (without glob magic git's `*` crosses `/`)
+    if (magic.has('icase')) p = p.replace(/\[[^\]]*\]|\p{L}/gu, (x) => (x.length > 1 || x.toLowerCase() === x.toUpperCase() ? x : `[${x.toLowerCase()}${x.toUpperCase()}]`));
+    const from = magic.has('top') ? unique(ds.flatMap(gitTopsOf)) : ds;
+    // (the later looks: a glob that reaches the linked script itself, `:(glob).setup/**`, names no holder)
+    return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
+      || (!magic.has('glob') && wholeReaches(p, from));
+  };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
   // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).
@@ -7886,11 +7917,20 @@ function evaluateBashForFilesFrame(command, opts) {
     const pos = [];
     for (let k = i + 1; k < args.length; k++) {
       if (args[k] === '--') { pos.push(...args.slice(k + 1)); break; }
-      if (args[k].startsWith('-') && args[k].length > 1) flags.push(args[k]); else pos.push(args[k]);
+      if (args[k].startsWith('-') && args[k].length > 1) {
+        flags.push(args[k]);
+        if (sub === 'rm' && /^--pathspec-fr[a-z-]*$/.test(args[k])) k++; // (its value, the list file, is no pathspec)
+      } else pos.push(args[k]);
     }
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
     const { ds } = dirsOf(c);
-    if (sub === 'rm') return pos.some((w) => m.pathHit(w, ds, 'holder'));
+    if (sub === 'rm') {
+      const specs = pos.map(gitPathspec);
+      if (specs.length && specs.every((s) => s.magic?.has('exclude'))) specs.push(gitPathspec('.')); // (exclusions alone: git takes everything else under `.`)
+      if (flags.some((f) => /^--pathspec-fr/.test(f))) specs.push(gitPathspec(':/'));
+      // (--literal-pathspecs turns magic off, so `:archive` is a file name: each word is read literally too)
+      return pos.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds));
+    }
     const srcs = pos.slice(0, -1);
     const dest = pos[pos.length - 1];
     if (srcs.some((w) => m.pathHit(w, ds, 'holder'))) return true;

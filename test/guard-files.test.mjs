@@ -2452,6 +2452,8 @@ test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped q
     `rg -F -e "<<\\"EOF" ${P}; eval 'let' x=1`, `rg $'\\'' -e 'let' ${P} | awk 1 <<EOF`,
     // (R1-B1: an unterminated ANSI-C body or a `$$'` opener keeps the scan null, so the whole-line look stays)
     `rg -F -e 'let' -e $'<< ${P}`, `rg -F -e 'let' -e $$'<<' ${P}`,
+    // (#1689: failure caught = a line that redefines a lister's name (`cat` is now eval) still had that command's own text skipped, so the planted `let` ran unjudged)
+    `aliases[cat]=eval\ncat 'let' 'x=1' ${P}/x.mjs`,
   ]) {
     const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
     assert.equal(r.decision, 'deny', cmd);
@@ -2886,6 +2888,34 @@ test('#1605 git mv (and git rm) of the folder of a link target is refused; git a
     'git mv notes/*.md .setup/', 'git mv notes/* .', 'git mv notes/* archive/', // a glob that cannot name the script, or lands elsewhere
     'git add .', 'git add .setup', 'git status', 'git diff -- .setup', 'git rm notes.md', 'git rm -r --cached .setup', 'git rm -r --no-cached --cached .setup', // --cached leaves the files on disk
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
+// cp #1697: failure caught = `git rm -r :/.setup` (git's pathspec magic, or a pathspec list read from a file) deleted the folder of a link target, because every word was read as a plain path.
+test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks whether the folder of a link target is removed', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const repos = [M, `${M}/vendor`, '/home/u/other'];
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M,
+    existsSync: (p) => repos.some((r) => p === `${r}/.git`), readText: (p) => (repos.some((r) => p === `${r}/.git/config`) ? '' : null) };
+  for (const [cmd, cwd = M] of [
+    ['git rm -r :/.setup'], ["git rm -r ':(top).setup'"], ["git rm -r ':(glob).setup/**'"], ["git rm -r ':(top,icase).SETUP'"],
+    ["git rm -r ':!notes'"], ['git rm -r :'], // (exclusions alone, and a lone `:`, select everything here)
+    ['git rm -r :/.setup/memory-sync.sh'], ["git rm ':(top)*sync.sh'"], // (without glob magic git's `*` crosses `/`)
+    ['git rm -r --pathspec-from-file=list.txt'], ['git rm -r --pathspec-from-file list.txt'], ['git rm -r --pathspec-from=list.txt'],
+    ['git rm -r :/.setup', `${M}/home`], ['git rm -r --pathspec-from-file=list.txt', `${M}/home`], // (top is the repository's, not the cwd)
+    ["git rm '*.sh'"], ["git rm -- '*sync.sh'"], // R1-B2: a plain pathspec's `*` crosses `/` too
+  ]) assert.equal(bash(cmd, { ...fake, cwd }), 'deny', `${cwd}: ${cmd}`);
+  for (const [cmd, cwd = M] of [
+    ['git rm :/notes.md'], ["git rm -r ':(top)notes'"], ["git rm -r notes ':!.setup'"], ["git rm -r ':(glob)notes/*'"],
+    ["git rm -r --cached ':/.setup'"], ['git rm -r --cached --pathspec-from-file=list.txt'],
+    ['git rm -r :/.setup', '/home/u/other'], ['git rm --pathspec-from-file=list.txt', '/home/u/other'], ['git rm -r :/.setup', `${M}/vendor`],
+    ["git rm '*.sh'", '/home/u/other'], ['git rm *.md'], ["git rm 'notes/*.sh'"], ["git rm --cached '*.sh'"],
+  ]) assert.equal(bash(cmd, { ...fake, cwd }), 'allow', `${cwd}: ${cmd}`);
+  // no repository found (or its root may be moved): every folder above the cwd may be the top
+  assert.equal(bash('git rm -r :/.setup', { ...fake, cwd: `${M}/home`, existsSync: () => false }), 'deny');
+  // R1-B1: --literal-pathspecs turns magic off, so `:archive` is the folder of that name
+  const literal = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/:archive/memory-sync.sh` : null) };
+  assert.equal(bash('git --literal-pathspecs rm -r :archive', literal), 'deny');
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
