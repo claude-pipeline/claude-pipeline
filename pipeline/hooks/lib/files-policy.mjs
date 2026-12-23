@@ -153,6 +153,7 @@ const DEVICE_PREFIX = /^\/\/[?.]\/(?=[A-Za-z]:\/)/; // \\?\C:\ and \\.\C:\ forms
 // Whether a drive letter makes a path absolute (`D:/x`) depends on the platform of the evaluation (makeCtx sets it; the evaluation is synchronous): on macOS / Linux `D:/..` is a relative path
 // (a directory named `D:`, then the parent), not the root of a drive, and a guard that read it as a drive would see a write the shell makes into the working directory as one to another place.
 let drivePaths = false;
+let gnuInstall = false; // (#1702: whose `install` runs here, set by makeCtx: GNU on Linux and in Git Bash, BSD on macOS)
 const isAbs = (s) => s.startsWith('/') || (drivePaths && /^[A-Za-z]:\//.test(s));
 const pathsFor = () => (drivePaths ? drivePosix : posix);
 const DRIVE_RELATIVE = /^[A-Za-z]:(?![/\s])/; // D:foo or D: (a drive and no slash), not D:/foo
@@ -332,6 +333,7 @@ function makeCtx(opts) {
   const budget = opts._budget ?? newEvalBudget(opts.now, opts.cpu, opts.wall0); // (made first: the link walk below reads its deadline)
   const platform = opts.platform ?? process.platform;
   drivePaths = platform === 'win32';
+  gnuInstall = platform === 'linux' || platform === 'win32';
   const homeNative = opts.home || os.homedir();
   const homePosix = posixHome(homeNative);
   let cwd = toPosix(opts.cwd || process.cwd()).replace(DEVICE_PREFIX, '');
@@ -3831,6 +3833,17 @@ function operandReadings(argv, name) {
 const RSYNC_REMOTE = /^(?:rsync:\/\/[^/]*\/?|(?:[^/:[]*\[[^\]/]*\]|[^/:]*):(?::(?:[^/]*\/)?)?)/; // (an empty host: rsync lets a later source leave it out, `h:a :b`)
 const RSYNC_BARE_MODULE = /^(?:rsync:\/\/[^/]*\/|(?:[^/:[]*\[[^\]/]*\]|[^/:[]*)::)[^/]+$/i;
 const remoteSource = (s) => (RSYNC_REMOTE.test(s) ? `${s.replace(RSYNC_REMOTE, '') || './'}${RSYNC_BARE_MODULE.test(s) ? '/' : ''}` : s);
+// #1702: the value of install's -g / -o / -m (--group / --owner / --mode) is no source. It is dropped only while every word before it surely is an install option (BSD stops at the first operand, so after one `-g` is a
+// source; an option not listed may take the next `-g` as its own value), and only as a plain literal (an unquoted `$G` may be several words). BSD install's -D and -T take a value, so they are listed for GNU alone.
+const INSTALL_LITERAL = /^(?!-)[A-Za-z0-9_.,:+=-]+$/;
+const INSTALL_DIR = /^(?!-)[A-Za-z0-9_.,:+=\/-]+$/;
+const INSTALL_LONG = /^--(?:directory|compare|preserve-timestamps|verbose|no-target-directory|backup(?:=[A-Za-z0-9_.,:+=-]+)?|(?:mode|owner|group)=[A-Za-z0-9_.,:+=-]+|target-directory=(?!-)[A-Za-z0-9_.,:+=\/-]+)$/;
+function installOption(a, next = '') {
+  const flags = gnuInstall ? 'bcCdDpsTv' : 'bcCdpsv';
+  if (a === '-t' || a === '--target-directory') return INSTALL_DIR.test(next) ? 'flag' : null;
+  if (a === '--group' || a === '--owner' || a === '--mode' || new RegExp(`^-[${flags}]*[gom]$`).test(a)) return INSTALL_LITERAL.test(next) ? 'value' : null;
+  return INSTALL_LONG.test(a) || new RegExp(`^-(?:[${flags}]+|[${flags}]*[gom][A-Za-z0-9_.,:+=-]+|t(?!-)[A-Za-z0-9_.,:+=\\/-]+)$`).test(a) ? 'flag' : null;
+}
 // (R4 #288: the same split, with the sources too: rsync --remove-source-files deletes them)
 function splitOperands(argv, name, clusterTarget = false) {
   const args = argv.slice(1);
@@ -3839,9 +3852,16 @@ function splitOperands(argv, name, clusterTarget = false) {
   let clustered = false; // (a target was read from inside a cluster)
   let noTarget = false; // (#457: -T / --no-target-directory, GNU cp and install: the destination IS the copy, a folder source lands as its contents)
   const dirMode = name === 'install' && args.some((a) => a === '-d' || a === '--directory');
+  let sure = name === 'install'; // (#1702: every word so far is surely one of install's options)
+  const values = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--') { pos.push(...args.slice(i + 1)); break; }
+    if (sure) {
+      const kind = installOption(a, args[i + 1]);
+      if (kind === 'value') { if (!a.startsWith('--') && a.includes('T')) noTarget = true; values.push(args[++i]); continue; } // (`-Tm 644` holds -T too)
+      sure = kind === 'flag';
+    }
     if (a === '-t' || a === '--target-directory') { target = args[++i]; continue; }
     if (a.startsWith('--target-directory=')) { target = a.slice('--target-directory='.length); continue; }
     if (/^-t.+/.test(a) && !a.startsWith('--')) { target = a.slice(2); continue; }
@@ -3854,6 +3874,7 @@ function splitOperands(argv, name, clusterTarget = false) {
     if (a.length > 1 && a.startsWith('-')) continue;
     pos.push(a);
   }
+  if (!target && !dirMode && pos.length === 1) pos.unshift(...values); // (#1702: a lone operand may expand to several words, the last one the destination: read with the values, as before)
   let dests;
   let sources;
   if (target) { dests = [target]; sources = pos; } else if (dirMode) { dests = pos; sources = []; } else if (pos.length >= 2) { dests = [pos[pos.length - 1]]; sources = pos.slice(0, -1); } else { dests = []; sources = []; }
@@ -7894,7 +7915,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // as a written file (elsewhere `cp "$f" ~/` is everyday work), a run-time name being any name directly in DEST (DEST/*). A name written out, or a wildcard that starts with a dot (`.*`), can also land AS a dot-named holder, wherever DEST is.
   // R1-B1 (#1726): a merging copy (rsync, cp -r / -a) writes INTO an existing folder of the same name, so there (`merges`) a wildcard that can name a holder folder directly in DEST is judged as that folder, a visible one too.
   // A wildcard only: a run-time name (`cp -r "$F" ~/`, `"${files[@]}"`) is not read so.
-  const landsOnTarget = (dest, sources, ds, merges = false) => {
+  const landsOnTarget = (dest, sources, ds, merges = false, globs = m) => { // (globs: the matchers a wildcard landing is judged by, see gitMovesHolder)
     const intoHolder = m.pathHit(dest, ds, 'holder');
     return sources.some((src) => {
       const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
@@ -7902,7 +7923,8 @@ function evaluateBashForFilesFrame(command, opts) {
       if (!last || last === '.' || last === '..') return false; // (a folder's contents: copiesContentsIntoHolder / mergesContents)
       const name = RUN_TIME.test(last) || (RUN_TIME.test(s) && /`|\$[({]/.test(s)) ? '*' : last; // (a substitution or `${…}` may hold a `/`, which cuts the basename out of it)
       const land = `${trimSlashes(dest)}/${name}`;
-      if ((intoHolder && m.pathHit(land, ds)) || ((name.startsWith('.') || !/[*?[]/.test(name)) && m.pathHit(land, ds, 'holder'))) return true;
+      const by = /[*?[]/.test(name) ? globs : m;
+      if ((intoHolder && by.pathHit(land, ds)) || ((name.startsWith('.') || !/[*?[]/.test(name)) && by.pathHit(land, ds, 'holder'))) return true;
       if (!merges || !/[*?[]/.test(last.replace(/\$\{[^}]*\}|\$\w+\[[^\]]*\]|\$[*?]/g, ''))) return false; // (the `[` `*` `?` of a parameter are no wildcard)
       // (each holder's name the wildcard matches; one that starts with `*`, `?` or `[` matches no dot name, which pathHit's own glob reading does not tell)
       const re = globToRe(name, ctx.ci);
@@ -8088,6 +8110,17 @@ function evaluateBashForFilesFrame(command, opts) {
     return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
       || (!magic.has('glob') && wholeReaches(p, from));
   };
+  // #1709: git mv without -f never overwrites an existing file. The whole typed line is one plain `git mv` (no global option, quote, variable, separator or force flag, and before `--` no word that starts with a wildcard,
+  // which may expand to a file named -f; after `--` git reads every word as a path): then a wildcard landing is judged without the linked scripts that are plain files directly in DEST now. Reading the disk is safe here: the file that must still exist is itself protected,
+  // the guard refuses its removal, and nothing else is on the line. A missing script, a folder and everything else protected stay in the roots.
+  const PLAIN_GIT_MV = /^[ \t]*git[ \t]+mv(?:[ \t]+(?:-[knv]+|--verbose|--dry-run|(?:[A-Za-z0-9_./]|~\/)[A-Za-z0-9_./*?+@%,-]*))*(?:[ \t]+--(?:[ \t]+(?:[A-Za-z0-9_./*?]|~\/)[A-Za-z0-9_./*?+@%,-]*)+)?[ \t]*$/;
+  const unforcedMatchers = (c, dest) => {
+    const { ds, unknown } = dirsOf(c);
+    if (opts.typedLine !== true || ctx.shell === 'powershell' || unknown || ds.length !== 1 || !PLAIN_GIT_MV.test(raw)) return m;
+    const to = dest.startsWith('~/') ? pathsFor().join(ctx.homePosix, dest.slice(2)) : dest;
+    const dir = trimSlashes(isAbs(to) ? pathsFor().normalize(to) : pathsFor().join(ds[0], to));
+    return makeMatchers({ ...ctx, roots: ctx.roots.filter((r) => !(pathsFor().dirname(r) === dir && ctx.api.existsSync(r) && !Array.isArray(ctx.readDir(r)))) });
+  };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
   // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).
@@ -8122,8 +8155,10 @@ function evaluateBashForFilesFrame(command, opts) {
     if (dest === undefined) return false;
     const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..').map((b) => `${trimSlashes(dest)}/${b}`);
     // (a glob landing may expand to the script's name, so it is judged as written; not as a holder: `git mv notes/* .` would match the holder folder itself)
-    return [dest, ...lands].some((w) => m.rawHit(w, ds) || m.pathHit(w, ds)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
-      || (ctx.holders.length > 0 && landsOnTarget(dest, srcs, ds)); // (#1695: a run-time name, a dot wildcard)
+    const globs = lands.some((w) => /[*?[]/.test(w)) ? unforcedMatchers(c, dest) : m; // (#1709)
+    const hits = (w, by) => by.rawHit(w, ds) || by.pathHit(w, ds);
+    return hits(dest, m) || lands.some((w) => hits(w, /[*?[]/.test(w) ? globs : m)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
+      || (ctx.holders.length > 0 && landsOnTarget(dest, srcs, ds, false, globs)); // (#1695: a run-time name, a dot wildcard)
   };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
