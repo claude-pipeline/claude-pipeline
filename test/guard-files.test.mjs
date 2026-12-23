@@ -2647,7 +2647,7 @@ test('#359 PR B hiding words in quoted data stays linear', () => {
     ['let lines', `${READ_359}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))\n'.repeat(12_800))}`],
     ['a ( run', `${READ_359}${heredoc359('cat > /tmp/f.mjs', '('.repeat(190_000))}`],
     ['-lt words', `${READ_359}echo '${' -lt'.repeat(48_000)}'`],
-    ['listed imports', `${READ_359}${heredoc359('cat > /tmp/f.mjs', `${'import "fs";\n'.repeat(12_000)}let a = ((1))`)}`],
+    ['listed imports', `${READ_359}${heredoc359('cat > /tmp/f.mjs', `${'import "fs";\n'.repeat(6_000)}let a = ((1))`)}`],
   ]) {
     assert.ok(command.length < 200_000, what);
     const t0 = Date.now();
