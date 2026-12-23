@@ -281,7 +281,7 @@ function settleHeadMoved(root, config, round, id, pr) {
   const code = (args) => changedPaths(args, root).filter((p) => !matchAny(p, globs));
   try {
     if (typeof round.toHead === 'string' && headSha({ cwd: root }) !== round.toHead) {
-      const moved = code([revParse(round.toHead, { cwd: root }), 'HEAD', '--']);
+      const moved = code(['--ignore-submodules=none', revParse(round.toHead, { cwd: root }), 'HEAD', '--']);
       if (moved.length > 0) return refusedSettle(id, round, pr, `production code changed after round ${round.n}'s reviewed head ${round.toHead.slice(0, 12)} (${moved.slice(0, 3).join(', ')})`);
     }
     const dirty = code(['HEAD', '--']);

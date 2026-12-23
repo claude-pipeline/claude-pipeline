@@ -1311,3 +1311,26 @@ test('exec: output over the buffer limit throws an abnormal GitError, and so do 
   assert.throws(() => showFile('HEAD', 'p', { run: fakeRun({ code: 128, stderr: "fatal: path 'p' does not exist in 'HEAD'", overBuffer: true }) }), (e) => e instanceof GitError && e.abnormal);
   assert.equal(showFile('HEAD', 'p', { run: fakeRun({ code: 128, stderr: "fatal: path 'p' does not exist in 'HEAD'" }) }), null);
 });
+
+// Failure caught (#1645, #1653): git drops a submodule pointer bump from a commit-to-commit diff when diff.ignoreSubmodules=all is set, or a committed
+// .gitmodules says `ignore = all` for it (which a PR can add), so the reviewer's patch, the file list and the content hash all missed the bump
+// and a bump pushed after the last round kept the review valid.
+for (const [label, hide] of [
+  ['diff.ignoreSubmodules=all in the local config', (repo) => repo.git(['config', 'diff.ignoreSubmodules', 'all'])],
+  ['ignore = all for the submodule in a committed .gitmodules', (repo) => repo.write('.gitmodules', '[submodule "vendor/lib"]\n\tpath = vendor/lib\n\turl = ../lib.git\n\tignore = all\n')],
+]) {
+  test(`reviewPatch, diffFiles and contentHash all see a submodule pointer bump hidden by ${label}`, () => {
+    const { repo, o } = baseRepo();
+    hide(repo);
+    repo.git(['add', '-A']);
+    repo.git(['update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},vendor/lib`]);
+    repo.git(['commit', '-q', '--allow-empty', '-m', 'add submodule']); // (status hides the gitlink too, so a plain commit sees nothing to commit)
+    repo.branch('feat');
+    const before = contentHash('main', 'feat', o);
+    repo.git(['update-index', '--cacheinfo', `160000,${'2'.repeat(40)},vendor/lib`]);
+    repo.git(['commit', '-q', '--allow-empty', '-m', 'bump submodule']);
+    assert.match(reviewPatch('main', 'feat', o).patch, /\+Subproject commit 2{40}/);
+    assert.deepEqual(diffFiles('main', 'feat', o).map((f) => f.path), ['vendor/lib']);
+    assert.notEqual(contentHash('main', 'feat', o), before);
+  });
+}

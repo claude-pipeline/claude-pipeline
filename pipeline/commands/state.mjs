@@ -578,9 +578,9 @@ function preMergeFixPaths({ root, config, toHead, merge }) {
     if (chain.at(-1).split(' ')[1] !== anchor) return []; // the line does not start at the reviewed head
     if (chain.some((line) => line.split(' ').length !== 2)) return []; // a merge (or a root) on the line
     // the same `^<default branch>` as ownAuthored: the default branch's own commits are not the PR's work
-    const log = git(['log', '--first-parent', '--no-merges', '--no-show-signature', '--no-renames', '--raw', '--no-abbrev', '-z', '--format=', `${anchor}..${mergeParent}`, `^${reviewBaseRef(root, config)}`], o);
+    const log = git(['log', '--first-parent', '--no-merges', '--no-show-signature', '--no-renames', '--ignore-submodules=none', '--raw', '--no-abbrev', '-z', '--format=', `${anchor}..${mergeParent}`, `^${reviewBaseRef(root, config)}`], o);
     // paths whose entry (mode + id) differs between two revisions
-    const differing = (from, to) => new Set(parseRawZ(git(['diff', '--raw', '--no-renames', '--no-abbrev', '-z', `${from}..${to}`], o)).map((c) => c.path));
+    const differing = (from, to) => new Set(parseRawZ(git(['diff', '--raw', '--no-renames', '--ignore-submodules=none', '--no-abbrev', '-z', `${from}..${to}`], o)).map((c) => c.path));
     const atMergeParent = differing(anchor, mergeParent); // what the line left different from the reviewed head
     const sinceMergeParent = differing(mergeParent, 'HEAD'); // what the merge or anything after it changed again
     const credited = [];
@@ -634,7 +634,7 @@ function parseRawZ(out) {
 function ownAuthored({ root, config, toHead, changes }) {
   const o = { cwd: root };
   // --no-show-signature: a user's log.showSignature=true prints the gpg/ssh verdict before the records even with --format=
-  const log = git(['log', '--no-merges', '--no-show-signature', '--no-renames', '--raw', '--no-abbrev', '-z', '--format=', `${revParse(toHead, o)}..HEAD`, `^${reviewBaseRef(root, config)}`], o);
+  const log = git(['log', '--no-merges', '--no-show-signature', '--no-renames', '--ignore-submodules=none', '--raw', '--no-abbrev', '-z', '--format=', `${revParse(toHead, o)}..HEAD`, `^${reviewBaseRef(root, config)}`], o);
   const wrote = new Map(); // path -> Set of the blob ids ordinary commits left there
   for (const { path: file, id } of parseRawZ(log)) {
     if (!wrote.has(file)) wrote.set(file, new Set());
@@ -766,7 +766,7 @@ async function markImplemented(rest, ctx) {
         } else if (since.kind !== 'previous' && since.kind !== 'synthetic') {
           throw new Error(`unexpected review base kind ${since.kind}`);
         }
-        const net = parseRawZ(git(['diff', '--raw', '--no-renames', '--no-abbrev', '-z', `${base}..HEAD`], { cwd: root }));
+        const net = parseRawZ(git(['diff', '--raw', '--no-renames', '--ignore-submodules=none', '--no-abbrev', '-z', `${base}..HEAD`], { cwd: root }));
         netEmpty = net.length === 0;
         // The authorship filter covers every changed path, test files too, so a test hand-edited inside a merge cannot satisfy testFix.
         const authored = new Set(ownAuthored({ root, config, toHead: round.toHead, changes: net }).map((c) => c.path));

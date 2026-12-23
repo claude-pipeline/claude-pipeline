@@ -166,7 +166,7 @@ export function predictNextRound({ root, config, state, head }) {
     tryResolution: () => resolutionReviewBase({ from: base, forkPoint, head: headFull, baseRef }, o),
     tryConflict: () => conflictReviewBase({ from: base, forkPoint, head: headFull, baseRef }, o),
   }, o);
-  const baseOnly = baseMergeOwed.length === 0 && review.kind === 'synthetic' && git(['diff', '--name-only', `${review.base}..${headFull}`], o) === '';
+  const baseOnly = baseMergeOwed.length === 0 && review.kind === 'synthetic' && git(['diff', '--name-only', '--ignore-submodules=none', `${review.base}..${headFull}`], o) === '';
   // #716: the same predicate admitRound applies (a large binary is a binary change in its numstat, so it needs no separate list here).
   const catchUp = !baseOnly && isCatchUp({ state, review, conflict, head: headFull, baseMergeOwed }, o);
   const kind = baseOnly ? 'base-only' : review.kind;

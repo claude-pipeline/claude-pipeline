@@ -311,7 +311,7 @@ export const CATCH_UP_MAX_LINES = 20;
 function removedOutsideBlocks(from, to, file, removed, spans, o) {
   if (spans === undefined || spans.length === 0) return removed;
   let outside = 0;
-  const diff = git(['diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `${from}..${to}`, '--', `:(literal)${file}`], o);
+  const diff = git(['diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', `${from}..${to}`, '--', `:(literal)${file}`], o);
   for (const rec of diff.split('\n')) {
     const m = /^@@ -(\d+)(?:,(\d+))? \+/.exec(rec);
     if (m === null) continue;
@@ -326,7 +326,7 @@ function removedOutsideBlocks(from, to, file, removed, spans, o) {
 // `spans`: path -> its conflict block spans (a conflicted file with none charges all its removals).
 export function catchUpLines(from, to, spans, o) {
   let lines = 0;
-  for (const rec of git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`], o).split('\0').filter(Boolean)) {
+  for (const rec of git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '-z', `${from}..${to}`], o).split('\0').filter(Boolean)) {
     const [added, removed, ...rest] = rec.split('\t');
     if (added === '-' || removed === '-') return Number.POSITIVE_INFINITY;
     const file = rest.join('\t');
@@ -537,7 +537,7 @@ export const roundPrompt = (adm) => buildReviewPrompt({
 // config cannot answer for is "not small" (fail toward the normal effort and Codex). Renames count as delete + add.
 export function rangeFacts(from, to, config, o) {
   const configs = Array.isArray(config) ? config : [config];
-  const flags = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`];
+  const flags = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '-z', `${from}..${to}`];
   try {
     const stat = git(['diff', '--numstat', ...flags], o).split('\0').filter(Boolean);
     const status = git(['diff', '--name-status', ...flags], o).split('\0').filter(Boolean);

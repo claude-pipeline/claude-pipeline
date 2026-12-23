@@ -214,6 +214,27 @@ test('codex-review: a small change under src/TESTS/ (not a test path to the inte
   assert.equal(refusedSub.json.error, 'round-cap');
 });
 
+// Failure caught (#1645, #1653): a submodule pointer bump hidden by diff.ignoreSubmodules=all (or `ignore = all` in a .gitmodules a PR commits) left the diff empty, so a clean
+// default-branch merge plus only the bump was recorded as a base-only round (the bump never reviewed, Codex not run).
+for (const [label, hide] of [
+  ['diff.ignoreSubmodules=all', (w) => w.repo.git(['config', 'diff.ignoreSubmodules', 'all'])],
+  ['ignore = all in a committed .gitmodules', (w) => w.repo.write('.gitmodules', '[submodule "vendor/lib"]\n\tpath = vendor/lib\n\turl = ../lib.git\n\tignore = all\n')],
+]) {
+  test(`codex-review: a clean main merge plus only a submodule pointer bump hidden by ${label} is a reviewed round, not baseOnly`, (t) => {
+    const w = worldIgnoringReview(t);
+    assertExit(w.codex(1, findingsOf()), 0);
+    mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
+    hide(w);
+    w.repo.git(['add', '-A']);
+    w.repo.git(['update-index', '--add', '--cacheinfo', `160000,${w.head},vendor/lib`]);
+    w.repo.git(['commit', '-q', '--allow-empty', '-m', 'bump submodule']);
+    const r = w.codex(2, findingsOf(), { from: w.head, to: w.repo.git(['rev-parse', 'HEAD']).trim() });
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.equal(r.json.baseOnly, undefined, 'the bump is a change to review');
+    assert.match(patchOf(w, 2), /\+Subproject commit/);
+  });
+}
+
 // Failure caught (#728): a clean "Update branch" in the range silently turned the free test-only round into a counted one (its own changes are the commits after the merge only); and a merge that CONFLICTED
 // in a non-test file must not ride along free (the resolution touches a non-test file). The prediction (--plan) must say what admission does.
 test('codex-review: a clean merge of the default branch plus a small test-only commit is still the free round (plan agrees); a conflicted merge resolved in a non-test file stays counted', (t) => {
