@@ -3931,6 +3931,8 @@ const RSYNC_VALUE_SHORT = new Set(['e', 'f', 'B', 'T', 'M', '@']);
 const SUBST_TEXT = /[`]|\$\(/;
 // #1755: a list expansion makes several words even inside quotes: `"$@"`, `"${A[@]}"`, `"${@:2}"`, `"${!P@}"`, zsh `"${(f)X}"`, `"$=X"`, `"$^X"` (`"$*"` and `"$P"` stay one word)
 const RSYNC_LIST_WORD = /\$(?:[@=^]|\{[!(=^@])|\[@\]/;
+// #1754: `$` before `/` starts no expansion (`/Volumes/backup$/`); every other `$` form may (`$$/`, `$[`, `$=X`, `${X}`)
+const holdsRuntime = (w) => RUNTIME_PART.test(w.replaceAll('$/', ''));
 // R2-B1 / #459: bash splits an UNQUOTED word that a same-line name changed on blanks (an empty value is no word), and each piece is an argument of its own: `FLAGS='-a --include n'; rsync $FLAGS SRC/ ~/`
 // is not a cluster with an n in it, `A='-a /tmp/x/'` holds an operand, `X=; … $X` leaves no last word. A quoted word (cmd.quotedWords) stays one.
 // #1720: ... unless an expansion in it is also written unquoted (ctx.partQuoted: `""$X`, `"a"$X`), which bash splits; an empty value next to quoting is still one empty word.
@@ -3944,7 +3946,7 @@ function rsyncOperands(words, ctx, quoted, split = true) {
     if (ctx.budget) checkDeadline(ctx.budget);
     if (!RUNTIME_PART.test(w)) { items.push([w, w, n]); continue; }
     const e = expandRefs(w, ctx);
-    if (loose === Infinity && !oneWord(w) && (RUNTIME_PART.test(e) || RSYNC_LIST_WORD.test(w))) loose = n;
+    if (loose === Infinity && !oneWord(w) && (holdsRuntime(e) || RSYNC_LIST_WORD.test(w))) loose = n;
     if (e === w || oneWord(w)) items.push([w, e, n]);
     else if (quoted?.has(w) && /^[ \t\n]*$/.test(e)) items.push([w, '', n]);
     else if (!split) { if (e !== '') items.push([w, e, n]); } // (zsh keeps the value whole, and drops an empty unquoted one)
@@ -4005,7 +4007,7 @@ function rsyncOperands(words, ctx, quoted, split = true) {
   const attached = (w) => rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value';
   const own = words.slice(1).filter((w, n) => !(oneWord(w) && (values.has(n) || attached(w))));
   // #1755: a preview is sure on its own when its flag is a literal word and every word before it is literal or a one-word quoted value of an option (else only rsyncDryRun can tell)
-  const unread = words.slice(1).findIndex((w, n) => RUNTIME_PART.test(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))));
+  const unread = words.slice(1).findIndex((w, n) => holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))));
   const surely = dryAt < (unread < 0 ? Infinity : unread);
   // #1744: an empty word that is surely an option's value: the option and every word before it are read as written, and no earlier word may split
   const emptyValues = new Set([...optionValues].filter((n) => words[n + 1] === '' && n < loose && !(unread >= 0 && unread < n)));

@@ -2632,6 +2632,15 @@ test('#1745 a word quoted where it stands stays one word although its name is wr
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
+// cp #1754: failure caught = `rsync -a /Volumes/backup$/ -n ~/` refused: a `$` before `/` starts no expansion, but it was read as a word the shell may split, so the -n after it did not count.
+test('#1754 a $ before / is the text itself and hides no later -n; every other $ form is still only known at run time', () => {
+  const home = (cmd) => bash(cmd, { readDir: () => null });
+  for (const cmd of ['rsync -a /Volumes/backup$/ -n ~/', 'rsync -a /Volumes/backup$/x$/ --dry-run ~/']) assert.equal(home(cmd), 'allow', cmd);
+  for (const cmd of [
+    ...['a$$/', '$X$/', 'a$/$X', 'a$[1]/', 'a$=X/', 'a$~X/', 'a${X}/', 'a$(x)/'].map((w) => `rsync -a /tmp/${w} -n ~/`), 'rsync -a /Volumes/backup$/ ~/',
+  ]) assert.equal(home(cmd), 'deny', cmd);
+});
+
 // cp #1691: failure caught = `rg -F "foo $HOME/a" ~/.claude/pipeline` refused as "not a read-only command": the expanded word holds a blank, so it was read as one the shell may split, though the blank was quoted.
 test('#1691 a quoted word holding a blank and $HOME/ stays a read-only search; a split value, a set HOME, a glob or a home with a blank stays refused', () => {
   const P = '~/.claude/pipeline';
