@@ -2877,8 +2877,13 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a /tmp/x/.setup .', 'rsync -a /tmp/x/claude-memory ~/', // lands as the holder
     'rsync -a /tmp/backup/ .setup/ --timeout 30',
     '[ -n "$DRY" ] && N=-n; rsync -a $N /tmp/src/ .setup/', // no sure preview
+    // #1757: rsync reads a `--` after a value-taking option as that option's value (failure: the deletion flag after it was never read)
+    'rsync -a --exclude -- --remove-source-files .setup/ /tmp/out/', 'rsync -a --exclude -- --delete /tmp/empty/ .setup/',
+    'rsync -a -e -- --delete /tmp/empty/ .setup/', 'rsync -ae -- --delete /tmp/empty/ .setup/', 'rsync -a --no-such-option -- --delete /tmp/empty/ .setup/',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
+    // (#1757: a real end of options, and a preview whose dropped quoted value stands before it)
+    'rsync -a -- .setup/ /tmp/out/', 'rsync -a --exclude=x -- ./--delete-notes /tmp/x/', 'rsync -an --exclude "$P" -- "$SRC" .setup/',
     'rsync -a --delete /tmp/empty/ /tmp/other/', // a deleting rsync elsewhere
     `rsync -a --delete /tmp/empty/ ${M}/home/`,
     'rsync -a --delete .setup/ /tmp/backup/', // the holder is only read
@@ -3120,6 +3125,61 @@ test('#1715 a line that moves through more directories than the guard follows is
   for (const l of [chain, `${abs(40)}bash /repo/away.sh`]) assert.equal(bash(l, run), 'deny', l);
 });
 
+const times = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join('');
+
+// #1761: failure caught = 40 absolute cds (or `git -C`) filled the list and the later cd into a checkout was dropped, so the installer run there was allowed, as was moving the home folder away from `/`
+test('#1761 a full directory list hides neither an absolute cd nor the installer behind a relative path', () => {
+  const co = { existsSync: (p) => p === GUARD_IN_CHECKOUT };
+  const rel = times(6, (i) => `cd d${i}; `);
+  const into = `cd ${CHECKOUT}; node install.mjs`;
+  for (const n of [40, 2000]) assert.equal(bash(`${times(n, (i) => `cd /tmp/d${i}; `)}${into}`, co), 'deny', `${n} cds`);
+  assert.equal(bash(`${times(40, (i) => `git -C /tmp/d${i} status; `)}${into}`, co), 'deny', '40 git -C');
+  assert.equal(bash(`${times(5, (i) => `cd d${i}; `)}cd /; mv home /tmp/x`), 'deny');
+  assert.equal(bash(`${rel}cd home/u/Claude/claude-pipeline; node install.mjs`, { ...co, cwd: '/' }), 'deny');
+  for (const w of ['node build.mjs', 'cat install.mjs', 'npm test', 'npm run build', 'node install.mjs --check', 'node /tmp/x/install.mjs']) assert.equal(bash(rel + w, co), 'allow', w);
+  // a list a sourced file fills is known to the pass that judges the loop again (failure: the installer named after it is allowed)
+  const filled = { existsSync: (p) => p === '/repo/fill.sh', readText: (p) => (p === '/repo/fill.sh' ? rel.replaceAll('cd ', 'cd ./') : null) };
+  assert.equal(bash('for i in 1; do source fill.sh; echo install.mjs; done', filled), 'deny');
+  // very many option directories on one command end in a verdict, not a hang (a hook past its timeout is allowed)
+  assert.equal(bash(`git ${times(8000, (i) => `-C /t/${i} `)}status`), 'deny');
+  // every word is read against every listed directory, so a line with a great many of both is refused before those passes (failure: the hook runs past its timeout and the line is allowed)
+  const huge = `${times(300, (i) => `cd /tmp/d${i}; `)}rm -rf ${times(3000, (i) => `o${i} `)}`;
+  assert.match(evaluateBashForFiles(huge, { ...LINUX, cwd: '/repo' }).reason, /too many directories to check/);
+});
+
+// #1753: failure caught = six `(cd pkg && …)` groups were joined to each other, filled the list, and a harmless relative write was refused
+test('#1753 a cd inside a subshell or substitution is not joined to the commands after its group', () => {
+  const groups = times(6, (i) => `(cd p${i} && git pull); `);
+  for (const l of [`${groups}echo x > out.txt`, times(6, (i) => `(cd p${i} && git pull && echo x > log); `), `echo ${times(6, (i) => `$(cd p${i} && pwd) `)}> out.txt`]) assert.equal(bash(l), 'allow', l);
+  for (const l of [
+    '(cd ~/.claude; (cd pipeline; rm -rf bin))', '(cd ~/.claude; cd pipeline; echo x > a.mjs)', '{ cd ~/.claude; }; cd pipeline; rm -rf bin', `${groups}cd ~; cd .claude; cd pipeline; echo x > a.mjs`,
+    'for i in 1; do (cd ~/.claude); cd pipeline; rm -rf bin; done', 'f() (cd ~/.claude); cd pipeline; rm -rf bin',
+    '(cd ~/.claude); (rm -rf pipeline)', // (the directory stays listed for every check)
+  ]) assert.equal(bash(l, { cwd: '/home/u' }), 'deny', l);
+  // PowerShell and cmd.exe have no subshell: a cd in parentheses lasts (failure: the folders below it were not listed)
+  for (const sh of ['pwsh -c', 'pwsh.exe -c', 'powershell -Command', 'iex', 'env pwsh -c']) assert.equal(bash(`${sh} '(cd ~); cd .claude; cd pipeline; rm -r bin'`), 'deny', sh);
+  assert.equal(bash('cmd /c "(cd C:/Users/u) & cd .claude & cd pipeline & rmdir /s /q bin"', { ...WIN, cwd: 'C:/repo' }), 'deny');
+});
+
+// #1760: failure caught = six `env -C x pwd` filled the list and a redirect in the repository was refused; a wrapper's directory must still be joined to what its own script runs
+test('#1760 a wrapper directory is not joined to the other commands\' directories', () => {
+  assert.equal(bash(`${['api', 'web', 'core', 'tools', 'docs', 'cli'].map((d) => `env -C ${d} pwd; `).join('')}echo x > status.txt`), 'allow');
+  for (const l of [
+    "env -C ~/.claude sh -c 'cd pipeline; rm -rf bin'", "env -C ~/.claude sh -c 'env -C pipeline rm -rf bin'", 'env -C ~/.claude env -C pipeline rm -rf bin',
+    "env -C ~/.claude sh -c 'git -C pipeline clean -fdx'", "env -C .claude sh -c 'git -C pipeline clean -fdx'",
+    // (two wrapper folders apply one after the other, under sudo and in a wrapper's own script too)
+    'sudo -D /home/u/.claude env -C pipeline rm -rf bin', "env -C /tmp sh -c 'env -C /home/u/.claude env -C pipeline rm -rf bin'",
+  ]) assert.equal(bash(l, { cwd: '/home/u' }), 'deny', l);
+});
+
+// #1752: failure caught = `cd ..; …six cds…; ls` was refused as a write through `..` because the protected folders held more than 64 subdirectories
+test('#1752 a line that only changes directory and reads is not walked through the protected subdirectories', () => {
+  const many = { readDir: (d) => (d === '/home/u/.claude/pipeline' ? Array.from({ length: 80 }, (_, i) => `s${i}`) : d.startsWith('/home/u/.claude/pipeline/') ? [] : null) };
+  const chain = 'cd ..; cd work; cd frontend; cd src; cd ui; cd components; cd forms; ';
+  assert.equal(bash(`${chain}ls`, many), 'allow');
+  for (const w of ['echo x > a', 'rm -rf bin', './x.sh', 'ls > a']) assert.equal(bash(`${chain}${w}`, many), 'deny', w);
+});
+
 // cp #1697: failure caught = `git rm -r :/.setup` (git's pathspec magic, or a pathspec list read from a file) deleted the folder of a link target, because every word was read as a plain path.
 test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks whether the folder of a link target is removed', () => {
   const S = '/home/u/.claude/scripts';
@@ -3146,6 +3206,39 @@ test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks wh
   // R1-B1: --literal-pathspecs turns magic off, so `:archive` is the folder of that name
   const literal = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/:archive/memory-sync.sh` : null) };
   assert.equal(bash('git --literal-pathspecs rm -r :archive', literal), 'deny');
+});
+
+// cp #1762: failure caught = `git --work-tree=DIR rm -r .setup`, run elsewhere, deleted the folder of a link target in DIR, because the paths were read against the command's own folder only
+test('#1762 git rm and git mv read their paths in the work tree git is pointed at, too', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const repos = [M, '/home/u/other'];
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: '/home/u/other',
+    existsSync: (p) => repos.some((r) => p === `${r}/.git`), readText: (p) => (repos.some((r) => p === `${r}/.git/config`) ? '' : null) };
+  for (const cmd of [
+    `git --work-tree=${M} --git-dir=${M}/.git rm -r .setup`, `git --work-tree ${M} rm -r :/.setup`, `git --work-tree=${M} mv .setup x`,
+    `GIT_WORK_TREE=${M} GIT_DIR=${M}/.git git rm -r .setup`, `export GIT_WORK_TREE=${M}; git rm -r .setup`, `env GIT_WORK_TREE=${M} git rm -r :/.setup`, 'git --work-tree=../claude-memory rm -r .setup', 'git -C /home/u --work-tree=claude-memory rm -r .setup',
+    'git --work-tree="$X" rm -r .setup', 'git --work-tree="$X" mv .setup x',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // (a git directory alone: the command's folder is the top, not the repository a .git walk finds)
+  assert.equal(bash('git --git-dir=/home/u/other/.git rm -r :/.setup', { ...fake, cwd: `${M}/home`, existsSync: (p) => p === `${M}/.git` }), 'deny');
+  for (const cmd of [
+    'git --work-tree="$X" status', 'git --work-tree=/home/u/other --git-dir=/home/u/other/.git rm -r .setup', `git -c core.worktree=${M} mv .setup x`, 'GIT_WORK_TREE=/home/u/other git rm -r :/.setup', // (git ignores core.worktree given on the command line)
+    `git --work-tree=${M} rm -r notes`, `git --work-tree=${M} rm -r --cached .setup`,
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // a work tree the session already has in its environment (failure: only what the line sets was read)
+  const inherited = { ...fake, env: { GIT_WORK_TREE: M, GIT_DIR: `${M}/.git` } };
+  for (const [cmd, want] of [['git rm -r .setup', 'deny'], ['git status', 'allow'], ['git rm notes.md', 'allow'],
+    ['env -u GIT_WORK_TREE -u GIT_DIR git rm -r .setup', 'allow'], ['env -u GIT_DIR git rm -r .setup', 'deny'], // (one the command removed is not inherited)
+  ]) assert.equal(bash(cmd, inherited), want, cmd);
+  // a git directory whose own config names the tree (failure: its config was not read)
+  const meta = (text) => ({ ...fake, readText: (p) => (p === '/repos/meta.git/config' ? text : fake.readText(p)) });
+  const named = 'git --git-dir=/repos/meta.git rm -r .setup';
+  for (const text of [`[core]\n\tworktree = ${M}\n`, '[include]\n\tpath = x\n', null]) assert.equal(bash(named, meta(text)), 'deny', String(text));
+  assert.equal(bash('git --git-dir="$X" rm -r .setup', fake), 'deny');
+  assert.equal(bash(`env -u GIT_WORK_TREE ${named}`, { ...meta(`[core]\n\tworktree = ${M}\n`), env: { GIT_WORK_TREE: '/home/u/other' } }), 'deny'); // (the removed variable no longer overrides the config)
+  assert.equal(bash(named, meta('[core]\n\tbare = false\n')), 'allow');
+  assert.equal(bash('git --git-dir="$X" status', fake), 'allow');
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.

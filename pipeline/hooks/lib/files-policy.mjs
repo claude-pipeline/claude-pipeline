@@ -25,7 +25,7 @@ import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, loopHeadWords, gitRunsP
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
-import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED, unwrapWords } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, envUnset, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED, unwrapWords } from './shell-parse.mjs';
 import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
@@ -1782,7 +1782,7 @@ function makeMatchers(ctx) {
   // #111: a path-like word of `text` that is another name for the cwd's review folder (or a protected file in it, or anything in a round):
   // a program given such a path, or one that chdirs there, writes a protected file the text never names. Relative words are resolved
   // against every directory the line may be in (the cwd and each cd target, outside the checkout too: `cd $T && cp x alias/state.json`,
-  // `cd $T && node -e "process.chdir('alias'); …"`). The directories are the line's own (at most 32, see collectDirs) and every stat is
+  // `cd $T && node -e "process.chdir('alias'); …"`). The directories are the line's own (see collectDirs) and every stat is
   // cached per evaluation, so this stays cheap; with no review folder nothing is looked up at all.
   // A text over either cap (its length, or its distinct words times the directories) is not scanned word by word: with a review folder
   // present it counts as a hit (fail closed; without one nothing can be reached).
@@ -2530,6 +2530,18 @@ function lineTouches(names, cmds, ctx) {
 }
 // The names that move where git finds its repository or its configuration.
 const GIT_MOVERS = ['GIT_CONFIG_PARAMETERS', 'PATH', 'HOME', 'XDG_CONFIG_HOME', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_COUNT', 'GIT_COMMON_DIR', 'GIT_CEILING_DIRECTORIES'];
+// The texts of a git directory's own configuration (the common directory's `config` for a linked worktree, and `config.worktree`); one that cannot be read is not a string
+function gitDirConfigs(gitdir, mayBeLinked, ctx) {
+  // (R1-F1: a linked worktree's own git dir holds no `config`: the common dir's is the one that counts, and an absent one is skipped; any other git dir's config must be readable)
+  const own = pathsFor().join(gitdir, 'config');
+  const common = mayBeLinked ? ctx.readText(pathsFor().join(gitdir, 'commondir')) : null;
+  const linked = typeof common === 'string' && common.trim() !== '';
+  const configs = linked ? [pathsFor().join(posix.resolve(gitdir, toPosix(common.trim())), 'config'), ...(ctx.api.existsSync(own) ? [own] : [])] : [own];
+  // (the per-worktree file `config.worktree` is read when extensions.worktreeConfig is on: its core.worktree moves the root too)
+  return [...configs, pathsFor().join(gitdir, 'config.worktree')].filter((q, qi) => qi < configs.length || ctx.api.existsSync(q)).map((q) => ctx.readText(q));
+}
+// (a worktree key anywhere, with or without a value and past any whitespace git skips (isspace: also \f \v \r), an include of another file, or a file that cannot be read: the root may be elsewhere)
+const mayMoveRoot = (texts) => texts.some((x) => typeof x !== 'string') || texts.some((x) => /(?:^|\])\s*worktree(?:config)?\s*(?:=|$)/mi.test(x) || /^\s*\[\s*include/mi.test(x));
 // The repo root a `.git` walk finds from `start` (a directory or a file): a directory; undefined when none is found; null when the repository's own configuration may move the root (core.worktree, an include)
 function gitRootFrom(start, ctx) {
   const sub = (x) => x ?? '';
@@ -2543,18 +2555,12 @@ function gitRootFrom(start, ctx) {
         if (!g) return null;
         gitdir = posix.resolve(d, toPosix(g[1]));
       }
-      // (R1-F1: a linked worktree's own git dir holds no `config`: the common dir's is the one that counts, and an absent one is skipped; any other git dir's config must be readable)
-      const own = pathsFor().join(gitdir, 'config');
-      const common = typeof text === 'string' ? ctx.readText(pathsFor().join(gitdir, 'commondir')) : null;
-      const linked = typeof common === 'string' && common.trim() !== '';
-      const configs = linked ? [pathsFor().join(posix.resolve(gitdir, toPosix(common.trim())), 'config'), ...(ctx.api.existsSync(own) ? [own] : [])] : [own];
-      // (a worktree key anywhere, with or without a value and past any whitespace git skips (isspace: also \f \v \r), or an include of another file, anywhere in the repo's, the user's or the XDG config: the root may be elsewhere)
+      const texts = gitDirConfigs(gitdir, typeof text === 'string', ctx);
+      // (the user's and the XDG config count too)
       const xdg = ctx.env.XDG_CONFIG_HOME && isAbs(toPosix(ctx.env.XDG_CONFIG_HOME)) ? toPosix(ctx.env.XDG_CONFIG_HOME) : pathsFor().join(ctx.homePosix, '.config');
       const users = [pathsFor().join(ctx.homePosix, '.gitconfig'), pathsFor().join(xdg, 'git/config')];
-      // (the per-worktree file `config.worktree` is read when extensions.worktreeConfig is on: its core.worktree moves the root too)
-      const texts = [...configs, pathsFor().join(gitdir, 'config.worktree')].filter((q, qi) => qi < configs.length || ctx.api.existsSync(q)).map((q) => ctx.readText(q));
       for (const q of users) if (ctx.api.existsSync(q)) texts.push(ctx.readText(q));
-      if (texts.some((x) => typeof x !== 'string') || texts.some((x) => /(?:^|\])\s*worktree(?:config)?\s*(?:=|$)/mi.test(x) || /^\s*\[\s*include/mi.test(x))) return null;
+      if (mayMoveRoot(texts)) return null;
       return d;
     }
     // (R1-F3: git also finds a repository when the directory is itself a git directory, and honours its core.worktree: a walk that meets one reads the root as unknown)
@@ -3959,8 +3965,15 @@ function rsyncOperands(words, ctx, quoted, split = true) {
     expanded.push(e || '.');
   }
   // own: the words that may be an option of rsync: all but a quoted word that is an option's value, on its own (`--exclude "$P"`) or attached (`--exclude="$P"`): one argument whatever it holds
-  const own = words.slice(1).filter((w, n) => !(oneWord(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value')));
+  // (#1757: a dropped word leaves a placeholder, so a `--` after it is not read as the value of the option before it)
+  const own = words.slice(1).map((w, n) => (oneWord(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value') ? 'x' : w));
   return { pos, expanded, dry, filesFrom, relative, maybe, own };
+}
+
+// #1757: may this word take the next one as its value (a `--` included)? An unknown or ambiguous long option may, as far as can be told
+function rsyncMayTakeNext(o) {
+  if (o.startsWith('--')) return o.length > 2 && !o.includes('=') && rsyncLongKind(o.slice(2)) !== 'flag';
+  return o[0] === '-' && [...o.slice(1)].findIndex((ch) => RSYNC_VALUE_SHORT.has(ch)) === o.length - 2;
 }
 
 // R4-B1 / item 6 (#288): rsync's options as the shell passes them. A same-line name is replaced by its value (`D=--delete; rsync -a "$D" SRC ~/`) and a value that holds blanks is several words; a word that
@@ -3969,14 +3982,16 @@ function rsyncOperands(words, ctx, quoted, split = true) {
 function rsyncFlags(argv, ctx, raw) {
   const out = { del: false, rm: false, unknown: false };
   const ifs = ifsMayBeSet(ctx);
+  let prev = ''; // the word before, as rsync gets it
   const globs = unquotedGlob(raw); // (R5-B3: a word with an unquoted glob character is matched against the files of the directory: `--[d]elete`, `*delete`)
   for (const a of argv.slice(1)) {
     if (ctx.budget) checkDeadline(ctx.budget);
-    if (a === '--') break;
+    if (a === '--' && !rsyncMayTakeNext(prev)) break;
     if (globs && globWordMeets(a, RSYNC_DELETE_PATTERNS)) out.unknown = true;
     const e = RUNTIME_PART.test(a) ? expandRefs(a, ctx) : a;
     if (e !== a && ifs) out.unknown = true;
     if (RUN_TIME.test(e) && /^[-$`]/.test(e)) out.unknown = true;
+    prev = e.split(/\s+/).filter(Boolean).at(-1) ?? prev; // (an empty expansion is no word)
     for (const piece of e.split(/\s+/)) {
       if (e !== a && globWordMeets(piece, RSYNC_DELETE_PATTERNS)) out.unknown = true; // (R6-B1: a glob a variable holds is matched after the expansion, whatever the raw text says)
       if (/^--del/.test(piece)) out.del = true;
@@ -4682,8 +4697,20 @@ function assignReadings(command, opts) {
   return out;
 }
 const SKIP_READING = new Set(['HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME']); // (collectVars never records these)
+const KEEPS_GROUP_CD = new Set(['pwsh', 'powershell', 'iex', 'invoke-expression', 'cmd']); // (a `( cd … )` in their text lasts past the parentheses)
 
 const MAX_LINE_DIRS = 32;
+const MAX_DIR_WORDS = 200_000; // (listed directories times words on the line, asked only past MAX_LINE_DIRS)
+// Why: an absolute target adds one directory (two with the symlink `..` reading), so it cannot multiply and is always kept: only what a relative target is joined to counts against the cap (#1761)
+function addLineDir(dirs, d, absolute, ctx) {
+  if (dirs.includes(d)) return true;
+  if (!absolute) {
+    if ((dirs.joined ?? 1) >= MAX_LINE_DIRS) { ctx.dirsFull = true; return false; }
+    dirs.joined = (dirs.joined ?? 1) + 1;
+  }
+  dirs.push(d);
+  return true;
+}
 // Directories the command line may be operating in: the hook's cwd plus every `cd` target (chained ones too).
 // cdOnly: the directories a cd / pushd leads to (where the shell can be), without those only a command option names (git -C DIR, tar -C DIR ...)
 function collectDirs(cmds, ctx, cdOnly = false) {
@@ -4692,17 +4719,30 @@ function collectDirs(cmds, ctx, cdOnly = false) {
   // Why: `git -C a status; git -C b status` never runs in a/b: a directory only a command's own option names (optionOnly) is not joined to those of the other commands' options (own: this command's),
   // or six of them would fill the list although the shell never moved
   const optionOnly = new Set();
-  const keep = (d, own) => {
+  // Why: a cd in `( … )` / `$( … )` does not move what follows the group: a directory only such cds reach is joined to a relative target only of a command inside all the groups of one of them (#1753)
+  const inGroups = new Map(); // directory -> the group ids of each cd that reaches it; a directory not listed here is every command's
+  // Why: PowerShell and cmd.exe run a `( cd … )` in the same session, so a line that is theirs, or hands them text, has no groups to go by
+  const uncertain = cmds.ctlBroken || cmds.truncated || cmds.dynamic || ctx.shell === 'powershell' || cmds.some((c) => KEEPS_GROUP_CD.has(baseOf(c.argv[0] ?? '')));
+  const groupsOf = (c) => (uncertain || c.ctl?.loop || c.ctl?.fn || c.ctl?.trap ? null : c.grp ?? null); // (null: cannot be told, so joined to everything and by everything)
+  const keep = (d, own, absolute, at) => {
     if (own) { if (!dirs.includes(d)) optionOnly.add(d); own.add(d); } else optionOnly.delete(d);
-    if (dirs.includes(d)) return;
-    if (dirs.length < MAX_LINE_DIRS) dirs.push(d); else ctx.dirsFull = true;
+    const listed = dirs.includes(d);
+    if (!addLineDir(dirs, d, absolute, ctx)) return;
+    if (!at?.length) inGroups.delete(d);
+    else if (inGroups.has(d)) inGroups.get(d).push(at);
+    else if (!listed) inGroups.set(d, [at]);
   };
-  const addDir = (e, globAt = -1, own = null) => {
-    for (const d of [...dirs]) {
-      if (own && optionOnly.has(d) && !own.has(d)) continue;
+  const addDir = (c, e, globAt = -1, own = null) => {
+    const absolute = isAbs(e);
+    const at = groupsOf(c);
+    for (const d of absolute ? [ctx.cwd] : [...dirs]) { // (an absolute target reads the same from every directory: once)
+      checkDeadline(ctx.budget); // (a relative target after many absolute ones is joined to each of them)
+      // (a command a wrapper's script runs, chdir null, may run in the wrapper's own directory: it is joined to those of other commands' options too)
+      if (own && c.chdir !== null && optionOnly.has(d) && !own.has(d)) continue;
+      if (at && inGroups.has(d) && !inGroups.get(d).some((g) => g.every((id) => at.includes(id)))) continue;
       // (a cd target with glob-looking parts that leads to exactly one existing directory is that directory)
       const nd = (globAt >= 0 && /[*?[(]/.test(e) ? resolveGlobCd(e, [d], ctx, cmds, globAt) : null) ?? (isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e));
-      keep(nd, own);
+      keep(nd, own, absolute, at);
       // Why: `cd -P link/..`, `set -P`, zsh chaselinks: a `..` after a symlink goes to the target's parent, not the link's: that reading is a directory the line may be in too
       if (/(?:^|\/)\.\.(?:\/|$)/.test(e) && !/[*?[(]/.test(e)) {
         let cur = isAbs(e) ? '/' : d;
@@ -4710,16 +4750,16 @@ function collectDirs(cmds, ctx, cdOnly = false) {
           if (seg === '' || seg === '.') continue;
           cur = seg === '..' ? pathsFor().dirname(realResolve(cur, ctx.api)) : pathsFor().join(cur, seg);
         }
-        keep(cur, own);
+        keep(cur, own, absolute, at);
       }
     }
   };
   for (const [ci, c] of cmds.entries()) {
     // commands that run relative to another directory: git -C DIR, tar -C DIR, unzip -d DIR, make -C DIR, cp -t DIR
     const own = new Set();
-    if (!cdOnly) for (const b of baseDirsOf(c.argv)) addDir(expandRefs(b, ctx), -1, own);
+    if (!cdOnly) for (const b of baseDirsOf(c.argv)) addDir(c, expandRefs(b, ctx), -1, own);
     // (a wrapper's -C DIR / --chdir DIR, `env -C DIR cp x link/state.json`: the parser unwraps `env`, so the directory is on the command, not in its argv)
-    if (!cdOnly && typeof c.chdir === 'string') addDir(expandRefs(c.chdir, ctx));
+    if (!cdOnly && typeof c.chdir === 'string') addDir(c, expandRefs(c.chdir, ctx), -1, own);
     const cdName = cdNameOf(c.argv[0]);
     if (!CD_CMDS.has(cdName)) continue;
     let t = cdOperand(c.argv);
@@ -4734,7 +4774,7 @@ function collectDirs(cmds, ctx, cdOnly = false) {
     }
     for (const r of readings) {
       const mc = modelledCd(r, cmds, ci, ctx);
-      addDir(mc !== null ? mc : expandRefs(r, ctx), mc === null ? ci : -1);
+      addDir(c, mc !== null ? mc : expandRefs(r, ctx), mc === null ? ci : -1);
     }
   }
   return dirs;
@@ -4899,15 +4939,18 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
       for (const d of bases) if (checkoutRootOf(isAbs(p) ? pathsFor().normalize(p || '/') : pathsFor().join(d, p || '.'), ctx)) inCheckout = true;
     }
   }
-  if (!inCheckout) return null;
-  if (cmds.truncated || cmds.dynamic) return msg('a command line too complex to check that names the installer, which');
+  // Why: with a full directory list the folder a relative installer path is read from cannot be told: it is judged as a checkout (#1761)
+  const unfollowed = !inCheckout && ctx.dirsFull === true && [...(` ${text.replace(/['"`\\]/g, '')}`).matchAll(INSTALLER_PATH)].some((x) => !isAbs(x[1] ?? ''));
+  if (!inCheckout && !unfollowed) return null;
+  const refuse = (what) => (unfollowed ? `${msg(what)}; this line moves through more directories than the guard follows (${MAX_LINE_DIRS}), so the folder a relative installer path is read from cannot be told: use one absolute cd` : msg(what));
+  if (cmds.truncated || cmds.dynamic) return refuse('a command line too complex to check that names the installer, which');
   const naming = cmds.filter((c) => namesInstaller(expandRefs(c.raw, ctx)) || namesInstaller(c.raw));
   const unsafe = naming.find((c) => !installerNamingIsSafe(c));
-  if (unsafe) return msg(`${unsafe.argv.length ? baseOf(unsafe.argv[0]) : 'a command'} naming the installer`);
-  if (!naming.length) return msg('a command naming the installer'); // inside a heredoc or program text the parser cut up
+  if (unsafe) return refuse(`${unsafe.argv.length ? baseOf(unsafe.argv[0]) : 'a command'} naming the installer`);
+  if (!naming.length) return refuse('a command naming the installer'); // inside a heredoc or program text the parser cut up
   // something that reads the script from a pipe: cat install.sh | bash
   const feeder = cmds.find((c) => c.argv.length && !naming.includes(c) && ((STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'))) || FAN_OUT_RE.test(c.raw)));
-  if (feeder) return msg(`piping the installer into ${baseOf(feeder.argv[0])}, which`);
+  if (feeder) return refuse(`piping the installer into ${baseOf(feeder.argv[0])}, which`);
   return null;
 }
 
@@ -6574,8 +6617,7 @@ function absorbSourced(rec, dirs, ctx, rep = false) { // (rep: the command that 
       const e = expandRefs(t2, ctx);
       for (const d of [...dirs]) {
         const nd = isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e);
-        if (dirs.includes(nd)) continue;
-        if (dirs.length < MAX_LINE_DIRS) dirs.push(nd); else { ctx.dynamic = true; ctx.dirsFull = true; } // (#1715, as in collectDirs)
+        if (!addLineDir(dirs, nd, false, ctx)) ctx.dynamic = true; // (#1715: every directory a sourced file leads to counts against the cap, an absolute one too)
       }
     }
   }
@@ -6870,8 +6912,10 @@ function evaluateBashForFilesFrame(command, opts) {
   if (Object.keys(ctx.vars).length && setsAdmin(substVars(flat, ctx.vars, ctx.budget), ctx.platform)) return deny('the command sets PIPELINE_ADMIN through a variable; only the owner may set it, when launching Claude Code');
   const dirs = collectDirs(cmds, ctx);
   const cwdDirs = collectDirs(cmds, ctx, true);
-  // (R17-F7: a rerun starts with the directories a later sourced file moved the shell to. #1715: one that does not fit makes the list full, as in collectDirs)
-  for (const d of seedDirs) for (const list of [dirs, cwdDirs]) { if (list.includes(d)) continue; if (list.length < MAX_LINE_DIRS) list.push(d); else ctx.dirsFull = true; }
+  // (R17-F7: a rerun starts with the directories a later sourced file moved the shell to; they are resolved paths, so each is kept, #1761)
+  for (const d of seedDirs) for (const list of [dirs, cwdDirs]) addLineDir(list, d, true, ctx);
+  // Why: the checks below read each word against each listed directory, some with no deadline read between, and a hook past its timeout is ALLOWED: past this much the line is refused at once (#1761)
+  if (dirs.length > MAX_LINE_DIRS && dirs.length * cmds.reduce((n, c) => n + c.argv.length, 0) > MAX_DIR_WORDS) return deny('the command line has too many directories to check against all of its words; use one absolute cd, or split it into simpler commands');
   const dirs0 = dirs.slice();
   const startUnknownAll = ctx.unknownAll === true;
   const frame = newWriteFrame(cmds, {
@@ -7181,7 +7225,7 @@ function evaluateBashForFilesFrame(command, opts) {
       countRerun(ctx.budget);
       ctx.budget.writtenOk = new Set(); ctx.budget.startupOk = new Set(); ctx.budget.implicitStartup = new Map(); // (a verdict cached with the first state is not the verdict for this one)
       const at = ctx.frames.indexOf(frame);
-      const r = evaluateBashForFilesUnchecked(command, { ...opts0, _reseeds: reseeds + 1, _seedDirs: unique([...seedDirs, ...gained]), ...(moved || poisoned || unknownCwd() ? { _unknownCwd: true, _unknownSeeded: true } : {}), ...(poisoned ? { _unknownAll: true, _srcChanged: [...ctx.srcChanged], _unknown: [...ctx.pickUnknown] } : {}), _frames: ctx.frames.slice(0, at).map((f) => ({ ...f, recs: [...f.recs] })) });
+      const r = evaluateBashForFilesUnchecked(command, { ...opts0, _reseeds: reseeds + 1, _seedDirs: unique([...seedDirs, ...gained]), ...(ctx.dirsFull ? { _dirsFull: true } : {}), ...(moved || poisoned || unknownCwd() ? { _unknownCwd: true, _unknownSeeded: true } : {}), ...(poisoned ? { _unknownAll: true, _srcChanged: [...ctx.srcChanged], _unknown: [...ctx.pickUnknown] } : {}), _frames: ctx.frames.slice(0, at).map((f) => ({ ...f, recs: [...f.recs] })) });
       if (r.decision === 'deny') return deny(`${r.reason} (judged again from the directory a file later on the line moves the shell to: a loop or a function runs the earlier files again there)`);
     }
   } else {
@@ -7342,9 +7386,12 @@ function evaluateBashForFilesFrame(command, opts) {
     const ups = (w) => (typeof w === 'string' ? braceExpand(expandRefs(w, ctx), ctx).split(/\s+/).map((x) => (x && !isAbs(toPosix(x)) && !/^~(?:\/|$)/.test(x) ? toPosix(x).split('/').filter((s) => s === '..').length : 0)) : [0]);
     let cdUps = 0;
     let writeUps = 0;
+    let writes = false; // (#1752: with nothing on the line that may write, nothing can climb back into a protected directory: no walk)
     for (const [ci, c] of cmds.entries()) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
-      for (const r of writeTargetsOf(c, cmds[ci + 1])) {
+      const targets = writeTargetsOf(c, cmds[ci + 1]);
+      if (targets.length || c.wrapperOuts?.length || (c.argv.length && !CD_CMDS.has(baseOf(c.argv[0])) && !isReadOnly(c, ctx))) writes = true;
+      for (const r of targets) {
         if (r.dir && r.layout === 'prefix' && !r.strict) continue; // (#991 Rule C: npm writes nothing into its --prefix: the unknown-directory rules below ask a file's questions)
         writeUps = Math.max(writeUps, ...ups(r.target));
         // (a relative target that still holds a run-time part may climb as far as it likes)
@@ -7355,7 +7402,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (CD_CMDS.has(baseOf(c.argv[0]))) cdUps += Math.max(baseOf(c.argv[0]) === 'cd..' ? 1 : 0, ...c.argv.slice(1).flatMap(ups));
       else if (!isReadOnly(c, ctx)) writeUps = Math.max(writeUps, ...c.argv.slice(1).flatMap((w) => ups(w.replace(/^-{0,2}[\w-]+=/, ''))));
     }
-    const depth = writeUps > 0 || cdUps > 0 ? writeUps + cdUps : 0;
+    const depth = writes && (writeUps > 0 || cdUps > 0) ? writeUps + cdUps : 0;
     const below = [];
     if (depth > 0) {
       let level = ctx.lexRoots.filter((r) => Array.isArray(ctx.readDir(r)));
@@ -8088,6 +8135,41 @@ function evaluateBashForFilesFrame(command, opts) {
     return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
       || (!magic.has('glob') && wholeReaches(p, from));
   };
+  // #1762: git pointed at another work tree may read its paths there too, so those folders are ADDED to the command's own; a git directory alone makes the command's folder the top. unknown: a tree only known at run time
+  const gitWorkTrees = (c, globals, ds) => {
+    // (a variable the line does not set comes from the hook's own environment; on Windows its backslashes are separators)
+    const inherited = (n) => (ctx.platform === 'win32' && ctx.env[n] ? toPosix(ctx.env[n]) : ctx.env[n]);
+    const bound = (n) => (envUnset(c.env, n) === true ? undefined : c.env?.[n] ?? (Object.hasOwn(ctx.vars, n) || ctx.unknownVars.has(n) || ctx.pickUnknown.has(n) || ctx.srcChanged.has(n) ? `$${n}` : inherited(n))); // (`env -u NAME` / `env -i`: git does not get it)
+    const named = [bound('GIT_WORK_TREE')];
+    let gitDir = bound('GIT_DIR');
+    for (const [k, a] of globals.entries()) {
+      const [, opt, glued] = /^(--work-tree|--git-dir)(?:=(.*))?$/s.exec(a) ?? []; // (git reads core.worktree from the repository's own config file only: `-c core.worktree=DIR` moves nothing)
+      if (opt === '--git-dir') gitDir = glued ?? globals[k + 1] ?? '';
+      else if (opt === '--work-tree') named.push(glued ?? globals[k + 1] ?? '');
+    }
+    const trees = [];
+    let unknown = false;
+    // the folders a value names, seen from the command's own; null when it is only known at run time
+    const folders = (v) => {
+      const e = expandRefs(v, ctx);
+      if (!e || /[$`(){}\\*?[]/.test(e) || (e.startsWith('~') && !isAbs(e))) return null;
+      return ds.map((d) => (isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e)));
+    };
+    for (const v of named) {
+      if (v === undefined) continue;
+      const to = folders(v);
+      if (to === null) unknown = true; else trees.push(...to);
+    }
+    // Why: with a git directory and no work tree named, the directory's own config may name the tree (core.worktree)
+    if (gitDir !== undefined && named.every((v) => v === undefined)) {
+      const at = folders(gitDir);
+      if (at === null || unique(at).some((g) => mayMoveRoot(gitDirConfigs(g, true, ctx)))) unknown = true;
+    }
+    if (gitDir !== undefined && !trees.length) trees.push(...ds);
+    // (a tree only known at run time may be any folder above a link target's)
+    if (unknown) for (const h of ctx.holders) for (let d = posix.dirname(h); !trees.includes(d); d = posix.dirname(d)) trees.push(d);
+    return { trees: unique(trees), unknown };
+  };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
   // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).
@@ -8108,13 +8190,18 @@ function evaluateBashForFilesFrame(command, opts) {
       } else pos.push(args[k]);
     }
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
-    const { ds } = dirsOf(c);
+    const { ds: own } = dirsOf(c);
+    const { trees, unknown } = gitWorkTrees(c, args.slice(0, i), own);
+    const ds = unique([...own, ...trees]);
+    if (unknown && (pos.some((w) => homeWord(w, ds, 'git', true)) || flags.some((f) => /^--pathspec-fr/.test(f)))) return true;
     if (sub === 'rm') {
       const specs = pos.map(gitPathspec);
       if (specs.length && specs.every((s) => s.magic?.has('exclude'))) specs.push(gitPathspec('.')); // (exclusions alone: git takes everything else under `.`)
       if (flags.some((f) => /^--pathspec-fr/.test(f))) specs.push(gitPathspec(':/'));
       // (--literal-pathspecs turns magic off, so `:archive` is a file name: each word is read literally too)
-      return pos.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds));
+      // (a top pathspec also starts at a named work tree that holds no .git)
+      const fromTree = (s) => trees.length > 0 && s.magic?.has('top') && pathspecReaches({ magic: new Set([...s.magic].filter((x) => x !== 'top')), rest: s.rest }, trees);
+      return pos.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds) || fromTree(s));
     }
     const srcs = pos.slice(0, -1);
     const dest = pos[pos.length - 1];
