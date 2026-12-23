@@ -2448,7 +2448,7 @@ test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped q
     `rg "$(eval 'let' x=1)" ${P}`,
     // (an unquoted heredoc keeps the whole-line look)
     `rg -w 'let' ${P} | awk 1 <<EOF`,
-    // (#1672: the escaped quote no longer swallows a following evaluator; an ANSI-C quote cannot be scanned, so it fails closed)
+    // (#1672: the escaped quote no longer swallows a following evaluator; the ANSI-C row is refused because its `<<EOF` sits outside every quoted span, which keeps the whole-line look)
     `rg -F -e "<<\\"EOF" ${P}; eval 'let' x=1`, `rg $'\\'' -e 'let' ${P} | awk 1 <<EOF`,
     // (R1-B1: an unterminated ANSI-C body or a `$$'` opener keeps the scan null, so the whole-line look stays)
     `rg -F -e 'let' -e $'<< ${P}`, `rg -F -e 'let' -e $$'<<' ${P}`,
