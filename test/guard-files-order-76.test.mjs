@@ -566,3 +566,19 @@ deny('a[1<<2]=x\nfor stage in build test; do bash "run-$previous-$stage.sh"; pre
 deny('let x=1<<2\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // Failure caught (#1490): a shift in a `${a[…]}` subscript inside a loop, followed by a newline before `done`, was read as a here-document whose body hid the real `done`, so the harmless copy after the loop was refused.
 allow('dest=report; for stage in build test; do echo "$dest"; echo ${array[1<<2]}\ndone; dest=$stage; cp result "$dest"');
+// Failure caught (#1701): a closing word's lookbehind searched back for a `[[` / `{` with `[^]*`, so each `]]` with no opener before it rescanned the whole text: 4x the text took 16x the time, and a long line could outlast the hook's timeout, which ALLOWS it.
+test('carriedLoopNames reads 384k characters of closing words with no opener in linear time', () => {
+  const line = (n) => 'for x in a; do ' + ']] if case '.repeat(n);
+  const timed = (n) => { const t0 = performance.now(); carriedLoopNames(line(n)); return performance.now() - t0; };
+  timed(20); // (warm-up)
+  const short = timed(20);
+  const long = timed(35_000);
+  assert.ok(long - short < 1500, `384k took ${Math.round(long)} ms vs ${Math.round(short)} ms for 220 characters`);
+});
+// Failure caught (#1701): the loop reader never read the evaluation's deadline, so a slow scan ran on past it. The clock here passes the deadline only when read from inside carriedLoopNames: the line must end in the fail-closed denial.
+test('a deadline that passes inside the loop reader denies the line', () => {
+  const clock = () => (new Error().stack.includes('carriedLoopNames') ? 61_000 : 1_000);
+  const r = evaluateBashForFiles('for x in a b; do echo "$x"; done', { home: '/home/u', env: {}, platform: 'linux', realpath: (p) => p, existsSync: () => false, cwd: PROJ, now: clock, cpu: clock, wall0: 0 });
+  assert.equal(r.decision, 'deny', r.reason);
+  assert.match(r.reason, /took too long/);
+});

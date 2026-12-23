@@ -2735,7 +2735,7 @@ const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--prin
 // #1603: the English word `let` / `integer` inside a quoted argument (`agent-log publish --line '… let Claude close …'`) is prose, not the shell builtin. Only those alternatives, and only when ALL hold (else the line is read as written): the parse is complete;
 // the raw line has no `<<`, process substitution or unquoted `#`, no `$`, backtick or backslash anywhere but INSIDE a single-quoted span (#1637: single-quoted text is literal, so `rg 'let \w+' DIR` stays prose; an unquoted or double-quoted one can expand or escape), and its quotes pair up (quoteSpans, a simple scan, as for the node -e rewrite below); and EVERY command is known not to evaluate its argument text as shell code: the installed pipeline CLI (`node <…>/pipeline.mjs`, no `job`, `--` or
 // `--test-cmd`, which run their words), a read-only lister, a plain `cd DIR` / `cd -- DIR` (#1621) or a plain `sort` / `uniq` / `jq` (#1637), plain (no env prefix, wrapper, pager / preprocessor option, group or substitution). The word is rewritten in place (same length: `lXt`), so every other alternative of ARITH_CONTEXT is unchanged.
-// #1637: the whole-word set is let, integer, typeset, declare and local, so the second look (ARITH_SECOND_LOOK, which reads the line without its quotes) does not fire on prose like `rg 'local' -i DIR`. NOT accepted as no-evaluators: sed (its `e` command runs a shell) and awk (`system()`); sort refuses any word starting `--co` (`--compress-program` runs a program and GNU accepts abbreviations such as `--comp`) and a bare `--c` / `--c=…` (ambiguous, sort rejects it; kept refused to fail closed); R1-B2: `--check` runs nothing and stays accepted. R1-B1: the second look is also skipped when every command is such a no-evaluator (see the gate before the arithmetic deny).
+// #1637: the whole-word set is let, integer, typeset, declare and local, so the second look (ARITH_SECOND_LOOK, which reads the line without its quotes) does not fire on prose like `rg 'local' -i DIR`. #1704: sed and awk are no-evaluators ONLY in the narrow forms of printsOnly (below), as are `true` / `false` / `:` with no arguments; any other sed script (its `e` command runs a shell) or awk call (`system()`, a pipe, getline, a redirect, an indirect or `@include`d function, a `-f` program file) is not one; sort refuses any word starting `--co` (`--compress-program` runs a program and GNU accepts abbreviations such as `--comp`) and a bare `--c` / `--c=…` (ambiguous, sort rejects it; kept refused to fail closed); R1-B2: `--check` runs nothing and stays accepted. R1-B1: the second look is also skipped when every command is such a no-evaluator (see the gate before the arithmetic deny).
 // #1642: a literal `$HOME/` / `${HOME}/` is the home folder, as ~ is (the R19 home rule below): it does not count as a `$` that turns the mask off, unquoted or double-quoted, so `rg -F "… 'let x=1'" "$HOME/.claude/pipeline"`
 // is read like its ~ spelling. No command on such a line can set HOME (an env prefix or an assignment is no no-evaluator). Any other name, `${HOME…}` with an operator, `$HOME` with no `/` after it, and every other expansion keep the mask off.
 const HOME_PREFIX = /\$(?:HOME|\{HOME\})(?=\/)/g;
@@ -2746,10 +2746,23 @@ const homeNamed = (line) => [line, line.replace(/['"\\]/g, '')].some((l) => /(?<
 const homeAsTilde = (raw) => (homeNamed(raw) ? raw : noHome(raw)); // (#1685)
 const QUOTED_WORD = /(?<!\w)(let|integer|typeset|declare|local)(?!\w)/g;
 const MASKED_WORD = { let: 'lXt', integer: 'inXeger', typeset: 'tXpeset', declare: 'dXclare', local: 'lXcal' };
+// #1704 (failure caught: `rg 'let x' DIR || true`, `… | sed -n '1,40p'`, `… | awk '{print}'` refused as arithmetic): `sed -n` with one plain print, or awk with at most a field separator and exactly one program that can run and open nothing
+const PRINT_SCRIPT = /^(?:\d+(?:,(?:\d+|\$))?)?p$/;
+const AWK_RUNS = /system|getline|[|<>@\\]/;
+function printsOnly(c) {
+  const name = bareName(c.argv[0]);
+  const args = c.argv.slice(1);
+  if (name === 'true' || name === 'false' || name === ':') return args.length === 0;
+  if (name === 'sed' || name === 'gsed') return args.length === 2 && args[0] === '-n' && PRINT_SCRIPT.test(args[1]);
+  if (name !== 'awk' && name !== 'gawk' && name !== 'mawk') return false;
+  const rest = args[0] === '-F' ? args.slice(2) : args[0]?.startsWith('-F') ? args.slice(1) : args;
+  return rest.length === 1 && !rest[0].startsWith('-') && !AWK_RUNS.test(rest[0]);
+}
 const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
   (c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx) && c.argv[2] !== 'job' && !c.argv.slice(2).some((w) => w === '--' || w === '--test-cmd' || w.startsWith('--test-cmd=')))
   || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w)))
   || plainCd(c) // (R1-B1 #1621: a plain `cd DIR` evaluates nothing, so `cd DIR && rg 'let '` keeps its quoted word masked)
+  || printsOnly(c) // (#1704)
   || ['uniq', 'jq'].includes(bareName(c.argv[0])) || (bareName(c.argv[0]) === 'sort' && !c.argv.some((w) => /^--c(?:o|=|$)/.test(w)))); // (#1637; R1-B2: `--check` runs nothing)
 // The quoted spans of `s` as [open, close, quote] triples, or null when a quote is unpaired. #1672: escape-aware as the shell is: outside quotes and inside double quotes a backslash escapes (skips) the next character, inside single quotes nothing does
 // (`-e "<<\"EOF"` is ONE span). R1-B1: an ANSI-C body (`$'` outside quotes) is scanned with its backslash escapes, as the shell reads it (`-e $'\t<<'` is one span); an unterminated one, or a `$'` right after another `$` (`$$'`: is it
@@ -4117,16 +4130,21 @@ const PROC_KEYWORD = String.raw`(?:do|then|else|if|elif|while|until|time(?:(?:[ 
 const PROC_KEYWORDS = String.raw`(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*`;
 // (#1655: a `]]` / `}` is a closing word only when it is in command position itself (after a separator: `{ true; }`) or follows a blank or a `\<newline>` after ANY `[[` / `{` opened in command position (`[[ -f x ]]`, the zsh `{ echo a }`). The body between opener and closer is not read: quoting and nesting hide the real closer from a regex (`${a:- }`, `*" } "*`, `$(awk '{ print $1 } END …')`, a nested `{ [[ -f x ]] && true }`), and a miss is the unsafe side (a case unseen, a carried name missed) while an over-read only refuses an odd line.
 // A `]]` that is only an argument, with no opener before it (`printf '%s\n' ]] if case notes`), closes nothing, so the `if case` after it opens no case)
-const PROC_CLOSER = String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})|(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*(?:\[\[|\{)[^]*(?:[ \t]|\\\r?\n)))(?:\]\]|\})`;
-// (#1680: the loop reader's second look at a `case` that PROC_CLOSER let open, read on testShadow's text, where quoted text, `$(…)`, comments, here-document bodies, `${…}` and `\`-escaped characters are blanked.
+// #1701: that opener was searched for from each closing word (`[^]*` in the lookbehind): quadratic, and a hook past its timeout is ALLOWED. Only the FIRST opener in command position matters, so it is found once per text (openerEnd, one pass),
+// and each pattern below has two forms: [no opener yet, opener seen]. A `case` before that opener's end is read with the first, a `case` from it on with the second (only blanks, keywords and closing words stand between a closer and its `case`, never an opener).
+const PROC_OPENER = new RegExp(String.raw`(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*(?:\[\[|\{)`);
+const openerEnd = (text) => { const m = PROC_OPENER.exec(text); return m ? m.index + m[0].length : Infinity; };
+const procCloser = (opened) => String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})${opened ? String.raw`|(?<=[ \t]|\\\r?\n)` : ''})(?:\]\]|\})`;
+const PROC_CLOSERS = [procCloser(false), procCloser(true)];
+// (#1680: the loop reader's second look at a `case` that procCloser let open, read on testShadow's text, where quoted text, `$(…)`, comments, here-document bodies, `${…}` and `\`-escaped characters are blanked.
 // There a `]]` closes a test only after a `[[` whose text up to it holds no `;` and no lone `&` before its first `(` or after its last `)` (one reading per text: a `(…)*` of groups backtracks exponentially): bash and zsh refuse both in a test, so in `[[ -n $s ]] || continue; printf '%s\n' ]] if case notes`
-// the printed `]]` closes nothing and `if case` opens no case. A `}` is read as PROC_CLOSER reads it (a brace group holds `;`). The `[[` may follow a chain of closing words and keywords, as loopCaseAfter reads one (`} then if [[ … ]]`).
+// the printed `]]` closes nothing and `if case` opens no case. A `}` is read as procCloser reads it (a brace group holds `;`). The `[[` may follow a chain of closing words and keywords, as loopCaseAfter reads one (`} then if [[ … ]]`).
 // (#1680 R1-B3: the body never holds a standalone `]]` that ends a test: a blank-preceded `]]` followed by blanks and `&&` / `||` / `|` or a newline (R2-B3: no `-X` operand exception: `[[ $stage == -d ]]` ends at its first `]]`). So `[[ -n $s ]] || continue<newline>printf '%s\n' ]] if case notes` pairs the printed `]]` with no finished test. Newlines inside a test are otherwise valid in zsh, so the body may cross them.)
-// Read only for a `case` that no closer-free reading admits (LOOP_FREE_CASE), so it can refuse only a case that PROC_CLOSER alone let open through a `]]` / `}`: a `case` in plain command position never meets the blanking, whatever `${…}`, `$[…]` or a bare `{` sits before it)
+// Read only for a `case` that no closer-free reading admits (LOOP_FREE_CASE), so it can refuse only a case that procCloser alone let open through a `]]` / `}`: a `case` in plain command position never meets the blanking, whatever `${…}`, `$[…]` or a bare `{` sits before it)
 const PROC_TEST_END = String.raw`(?!(?<=[ \t\n])\]\](?=(?:[ \t]|\\\r?\n)*(?:&&|\|\|?|\n)))`;
-const PROC_TEST_CLOSER = String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})(?:\]\]|\})|(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*(?:\[\[|\{)[^]*(?:[ \t]|\\\r?\n))\}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*\[\[(?:(?:${PROC_TEST_END}[^;&]|&&)*|(?:${PROC_TEST_END}[^;&(]|&&)*\([^]*\)(?:${PROC_TEST_END}[^;&)]|&&)*)(?:[ \t]|\\\r?\n))\]\])`;
-const PROC_AFTER_CLOSING = String.raw`(?:${PROC_CLOSER}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac))(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
-const PROC_CASE = new RegExp(String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS}|${PROC_AFTER_CLOSING}))case\s`, 'y');
+const procTestCloser = (opened) => String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})(?:\]\]|\})${opened ? String.raw`|(?<=[ \t]|\\\r?\n)\}` : ''}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSERS[+opened]}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*\[\[(?:(?:${PROC_TEST_END}[^;&]|&&)*|(?:${PROC_TEST_END}[^;&(]|&&)*\([^]*\)(?:${PROC_TEST_END}[^;&)]|&&)*)(?:[ \t]|\\\r?\n))\]\])`;
+const procAfterClosing = (closer) => String.raw`(?:${closer}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${closer}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac))(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
+const PROC_CASE = PROC_CLOSERS.map((closer) => new RegExp(String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS}|${procAfterClosing(closer)}))case\s`, 'y'));
 // (#1558: the same command position after the newline that ends a comment, which PROC_BREAK misses when a `\` ends the comment: `# note \<nl> if case …` opens a case as `; if case …` does; #1625: a chain of closing words may start there too: `# note \<nl> fi if case …`)
 const AFTER_COMMENT_CASE = new RegExp(String.raw`^${PROC_BLANKS}(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*$`);
 const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
@@ -4167,10 +4185,11 @@ function quoteLevels(text, literal) {
   const parens = new WeakMap();
   const openParen = (frame, i) => { const f = parens.get(frame) ?? []; f.push(/[A-Za-z_]\w*\+?=$/.test(text.slice(Math.max(0, i - 64), i))); parens.set(frame, f); };
   const closeParen = (frame) => parens.get(frame)?.pop();
+  let opener = null; // (#1701: openerEnd of the text, found at the first `c` that needs it)
   const caseStep = (i, ch, open, frame) => {
     if (parens.get(frame)?.at(-1)) return 0;
     const afterComment = commentNl >= 0 && (ch === 'c' || ch === 'e') && (ch === 'c' ? AFTER_COMMENT_CASE : /^(?:[ \t]|\\\r?\n)*$/).test(text.slice(commentNl + 1, i));
-    if (ch === 'c') { PROC_CASE.lastIndex = i; return (PROC_CASE.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5)))) && !caseIsPattern(text, i + 4) ? 1 : 0; }
+    if (ch === 'c') { const re = PROC_CASE[+(i >= (opener ??= openerEnd(text)))]; re.lastIndex = i; return (re.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5)))) && !caseIsPattern(text, i + 4) ? 1 : 0; }
     if (ch === 'e' && open) { PROC_ESAC.lastIndex = i; return PROC_ESAC.test(text) || (afterComment && /^esac(?!\w)/.test(text.slice(i, i + 5))) ? -1 : 0; }
     return 0;
   };
@@ -4309,11 +4328,25 @@ function quoteLevels(text, literal) {
   }
   return level;
 }
-// (#1656: the loop reader reads its separators, gaps and keyword chains as the `$(…)` reader does: an escaped newline is no separator (PROC_BREAK) and a `\<newline>` is a blank (PROC_BLANKS), so after `rg -l \<nl> fi if case notes` the `fi` is an argument and in `; \<nl>done` the `done` is real. The newline that ends a comment ending in `\` is a boundary again: carriedLoopNames blanks that `\` before reading (R1-B2). #1655: a `]]` / `}` closing word is read as PROC_CLOSER reads it)
+// (#1656: the loop reader reads its separators, gaps and keyword chains as the `$(…)` reader does: an escaped newline is no separator (PROC_BREAK) and a `\<newline>` is a blank (PROC_BLANKS), so after `rg -l \<nl> fi if case notes` the `fi` is an argument and in `; \<nl>done` the `done` is real. The newline that ends a comment ending in `\` is a boundary again: carriedLoopNames blanks that `\` before reading (R1-B2). #1655: a `]]` / `}` closing word is read as procCloser reads it)
 const loopCaseAfter = (closer) => String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*|${closer}(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${closer}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac)(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+))`;
-const LOOP_TOKENS = new RegExp(String.raw`(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})(done)(?=$|[\s;&|)<>'\"\`])|${loopCaseAfter(PROC_CLOSER)}(case)\s|(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})(esac)(?=$|[\s;&|)<>'\"\`])`, 'g');
+const LOOP_TOKENS = PROC_CLOSERS.map((closer) => new RegExp(String.raw`(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})(done)(?=$|[\s;&|)<>'\"\`])|${loopCaseAfter(closer)}(case)\s|(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})(esac)(?=$|[\s;&|)<>'\"\`])`, 'g'));
 const LOOP_FREE_CASE = new RegExp(String.raw`${loopCaseAfter('(?!)')}case\s`, 'y'); // (a `case` after a separator / keyword chain or a fi / done / esac chain, with no closing word to pair)
-const LOOP_TEST_CASE = new RegExp(String.raw`${loopCaseAfter(PROC_TEST_CLOSER)}case\s`, 'y');
+const LOOP_TEST_CASE = [false, true].map((opened) => new RegExp(String.raw`${loopCaseAfter(procTestCloser(opened))}case\s`, 'y'));
+// (#1701: the tokens of a loop's text: the first form of LOOP_TOKENS up to the first opener's end, the second from there, or from the end of the last token when that lies further)
+function* loopTokens(text) {
+  const opener = openerEnd(text);
+  let end = 0;
+  for (const t of text.matchAll(LOOP_TOKENS[0])) {
+    if (t.index >= opener) break;
+    end = t.index + t[0].length;
+    yield t;
+  }
+  if (opener === Infinity) return;
+  const rest = new RegExp(LOOP_TOKENS[1]);
+  rest.lastIndex = Math.max(end, opener);
+  yield* text.matchAll(rest);
+}
 // (#1680: the loop text `loose` (from `off` in the full text) as LOOP_TEST_CASE reads it, same length: each character outside the loop's own quoting level `own`, each one that opens a frame (a quote, a `$(`, a comment's `#`),
 // each `\`-escaped character (not a `\<newline>`, which PROC_BLANKS reads), each `${…}` and each `$[…]` becomes `_`, so only the separators the shell itself sees at the loop's level are left)
 // (One pass each: `starts` is the set of frame starts of the whole text, built once per call; a `{` that is no `${` and a `}` that closes none are kept, an unclosed `${` or `$[` blanks nothing.
@@ -4352,7 +4385,7 @@ function testShadow(loose, off, level, own, starts) {
   for (let k = 0; k < chars.length; k++) if (starts.has(off + k)) chars[k] = '_';
   return { text: chars.join(''), unclean };
 }
-export function carriedLoopNames(text) { // (exported for test/guard-files-order-76.test.mjs, which reads the loop and `$(…)` readers directly; #1673)
+export function carriedLoopNames(text, budget = null) { // (exported for test/guard-files-order-76.test.mjs, which reads the loop and `$(…)` readers directly; #1673. #1701: `budget`, the evaluation's deadline: past it a GuardLimit denies)
   const out = new Set();
   const found = [...text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)];
   if (found.length > MAX_CARRIED_LOOPS) return null;
@@ -4364,12 +4397,14 @@ export function carriedLoopNames(text) { // (exported for test/guard-files-order
   // Its keywords need no filter of their own: they sit at the body's level, never at a real loop's own level. Text inside a `$(` / backtick of an unquoted body has a level of its own and still counts)
   const loops = found.filter((m) => !literal[m.index]);
   for (const m of loops) {
+    if (budget) checkDeadline(budget);
     const off = m.index + m[0].length;
     const rest = text.slice(off);
     // (R1-B2: the `\` that ends a comment is comment text, so its newline ends the command: read it as a plain newline, same length)
     const loose = rest.replace(/\\(?=\r?\n)/g, (b, k) => (!literal[off + k] && text[level[off + k]] === '#' ? ' ' : b));
     const reads = new Set();
     let shadow = null;
+    let shadowOpener = Infinity;
     let depth = 0;
     let cases = 0;
     // (#1386 R1-B4: a `done` closes the loop only at the loop's own quoting level, so the word in `echo "phase complete; done"` does not; inside a `case`, a `done` followed by `)` or `|`
@@ -4377,8 +4412,9 @@ export function carriedLoopNames(text) { // (exported for test/guard-files-order
     // (#1291: only a `done` in command position, after `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
     // No line-start case: `rest` begins in the loop's word list, so `for s in done b` would close at once. A closing quote or backtick may follow (`bash -c '…; done'`).
     // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer. #1559: a keyword before `case` counts only in command position: after `; & | newline ( ) { !`, or after a closing word (`]]`, a standalone `}`, `fi` / `done` / `esac`) that has no `;` of its own (#1625: `fi` / `done` / `esac` count only in command position, after a separator, after a `]]` / `}` word, or after a run of closing words / keywords that starts at one of them (#1625 R2): `rg -l fi if case notes` has the word `fi` as an argument), and `time` may take `-p` / `--`. So `rg -l if case notes` opens no case, nor does `rg -l ${pat} if case notes` (that `}` ends a `${…}`). PROC_CASE (inside `$(…)` / `<(…)`) reads the same shapes since #1604)
-    for (const t of loose.matchAll(LOOP_TOKENS)) {
+    for (const t of loopTokens(loose)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
+      if (budget) checkDeadline(budget);
       // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
       // command position, so the word in `echo "test case passed"` opens no case)
       const own = !(t[3] || t[4] || t[5] || t[6]) || level[off + t.index] === level[m.index];
@@ -4388,9 +4424,13 @@ export function carriedLoopNames(text) { // (exported for test/guard-files-order
         if (!own || caseIsPattern(rest, t.index + t[0].length - 1)) continue;
         LOOP_FREE_CASE.lastIndex = t.index;
         if (LOOP_FREE_CASE.test(loose)) { cases++; continue; }
-        shadow ??= testShadow(loose, off, level, level[m.index], (starts ??= new Set(level)));
-        LOOP_TEST_CASE.lastIndex = t.index;
-        if (t.index > shadow.unclean || LOOP_TEST_CASE.test(shadow.text)) cases++; // (R3: after a `${` the shadow could not pair, its blanking cannot be trusted: read the case as the loop reader did before the second look)
+        if (!shadow) {
+          shadow = testShadow(loose, off, level, level[m.index], (starts ??= new Set(level)));
+          shadowOpener = openerEnd(shadow.text);
+        }
+        const test = LOOP_TEST_CASE[+(t.index >= shadowOpener)];
+        test.lastIndex = t.index;
+        if (t.index > shadow.unclean || test.test(shadow.text)) cases++; // (R3: after a `${` the shadow could not pair, its blanking cannot be trusted: read the case as the loop reader did before the second look)
       }
       else if (t[6]) { if (own && cases > 0) cases--; }
       else if (t[4]) {
@@ -4516,7 +4556,7 @@ function collectVars(cmds, ctx) {
     for (const [k, r] of raws) if ([...r].some((v) => [...v.matchAll(/\$\{?(\w+)/g)].some((m) => m[1] !== k && loopNames.has(m[1]) && (lit(k)?.has(m[1]) ?? true)))) unknown.add(k);
   }
   // (#1264: a name a loop assigns from its own variable after reading it carries the previous pass's word into the next, see carriedLoopNames)
-  if (typeof ctx.ghLine === 'string') for (const k of carriedLoopNames(ctx.ghLine) ?? given.keys()) if (given.has(k)) unknown.add(k);
+  if (typeof ctx.ghLine === 'string') for (const k of carriedLoopNames(ctx.ghLine, ctx.budget) ?? given.keys()) if (given.has(k)) unknown.add(k);
   // Why (#76 / #81 t7 and the security follow-up): a name an arithmetic assigns (or appends to) holds a value the text does not give (see arithAssignedNames), whether or not the line gave it one
   // before (`(( n += 7 )); bash s$n.sh`); `dynamic`: any name the line or an outer line gave (and any other, see ctx.unknownAll below)
   for (const k of ctx.arith?.names ?? []) unknown.add(k);

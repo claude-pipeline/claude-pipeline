@@ -2423,9 +2423,11 @@ test('#1637 prose let / local / typeset words in quoted read-only arguments, sor
     `rg -F -e 'let' -e '<<' ${LIB}`, `rg -F -e 'let' -e '<(' ${LIB}`,
     // (R3-B1: a backslash-escaped quote is an unpaired quote to the scan, but a raw line with no `<<` / `<(` marker never needs the scan)
     `rg -F -e 'let' -e \\" ${LIB}`,
+    // (#1704: the plain `{print}` awk and `sed -n p` stages run no text, so they moved here from the deny list)
+    `rg 'let x' ${P} | awk '{print}'`, `rg 'let x' ${P} | sed -n p`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
-    ...[`rg 'let x' ${P} | sort --compress-program=sh`, `rg 'let x' ${P} | sort --comp=sh`, `rg "let \\w" ${P}`, `rg 'let x' ${P} | awk '{print}'`, `rg 'let x' ${P} | sed -n p`, `grep 'a" | node -e '((1))' ${P}`],
+    ...[`rg 'let x' ${P} | sort --compress-program=sh`, `rg 'let x' ${P} | sort --comp=sh`, `rg "let \\w" ${P}`, `grep 'a" | node -e '((1))' ${P}`],
     // (an unquoted, evaluating or expanded word next to the exempt spans keeps the refusal)
     `rg 'let \\w+' ${P} $HOME`, `rg 'let x' ${P} | sort -o 'a'; let y=1`, `rg 'let x' ${P} | sort --compress-program sh`, `rg 'let x' ${P} | sort -S1 -T x --c=sh`,
     `grep 'x' ${P} | node -e "let n=\${y}"`, `echo "a" ${P} | node -e '((1))' | sh -c 'let x=1'`,
@@ -2453,10 +2455,16 @@ test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped q
     `rg -F -e 'let' -e $'\\t<<' ${P}`, `rg -F -e 'let' -e $'a\\'<<' ${P}`,
     // (the escaped quote does not end the ANSI-C body: ` <<EOF` is part of rg's search word, as the shell reads it)
     `rg -e $'\\' <<EOF' -e 'let' ${P} | awk 1`,
+    // (#1704: a stage that cannot run text: true / false / :, a plain `sed -n` print, an awk program that runs and opens nothing)
+    `rg 'let x' ${P} || true`, `rg 'let x' ${P} || false`, `rg 'let x' ${P}; :`, `rg -n 'let x' ${P} | sed -n '1,40p'`, `rg -n 'let x' ${P} | gsed -n '3,$p'`, `rg -n 'let x' ${P} | awk '{print}'`,
+    `rg -n 'let x' ${P} | awk -F: '{print $1}'`, `rg -n 'let x' ${P} | /usr/bin/awk -F : '{print $1}'`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `eval 'let' x=1; cat ${P}`, `rg -w 'let' ${P}; eval 'let' x=1`, `rg -w 'let' ${P} | bash -c 'l''et x=1'`, `rg 'let' ${P} && sh -c "integer n=y"`, `rg -w 'let' ${P}; eval 'typeset' -i n=y`,
-    `rg 'let x' ${P} | awk '{print}'`,
+    // (#1704: any other sed / awk form, and a no-evaluator list with one evaluator in it)
+    `rg 'let x' ${P} | sed e`, `rg 'let x' ${P} | sed -n '1e'`, `rg 'let x' ${P} | sed 's/x/y/e'`, `rg 'let x' ${P} | sed -n p -e e`, `rg 'let x' ${P} | awk '{system($0)}'`,
+    `rg 'let x' ${P} | awk '{print | "sh"}'`, `rg 'let x' ${P} | awk -f run.awk`, `rg 'let x' ${P} | awk -F: -f run.awk`, `rg 'let x' ${P} | awk '{getline x; print x}'`, `rg 'let x' ${P} | awk '{print}' run.awk`, `rg 'let x' ${P} || true x`,
+    `eval 'let x=1'; rg y ${P} | awk '{print}'`,
     // (a let hidden in a substitution inside a searcher's argument is still looked at)
     `rg "$(eval 'let' x=1)" ${P}`,
     // (an unquoted heredoc keeps the whole-line look)
@@ -2472,6 +2480,8 @@ test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped q
     assert.equal(r.decision, 'deny', cmd);
     assert.match(r.reason, /arithmetic context/, cmd);
   }
+  // (#1704: text that flows into a shell stays refused; the live-database guard answers these first, so only the decision is read)
+  for (const cmd of [`echo 'let x=1' | sh; cat ${P}`, `rg 'let x' ${P} | awk '{print}' | sh`]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
 // cp #1642: failure caught = a read-only search whose quoted pattern mentions a shell example (`rg -F "example: bash -c 'let x=1'" "$HOME/.claude/pipeline"`) refused as "holds an arithmetic context":
