@@ -7899,7 +7899,10 @@ function evaluateBashForFilesFrame(command, opts) {
     if (rsyncDryRun(c)) return false; // (#1664: a preview deletes nothing)
     const { ds, unknown } = dirsOf(c); // (#1667: the command's own folders, and the line's too when they are not known)
     const from = unknown ? unique([...ds, ...dirs]) : ds;
-    if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, from, 'holder'));
+    if (f.rm || f.unknown) {
+      const sink = f.del || f.unknown ? null : rsyncReceiver(c, from);
+      return operandsOf(c).some((w) => w !== sink && m.pathHit(w, from, 'holder'));
+    }
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
       for (let i = r.pos.length - 1; i >= 1; i--) {
@@ -7908,6 +7911,26 @@ function evaluateBashForFilesFrame(command, opts) {
       }
       return false;
     });
+  };
+  // #1666: with --remove-source-files the destination only receives. That word, when it surely is no source too and nothing landing in it can replace the script; else null (every word is then judged).
+  const rsyncReceiver = (c, from) => {
+    // (words the shell makes at run time: which one is last, or what a source is, cannot be told; a redefined rsync is not rsync)
+    if (c.fanWords || ctx.shadowed?.has(c) || unquotedGlob(c.raw) || /[{}]/.test(withoutQuotes(c.raw)) || c.argv.some((a) => /[{}]/.test(a) || RUNTIME_PART.test(a))) return null;
+    const words = wordsOf(c);
+    const r = rsyncOperands(words, ctx, c.quotedWords); // (with no run-time word, split and unsplit read the same)
+    const dest = r.pos[r.pos.length - 1];
+    if (r.pos.length < 2 || r.maybe.size || r.filesFrom || r.relative || words.filter((w) => w === dest).length !== 1) return null;
+    const replaces = r.pos.slice(0, -1).some((src) => {
+      const s = toPosix(src);
+      const b = posix.basename(trimSlashes(s));
+      // (#1696: a contents merge; an empty word is `.`; `host:` and a bare `~+` stand for a folder the line does not name)
+      if (s === '' || s.endsWith('/') || b === '.' || b === '..' || /^[^/]*:|^~[^/]*$/.test(s)) return true;
+      if (from.some((d) => posix.resolve(d, posix.dirname(s)) === posix.resolve(d, toPosix(dest)))) return true; // (a source taken from the destination: it does not only receive)
+      // (judged here: destsOf reads cp's options, so after `-t` or `--timeout 30` it misses where rsync lands)
+      const lands = `${trimSlashes(toPosix(dest))}/${b}`;
+      return m.rawHit(lands, from) || m.pathHit(lands, from, true) || m.pathHit(lands, from, 'holder');
+    });
+    return replaces ? null : dest;
   };
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {
