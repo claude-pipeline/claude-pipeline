@@ -26,7 +26,7 @@ import { createGitHub } from './github.mjs';
 import { assertPublishedHistory, decisionsArePublished } from './review-publish.mjs';
 import { isRateLimited } from './gh-retry.mjs';
 import { GhError } from './proc.mjs';
-import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase } from './risk.mjs';
+import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase, trustedDefaultBranch } from './risk.mjs';
 import { matchAny } from './glob.mjs';
 import { DEFAULTS, EFFORTS, EFFORT_LANES, baseConfigAt } from './config.mjs';
 import { addRound, emptyState, higherRisk, loadState, lowerCapTo, maxRiskOf, saveState } from './state.mjs';
@@ -82,13 +82,13 @@ export const decisionsPublished = ({ gh, pr, state }) => {
 // Is the next round certainly a free one, the way admission would see it (#716, #1646, #1708)? -> 'catch-up' | 'test-only' | null. `predicted` (the same values) is what round-status.mjs#predictNextRound said: it models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
 // assumes, for a free test round only (admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. On a PR that targets the default branch the prediction stands only when all of those agree, with the same inputs admission uses.
 // On a PR that targets another branch (a stack) admission leaves nothing out of the range (classifyReview trusted: false) and admits the free test-only round only, so that range is measured here from git, whatever was predicted (a base-only or conflict prediction included). Anything unreadable is null (the ask then stays, worded as conditional).
-// With nothing predicted and the PR's base named like the config's default_branch nothing is fetched or rated: only an unneeded prompt can follow from that shortcut, never an unneeded waiver.
+// With nothing predicted and the trusted default branch (risk.mjs#trustedDefaultBranch, as admission reads it) as the PR's base nothing is fetched or rated: only an unneeded prompt can follow from that shortcut, never an unneeded waiver.
 // A round admission would refuse as `empty-range` is not free. Last, a free round is promised only from the published history (admission's checkPublished): a mismatch THROWS that Fail (stale-history, unpublished-history, history-unreadable, each with its remedy), never a silent null that would send an ask from a stale checkout. Reads git and GitHub, writes nothing.
 export async function certainFreeRound({ root, config, gh, pr, state, head, predicted }) {
   let free = predicted;
   try {
     const view = gh.prView(pr, ['baseRefName']);
-    if (predicted === null && view.baseRefName === config.default_branch) return null;
+    if (predicted === null && view.baseRefName === trustedDefaultBranch(root, config).branch) return null;
     const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
     const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
     const stacked = prBase !== rated.defaultBranch;
