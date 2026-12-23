@@ -426,6 +426,10 @@ test('#1619: an inline program given through a cluster with digits (perl -0777ne
     ['perl -pi.bak script.pl --expression n.sh', 'n.sh'], ['perl -pi.bak script.pl --file n.sh', 'n.sh']]) for (const f of files) { assert.ok(editOf(l).includes(f), `${l}: ${f}`); assert.ok(bakOf(l).includes(`${f}.bak`), `${l}: ${f}.bak`); }
   // a -C after the script may be the script's own argument
   assert.ok(editOf('ruby -i script.rb -C x data').includes('data'));
+  // a run-time directory adds a reading per word: past 32 the edit may be anywhere (failure: a line of a thousand took over five seconds, so the hook could run out of time)
+  const many = `ruby ${'-C "$D" '.repeat(1000)}-pi.bak -e x n.sh`;
+  assert.equal(writesOf(simpleCommands(many)).unmodelled.has(0), true);
+  assert.ok(editOf(many).length <= 200, `${editOf(many).length} records`);
 });
 
 test('h: a write that only MAY be the script never makes it "built from pieces": its content is the unknown-content signal', () => {
