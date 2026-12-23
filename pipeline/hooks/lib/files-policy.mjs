@@ -7833,7 +7833,7 @@ function evaluateBashForFilesFrame(command, opts) {
     });
   };
   // a recursive cp merges; plain cp and install skip folders, and mv's rename onto a filled folder fails. An option word only known at run time may be -r: one that starts with `-`, or an unquoted one (a quoted "$x" is
-  // one plain operand; "$@" and "${x[@]}" are several words). #1748: a path (`$SRC/*`) is none: a `/` outside its substitutions and `${…}`; a stray `)` leaves that unknown.
+  // one plain operand; "$@" and "${x[@]}" are several words). #1748: a path (`$SRC/*`) is none: a `/` outside its substitutions and `${…}`; a stray `)` leaves that unknown, and the first of several words ("${x[@]}"/*) may still be an option.
   const pathLike = (w) => {
     const open = [];
     let tick = false;
@@ -7851,7 +7851,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const cpRecurses = (c) => wordsOf(c).slice(1).some((w) => {
     const e = RUNTIME_PART.test(w) ? expandRefs(w, ctx) : w;
     if (e.split(/\s+/).some((p) => /^-[^-tS]*[rRa]/.test(p) || /^--(?:rec|ar)/.test(p))) return true;
-    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && !pathLike(e) && (!c.quotedWords?.has(w) || /\$\{?@|\[@\]/.test(w))));
+    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (!c.quotedWords?.has(w) && !pathLike(e)))));
   });
   const landsInHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)

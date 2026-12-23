@@ -2993,7 +2993,7 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   for (const cmd of [
     'cp -r backup/job* .', 'cp -a backup/* .', 'rsync -a backup/job* .', 'cp -pR backup/job? .', 'cp --recursive backup/job[s] .', 'cp --archive -t /home/u/repo backup/j*',
     'cp $OPTS backup/job* .', 'cp "${OPTS[@]}" backup/job* .', // an option only known at run time may be -r
-    'cp $(echo -r /x) backup/job* .', 'cp $(echo ")" /x) backup/job* .', 'cp ${OPTS:-/x} backup/job* .', 'cp -r $SRC/* .', // #1748: a `/` inside a substitution makes no path
+    'cp $(echo -r /x) backup/job* .', 'cp $(echo ")" /x) backup/job* .', 'cp ${OPTS:-/x} backup/job* .', 'cp -r $SRC/* .', 'cp "${a[@]}"/job* .', // #1748: a `/` inside a substitution makes no path, nor does one after several words
   ]) assert.equal(bash(cmd, jobs), 'deny', cmd);
   for (const cmd of ['cp $SRC/* .', 'cp $(dirname $x)/job* .', 'cp ${SRC}/job* .', 'cp `dirname $x`/job* .']) assert.equal(bash(cmd, jobs), 'allow', cmd); // #1748: a path is no option
   for (const cmd of ['cp -r /tmp/x/claude-mem* ~/', 'rsync -a /tmp/x/claude-mem* ~/']) assert.equal(bash(cmd, fake), 'deny', cmd);
