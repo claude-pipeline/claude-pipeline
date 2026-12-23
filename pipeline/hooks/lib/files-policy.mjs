@@ -2038,8 +2038,8 @@ function literalSqlWord(c, ctx) {
   if (!SQL_CLIENT_NAMES.has(cmd.startsWith('/') ? baseOf(cmd) : cmd) || c.wrapped || c.spawn || c.viaRunner || ctx.shadowed?.has(c)) return no;
   const raw = String(c.raw ?? '');
   const spans = quoteSpans(raw);
-  // (a comment or a here-string outside the quotes can hold a quoted twin of a word the shell expands)
-  if (!spans || /#|<</.test(spans.reduceRight((s, [a, b]) => s.slice(0, a) + ' ' + s.slice(b + 1), raw))) return no;
+  // (a comment outside the quotes can hold a quoted twin of a word the shell expands)
+  if (!spans || /#/.test(spans.reduceRight((s, [a, b]) => s.slice(0, a) + ' ' + s.slice(b + 1), raw))) return no;
   // (bounded by blanks: a whole word, which also rules out `$'…'`)
   const whole = spans.filter(([a, b, q]) => q === "'" && /^[ \t\n]?$/.test(raw[a - 1] ?? '') && /^[ \t\n]?$/.test(raw[b + 1] ?? '')).map(([a, b]) => raw.slice(a + 1, b));
   const count = (list, w) => list.filter((x) => x === w).length;
@@ -7938,12 +7938,12 @@ function evaluateBashForFilesFrame(command, opts) {
     const replaces = r.pos.slice(0, -1).some((src) => {
       const s = toPosix(src);
       const b = posix.basename(trimSlashes(s));
-      // (#1696: a contents merge; an empty word is `.`; `host:` and a bare `~+` stand for a folder the line does not name)
-      if (s === '' || s.endsWith('/') || b === '.' || b === '..' || /^[^/]*:|^~[^/]*$/.test(s)) return true;
+      // (#1696: a contents merge; `host:` and a bare `~+` stand for a folder the line does not name)
+      if (s.endsWith('/') || b === '.' || b === '..' || /^[^/]*:|^~[^/]*$/.test(s)) return true;
       if (from.some((d) => posix.resolve(d, posix.dirname(s)) === posix.resolve(d, toPosix(dest)))) return true; // (a source taken from the destination: it does not only receive)
       // (judged here: destsOf reads cp's options, so after `-t` or `--timeout 30` it misses where rsync lands)
       const lands = `${trimSlashes(toPosix(dest))}/${b}`;
-      return m.rawHit(lands, from) || m.pathHit(lands, from, true) || m.pathHit(lands, from, 'holder');
+      return m.pathHit(lands, from, 'holder');
     });
     return replaces ? null : dest;
   };

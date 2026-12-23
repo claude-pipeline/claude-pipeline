@@ -2834,7 +2834,10 @@ test('#1667 #1666 a deleting rsync is judged in the folder it runs in, and a fol
     `${rm} -t /tmp/memory-sync.sh .setup/`, `${rm} /tmp/memory-sync.sh .setup/ --timeout 30`, // (rsync's own words: -t takes no value, --timeout takes one)
     'rsync -a --delete --remove-source-files /tmp/notes.txt .setup/', `rsync -a --delete /tmp/notes.txt --remove-source-files .setup/`,
     `${rm} /tmp/notes.txt .setup/ /tmp/out/`, `${rm} /tmp/notes.txt .setup/ $X`, `${rm} /tmp/a {.setup/,/tmp/x/}`,
-    `${rm} --files-from=l /tmp .setup/`, `${rm} -R /tmp/notes.txt .setup/`, `${rm} /tmp/notes.txt /tmp/out/ --unknown-option .setup/`,
+    `${rm} --files-from=l /tmp .setup/`, `${rm} -R /tmp/notes.txt .setup/`, `${rm} /tmp/notes.txt /tmp/out --unknown-option .setup/`,
+    `${rm} "$D/notes.txt" .setup/`, `${rm} {/tmp/a,.setup/}`, `${rm} '/tmp/{a}' .setup/`, // a run-time word, or braces
+    `${rm} /tmp/x/.review .`, `${rm} -t /tmp/x/.review .`, // lands as a protected folder
+    `S=/tmp/notes.txt; ${rm} "$S" .setup/`,
     `${rm} .setup/`, `${rm} .setup/ .setup/`, `${rm} .setup .setup`,
     `${rm} .setup/notes.txt .setup/`, `${rm} .setup/notes.txt ${M}/.setup`, // the destination is where the source comes from
     `echo /tmp/a | xargs ${rm} /tmp/notes.txt .setup/`, // xargs appends words: .setup/ is not the last

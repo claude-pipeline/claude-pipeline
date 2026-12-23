@@ -921,6 +921,9 @@ test("#1686: a database client's single-quoted SQL parameter is no shell expansi
     `sqlite3() { eval "$2"; }; sqlite3 :memory: ${q}`,
     `sqlite3 :memory: '.shell echo x\n${sql}'`, // the client would run it as a shell line
     `env sqlite3 :memory: ${q}`,
+    `command sqlite3 :memory: ${q}`,
+    `sqlite3 :memory: ${q} $'(x $p)'`, // not a plain single quote
+    `sqlite3 :memory: ${q} '(x $p)'""`, // not one whole quoted word
     `./sqlite3 :memory: ${q}`,
     `sqlite3 :memory: ${q}; rm -rf ~/.claude/pipeline`,
   ];
