@@ -2427,6 +2427,38 @@ test('#1637 prose let / local / typeset words in quoted read-only arguments, sor
   assert.match(r2.reason, /arithmetic context/);
 });
 
+// cp #1669: failure caught = a harmless search refused as "holds an arithmetic context" because the quote-stripped second look read the WHOLE line as soon as ONE command was no no-evaluator (`rg -w 'let' DIR || true`, `| awk -F: …`, `| sed -n …`, `| node -e …`):
+// the quoted prose word was judged as if the awk / sed / node stage could run it. The second look now reads each non-no-evaluator command on its own text, so only a command that can evaluate its words is looked at.
+// cp #1672: failure caught = `rg -F -e 'let' -e "<<\"EOF" DIR` refused: quoteSpans ignored backslashes, so the escaped `\"` closed the double-quoted span, the last `"` read as unpaired and the gate failed closed.
+test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped quote stays allowed; a let hidden in an evaluating command keeps the refusal', () => {
+  const P = '~/.claude/pipeline/lib';
+  for (const cmd of [
+    `rg -w 'let' ${P} || true`, `rg -w 'let' ${P} | awk -F: '{print $1}' | sort | uniq -c`, `grep 'local' -ri ${P} | sed -n '1,40p'`, `rg -w 'let' ${P} | node -e 'process.stdin.pipe(process.stdout)'`,
+    // (#1672: an escaped quote inside a double-quoted search word is part of the word; the `<<` stays inside the quoted span)
+    `rg -F -e 'let' -e "<<\\"EOF" ${P}`, `rg -F -e 'let' -e \\" ${P}`,
+    // (R1-B1: a closed ANSI-C search word holding `<<` is one quoted span, read with its backslash escapes)
+    `rg -F -e 'let' -e $'\\t<<' ${P}`, `rg -F -e 'let' -e $'a\\'<<' ${P}`,
+    // (the escaped quote does not end the ANSI-C body: ` <<EOF` is part of rg's search word, as the shell reads it)
+    `rg -e $'\\' <<EOF' -e 'let' ${P} | awk 1`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `eval 'let' x=1; cat ${P}`, `rg -w 'let' ${P}; eval 'let' x=1`, `rg -w 'let' ${P} | bash -c 'l''et x=1'`, `rg 'let' ${P} && sh -c "integer n=y"`, `rg -w 'let' ${P}; eval 'typeset' -i n=y`,
+    `rg 'let x' ${P} | awk '{print}'`,
+    // (a let hidden in a substitution inside a searcher's argument is still looked at)
+    `rg "$(eval 'let' x=1)" ${P}`,
+    // (an unquoted heredoc keeps the whole-line look)
+    `rg -w 'let' ${P} | awk 1 <<EOF`,
+    // (#1672: the escaped quote no longer swallows a following evaluator; the ANSI-C row is refused because its `<<EOF` sits outside every quoted span, which keeps the whole-line look)
+    `rg -F -e "<<\\"EOF" ${P}; eval 'let' x=1`, `rg $'\\'' -e 'let' ${P} | awk 1 <<EOF`,
+    // (R1-B1: an unterminated ANSI-C body or a `$$'` opener keeps the scan null, so the whole-line look stays)
+    `rg -F -e 'let' -e $'<< ${P}`, `rg -F -e 'let' -e $$'<<' ${P}`,
+  ]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /arithmetic context/, cmd);
+  }
+});
+
 // cp #1642: failure caught = a read-only search whose quoted pattern mentions a shell example (`rg -F "example: bash -c 'let x=1'" "$HOME/.claude/pipeline"`) refused as "holds an arithmetic context":
 // the `$` of `$HOME` turned the #1603 prose mask off for the whole line. A literal `$HOME/` / `${HOME}/` is the home folder, as ~ is (see the R19 home rule); any other expansion still keeps the refusal.
 // cp #1649: `bash -o 'pipefail' -c 'let x=1'` (a quoted option value before -c) must reach the same arithmetic rule as the unquoted spelling.
