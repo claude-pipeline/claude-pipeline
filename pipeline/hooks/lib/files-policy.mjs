@@ -4585,14 +4585,21 @@ const MAX_LINE_DIRS = 32;
 // cdOnly: the directories a cd / pushd leads to (where the shell can be), without those only a command option names (git -C DIR, tar -C DIR ...)
 function collectDirs(cmds, ctx, cdOnly = false) {
   const dirs = [ctx.cwd];
-  // Why: a directory the shell walks into past the cap is one the line may be in that no check below reads: the line's directory is unknown from here (unknownCwd), so it is also judged from the protected
-  // directories (#1715). One only a command option names does not move the shell, so only the cd-only list says so
-  const keep = (d) => { if (dirs.includes(d)) return; if (dirs.length < MAX_LINE_DIRS) dirs.push(d); else if (cdOnly) ctx.dirsFull = true; };
-  const addDir = (e, globAt = -1) => {
+  // Why: a directory past the cap is one the line may be in that no check below reads: the line's directory is unknown from here (unknownCwd), so it is also judged from the protected directories (#1715)
+  // Why: `git -C a status; git -C b status` never runs in a/b: a directory only a command's own option names (optionOnly) is not joined to those of the other commands' options (own: this command's),
+  // or six of them would fill the list although the shell never moved
+  const optionOnly = new Set();
+  const keep = (d, own) => {
+    if (own) { if (!dirs.includes(d)) optionOnly.add(d); own.add(d); } else optionOnly.delete(d);
+    if (dirs.includes(d)) return;
+    if (dirs.length < MAX_LINE_DIRS) dirs.push(d); else ctx.dirsFull = true;
+  };
+  const addDir = (e, globAt = -1, own = null) => {
     for (const d of [...dirs]) {
+      if (own && optionOnly.has(d) && !own.has(d)) continue;
       // (a cd target with glob-looking parts that leads to exactly one existing directory is that directory)
       const nd = (globAt >= 0 && /[*?[(]/.test(e) ? resolveGlobCd(e, [d], ctx, cmds, globAt) : null) ?? (isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e));
-      keep(nd);
+      keep(nd, own);
       // Why: `cd -P link/..`, `set -P`, zsh chaselinks: a `..` after a symlink goes to the target's parent, not the link's: that reading is a directory the line may be in too
       if (/(?:^|\/)\.\.(?:\/|$)/.test(e) && !/[*?[(]/.test(e)) {
         let cur = isAbs(e) ? '/' : d;
@@ -4600,13 +4607,14 @@ function collectDirs(cmds, ctx, cdOnly = false) {
           if (seg === '' || seg === '.') continue;
           cur = seg === '..' ? pathsFor().dirname(realResolve(cur, ctx.api)) : pathsFor().join(cur, seg);
         }
-        keep(cur);
+        keep(cur, own);
       }
     }
   };
   for (const [ci, c] of cmds.entries()) {
     // commands that run relative to another directory: git -C DIR, tar -C DIR, unzip -d DIR, make -C DIR, cp -t DIR
-    if (!cdOnly) for (const b of baseDirsOf(c.argv)) addDir(expandRefs(b, ctx));
+    const own = new Set();
+    if (!cdOnly) for (const b of baseDirsOf(c.argv)) addDir(expandRefs(b, ctx), -1, own);
     // (a wrapper's -C DIR / --chdir DIR, `env -C DIR cp x link/state.json`: the parser unwraps `env`, so the directory is on the command, not in its argv)
     if (!cdOnly && typeof c.chdir === 'string') addDir(expandRefs(c.chdir, ctx));
     const cdName = cdNameOf(c.argv[0]);
@@ -6736,13 +6744,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const dirs = collectDirs(cmds, ctx);
   const cwdDirs = collectDirs(cmds, ctx, true);
   // (R17-F7: a rerun starts with the directories a later sourced file moved the shell to. #1715: one that does not fit makes the list full, as in collectDirs)
-  for (const d of seedDirs) {
-    if (!dirs.includes(d) && dirs.length < MAX_LINE_DIRS) dirs.push(d);
-    if (cwdDirs.includes(d)) continue;
-    if (cwdDirs.length < MAX_LINE_DIRS) cwdDirs.push(d); else ctx.dirsFull = true;
-  }
-  // (#1715: the directories of command options may have filled `dirs`: every one the shell can be in is read all the same, so it may hold up to twice the cap)
-  for (const d of cwdDirs) if (!dirs.includes(d)) dirs.push(d);
+  for (const d of seedDirs) for (const list of [dirs, cwdDirs]) { if (list.includes(d)) continue; if (list.length < MAX_LINE_DIRS) list.push(d); else ctx.dirsFull = true; }
   const dirs0 = dirs.slice();
   const startUnknownAll = ctx.unknownAll === true;
   const frame = newWriteFrame(cmds, {
@@ -7282,7 +7284,7 @@ function evaluateBashForFilesFrame(command, opts) {
       }
     }
     const u = unique(out);
-    return u.length > Math.max(32, base.length) ? null : u; // (a base over the cap, see collectDirs' callers: one reading each is no overflow)
+    return u.length > 32 ? null : u;
   };
   // The directories a wrapper's own file may land in: those of the whole line, as a redirect's are; a literal `-C` of a wrapper that comes BEFORE it narrows them (`cd <protected> && env -C /tmp script -q x.log ls` writes /tmp/x.log).
   // null: it cannot be told (a `-C "$X"`, two of them, `sudo -D`): a relative name is then refused.

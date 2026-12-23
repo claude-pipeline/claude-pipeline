@@ -424,6 +424,8 @@ test('#1619: an inline program given through a cluster with digits (perl -0777ne
   // #1719: EVERY detached -e after a script is the script's own argument (failure: the second file is edited and backed up with no record); --expression / --file too
   for (const [l, ...files] of [['perl -pi.bak script.pl -e first.txt -e second.txt', 'first.txt', 'second.txt'], ['perl -pi.bak "$SCRIPT" -e input.txt', 'input.txt'], ['perl -pi.bak "$SCRIPT" -e first.txt -E second.txt', 'first.txt', 'second.txt'],
     ['perl -pi.bak script.pl --expression n.sh', 'n.sh'], ['perl -pi.bak script.pl --file n.sh', 'n.sh']]) for (const f of files) { assert.ok(editOf(l).includes(f), `${l}: ${f}`); assert.ok(bakOf(l).includes(`${f}.bak`), `${l}: ${f}.bak`); }
+  // the same after a program and a `$VAR` (failure: n.sh is edited and backed up with no record)
+  for (const [f, got] of [['n.sh', editOf], ['n.sh.bak', bakOf]]) assert.ok(got(`perl -pi.bak -e 's/a/b/' "$F" -e n.sh`).includes(f), f);
   // a -C after the script may be the script's own argument
   assert.ok(editOf('ruby -i script.rb -C x data').includes('data'));
   // a run-time directory adds a reading per word: past 32 the edit may be anywhere (failure: a line of a thousand took over five seconds, so the hook could run out of time)

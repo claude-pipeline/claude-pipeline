@@ -297,8 +297,7 @@ function interpInPlaceArgs(args, ruby) {
   let plain = ['']; // the directories by -C / -X alone: a -x word may be the script's own argument
   let dir = ['']; // with -xDIR too
   let atOperand; // (a -C read after an operand may be a file name: the directory without it stays possible)
-  let operandFirst = false; // an operand came before any program: it may be the script
-  let scriptFirst = false; // a literal one did: it is
+  let scriptFirst = false; // a literal operand came before any program: it is the script
   let many = false;
   // Why: each run-time-led directory adds a reading, and a line of a thousand took seconds: past the cap the edit may be anywhere instead of being followed (#1719)
   const enter = (froms, name) => { if (froms.length < 32) return readAt(froms, name); many = true; return froms; };
@@ -328,9 +327,9 @@ function interpInPlaceArgs(args, ruby) {
           let value = t.slice(k + 1);
           if (value === '' && ++i < args.length) {
             value = args[i];
-            // Why: after a script (`perl script.pl -e n.sh`) every -e is the script's own argument and the word after it a file it may edit; after a `$VAR` that may be the script,
+            // Why: after a script (`perl script.pl -e n.sh`) every -e is the script's own argument and the word after it a file it may edit; after a `$VAR` that may be the script or a file,
             // only a word that looks like a plain file name is one (a program such as `s/$x/y/` is no target) (#1719)
-            if (pos.length && (c !== 'e' || scriptFirst || (operandFirst && /^[\w./+@%-]+$/.test(value)))) pos.push(value); // (read on after an operand, the word may be a file, not a value)
+            if (pos.length && (c !== 'e' || scriptFirst || /^[\w./+@%-]+$/.test(value))) pos.push(value); // (read on after an operand, the word may be a file, not a value)
           }
           if (c === 'C' || c === 'X') { plain = enter(plain, value); dir = enter(dir, value); } // (relative ones compound)
           break;
@@ -344,7 +343,7 @@ function interpInPlaceArgs(args, ruby) {
       }
     } else {
       atOperand ??= [plain, dir];
-      if (!hasProgram) { operandFirst = true; scriptFirst ||= !/[$`]/.test(t); }
+      if (!hasProgram) scriptFirst ||= !/[$`]/.test(t);
       // Why: perl and ruby stop reading options at the first file word. This word may not be it, and reading goes on: before a program (the script, `--disable gems`),
       // a `$VAR` (it may be options, or nothing; not `dynamic`, which takes `$p` for a sed address) or the word after a long option (it may be its value)
       if (hasProgram && !/[$`]/.test(t) && !/^--[^=]+$/.test(args[i - 1] ?? '')) { pos.push(...args.slice(i)); break; }

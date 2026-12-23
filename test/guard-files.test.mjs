@@ -2844,6 +2844,12 @@ test('#1715 a line that moves through more directories than the guard follows is
   for (const l of [`${many} > status.txt`, `${many}; cd app; echo x > out.txt`, `${many}; cd app; env -C sub script -q x.log ls`]) assert.equal(bash(l), 'allow', l);
   // (and a cd after them is still judged: failure: the full list of option directories crowds out the folder the shell walks into)
   assert.equal(bash(`${many}; ${into}echo x > a.mjs`, home), 'deny');
+  // so is the folder a later command's own option names, with room left or a full list (failure: it was dropped, so the write below it was read only against the other folders)
+  const optFill = Array.from({ length: 40 }, (_, i) => `git -C /tmp/d${i} status`).join('; ');
+  for (const pre of [many, optFill]) for (const w of ['cp /tmp/x pipeline/a.mjs', 'rm -rf pipeline']) assert.equal(bash(`${pre}; env -C ~/.claude ${w}`), 'deny', `${pre}; ${w}`);
+  // R2-B1: six `git -C` leave room for the folder a sourced file walks into (failure: the write in /tmp is refused as if its folder were unknown)
+  const enter = { existsSync: (p) => p === '/repo/enter.sh', readText: (p) => (p === '/repo/enter.sh' ? 'cd /tmp\n' : null) };
+  assert.equal(bash(`${many}; . /repo/enter.sh; echo x > out.txt`, enter), 'allow');
   // the cds of a sourced file fill the same list: the folder it ends in is the dropped one
   const files = { '/repo/fill.sh': `${abs(40)}cd ~/.claude/pipeline\n` };
   const opts = { existsSync: (p) => p in files, readText: (p) => files[p] ?? null };
