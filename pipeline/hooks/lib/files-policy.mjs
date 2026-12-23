@@ -18,7 +18,7 @@
 // ancestor process); commands that unset or override CLAUDECODE are denied here.
 import fs from 'node:fs';
 import { frontmatterHooksValue } from './frontmatter.mjs';
-import { SQL_UNKNOWN_VAR, SQL_CLIENT_NAMES } from './sql-clients.mjs';
+import { SQL_UNKNOWN_VAR, SQL_CLIENT_NAMES, sqlFamilyOf } from './sql-clients.mjs';
 import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames } from './package-scripts.mjs';
 import os from 'node:os';
 import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, loopHeadWords, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
@@ -2035,7 +2035,8 @@ function loopStandDownUnsafe(cmds, ctx) {
 function literalSqlWord(c, ctx) {
   const no = () => false;
   const cmd = c.argv[0] ?? '';
-  if (!SQL_CLIENT_NAMES.has(cmd.startsWith('/') ? baseOf(cmd) : cmd) || c.wrapped || c.spawn || c.viaRunner || ctx.shadowed?.has(c)) return no;
+  const client = cmd.startsWith('/') ? baseOf(cmd) : cmd;
+  if (!SQL_CLIENT_NAMES.has(client) || c.wrapped || c.spawn || c.viaRunner || ctx.shadowed?.has(c)) return no;
   const raw = String(c.raw ?? '');
   const spans = quoteSpans(raw);
   // (a comment outside the quotes can hold a quoted twin of a word the shell expands)
@@ -2043,7 +2044,7 @@ function literalSqlWord(c, ctx) {
   // (bounded by blanks: a whole word, which also rules out `$'…'`)
   const whole = spans.filter(([a, b, q]) => q === "'" && /^[ \t\n]?$/.test(raw[a - 1] ?? '') && /^[ \t\n]?$/.test(raw[b + 1] ?? '')).map(([a, b]) => raw.slice(a + 1, b));
   const count = (list, w) => list.filter((x) => x === w).length;
-  return (w) => count(whole, w) === count(c.argv, w) && sqlShellEscapes(w, { family: 'any' }).length === 0;
+  return (w) => count(whole, w) === count(c.argv, w) && sqlShellEscapes(w, { family: sqlFamilyOf(client) }).length === 0;
 }
 function loopNameRefused(cmds) {
   return cmds.some((c) => {
@@ -7952,10 +7953,11 @@ function evaluateBashForFilesFrame(command, opts) {
       return false;
     });
   };
-  // #1666: with --remove-source-files the destination only receives. That word, when it surely is no source too and nothing landing in it can replace the script; else null (every word is then judged).
+  // #1666: with --remove-source-files the destination only receives. That word, when it surely is no source too, nothing landing in it can replace the script, and every option is a known plain one
+  // (a backup, partial, temp or log option writes a second file elsewhere); else null (every word is then judged).
   const rsyncReceiver = (c, from) => {
     // (words the shell makes at run time: which one is last, or what a source is, cannot be told; a redefined rsync is not rsync)
-    if (c.fanWords || ctx.shadowed?.has(c) || unquotedGlob(c.raw) || /[{}]/.test(withoutQuotes(c.raw)) || c.argv.some((a) => /[{}]/.test(a) || RUNTIME_PART.test(a))) return null;
+    if (c.fanWords || ctx.shadowed?.has(c) || unquotedGlob(c.raw) || /[{}]/.test(withoutQuotes(c.raw)) || c.argv.some((a) => /[{}]/.test(a) || RUNTIME_PART.test(a) || (a.startsWith('-') && a !== '--remove-source-files' && !PLAIN_RSYNC.test(a)))) return null;
     const words = wordsOf(c);
     const r = rsyncOperands(words, ctx, c.quotedWords); // (with no run-time word, split and unsplit read the same)
     const dest = r.pos[r.pos.length - 1];

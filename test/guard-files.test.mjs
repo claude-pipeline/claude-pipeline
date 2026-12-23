@@ -2907,7 +2907,11 @@ test('#1667 #1666 a deleting rsync is judged in the folder it runs in, and a fol
     `${rm} .setup/notes.txt .setup/`, `${rm} .setup/notes.txt ${M}/.setup`, // the destination is where the source comes from
     `echo /tmp/a | xargs ${rm} /tmp/notes.txt .setup/`, // xargs appends words: .setup/ is not the last
     `rsync() { :; }; ${rm} /tmp/notes.txt .setup/`,
+    `${rm} --partial-dir=/tmp/p /tmp/notes.txt .setup/`, `${rm} -b /tmp/notes.txt .setup/`, // an option that is not a known plain one
   ];
+  // (a backup is a second file written: its folder is taken in the destination, not in the folder the command runs in, and its suffix can spell the script's name)
+  const backedUp = [`${rm} --backup-dir=.setup /tmp/staging/memory-sync.sh ${M}/`, `${rm} -b --backup-dir .setup /tmp/staging/memory-sync.sh ${M}/`, `${rm} -b --suffix=.sh /tmp/staging/memory-sync ${M}/.setup/`];
+  assert.deepEqual(verdicts(backedUp, { ...fake, cwd: '/tmp' }), all(backedUp, 'deny'));
   assert.deepEqual(verdicts(kept), all(kept, 'deny'));
 });
 

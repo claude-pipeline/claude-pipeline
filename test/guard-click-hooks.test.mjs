@@ -906,7 +906,9 @@ test("#1686: a database client's single-quoted SQL parameter is no shell expansi
   const sql = 'WITH t AS (select $id AS n) SELECT n FROM t';
   const q = `'${sql}'`;
   const allowed = [`sqlite3 :memory: ${q}`, `/usr/bin/sqlite3 :memory: ${q}`, `mysql -e ${q}`, `sqlite3 :memory: ${q} ${q}`]; // (no psql -c row: the live-database rule refuses a `$` in one)
+  allowed.push(`sqlite3 :memory: '${sql} WHERE n = :wanted'`); // (`:name` is a SQLite parameter; only psql reads it as its own variable)
   const denied = [
+    `mysql -e '\\! echo x\n${sql}'`, // mysql's own shell escape still counts
     `sqlite3 :memory: "${sql}"`,
     `sqlite3 :memory: ${q} $X`,
     `sqlite3 :memory: ${q} 'x'$X`,
