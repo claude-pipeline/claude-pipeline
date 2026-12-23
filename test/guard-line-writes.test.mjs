@@ -382,8 +382,14 @@ test('#1619: an inline program given through a cluster with digits (perl -0777ne
   // R3-B1: after `--` a word is a file name, not an option: `-input.txt` is no `-i` word (failure: the edit named `-i`, the backup `-input.txt.bak` untracked)
   assert.deepEqual(editOf("perl -pi.bak -e 's/a/b/' -- -input.txt"), ['-input.txt']);
   assert.deepEqual(bakOf("perl -pi.bak -e 's/a/b/' -- -input.txt"), ['-input.txt.bak']);
-  // lock (passes without a change): perl's -E program word is not taken as a target (`-E` is no value option here, so the program is the first operand that is dropped)
+  // lock (passes without a change): perl's -E program word is not taken as a target
   assert.deepEqual(editOf("perl -i -E 'say 1' n.sh m.sh"), ['n.sh', 'm.sh']);
+  // #1643: -l / -F take attached text only, and the letters of an attached value (-MEncode, -rdate) are no switches (failure: the file is read as their value, so its edit goes unrecorded)
+  for (const l of ["perl -i -pe 's/a/b/' -l n.sh", "perl -i -pe 's/a/b/' -F n.sh", "ruby -i -pe 'x' -l n.sh", "perl -i -pe 's/a/b/' -MStorable n.sh", "perl -i -pe 's/a/b/' -MEncode n.sh", "ruby -i -pe 'x' -rdate n.sh"]) assert.deepEqual(editOf(l), ['n.sh'], l);
+  // #1652: a `--` that is the value of -I does not end the options (failure: the backup copy n.sh.bak goes unrecorded)
+  for (const l of ["perl -I -- -pi.bak -e 's/a/b/' n.sh", "ruby -I -- -pi.bak -e 'x' n.sh"]) { assert.deepEqual(editOf(l), ['n.sh'], l); assert.deepEqual(bakOf(l), ['n.sh.bak'], l); }
+  // lock: options are still read after an operand (failure: stopping at `gems` loses the backup)
+  assert.ok(bakOf("ruby --disable gems -pi.bak -e 'x' n.sh").includes('n.sh.bak'));
 });
 
 test('h: a write that only MAY be the script never makes it "built from pieces": its content is the unknown-content signal', () => {
