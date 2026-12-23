@@ -8101,10 +8101,10 @@ function evaluateBashForFilesFrame(command, opts) {
     for (let k = 0; k < words.length; k++) {
       const a = words[k];
       if (a === '--' || a === '--end-of-options') break;
-      const value = /^--pathspec-fr[a-z-]*$/.test(a);
-      for (const w of value ? words.slice(k, k + 2) : [a]) if (!c.quotedWords?.has(w) && /^[*?[]/.test(w)) return false;
+      if (!c.quotedWords?.has(a) && /^[*?[]/.test(a)) return false;
       if (/[$`{]/.test(bare(a))) return false;
-      if (value) { if (!c.quotedWords?.has(words[k + 1]) && /[$`{]/.test(words[k + 1] ?? '')) return false; k++; }
+      // (the list file's name may be several words when it runs, `"$@"` or `""$X` among them: quoting is not trusted there)
+      if (/^--pathspec-fr[a-z-]*$/.test(a)) { if (/^[*?[]|[$`{]/.test(bare(words[++k] ?? ''))) return false; }
       else if (a.startsWith('--')) { if ('--no-dry-run'.startsWith(a)) dry = false; else if (a.length > 2 && '--dry-run'.startsWith(a)) dry = true; }
       else if (/^-[A-Za-z]+$/.test(a) && a.includes('n')) dry = true;
     }

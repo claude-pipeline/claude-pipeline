@@ -3145,6 +3145,8 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'git rm -n -r .setup > /tmp/p.sh', 'git rm -n -r .setup >> /tmp/p.sh', 'git rm -n -r .setup | cat > /tmp/p.sh', '{ git rm -n -r .setup; } > /tmp/p.sh',
     // the list-file value may be several words when it runs, quoted or not
     'git rm -n -r --pathspec-from-file "$@"', 'git rm -n -r --pathspec-from-file "${a[@]}"', 'git rm -n -r --pathspec-from-file ""$X', 'git rm -n -r --pathspec-from-file ""*',
+    'X="l --no-dry-run"; git rm -n -r --pathspec-from-file ""$X .setup',
+    'git rm -n -r .setup | uniq - /tmp/p.sh', 'git rm -n -r .setup | sort -o /tmp/p.sh',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
