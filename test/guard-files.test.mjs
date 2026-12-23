@@ -3030,6 +3030,44 @@ test('#1605 git mv (and git rm) of the folder of a link target is refused; git a
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
+// #1715: failure caught = the list of folders a line may be in holds 32 and dropped the rest without a word, so a line with enough `cd`s (five relative ones double the list past 32)
+// that then walks into a protected folder wrote or removed there unjudged. A full list is an unknown directory: writes are refused, reads and test runs stay open.
+test('#1715 a line that moves through more directories than the guard follows is judged as one in an unknown directory', () => {
+  const home = { cwd: '/home/u' };
+  const rel = Array.from({ length: 5 }, (_, i) => `cd d${i}; `).join('');
+  const abs = (n) => Array.from({ length: n }, (_, i) => `cd /tmp/d${i}; `).join('');
+  const into = 'cd ~; cd .claude; cd pipeline; ';
+  for (const fill of [rel, abs(40)]) {
+    for (const w of ['echo x > a.mjs', 'rm -rf bin']) assert.equal(bash(`${fill}${into}${w}`, home), 'deny', `${fill}${into}${w}`);
+    for (const r of ['cat a.mjs', 'git status', 'npm test']) assert.equal(bash(`${fill}${r}`, home), 'allow', `${fill}${r}`);
+    const { reason } = evaluateBashForFiles(`${fill}${into}echo x > a.mjs`, { ...LINUX, ...home });
+    assert.match(reason, /more directories than the guard follows \(32\).*one absolute cd/);
+    assert.doesNotMatch(reason, /known only at run time/);
+  }
+  // (at the cap nothing is dropped, so an ordinary write is judged where it lands)
+  assert.equal(bash(`${abs(31)}echo x > out.txt`), 'allow');
+  // a directory only a command's own option names does not move the shell: however many there are, the line's directory stays known (failure: an ordinary write after six `git -C` is refused)
+  const many = `${['api', 'web', 'core', 'tools', 'docs'].map((d) => `git -C ${d} status --short; `).join('')}git -C cli status --short`;
+  for (const l of [`${many} > status.txt`, `${many}; cd app; echo x > out.txt`, `${many}; cd app; env -C sub script -q x.log ls`]) assert.equal(bash(l), 'allow', l);
+  // (and a cd after them is still judged: failure: the full list of option directories crowds out the folder the shell walks into)
+  assert.equal(bash(`${many}; ${into}echo x > a.mjs`, home), 'deny');
+  // so is the folder a later command's own option names, with room left or a full list (failure: it was dropped, so the write below it was read only against the other folders)
+  const optFill = Array.from({ length: 40 }, (_, i) => `git -C /tmp/d${i} status`).join('; ');
+  for (const pre of [many, optFill]) for (const w of ['cp /tmp/x pipeline/a.mjs', 'rm -rf pipeline']) assert.equal(bash(`${pre}; env -C ~/.claude ${w}`), 'deny', `${pre}; ${w}`);
+  // R2-B1: six `git -C` leave room for the folder a sourced file walks into (failure: the write in /tmp is refused as if its folder were unknown)
+  const enter = { existsSync: (p) => p === '/repo/enter.sh', readText: (p) => (p === '/repo/enter.sh' ? 'cd /tmp\n' : null) };
+  assert.equal(bash(`${many}; . /repo/enter.sh; echo x > out.txt`, enter), 'allow');
+  // the cds of a sourced file fill the same list: the folder it ends in is the dropped one
+  const files = { '/repo/fill.sh': `${abs(40)}cd ~/.claude/pipeline\n` };
+  const opts = { existsSync: (p) => p in files, readText: (p) => files[p] ?? null };
+  assert.equal(bash('source fill.sh; echo x > a.mjs', opts), 'deny');
+  assert.equal(bash('source fill.sh; ls', opts), 'allow');
+  // R4-F1: a full list is not a run-time cd: a chain of `&&` still pins the folder a command runs in, also in a script the line runs (failure: moving the home folder away from `/` is allowed)
+  const chain = `${Array.from({ length: 5 }, (_, i) => `cd ./d${i} && `).join('')}cd / && mv home /tmp/x`;
+  const run = { existsSync: (p) => p === '/repo/away.sh', readText: (p) => (p === '/repo/away.sh' ? `${chain}\n` : null) };
+  for (const l of [chain, `${abs(40)}bash /repo/away.sh`]) assert.equal(bash(l, run), 'deny', l);
+});
+
 // cp #1697: failure caught = `git rm -r :/.setup` (git's pathspec magic, or a pathspec list read from a file) deleted the folder of a link target, because every word was read as a plain path.
 test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks whether the folder of a link target is removed', () => {
   const S = '/home/u/.claude/scripts';
