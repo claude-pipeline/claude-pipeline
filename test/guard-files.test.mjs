@@ -2459,6 +2459,32 @@ test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped q
   }
 });
 
+// cp #1642: failure caught = a read-only search whose quoted pattern mentions a shell example (`rg -F "example: bash -c 'let x=1'" "$HOME/.claude/pipeline"`) refused as "holds an arithmetic context":
+// the `$` of `$HOME` turned the #1603 prose mask off for the whole line. A literal `$HOME/` / `${HOME}/` is the home folder, as ~ is (see the R19 home rule); any other expansion still keeps the refusal.
+// cp #1649: `bash -o 'pipefail' -c 'let x=1'` (a quoted option value before -c) must reach the same arithmetic rule as the unquoted spelling.
+test('#1642 #1649 a quoted let word in a search under $HOME/ is prose; another expansion, an evaluating command or a quoted shell option value keeps the arithmetic refusal', () => {
+  const P = '~/.codex/sessions/2026/11/20/a.jsonl';
+  for (const cmd of [
+    `rg -F "example: bash -c 'let x=1'" "$HOME/.claude/pipeline"`, `rg -F "note: let x=1" \${HOME}/.claude/pipeline`, `grep -rn 'integer n' "$HOME/.claude/pipeline/hooks"`,
+    `cat "$HOME/.codex/sessions/2026/11/20/a.jsonl" | grep 'let x'`,
+    `rg -F 'let x=1' "$HOME/.claude/pipeline" "\${HOME}/.claude/pipeline/hooks"`, // (R1-S1: every home prefix is read as home, not only the first)
+    `rg -F 'let x=1' $HOME/.claude/pipeline $HOME/.claude/pipeline/hooks`, // (R3-S1: two prefixes in ONE unquoted stretch, read by one noHome call)
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    // (the expansion is no plain home folder: another name, a longer name, an operator form, a substitution, a bare $HOME with no slash after it)
+    `rg -F 'let x=1' "$X/.claude/pipeline"`, `rg -F 'let x=1' "$HOMEX/.claude/pipeline"`, `rg -F 'let x=1' "\${HOME:-/x}/.claude/pipeline"`, `rg -F 'let x=1' "\${HOME/x/y}/.claude/pipeline"`,
+    `rg -F 'let x=1' "$HOME/.claude/pipeline" "$(id)"`, `rg -F 'let x=1' "$HOME"; cat ${P}`,
+    // (an evaluating command on the line)
+    `eval 'let x=1'; rg -F x "$HOME/.claude/pipeline"`, `bash -c 'let x=1'; rg -F x "$HOME/.claude/pipeline"`, `rg -F 'let x=1' "$HOME/.claude/pipeline"; sh -c 'let y=1'`,
+    // #1649 (a quoted option value before -c)
+    `bash -o 'pipefail' -c 'let x=1'; cat ${P}`, `bash -o "pipefail" -c "let x=1"; cat ${P}`, `bash -o 'pipefail' -c 'a; let x=1'; cat ${P}`,
+  ]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /arithmetic context/, cmd);
+  }
+});
+
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
 // Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
@@ -2476,6 +2502,26 @@ test('#1612 a digit inside a ruby / perl switch cluster still reads as the inlin
     // (`-0777p` has no program text: the next word is a script file; `-0x1e` is hex, `-C7e` / `-i2e` take a value)
     'perl -0777p ~/.claude/pipeline/hooks/guard-files.mjs', 'perl -0x1e ~/.claude/pipeline/hooks/guard-files.mjs', 'perl -C7e ~/.claude/pipeline/hooks/x.pl', 'perl -i2e ~/.claude/pipeline/hooks/x.pl',
   ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1648: failure caught = ruby's `-E ext[:int]` / `--encoding` name an encoding and take the next word as their value, but `-E` was read as perl's program-text switch, so `ruby -E UTF-8 script.rb` never had script.rb judged
+// (the encoding name was taken for the script). Allow side: the script that runs is judged, so a clean one passes; deny side: a protected-writing one is refused, a program read from stdin and inline code (`-e`, perl's `-E`) stay refused.
+test('#1648 ruby -E / --encoding takes its value and the script after it is judged; no script still reads stdin; -e and perl -E stay inline code', () => {
+  const files = { '/repo/ok.rb': 'puts 1', '/repo/bad.rb': "File.write('/home/u/.claude/settings.json', '{}')" };
+  const opts = { existsSync: (p) => p in files, readText: (p) => files[p] ?? null };
+  const BAD = "File.write('/home/u/.claude/settings.json', '{}')";
+  const forms = ['ruby -E UTF-8', 'ruby -wE UTF-8', 'ruby -W2E UTF-8', 'ruby --encoding UTF-8', 'ruby -EUTF-8', 'ruby --encoding=UTF-8', 'ruby -w -E UTF-8:UTF-8', 'ruby -Elocale', 'ruby -Efilesystem', 'ruby -wElocale'];
+  for (const f of forms) assert.equal(bash(`${f} ok.rb`, opts), 'allow', `${f} ok.rb`);
+  for (const f of forms) assert.equal(bash(`${f} bad.rb`, opts), 'deny', `${f} bad.rb`);
+  for (const cmd of [
+    'cat bad.rb | ruby', 'cat bad.rb | ruby -E UTF-8', 'cat bad.rb | ruby -wE UTF-8', 'cat bad.rb | ruby --encoding UTF-8', 'cat bad.rb | ruby -Elocale', 'cat bad.rb | ruby -wEfilesystem', // (no script operand: the program comes from the pipe, as for a bare `ruby`)
+    `ruby -E UTF-8 -e "${BAD.replaceAll('"', '\\"')}"`, `ruby -wE UTF-8 -e "${BAD.replaceAll('"', '\\"')}"`, // (ruby's own `-e` is still inline code)
+    `perl -E "${BAD.replaceAll('"', '\\"')}"`, // (perl's `-E` is still the program-text switch)
+  ]) assert.equal(bash(cmd, opts), 'deny', cmd);
+  // (R1-B1: `-c` only checks the syntax, so a `-cE` cluster runs nothing: its file and a piped program are not judged, as with `-c -E`)
+  for (const cmd of ['ruby -cE UTF-8 bad.rb', 'ruby -c -E UTF-8 bad.rb', 'cat bad.rb | ruby -cE UTF-8', 'ruby -cEUTF-8 bad.rb', 'ruby -wcEUTF-8 bad.rb', 'ruby -wcE UTF-8 bad.rb', 'cat bad.rb | ruby -cEUTF-8', 'cat bad.rb | ruby -wcEUTF-8']) assert.equal(bash(cmd, opts), 'allow', cmd);
+  // (the protected path in the inline rows above is refused by its own text; these pipe rows are what tell inline code from a stdin program: inline code reads no program from the pipe, so a clean one passes)
+  for (const cmd of ['cat bad.rb | ruby -E UTF-8 -e "puts 1"', 'cat bad.rb | ruby -wE UTF-8 -e "puts 1"', 'cat bad.rb | perl -E "say 1"', 'cat bad.rb | perl -wE "say 1"']) assert.equal(bash(cmd, opts), 'allow', cmd);
 });
 
 // cp #1620 (CodeQL on #1618), #1627: failure caught = the digit grammar split a run of `0`s every possible way, so `-000…0x` (30 zeros) took ~20 s per match, past the hook timeout, which lets the command through.
@@ -2629,6 +2675,67 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   const nm = { readDir: (d) => ({ '/home/u': ['.claude', 'project'], [S]: ['local-job.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/local-job.sh` ? `${NM}/local-job/run.sh` : null) };
   assert.equal(bash('npm ci', { ...nm, cwd: '/home/u/project' }), 'deny', 'npm ci over a node_modules that holds a link target');
   assert.equal(bash('npm ci', { ...nm, cwd: '/home/u/other' }), 'allow', 'npm ci elsewhere');
+});
+
+// #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
+// treated the hook as allowing. A clock that jumps past the deadline at the first link check must end the evaluation in the fail-closed "took too long" denial, with no further link check.
+test('#1598 the link-target walk polls the evaluation deadline between link checks: a deadline passing mid-walk denies (never allows) and the walk stops reading', () => {
+  const S = '/home/u/.claude/scripts';
+  const names = Array.from({ length: 300 }, (_, i) => `f${i}.sh`);
+  const run = (clockStep) => {
+    let t = 1_000;
+    let reads = 0;
+    const r = evaluateBashForFiles('echo hi', {
+      ...LINUX, cwd: '/repo', now: () => t, cpu: () => t, wall0: 0, // (the injected clock: every cheap line costs nothing, a link check costs `clockStep`)
+      readDir: (d) => (d === S ? names : null),
+      readlink: () => { reads++; t += clockStep; return null; },
+    });
+    return { r, reads };
+  };
+  const slow = run(60_000);
+  assert.equal(slow.r.decision, 'deny', slow.r.reason);
+  assert.match(slow.r.reason, /took too long/);
+  assert.ok(slow.reads <= 2, `the walk went on after the deadline: ${slow.reads} link checks`);
+  const fast = run(0); // (the same tree on a clock that stands still is walked in full and allowed)
+  assert.equal(fast.r.decision, 'allow', fast.r.reason);
+  assert.ok(fast.reads >= 300, `${fast.reads} link checks`);
+  // R1-B1: a tree of ordinary files (no link, so a failed folder read for each of up to 512 entries) is polled too: the disk calls stop within a few reads of the deadline
+  let dirReads = 0;
+  let t = 1_000;
+  const plain = evaluateBashForFiles('echo hi', {
+    ...LINUX, cwd: '/repo', now: () => t, cpu: () => t, wall0: 0,
+    readDir: (d) => { if (d.startsWith(`${S}/`)) { dirReads++; t += 60_000; } return d === S ? names : null; }, // (the slow reads are the failed ones: each ordinary file)
+    readlink: () => null,
+  });
+  assert.equal(plain.decision, 'deny', plain.reason);
+  assert.match(plain.reason, /took too long/);
+  assert.ok(dirReads <= 3, `${dirReads} folder reads after the deadline`);
+});
+
+// #1606: failure caught = `rsync -a --delete /tmp/empty/ .setup/` empties the folder that holds a linked script (memory-sync.sh), so the protected link dangles and the next scheduled run loses its script. The rsync
+// branch judged its words with the holder-blind check, so only an rm / rmdir / mv of the holder was refused. A deleting rsync into (or over) a holder is refused; the same copy without a deletion flag, a deleting rsync
+// elsewhere, and a deleting rsync that only READS a holder as its source stay open.
+test('#1606 a deleting rsync whose destination is or holds the folder of a link target is refused; non-deleting and unrelated rsyncs keep their verdict', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'rsync -a --delete /tmp/empty/ .setup/', // the issue's command, from the repo
+    `rsync -a --delete /tmp/empty/ ${M}/.setup/`,
+    `rsync -a --delete /tmp/empty/ ${M}/.setup`,
+    `rsync -a --delete /tmp/new/ ${M}/`, // a destination that holds the holder
+    'rsync -a --delete-before /tmp/empty/ .setup/', 'rsync -a --delete-during /tmp/empty/ .setup/', 'rsync -a --delete-after /tmp/empty/ .setup/',
+    'rsync -a --delete-delay /tmp/empty/ .setup/', 'rsync -a --delete-excluded /tmp/empty/ .setup/', 'rsync -a --del /tmp/empty/ .setup/',
+    'rsync -a /tmp/empty/ .setup/ --delete', // rsync permutes its options
+    'rsync -a --remove-source-files .setup/ /tmp/out/', // the sources are removed file by file
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'rsync -a --delete /tmp/empty/ /tmp/other/', // a deleting rsync elsewhere
+    `rsync -a --delete /tmp/empty/ ${M}/home/`,
+    'rsync -a --delete .setup/ /tmp/backup/', // the holder is only read
+    'rsync -a /tmp/src/ .setup/', // no deletion flag: copies in, removes nothing
+    'rsync -a --delete /tmp/empty/ ~/work/',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
@@ -3966,4 +4073,25 @@ test('#1562: a command or gh group named like an Object.prototype member is judg
     const v = evaluateBashForFiles(l, { ...LINUX, cwd: '/repo' });
     assert.equal(v.decision, 'allow', `${l}: ${v.reason ?? ''}`);
   }
+});
+
+// #1598 R1-B2 / R2-S1: failure caught = the link walk runs while the context is built, before the admin switch is answered, so on a slow disk the walk's
+// "took too long" refusal denied the owner's admin-mode edit that main allowed. With the admin switch on, the same slow tree allows a file-tool edit and a Bash
+// write; without it, they are denied. (Owner-written: the guard refuses Claude writes that name the admin switch.)
+test('#1598 admin mode is answered before the link walk: a walk past the deadline never denies an admin-mode edit', () => {
+  const S = '/home/u/.claude/scripts';
+  const names = Array.from({ length: 300 }, (_, i) => `f${i}.sh`);
+  const slowOpts = (env) => {
+    let t = 1_000;
+    return {
+      env, now: () => t, cpu: () => t, wall0: 0,
+      readDir: (d) => (d === S ? names : null),
+      readlink: () => { t += 60_000; return null; },
+    };
+  };
+  const admin = { PIPELINE_ADMIN: '1' };
+  assert.equal(file('Edit', { file_path: '/tmp/notes.txt', old_string: 'a', new_string: 'b' }, slowOpts(admin)), 'allow');
+  assert.equal(bash('echo x > /tmp/notes.txt', slowOpts(admin)), 'allow');
+  assert.equal(file('Edit', { file_path: '/tmp/notes.txt', old_string: 'a', new_string: 'b' }, slowOpts({})), 'deny');
+  assert.equal(bash('echo x > /tmp/notes.txt', slowOpts({})), 'deny');
 });
