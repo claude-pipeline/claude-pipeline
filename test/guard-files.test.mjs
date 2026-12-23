@@ -2782,6 +2782,7 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
   for (const cmd of [
     'rsync -a backup:memory-sync.sh .setup/', 'rsync -a u@h:memory-sync.sh .setup/', 'rsync -a rsync://h/memory-sync.sh .setup/', 'rsync -a h::mod/memory-sync.sh .setup/',
     'rsync -a backup: .setup/', 'rsync -a h::mod/ .setup/', // nothing after the host: the folder's contents
+    'rsync -a h::mod .setup/', 'rsync -a rsync://h/mod .setup/', // a module named bare is a folder
     'rsync -a "$HOST:report.txt" .setup/', // (a host only known at run time stays refused)
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
@@ -2816,7 +2817,7 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     `cp -r /tmp/x/.setup ${M}/`,
     // #1695: a wildcard or run-time source can carry the protected name
     'cp /tmp/backup/* .setup/', 'cp -r /tmp/backup/* .setup/', 'cp staging/memory-*.sh .setup/', 'mv -f staging/* .setup/', 'install -m 755 staging/* .setup/', 'cp -t .setup/ staging/*',
-    'cp "staging/$F" .setup/', 'mv -f "staging/$F" .setup/', 'cp "$(ls -t staging/x)" .setup/',
+    'cp "staging/$F" .setup/', 'mv -f "staging/$F" .setup/', 'cp "$(ls -t staging/x)" .setup/', 'cp "$f" .setup/',
     'cp -r /tmp/x/.* .', `cp -r /tmp/x/.set* ${M}/`, // a dot wildcard can land as the holder
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
@@ -2831,17 +2832,19 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp notes/*.md .setup/', 'cp notes/* .', 'cp notes/* archive/', 'mv notes/* archive/', 'cp "$f" /tmp/out/', 'cp "notes/$F" .', 'cp "notes/$F" home/', 'cp .setup/* /tmp/backup/',
     'cp "$f" ~/', // the everyday copy of one file into home
     'cp -r notes/* .', 'rsync -a notes/* .', // a wildcard that starts with `*` never matches the dot-named holder
+    'cp "$a" "$b" ~/', 'cp -r "$F" ~/', 'cp -r "$F" .', 'cp -r "${files[@]}" ~/', // a run-time name is no wildcard
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
   const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };
   for (const cmd of [
     'cp -r backup/job* .', 'cp -a backup/* .', 'rsync -a backup/job* .', 'cp -pR backup/job? .', 'cp --recursive backup/job[s] .', 'cp --archive -t /home/u/repo backup/j*',
-    'cp $OPTS backup/job* .', // an option only known at run time may be -r
+    'cp $OPTS backup/job* .', 'cp "${OPTS[@]}" backup/job* .', // an option only known at run time may be -r
   ]) assert.equal(bash(cmd, jobs), 'deny', cmd);
   for (const cmd of ['cp -r /tmp/x/claude-mem* ~/', 'rsync -a /tmp/x/claude-mem* ~/']) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'cp backup/job* .', 'mv backup/job* .', 'git mv backup/job* .', 'install backup/job* .', // none of these merges a folder into an existing one
     'cp -r backup/doc* .', // cannot name the holder
+    'cp -r "$F" .', 'cp "$F" backup/job* .', // a run-time name is no wildcard; a quoted plain operand is no option
   ]) assert.equal(bash(cmd, jobs), 'allow', cmd);
   // a trailing slash on the source is a contents copy on macOS only (BSD cp), as for the home check
   assert.equal(bash('cp -R /tmp/backup/ .setup/', { ...MAC, ...fake }), 'deny', 'macOS: trailing slash');
