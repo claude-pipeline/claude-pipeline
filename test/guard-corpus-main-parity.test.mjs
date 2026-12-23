@@ -206,6 +206,8 @@ const BOTH = [
   "cat ~/.codex/sessions/2026/11/20/a.jsonl; cat <<'E' | node /tmp/x.mjs\n(( x ))\nE",
   "cat ~/.claude/settings.json; ./tools/cat --version; git commit -q -m 'let the reader retry'",
   "cat ~/.claude/settings.json; git commit -q -m \"$(cat <<'E'\nlet reviewers know\nE\n)\" > /tmp/summary.log",
+  "cat ~/.claude/settings.json; cat > /tmp/f.txt <<'E'\n(( x ))\nE\ngit commit -m $unset -m -e",
+  "cat ~/.claude/settings.json; node --check x.mjs; git commit -q -m \"$(cat <<'E'\nlet reviewers know\nE\n)\" | tr a b",
 ];
 // denied by main from the home directory (a relative path there reaches the protected folders)
 const FROM_HOME = [

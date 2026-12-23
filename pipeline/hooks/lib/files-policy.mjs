@@ -2835,6 +2835,12 @@ const programTextOk = (text, python, written) => {
 const ASSIGNING_EXPANSION = /\$\{[($]|\$\{(?:[^}={\n]{0,200}[={]|[^}={\n]{200})/;
 // The word after a pipe
 const PIPED_TO = /\s*([^\s;&|<>()]*)/y;
+// What may follow a command that keeps its output: an end of command, or its own pipe to the next stage. A pipe after a closing group or loop takes the output of the commands inside it.
+const COMMAND_END = /[ \t]*(?:$|[;\n)}]|&|\|\|)/y;
+const OWN_PIPE = /[ \t]*\|&?[ \t\n]*/y;
+const GROUP_PIPED = /(?:[})]|(?<![\w-])(?:done|fi|esac))(?:\s*\d*[<>]&[\d-])*\s*\|(?!\|)/;
+// The text around the body of a whole double-quoted `"$(cat <<'E' … )"` word
+const CAT_WORD_OPEN = /"(\$\(cat <<'([A-Za-z_]\w*)'\n)$/;
 const PROGRAM_SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
 // Names whose value makes a program run or load something, or steers the shell itself (with PROGRAM_ENV and EDITOR_ENV)
 const LOADER_ENV = /^(?:BASH_ENV|ENV|ZDOTDIR|SHELL|SHELLOPTS|BASHOPTS|IFS|PATH|path|FPATH|fpath|CDPATH|cdpath|MODULE_PATH|module_path|HOME|XDG_\w*|PROMPT_COMMAND|PS4|NULLCMD|READNULLCMD|TMPPREFIX|BROWSER|LESSOPEN|LESSCLOSE|PERL5\w*|RUBY\w*|JAVA_TOOL_OPTIONS|RIPGREP_\w*|(?:npm_|NPM_|PYTHON|NODE_|GIT_|GH_|LD_|DYLD_)\w*|\w*(?:PAGER|EDITOR|VISUAL))$/;
@@ -2870,16 +2876,27 @@ const GIT_OPENING_LETTERS = { add: ['epi', ''], commit: ['etpc', 'mFCSu'], check
 const COMMIT_CERTAIN = /^(?:[^-]|-[aqvsnioz]*(?:$|[mFCSu])|--(?:quiet|verbose|all|amend|no-edit|no-verify|signoff|allow-empty|no-gpg-sign)$|--(?:message|file|reuse-message|author|date|trailer|cleanup|fixup|squash)(?:$|=))/;
 // ... and one whose value is the next word (`-S` / `-u` take theirs attached only)
 const COMMIT_TAKES_NEXT = /^(?:-[aqvsnioz]*[mFC]|--(?:message|file|reuse-message|author|date|trailer|cleanup|fixup|squash))$/;
-const gitOpensOrWrites = (argv) => {
+// An unquoted word with one of these can vanish or split, which shifts every option after it (`-m $unset -m -e`)
+const MAY_SPLIT = /[$`*?[{~]/;
+const MESSAGE_OPTION = /^(?:-[aqvsnioz]*m|--message)$/;
+// `messages` collects the words that are for certain the value of a commit's `-m` / `--message`
+const gitOpensOrWrites = ({ argv, raw }, messages = []) => {
   const sub = gitSub(argv);
   const long = GIT_PLAIN.has(sub) ? GIT_OPENS : ['output'];
   const [refused, valued] = Object.hasOwn(GIT_OPENING_LETTERS, sub ?? '') ? GIT_OPENING_LETTERS[sub] : ['', ''];
   let certain = sub === 'commit'; // (every word so far is read for certain)
-  let value = false; // (`-m '- let it be'`: this word is the message, not a cluster of options)
+  let option = ''; // the option whose value this word is (`-m '- let it be'`: the message, not a cluster of options)
   return argv.slice(argv.indexOf(sub) + 1).some((w) => {
-    if (value) { value = false; return false; }
+    // (argv does not show the quoting, so such a word is doubt, but for the one surely quoted: a double-quoted message substitution)
+    certain &&= !MAY_SPLIT.test(w) || (w.startsWith("$(cat <<'") && raw.includes(`"${w}"`));
+    const taking = option;
+    option = '';
+    if (taking && certain) {
+      if (MESSAGE_OPTION.test(taking)) messages.push(w);
+      return false;
+    }
     certain &&= COMMIT_CERTAIN.test(w);
-    value = certain && COMMIT_TAKES_NEXT.test(w);
+    if (certain && COMMIT_TAKES_NEXT.test(w)) option = w;
     if (w.startsWith('--')) {
       const name = w.slice(2).split('=')[0];
       return name !== '' && long.some((o) => o.startsWith(name));
@@ -2929,7 +2946,7 @@ const noShellText = (c, ctx) => {
   if (name === 'npx' && JS_TOOLS.has(c.argv[1])) return !jsToolWrites(c.argv[1], c.argv.slice(2));
   if (name === 'npm' && ((c.argv[1] === 'run' && c.argv.length === 3 && /^[\w:-]+$/.test(c.argv[2])) || (c.argv.length === 2 && ['test', 'ci'].includes(c.argv[1])))) return true;
   if (name === 'node' && ['--check', '--test'].includes(c.argv[1]) && c.argv.slice(2).every((w) => !w.startsWith('-') || /^--test-(?:name-pattern|reporter)=/.test(w))) return true;
-  if (name === 'git' && gitOpensOrWrites(c.argv)) return false;
+  if (name === 'git' && gitOpensOrWrites(c)) return false;
   if (name === 'git' && GIT_PLAIN.has(gitSub(c.argv))) return true;
   const tool = baseOf(c.argv[0]);
   if (tool === 'xxd' || tool === 'openssl' || /^python3?$/.test(tool)) return false; // (isReadOnly counts no `-` operand, so `xxd - OUT` and `python3 -m json.tool - OUT` pass it while writing OUT)
@@ -3074,6 +3091,27 @@ function maskData(raw, cmds, ctx) {
     if (message && ((c.redirects ?? []).some((r) => r.op === '<<') || (blankQuoted(c.raw) ?? '#').includes('#'))) continue;
     if (message && /[$`\\]/.test(noHome(blankQuoted(c.raw, true) ?? '$'))) continue;
     for (const [x, y] of literalSpans(c.raw)) if (message || c.raw.slice(x, y) === c.argv[2]) edits.push([a + x, a + y]);
+  }
+  // Whatever else the line writes or runs, the body of a `cat` in a substitution is data when it is proven to be one commit's message: the whole value of its `-m`, in a commit tiled onto the line that keeps its own output.
+  if (at === raw.length && spans.length === 1 && (here[0].depth ?? 0) > 0) {
+    const [x, y, quoted] = spans[0];
+    const starts = new Map([...tiles].map(([c, [a]]) => [a, c]));
+    const keepsOutput = (from) => {
+      for (let k = from; !matchAt(COMMAND_END, raw, k);) {
+        const pipe = matchAt(OWN_PIPE, raw, k);
+        const next = pipe && starts.get(k + pipe[0].length);
+        if (!next || !LISTERS.has(bareName(next.argv[0])) || !next.raw.startsWith(next.argv[0]) || writeTargetsOf(next).some(fileTarget)) return false; // (a group's raw starts with its brace; a subshell's starts later than the pipe)
+        k += pipe[0].length + next.raw.length;
+      }
+      return true;
+    };
+    for (const [c, [a, end]] of tiles) {
+      if (!quoted || a > x || end < y || !commits(c) || writeTargetsOf(c).some(fileTarget) || code === null || GROUP_PIPED.test(code) || !keepsOutput(end)) continue;
+      const open = CAT_WORD_OPEN.exec(raw.slice(a, x));
+      const close = open && new RegExp(`^\\n?${open[2]}\\n[ \\t]*\\)(?=")`).exec(raw.slice(y, end));
+      const messages = [];
+      if (close && !gitOpensOrWrites(c, messages) && messages.includes(raw.slice(x - open[1].length, y + close[0].length)) && !reachesSpawn(raw.slice(x, y))) edits.push([x, y]);
+    }
   }
   if (!edits.length) return null;
   let text = '';
