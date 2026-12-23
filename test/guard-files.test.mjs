@@ -2579,7 +2579,8 @@ test('#1720 #1706 #1714 an rsync word bash may split makes no preview, an empty 
 });
 
 // cp #1755: failure caught = a merge into home read as a preview though it can be real: a quoted LIST expansion (`"a$@"`) is several words and one can be an option that takes the -n; a -n from a name that
-// is only sometimes set (`[ -n "$D" ] && N=-n`) may not be there at run time. Allow side: a quoted word that stays one word, a sure -n name, a literal -n before a run-time source.
+// is only sometimes set (`[ -n "$D" ] && N=-n`) may not be there at run time; an unquoted glob taken as an option's value vanishes when nothing matches (nullglob), and the option then takes the -n. Allow side:
+// a quoted word that stays one word, a sure -n name, a literal -n before a run-time source, a quoted or attached glob, a -n before the glob, a glob that is an operand.
 test('#1755 a quoted list expansion or a -n that is only sometimes set makes no preview of a merge into home', () => {
   const home = (cmd, cwd) => bash(cmd, { readDir: () => null, cwd });
   const run = (ex) => `rsync -a --exclude ${ex} -n /tmp/x/ ~/`;
@@ -2592,11 +2593,20 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
       'N=-n; rsync -a $N /tmp/x/ ~/', run('"$P"'), run('"${P}"'), run('"a$*"'),
       'rsync -an "/tmp/$1/" ~/', 'rsync -an "/tmp/${SRC%/}/" ~/', 'rsync -a -n "/tmp/`pwd`/" ~/',
     ]) assert.equal(home(cmd, cwd), 'allow', `${cmd} (${cwd})`);
+    for (const cmd of [
+      ...['*.tmp', 'x?', '[ab]', '"a"*', '"$X"*'].map(run), 'P=\'*.tmp\'; rsync -a --exclude $P -n /tmp/x/ ~/', 'rsync -a -f *.rules -n /tmp/x/ ~/', 'rsync -a --frob *.tmp -n /tmp/x/ ~/',
+      'rsync -a --delete --exclude *.tmp -n /tmp/x ~/', 'rsync -a --delete --exclude *.tmp --dry-run /tmp/x ~/',
+    ]) assert.equal(home(cmd, cwd), 'deny', `${cmd} (${cwd})`);
+    for (const cmd of [
+      ...['\'*.tmp\'', '"*.tmp"', '\\*.tmp', '"$D/*.tmp"'].map(run), 'rsync -a --exclude=\'*.tmp\' -n /tmp/x/ ~/', 'rsync -a --exclude=*.tmp -n /tmp/x/ ~/', 'rsync -a -n --exclude *.tmp /tmp/x/ ~/',
+      'rsync -a /tmp/*/ -n ~/', 'rsync -a --backup-dir ~/old -n /tmp/x/ ~/', 'rsync -a --delete --exclude \'*.tmp\' -n /tmp/x ~/',
+    ]) assert.equal(home(cmd, cwd), 'allow', `${cmd} (${cwd})`);
   }
 });
 
 // cp #1744: failure caught = `rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/` from home refused because the empty option value was read as the current folder. Deny side: an empty word that is an operand, or
-// that only may be a value (the option before it is itself a value, unknown, or only known at run time), is still the current folder.
+// that only may be a value (the option before it is itself a value, unknown, or only known at run time), is still the current folder. An unknown option can shift every later pair, so no word after one is a sure value.
+// A value that no name follows is no destination either: the word before it still is.
 test('#1744 an empty rsync word that is surely an option value names no folder; an empty operand is still the current folder', () => {
   const S = '/home/u/.claude/scripts';
   const M = '/home/u/claude-memory';
@@ -2604,7 +2614,21 @@ test('#1744 an empty rsync word that is surely an option value names no folder; 
   const at = (cmd, cwd) => bash(cmd, { ...fake, cwd });
   for (const cmd of [
     "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/", "rsync -a --delete -f '' /tmp/src/ /tmp/dst/", "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/ -v",
+    "rsync -a --delete /tmp/src/ /tmp/dst/ --out-format ''", "rsync -a --delete --log-format '' /tmp/src/ /tmp/dst/",
   ]) assert.equal(at(cmd, '/home/u'), 'allow', cmd);
+  for (const [cwd, setup] of [['/home/u', 'claude-memory/.setup/'], [M, '.setup/']]) {
+    for (const cmd of [
+      "rsync -a --delete /tmp/src/ ~/ --out-format ''", `rsync -a --delete /tmp/src/ ${setup} --out-format ''`, `rsync -a /tmp/memory-sync.sh ${setup} --out-format ''`,
+      "rsync -a --delete /tmp/empty/ \"\" --out-format ''",
+    ]) assert.equal(at(cmd, cwd), 'deny', `${cmd} (${cwd})`);
+    // (what lands as DEST/basename(SRC) is judged from the destination alone, which the empty value must not replace)
+    const land = "rsync -a /tmp/backup/.claude ~/ --out-format ''";
+    assert.equal(at(land, cwd), 'deny', `${land} (${cwd})`);
+  }
+  for (const o of ['--frob', '--log-format']) {
+    const cmd = `rsync -a --delete /tmp/empty/ ${o} --include --include --exclude '' --timeout 30`;
+    assert.equal(at(cmd, '/home/u'), 'deny', cmd);
+  }
   for (const cwd of ['/home/u', M]) {
     for (const cmd of ['rsync -a --delete /tmp/empty/ ""', "rsync -a --delete /tmp/empty/ --include --exclude ''"]) assert.equal(at(cmd, cwd), 'deny', `${cmd} (${cwd})`);
   }
@@ -2615,7 +2639,8 @@ test('#1744 an empty rsync word that is surely an option value names no folder; 
 });
 
 // cp #1745: failure caught = `rsync -an --delete --exclude "$NAME" /tmp/$NAME/ ~/` refused because NAME is also written unquoted elsewhere on the command. Deny side: the word itself is split (`""$X`, `"a"$X`, once
-// quoted and once not), and a quoted twin that is no argument (a comment, a here-string, a redirect target, an escaped blank, an env prefix, another brace group) does not make it one quoted word.
+// quoted and once not), and a quoted twin that is no argument (a comment, a here-string, a redirect target, an escaped blank, an env prefix, another brace group) does not make it one quoted word. An escape inside quotes
+// makes the written text differ from the argument, so such a twin does not count either. A trailing comment is no part of the command and changes nothing.
 test('#1745 a word quoted where it stands stays one word although its name is written unquoted elsewhere; a quoted twin elsewhere in the text does not count', () => {
   const S = '/home/u/.claude/scripts';
   const M = '/home/u/claude-memory';

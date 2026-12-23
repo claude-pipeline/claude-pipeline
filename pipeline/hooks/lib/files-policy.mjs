@@ -3510,11 +3510,12 @@ function withoutQuotes(raw) {
   out.push(raw.slice(from));
   return out.join('');
 }
+const GLOB_IN_WORD = /[*?[(^]|\S[#~]|<[\d-]*>/;
 // Is there an unquoted glob character in the raw text of the command? A quoted `'*.ts'` or an escaped `\*` is never expanded against the files; a line withoutQuotes cannot read: yes.
 // (R6-F3: a zsh group `(`, a numeric range `<->`, `^`, and a `#` or `~` inside a word count too.)
 function unquotedGlob(raw) {
   const t = withoutQuotes(raw);
-  return t === null || /[*?[(^]|\S[#~]|<[\d-]*>/.test(t.replace(/\\[\s\S]/g, ''));
+  return t === null || GLOB_IN_WORD.test(t.replace(/\\[\s\S]/g, ''));
 }
 // The options end at a lone `--` for the tools that read it so (a pathspec or a file after it is no option)
 const DASHDASH_ENDS = new Set(['git', 'rg', 'sort', 'tree', 'jq', 'xxd', 'sed', 'gsed']);
@@ -3900,6 +3901,7 @@ function splitOperands(argv, name, clusterTarget = false) {
       if (clusterTarget && a[j] === 't') { target = a.slice(j + 1) || args[++i]; clustered = true; continue; }
     }
     if (a.length > 1 && a.startsWith('-')) continue;
+    if (a === '' && name === 'rsync') continue; // (#1744: wordsOf leaves an rsync word empty only when it is surely an option's value, never the destination)
     pos.push(a);
   }
   let dests;
@@ -3918,7 +3920,7 @@ function splitOperands(argv, name, clusterTarget = false) {
 // among the operands or after them (rsync permutes), and `--` ends them. Same-line names are replaced by their value first. { pos: the operands as written, expanded: the same, as expanded, dry: a real
 // -n / --dry-run option word (a value is no option: `--exclude -n`, `-en`; nor is the word after an unknown or ambiguous long option, #465), maybe: the indexes of the operands that may be such a value, filesFrom: a --files-from option (R6-B1), relative: -R / --relative in force at the end (#464) }
 const RSYNC_VALUE_LONG = new Set(['rsh', 'rsync-path', 'max-delete', 'max-size', 'min-size', 'partial-dir', 'block-size', 'compare-dest', 'copy-dest', 'link-dest', 'exclude', 'exclude-from', 'include', 'include-from',
-  'filter', 'files-from', 'out-format', 'log-file', 'log-file-format', 'bwlimit', 'timeout', 'contimeout', 'port', 'address', 'sockopts', 'password-file', 'temp-dir', 'backup-dir', 'suffix', 'chmod', 'chown',
+  'filter', 'files-from', 'out-format', 'log-format', 'log-file', 'log-file-format', 'bwlimit', 'timeout', 'contimeout', 'port', 'address', 'sockopts', 'password-file', 'temp-dir', 'backup-dir', 'suffix', 'chmod', 'chown',
   'usermap', 'groupmap', 'iconv', 'skip-compress', 'compress-level', 'compress-choice', 'zc', 'zl', 'checksum-choice', 'cc', 'checksum-seed', 'modify-window', 'write-batch', 'only-write-batch', 'read-batch',
   'protocol', 'info', 'debug', 'outbuf', 'stop-after', 'time-limit', 'stop-at', 'remote-option', 'copy-as', 'early-input', 'max-alloc', 'stderr', 'dparam']);
 // #465: the long options that take no value; with RSYNC_VALUE_LONG they let rsyncLongKind read an abbreviation (rsync takes any unambiguous prefix). A `--no-…` option is always a flag.
@@ -3948,7 +3950,8 @@ const holdsRuntime = (w) => RUNTIME_PART.test(w.replaceAll('$/', ''));
 // #1720: ... unless an expansion in it is also written unquoted (ctx.partQuoted: `""$X`, `"a"$X`), which bash splits; an empty value next to quoting is still one empty word.
 // R3-F1: zsh (the shell of the Bash tool here) does not split an unquoted name, so the caller reads the words BOTH ways (split = true / false) and calls the line a dry run only when both readings agree. The text of a
 // backtick or $( ) substitution is never cut up (what it prints is only known at run time: no dry run). R3-B1: the shell splits on space, tab and newline only (no \s: U+00A0 is no blank to it).
-function rsyncOperands(words, ctx, quoted, split = true) {
+function rsyncOperands(words, ctx, c, split = true) {
+  const { quotedWords: quoted, quotedPatternWords: patterns, litWords: literal } = c;
   const items = []; // [as written (or the piece), as expanded, the index of its word]
   const oneWord = (w) => quoted?.has(w) && !ctx.partQuoted?.has(w) && !RSYNC_LIST_WORD.test(w);
   let loose = Infinity; // (#1720 R1-B1: the index of the first word bash may split into words nobody can tell (`a$X`, `"a"$X`, X from outside the line): one of them can be an option that takes a later `-n` as its value)
@@ -3968,6 +3971,7 @@ function rsyncOperands(words, ctx, quoted, split = true) {
   let dry = false;
   let dryAt = Infinity; // (#1755: the index of the first word that is read as a dry-run flag)
   const optionValues = new Set(); // (#1755: the values of an option that is surely read as one)
+  let shifted = false; // (an unknown or ambiguous long option may take a value, which shifts every later option and value: no later word is surely one)
   let filesFrom = false;
   let relative = false; // (#464: the last of -R / --relative and --no-relative / --no-R wins; one that holds a substitution is only known at run time, so it sets and never clears)
   const maybe = new Set(); // (#465: the operands that follow an unknown or ambiguous long option: its value, or an operand, as far as can be told)
@@ -3977,7 +3981,14 @@ function rsyncOperands(words, ctx, quoted, split = true) {
   for (let i = 0; i < items.length; i++) {
     const [w, e] = items[i];
     const unsure = after; // (this word follows an unknown or ambiguous long option: it is never read as a dry-run flag, and it may be an operand)
-    const takeNext = () => { if (++i < items.length) { values.add(items[i][2]); if (!unsure) optionValues.add(items[i][2]); } };
+    // (R1-B1: an unquoted glob that matches no file is no word at all under nullglob, so where it is (or may be) an option's value, that option takes the next word instead: no later -n is sure)
+    const noteGlobValue = () => {
+      const [word, piece, n] = items[i];
+      const globbed = RUNTIME_PART.test(word) ? !oneWord(word) || patterns?.has(word) : patterns?.has(word) || (!quoted?.has(word) && !literal?.has(word));
+      if (globbed && GLOB_IN_WORD.test(piece)) loose = Math.min(loose, n);
+    };
+    const takeNext = () => { if (++i < items.length) { values.add(items[i][2]); if (!shifted) optionValues.add(items[i][2]); noteGlobValue(); } };
+    if (unsure) noteGlobValue();
     const preview = () => { dry = true; dryAt = Math.min(dryAt, items[i][2]); };
     const sure = !unsure && items[i][2] < loose; // (only then can this word be the dry-run flag)
     after = false;
@@ -3995,7 +4006,7 @@ function rsyncOperands(words, ctx, quoted, split = true) {
         else if (eq < 0) { // (#465: rsync takes any unambiguous abbreviation, `--timeo 30`, `--exclud x`)
           const kind = rsyncLongKind(o);
           if (kind === 'value') takeNext(); // (the next word is its value, an option-looking one included)
-          else if (kind === null) after = true; // (unknown or ambiguous: the next word may be its value AND an operand, never a dry-run flag)
+          else if (kind === null) after = shifted = true; // (unknown or ambiguous: the next word may be its value AND an operand, never a dry-run flag)
         }
       } else {
         for (let j = 1; j < e.length; j++) { // (linear: a cluster is read once, up to its first value letter)
@@ -6850,15 +6861,14 @@ function evaluateBashForFilesFrame(command, opts) {
   const scanRaw = proseValues.length ? maskProse(raw, proseValues) : raw;
   const rawOfCmd = (c) => maskProse(c.raw, prose.get(c).values);
   // #1706: rsync reads an empty word as the current folder (`rsync -a --delete EMPTY/ ""` clears it), so every check sees `.`
-  // #1744: ... except one that both readings of the words take as an option's value (`--out-format ''`). One that no name follows stays `.`: the destination check (destsOf) takes the last name, a value included.
+  // #1744: ... except one that both readings of the words take as an option's value (`--out-format ''`): that one stays empty, and the destination reading (splitOperands) passes over it.
   // (worked out at each call, never kept: the reading asks ctx.partQuoted, which is filled below)
   const wordsOf = (c) => {
     const d = prose.get(c).drop;
     const ws = d.size ? c.argv.filter((_, i) => !d.has(i)) : c.argv;
     if (baseOf(c.argv[0] ?? '') !== 'rsync' || !ws.includes('')) return ws;
-    const readings = [true, false].map((split) => rsyncOperands(ws, ctx, c.quotedWords, split).emptyValues);
-    const lastName = ws.findLastIndex((w) => w !== '' && !w.startsWith('-'));
-    return ws.map((w, i) => w || (i < lastName && readings.every((values) => values.has(i - 1)) ? '' : '.'));
+    const readings = [true, false].map((split) => rsyncOperands(ws, ctx, c, split).emptyValues);
+    return ws.map((w, i) => w || (readings.every((values) => values.has(i - 1)) ? '' : '.'));
   };
   // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands)
   ctx.partQuoted = new Set();
@@ -7954,7 +7964,7 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // an rsync that surely only previews (see the home check below for the conditions; R1-B2 of #1693: a quoted option value only known at run time is no option word)
   const rsyncDryRun = (c) => [true, false].every((split) => {
-    const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
+    const r = rsyncOperands(wordsOf(c), ctx, c, split);
     return r.dry && !rsyncFlags([c.argv[0], ...r.own], ctx, c.raw).unknown;
   }) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx);
   // #1695: a source known only as a wildcard or a run-time name can land on the protected script (`cp /tmp/backup/* .setup/`, `mv "staging/$F" .setup/`). What lands, DEST/basename(SRC), is judged: in a DEST that is, or holds, a holder
@@ -8014,7 +8024,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // R3-F1: bash and zsh read a changed unquoted word differently; each reading that is no dry run is judged, and either one finding a contents merge counts
     return [true, false].some((split) => {
-      const r = rsyncOperands(words, ctx, c.quotedWords, split);
+      const r = rsyncOperands(words, ctx, c, split);
       // #1755: the home check too asks for a sure preview: `[ -n "$D" ] && N=-n` may leave no -n
       if ((r.dry && ((ds === null && r.surely) || rsyncDryRun(c))) || r.pos.length < 2) return false;
       // #465: the last operand is the destination, unless it follows an unknown or ambiguous long option and is that option's value: then the one before it is (every such word is judged as a possible destination, R5-F2)
@@ -8223,7 +8233,7 @@ function evaluateBashForFilesFrame(command, opts) {
       return operandsOf(c).some((w) => w !== sink && m.pathHit(w, from, 'holder'));
     }
     return [true, false].some((split) => {
-      const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
+      const r = rsyncOperands(wordsOf(c), ctx, c, split);
       for (let i = r.pos.length - 1; i >= 1; i--) {
         if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, from, 'holder'))) return true;
         if (!r.maybe.has(i)) break;
@@ -8237,7 +8247,7 @@ function evaluateBashForFilesFrame(command, opts) {
     // (words the shell makes at run time: which one is last, or what a source is, cannot be told; a redefined rsync is not rsync)
     if (c.fanWords || ctx.shadowed?.has(c) || unquotedGlob(c.raw) || /[{}]/.test(withoutQuotes(c.raw)) || c.argv.some((a) => /[{}]/.test(a) || RUNTIME_PART.test(a) || (a.startsWith('-') && a !== '--' && a !== '--remove-source-files' && !PLAIN_RSYNC.test(a)))) return null;
     const words = wordsOf(c);
-    const r = rsyncOperands(words, ctx, c.quotedWords); // (with no run-time word, split and unsplit read the same)
+    const r = rsyncOperands(words, ctx, c); // (with no run-time word, split and unsplit read the same)
     const dest = r.pos[r.pos.length - 1];
     if (r.pos.length < 2 || r.maybe.size || r.filesFrom || r.relative || words.filter((w) => w === dest).length !== 1) return null;
     const replaces = r.pos.slice(0, -1).some((src) => {
