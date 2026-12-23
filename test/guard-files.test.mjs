@@ -2833,6 +2833,9 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   // Windows: a `//server/share` root is listed as written, not as `/server/share` on the current drive
   const share = { ...WIN, readDir: (d) => (d === '//server/share/build' ? ['link'] : null), readlink: (p) => (p === '//server/share/build/link' ? 'C:/Users/u/.claude/skills' : null) };
   assert.equal(bash('rm //server/share/build/lin*/review/SKILL.md', share), 'deny', 'a link on a UNC share');
+  // a dot wildcard can match `..`: the file reached is not the one written although no link was crossed
+  assert.equal(bash('rm /home/u/work/.?/claude-memory/.setup/memory-sync.sh', fake), 'deny', '`.?` matching `..`');
+  assert.equal(bash('rm /home/u/work/.?/claude-memory/home/notes.md', fake), 'allow', 'the same shape onto an unprotected file');
   // a folder too big to list in full may hide the link: refused, not waved through
   const big = { ...fake, readDir: (d) => (d === '/tmp/big' ? Array.from({ length: 4001 }, (_, i) => `f${i}`) : dirs[d] ?? null) };
   assert.equal(bash('rm /tmp/big/lin*/x', big), 'deny', 'over the listing cap');
