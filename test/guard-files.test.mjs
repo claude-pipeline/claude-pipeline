@@ -3068,6 +3068,53 @@ test('#1715 a line that moves through more directories than the guard follows is
   for (const l of [chain, `${abs(40)}bash /repo/away.sh`]) assert.equal(bash(l, run), 'deny', l);
 });
 
+const times = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join('');
+
+// #1761: failure caught = 40 absolute cds (or `git -C`) filled the list and the later cd into a checkout was dropped, so the installer run there was allowed, as was moving the home folder away from `/`
+test('#1761 a full directory list hides neither an absolute cd nor the installer behind a relative path', () => {
+  const co = { existsSync: (p) => p === GUARD_IN_CHECKOUT };
+  const rel = times(6, (i) => `cd d${i}; `);
+  const into = `cd ${CHECKOUT}; node install.mjs`;
+  for (const n of [40, 2000]) assert.equal(bash(`${times(n, (i) => `cd /tmp/d${i}; `)}${into}`, co), 'deny', `${n} cds`);
+  assert.equal(bash(`${times(40, (i) => `git -C /tmp/d${i} status; `)}${into}`, co), 'deny', '40 git -C');
+  assert.equal(bash(`${times(5, (i) => `cd d${i}; `)}cd /; mv home /tmp/x`), 'deny');
+  assert.equal(bash(`${rel}cd home/u/Claude/claude-pipeline; node install.mjs`, { ...co, cwd: '/' }), 'deny');
+  for (const w of ['node build.mjs', 'cat install.mjs', 'npm test', 'npm run build', 'node install.mjs --check', 'node /tmp/x/install.mjs']) assert.equal(bash(rel + w, co), 'allow', w);
+  // a list a sourced file fills is known to the pass that judges the loop again (failure: the installer named after it is allowed)
+  const filled = { existsSync: (p) => p === '/repo/fill.sh', readText: (p) => (p === '/repo/fill.sh' ? rel.replaceAll('cd ', 'cd ./') : null) };
+  assert.equal(bash('for i in 1; do source fill.sh; echo install.mjs; done', filled), 'deny');
+  // very many option directories on one command end in a verdict, not a hang (a hook past its timeout is allowed)
+  assert.equal(bash(`git ${times(8000, (i) => `-C /t/${i} `)}status`), 'deny'); // (refused at the evaluation deadline)
+});
+
+// #1753: failure caught = six `(cd pkg && …)` groups were joined to each other, filled the list, and a harmless relative write was refused
+test('#1753 a cd inside a subshell or substitution is not joined to the commands after its group', () => {
+  const groups = times(6, (i) => `(cd p${i} && git pull); `);
+  for (const l of [`${groups}echo x > out.txt`, times(6, (i) => `(cd p${i} && git pull && echo x > log); `), `echo ${times(6, (i) => `$(cd p${i} && pwd) `)}> out.txt`]) assert.equal(bash(l), 'allow', l);
+  for (const l of [
+    '(cd ~/.claude; (cd pipeline; rm -rf bin))', '(cd ~/.claude; cd pipeline; echo x > a.mjs)', '{ cd ~/.claude; }; cd pipeline; rm -rf bin', `${groups}cd ~; cd .claude; cd pipeline; echo x > a.mjs`,
+    'for i in 1; do (cd ~/.claude); cd pipeline; rm -rf bin; done', 'f() (cd ~/.claude); cd pipeline; rm -rf bin',
+    '(cd ~/.claude); (rm -rf pipeline)', // (the directory stays listed for every check)
+  ]) assert.equal(bash(l, { cwd: '/home/u' }), 'deny', l);
+});
+
+// #1760: failure caught = six `env -C x pwd` filled the list and a redirect in the repository was refused; a wrapper's directory must still be joined to what its own script runs
+test('#1760 a wrapper directory is not joined to the other commands\' directories', () => {
+  assert.equal(bash(`${['api', 'web', 'core', 'tools', 'docs', 'cli'].map((d) => `env -C ${d} pwd; `).join('')}echo x > status.txt`), 'allow');
+  for (const l of [
+    "env -C ~/.claude sh -c 'cd pipeline; rm -rf bin'", "env -C ~/.claude sh -c 'env -C pipeline rm -rf bin'", 'env -C ~/.claude env -C pipeline rm -rf bin',
+    "env -C ~/.claude sh -c 'git -C pipeline clean -fdx'", "env -C .claude sh -c 'git -C pipeline clean -fdx'",
+  ]) assert.equal(bash(l, { cwd: '/home/u' }), 'deny', l);
+});
+
+// #1752: failure caught = `cd ..; …six cds…; ls` was refused as a write through `..` because the protected folders held more than 64 subdirectories
+test('#1752 a line that only changes directory and reads is not walked through the protected subdirectories', () => {
+  const many = { readDir: (d) => (d === '/home/u/.claude/pipeline' ? Array.from({ length: 80 }, (_, i) => `s${i}`) : d.startsWith('/home/u/.claude/pipeline/') ? [] : null) };
+  const chain = 'cd ..; cd work; cd frontend; cd src; cd ui; cd components; cd forms; ';
+  assert.equal(bash(`${chain}ls`, many), 'allow');
+  for (const w of ['echo x > a', 'rm -rf bin', './x.sh', 'ls > a']) assert.equal(bash(`${chain}${w}`, many), 'deny', w);
+});
+
 // cp #1697: failure caught = `git rm -r :/.setup` (git's pathspec magic, or a pathspec list read from a file) deleted the folder of a link target, because every word was read as a plain path.
 test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks whether the folder of a link target is removed', () => {
   const S = '/home/u/.claude/scripts';

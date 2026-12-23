@@ -1782,7 +1782,7 @@ function makeMatchers(ctx) {
   // #111: a path-like word of `text` that is another name for the cwd's review folder (or a protected file in it, or anything in a round):
   // a program given such a path, or one that chdirs there, writes a protected file the text never names. Relative words are resolved
   // against every directory the line may be in (the cwd and each cd target, outside the checkout too: `cd $T && cp x alias/state.json`,
-  // `cd $T && node -e "process.chdir('alias'); …"`). The directories are the line's own (at most 32, see collectDirs) and every stat is
+  // `cd $T && node -e "process.chdir('alias'); …"`). The directories are the line's own (see collectDirs) and every stat is
   // cached per evaluation, so this stays cheap; with no review folder nothing is looked up at all.
   // A text over either cap (its length, or its distinct words times the directories) is not scanned word by word: with a review folder
   // present it counts as a hit (fail closed; without one nothing can be reached).
@@ -4668,6 +4668,16 @@ function assignReadings(command, opts) {
 const SKIP_READING = new Set(['HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME']); // (collectVars never records these)
 
 const MAX_LINE_DIRS = 32;
+// Why: an absolute target adds one directory (two with the symlink `..` reading), so it cannot multiply and is always kept: only what a relative target is joined to counts against the cap (#1761)
+function addLineDir(dirs, d, absolute, ctx) {
+  if (dirs.includes(d)) return true;
+  if (!absolute) {
+    if ((dirs.joined ?? 1) >= MAX_LINE_DIRS) { ctx.dirsFull = true; return false; }
+    dirs.joined = (dirs.joined ?? 1) + 1;
+  }
+  dirs.push(d);
+  return true;
+}
 // Directories the command line may be operating in: the hook's cwd plus every `cd` target (chained ones too).
 // cdOnly: the directories a cd / pushd leads to (where the shell can be), without those only a command option names (git -C DIR, tar -C DIR ...)
 function collectDirs(cmds, ctx, cdOnly = false) {
@@ -4676,17 +4686,28 @@ function collectDirs(cmds, ctx, cdOnly = false) {
   // Why: `git -C a status; git -C b status` never runs in a/b: a directory only a command's own option names (optionOnly) is not joined to those of the other commands' options (own: this command's),
   // or six of them would fill the list although the shell never moved
   const optionOnly = new Set();
-  const keep = (d, own) => {
+  // Why: a cd in `( … )` / `$( … )` does not move what follows the group: a directory only such cds reach is joined to a relative target only of a command inside all the groups of one of them (#1753)
+  const inGroups = new Map(); // directory -> the group ids of each cd that reaches it; a directory not listed here is every command's
+  const uncertain = cmds.ctlBroken || cmds.truncated || cmds.dynamic;
+  const groupsOf = (c) => (uncertain || c.ctl?.loop || c.ctl?.fn || c.ctl?.trap ? null : c.grp ?? null); // (null: cannot be told, so joined to everything and by everything)
+  const keep = (d, own, absolute, at) => {
     if (own) { if (!dirs.includes(d)) optionOnly.add(d); own.add(d); } else optionOnly.delete(d);
-    if (dirs.includes(d)) return;
-    if (dirs.length < MAX_LINE_DIRS) dirs.push(d); else ctx.dirsFull = true;
+    const listed = dirs.includes(d);
+    if (!addLineDir(dirs, d, absolute, ctx)) return;
+    if (!at?.length) inGroups.delete(d);
+    else if (inGroups.has(d)) inGroups.get(d).push(at);
+    else if (!listed) inGroups.set(d, [at]);
   };
-  const addDir = (e, globAt = -1, own = null) => {
-    for (const d of [...dirs]) {
-      if (own && optionOnly.has(d) && !own.has(d)) continue;
+  const addDir = (c, e, globAt = -1, own = null) => {
+    const absolute = isAbs(e);
+    const at = groupsOf(c);
+    for (const d of absolute ? [ctx.cwd] : [...dirs]) { // (an absolute target reads the same from every directory: once)
+      // (a command a wrapper's script runs, chdir null, may run in the wrapper's own directory: it is joined to those of other commands' options too)
+      if (own && c.chdir !== null && optionOnly.has(d) && !own.has(d)) continue;
+      if (at && inGroups.has(d) && !inGroups.get(d).some((g) => g.every((id) => at.includes(id)))) continue;
       // (a cd target with glob-looking parts that leads to exactly one existing directory is that directory)
       const nd = (globAt >= 0 && /[*?[(]/.test(e) ? resolveGlobCd(e, [d], ctx, cmds, globAt) : null) ?? (isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e));
-      keep(nd, own);
+      keep(nd, own, absolute, at);
       // Why: `cd -P link/..`, `set -P`, zsh chaselinks: a `..` after a symlink goes to the target's parent, not the link's: that reading is a directory the line may be in too
       if (/(?:^|\/)\.\.(?:\/|$)/.test(e) && !/[*?[(]/.test(e)) {
         let cur = isAbs(e) ? '/' : d;
@@ -4694,16 +4715,16 @@ function collectDirs(cmds, ctx, cdOnly = false) {
           if (seg === '' || seg === '.') continue;
           cur = seg === '..' ? pathsFor().dirname(realResolve(cur, ctx.api)) : pathsFor().join(cur, seg);
         }
-        keep(cur, own);
+        keep(cur, own, absolute, at);
       }
     }
   };
   for (const [ci, c] of cmds.entries()) {
     // commands that run relative to another directory: git -C DIR, tar -C DIR, unzip -d DIR, make -C DIR, cp -t DIR
     const own = new Set();
-    if (!cdOnly) for (const b of baseDirsOf(c.argv)) addDir(expandRefs(b, ctx), -1, own);
+    if (!cdOnly) for (const b of baseDirsOf(c.argv)) addDir(c, expandRefs(b, ctx), -1, own);
     // (a wrapper's -C DIR / --chdir DIR, `env -C DIR cp x link/state.json`: the parser unwraps `env`, so the directory is on the command, not in its argv)
-    if (!cdOnly && typeof c.chdir === 'string') addDir(expandRefs(c.chdir, ctx));
+    if (!cdOnly && typeof c.chdir === 'string') addDir(c, expandRefs(c.chdir, ctx), -1, own);
     const cdName = cdNameOf(c.argv[0]);
     if (!CD_CMDS.has(cdName)) continue;
     let t = cdOperand(c.argv);
@@ -4718,7 +4739,7 @@ function collectDirs(cmds, ctx, cdOnly = false) {
     }
     for (const r of readings) {
       const mc = modelledCd(r, cmds, ci, ctx);
-      addDir(mc !== null ? mc : expandRefs(r, ctx), mc === null ? ci : -1);
+      addDir(c, mc !== null ? mc : expandRefs(r, ctx), mc === null ? ci : -1);
     }
   }
   return dirs;
@@ -4883,15 +4904,18 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
       for (const d of bases) if (checkoutRootOf(isAbs(p) ? pathsFor().normalize(p || '/') : pathsFor().join(d, p || '.'), ctx)) inCheckout = true;
     }
   }
-  if (!inCheckout) return null;
-  if (cmds.truncated || cmds.dynamic) return msg('a command line too complex to check that names the installer, which');
+  // Why: with a full directory list the folder a relative installer path is read from cannot be told: it is judged as a checkout (#1761)
+  const unfollowed = !inCheckout && ctx.dirsFull === true && [...(` ${text.replace(/['"`\\]/g, '')}`).matchAll(INSTALLER_PATH)].some((x) => !isAbs(x[1] ?? ''));
+  if (!inCheckout && !unfollowed) return null;
+  const refuse = (what) => (unfollowed ? `${msg(what)}; this line moves through more directories than the guard follows (${MAX_LINE_DIRS}), so the folder a relative installer path is read from cannot be told: use one absolute cd` : msg(what));
+  if (cmds.truncated || cmds.dynamic) return refuse('a command line too complex to check that names the installer, which');
   const naming = cmds.filter((c) => namesInstaller(expandRefs(c.raw, ctx)) || namesInstaller(c.raw));
   const unsafe = naming.find((c) => !installerNamingIsSafe(c));
-  if (unsafe) return msg(`${unsafe.argv.length ? baseOf(unsafe.argv[0]) : 'a command'} naming the installer`);
-  if (!naming.length) return msg('a command naming the installer'); // inside a heredoc or program text the parser cut up
+  if (unsafe) return refuse(`${unsafe.argv.length ? baseOf(unsafe.argv[0]) : 'a command'} naming the installer`);
+  if (!naming.length) return refuse('a command naming the installer'); // inside a heredoc or program text the parser cut up
   // something that reads the script from a pipe: cat install.sh | bash
   const feeder = cmds.find((c) => c.argv.length && !naming.includes(c) && ((STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'))) || FAN_OUT_RE.test(c.raw)));
-  if (feeder) return msg(`piping the installer into ${baseOf(feeder.argv[0])}, which`);
+  if (feeder) return refuse(`piping the installer into ${baseOf(feeder.argv[0])}, which`);
   return null;
 }
 
@@ -6558,8 +6582,7 @@ function absorbSourced(rec, dirs, ctx, rep = false) { // (rep: the command that 
       const e = expandRefs(t2, ctx);
       for (const d of [...dirs]) {
         const nd = isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e);
-        if (dirs.includes(nd)) continue;
-        if (dirs.length < MAX_LINE_DIRS) dirs.push(nd); else { ctx.dynamic = true; ctx.dirsFull = true; } // (#1715, as in collectDirs)
+        if (!addLineDir(dirs, nd, false, ctx)) ctx.dynamic = true; // (#1715: every directory a sourced file leads to counts against the cap, an absolute one too)
       }
     }
   }
@@ -6854,8 +6877,8 @@ function evaluateBashForFilesFrame(command, opts) {
   if (Object.keys(ctx.vars).length && setsAdmin(substVars(flat, ctx.vars, ctx.budget), ctx.platform)) return deny('the command sets PIPELINE_ADMIN through a variable; only the owner may set it, when launching Claude Code');
   const dirs = collectDirs(cmds, ctx);
   const cwdDirs = collectDirs(cmds, ctx, true);
-  // (R17-F7: a rerun starts with the directories a later sourced file moved the shell to. #1715: one that does not fit makes the list full, as in collectDirs)
-  for (const d of seedDirs) for (const list of [dirs, cwdDirs]) { if (list.includes(d)) continue; if (list.length < MAX_LINE_DIRS) list.push(d); else ctx.dirsFull = true; }
+  // (R17-F7: a rerun starts with the directories a later sourced file moved the shell to; they are resolved paths, so each is kept, #1761)
+  for (const d of seedDirs) for (const list of [dirs, cwdDirs]) addLineDir(list, d, true, ctx);
   const dirs0 = dirs.slice();
   const startUnknownAll = ctx.unknownAll === true;
   const frame = newWriteFrame(cmds, {
@@ -7165,7 +7188,7 @@ function evaluateBashForFilesFrame(command, opts) {
       countRerun(ctx.budget);
       ctx.budget.writtenOk = new Set(); ctx.budget.startupOk = new Set(); ctx.budget.implicitStartup = new Map(); // (a verdict cached with the first state is not the verdict for this one)
       const at = ctx.frames.indexOf(frame);
-      const r = evaluateBashForFilesUnchecked(command, { ...opts0, _reseeds: reseeds + 1, _seedDirs: unique([...seedDirs, ...gained]), ...(moved || poisoned || unknownCwd() ? { _unknownCwd: true, _unknownSeeded: true } : {}), ...(poisoned ? { _unknownAll: true, _srcChanged: [...ctx.srcChanged], _unknown: [...ctx.pickUnknown] } : {}), _frames: ctx.frames.slice(0, at).map((f) => ({ ...f, recs: [...f.recs] })) });
+      const r = evaluateBashForFilesUnchecked(command, { ...opts0, _reseeds: reseeds + 1, _seedDirs: unique([...seedDirs, ...gained]), ...(ctx.dirsFull ? { _dirsFull: true } : {}), ...(moved || poisoned || unknownCwd() ? { _unknownCwd: true, _unknownSeeded: true } : {}), ...(poisoned ? { _unknownAll: true, _srcChanged: [...ctx.srcChanged], _unknown: [...ctx.pickUnknown] } : {}), _frames: ctx.frames.slice(0, at).map((f) => ({ ...f, recs: [...f.recs] })) });
       if (r.decision === 'deny') return deny(`${r.reason} (judged again from the directory a file later on the line moves the shell to: a loop or a function runs the earlier files again there)`);
     }
   } else {
@@ -7326,9 +7349,12 @@ function evaluateBashForFilesFrame(command, opts) {
     const ups = (w) => (typeof w === 'string' ? braceExpand(expandRefs(w, ctx), ctx).split(/\s+/).map((x) => (x && !isAbs(toPosix(x)) && !/^~(?:\/|$)/.test(x) ? toPosix(x).split('/').filter((s) => s === '..').length : 0)) : [0]);
     let cdUps = 0;
     let writeUps = 0;
+    let writes = false; // (#1752: with nothing on the line that may write, nothing can climb back into a protected directory: no walk)
     for (const [ci, c] of cmds.entries()) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
-      for (const r of writeTargetsOf(c, cmds[ci + 1])) {
+      const targets = writeTargetsOf(c, cmds[ci + 1]);
+      if (targets.length || c.wrapperOuts?.length || (c.argv.length && !CD_CMDS.has(baseOf(c.argv[0])) && !isReadOnly(c, ctx))) writes = true;
+      for (const r of targets) {
         if (r.dir && r.layout === 'prefix' && !r.strict) continue; // (#991 Rule C: npm writes nothing into its --prefix: the unknown-directory rules below ask a file's questions)
         writeUps = Math.max(writeUps, ...ups(r.target));
         // (a relative target that still holds a run-time part may climb as far as it likes)
@@ -7339,7 +7365,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (CD_CMDS.has(baseOf(c.argv[0]))) cdUps += Math.max(baseOf(c.argv[0]) === 'cd..' ? 1 : 0, ...c.argv.slice(1).flatMap(ups));
       else if (!isReadOnly(c, ctx)) writeUps = Math.max(writeUps, ...c.argv.slice(1).flatMap((w) => ups(w.replace(/^-{0,2}[\w-]+=/, ''))));
     }
-    const depth = writeUps > 0 || cdUps > 0 ? writeUps + cdUps : 0;
+    const depth = writes && (writeUps > 0 || cdUps > 0) ? writeUps + cdUps : 0;
     const below = [];
     if (depth > 0) {
       let level = ctx.lexRoots.filter((r) => Array.isArray(ctx.readDir(r)));
