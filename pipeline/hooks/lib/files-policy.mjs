@@ -8126,8 +8126,8 @@ function evaluateBashForFilesFrame(command, opts) {
       if (specs.length && specs.every((s) => s.magic?.has('exclude'))) specs.push(gitPathspec('.')); // (exclusions alone: git takes everything else under `.`)
       if (flags.some((f) => /^--pathspec-fr/.test(f))) specs.push(gitPathspec(':/'));
       // (--literal-pathspecs turns magic off, so `:archive` is a file name: each word is read literally too)
-      // #1722: the global switch or its variable (on the line, in any spelling and with any value) makes every pathspec read in any case
-      const anyCase = args.slice(0, i).includes('--icase-pathspecs') || lineTouches(['GIT_ICASE_PATHSPECS'], cmds, ctx);
+      // #1722: the global switch or its variable (on the line or already exported, in any spelling and with any value) makes every pathspec read in any case
+      const anyCase = args.slice(0, i).includes('--icase-pathspecs') || ctx.env.GIT_ICASE_PATHSPECS !== undefined || lineTouches(['GIT_ICASE_PATHSPECS'], cmds, ctx);
       return pos.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds, anyCase));
     }
     const srcs = pos.slice(0, -1);
