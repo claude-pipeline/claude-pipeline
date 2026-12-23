@@ -2839,6 +2839,11 @@ test('#1715 a line that moves through more directories than the guard follows is
   }
   // (at the cap nothing is dropped, so an ordinary write is judged where it lands)
   assert.equal(bash(`${abs(31)}echo x > out.txt`), 'allow');
+  // a directory only a command's own option names does not move the shell: however many there are, the line's directory stays known (failure: an ordinary write after six `git -C` is refused)
+  const many = `${['api', 'web', 'core', 'tools', 'docs'].map((d) => `git -C ${d} status --short; `).join('')}git -C cli status --short`;
+  for (const l of [`${many} > status.txt`, `${many}; cd app; echo x > out.txt`, `${many}; cd app; env -C sub script -q x.log ls`]) assert.equal(bash(l), 'allow', l);
+  // (and a cd after them is still judged: failure: the full list of option directories crowds out the folder the shell walks into)
+  assert.equal(bash(`${many}; ${into}echo x > a.mjs`, home), 'deny');
   // the cds of a sourced file fill the same list: the folder it ends in is the dropped one
   const files = { '/repo/fill.sh': `${abs(40)}cd ~/.claude/pipeline\n` };
   const opts = { existsSync: (p) => p in files, readText: (p) => files[p] ?? null };

@@ -4585,8 +4585,9 @@ const MAX_LINE_DIRS = 32;
 // cdOnly: the directories a cd / pushd leads to (where the shell can be), without those only a command option names (git -C DIR, tar -C DIR ...)
 function collectDirs(cmds, ctx, cdOnly = false) {
   const dirs = [ctx.cwd];
-  // Why: a directory past the cap is one the line may be in that no check below reads: the line's directory is unknown from here (unknownCwd), so it is also judged from the protected directories (#1715)
-  const keep = (d) => { if (dirs.includes(d)) return; if (dirs.length < MAX_LINE_DIRS) dirs.push(d); else ctx.dirsFull = true; };
+  // Why: a directory the shell walks into past the cap is one the line may be in that no check below reads: the line's directory is unknown from here (unknownCwd), so it is also judged from the protected
+  // directories (#1715). One only a command option names does not move the shell, so only the cd-only list says so
+  const keep = (d) => { if (dirs.includes(d)) return; if (dirs.length < MAX_LINE_DIRS) dirs.push(d); else if (cdOnly) ctx.dirsFull = true; };
   const addDir = (e, globAt = -1) => {
     for (const d of [...dirs]) {
       // (a cd target with glob-looking parts that leads to exactly one existing directory is that directory)
@@ -6735,7 +6736,13 @@ function evaluateBashForFilesFrame(command, opts) {
   const dirs = collectDirs(cmds, ctx);
   const cwdDirs = collectDirs(cmds, ctx, true);
   // (R17-F7: a rerun starts with the directories a later sourced file moved the shell to. #1715: one that does not fit makes the list full, as in collectDirs)
-  for (const d of seedDirs) for (const list of [dirs, cwdDirs]) { if (list.includes(d)) continue; if (list.length < MAX_LINE_DIRS) list.push(d); else ctx.dirsFull = true; }
+  for (const d of seedDirs) {
+    if (!dirs.includes(d) && dirs.length < MAX_LINE_DIRS) dirs.push(d);
+    if (cwdDirs.includes(d)) continue;
+    if (cwdDirs.length < MAX_LINE_DIRS) cwdDirs.push(d); else ctx.dirsFull = true;
+  }
+  // (#1715: the directories of command options may have filled `dirs`: every one the shell can be in is read all the same, so it may hold up to twice the cap)
+  for (const d of cwdDirs) if (!dirs.includes(d)) dirs.push(d);
   const dirs0 = dirs.slice();
   const startUnknownAll = ctx.unknownAll === true;
   const frame = newWriteFrame(cmds, {
@@ -7275,7 +7282,7 @@ function evaluateBashForFilesFrame(command, opts) {
       }
     }
     const u = unique(out);
-    return u.length > 32 ? null : u;
+    return u.length > Math.max(32, base.length) ? null : u; // (a base over the cap, see collectDirs' callers: one reading each is no overflow)
   };
   // The directories a wrapper's own file may land in: those of the whole line, as a redirect's are; a literal `-C` of a wrapper that comes BEFORE it narrows them (`cd <protected> && env -C /tmp script -q x.log ls` writes /tmp/x.log).
   // null: it cannot be told (a `-C "$X"`, two of them, `sudo -D`): a relative name is then refused.
