@@ -199,6 +199,9 @@ const BOTH = [
   "cat ~/.claude/settings.json; node ~/.claude/pipeline/bin/pipeline.mjs job start x -- bash -c '(( x ))'",
   "cat ~/.claude/settings.json; git commit -q -m \"let $((1+1))\"",
   "cat ~/.claude/settings.json; cat > /tmp/f.md <<'E'\n(( x ))\nE\nEDITOR='sh /tmp/f.md' git commit",
+  "cat ~/.claude/settings.json; cat > /tmp/f.md <<'E'\n(( x ))\nE\nx=${EDITOR:=/tmp/f.md}; git commit -m x",
+  "cat ~/.claude/settings.json; python3 - <<'E'\nfrom os import execlp\nprint((1))\nE",
+  "cat ~/.claude/settings.json; jq -rn '\"(( x ))\"' > /tmp/f.md",
   "cat ~/.claude/settings.json; cat > /tmp/f.md <<'E'\n(( x ))\nE\nnode -e 'require(\"child_\"+\"process\")[\"ex\"+\"ecSync\"](\"sh /tmp/f.md\")'",
 ];
 // denied by main from the home directory (a relative path there reaches the protected folders)

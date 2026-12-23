@@ -2517,6 +2517,12 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
     `${R}${heredoc359('cat > /tmp/a.md', 'let x')}\nuniq /tmp/a.md`,
     `${R}${heredoc359('cat > /tmp/f.ts', 'let a = ((1))')}\nnpx tsc --noEmit -p tsconfig.json`,
     `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\nnode /tmp/f.mjs > /tmp/out.log`,
+    // listed imports, a written test file's own imports, and output that only a lister reads
+    `${R}${heredoc359('python3 -', 'import json, re as r\nfrom pathlib import Path\nprint((1))')}`,
+    `${R}node -e 'const fs = require("node:fs"); require("./a.json"); let a = ((1))'`,
+    `${R}${heredoc359('cat > /tmp/f.test.ts', 'import { test } from "vitest";\nimport { a } from "../a";\nlet b = ((1))')}\nnpx vitest run /tmp/f.test.ts`,
+    `${R}git commit -q -m "fix: let the reader retry" 2>&1 | tail -3`,
+    `${R}rg -n '((x))' notes.md | head -5`,
   ].filter((cmd) => bash(cmd) !== 'allow');
   assert.deepEqual(refused, []);
 });
@@ -2569,11 +2575,30 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     `${data('/tmp/f.ts')}\nnpx eslint -f json -o /tmp/f.sh /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx eslint --output-file=/tmp/f.sh /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx vitest run --outputFile=/tmp/f.sh`, `${data('/tmp/f.ts')}\nnpx vitest list --json=/tmp/f.sh`,
     `${data()}\ngit add -e`, `${data()}\ngit add -p`, `${data()}\ngit commit -t /tmp/f.txt`, `${data()}\ngit commit -qe -m x`, `${data()}\ngit commit --templ=/tmp/f.txt`, `${data()}\ngit stash show -p --output=/tmp/f.sh`,
     `${data()}\nrg --hostname-bin /tmp/f.txt x`, `${data()}\nfile -C -m /tmp/f.txt`,
+    // program text the guard sees: an import that is not on the short list, or a way round one
+    ...['from os import execlp', 'import os\nvars(os)["sys" + "tem"]', 'from pathlib import os', 'import shutil', 'if 1: import json', 'from json import *', 'import sys\nsys.modules', 'import pathlib\npathlib.os', 'e = exec', '().__class__', 'ｅxec("1")', '# coding: utf-7', 'globals()', 'locals()']
+      .map((code) => `${R}${heredoc359('python3 -', `${code}\nprint((1))`)}`),
+    ...['import v from "node:vm"', 'import x from "child\\x5fprocess"', 'const r = require; r("vm")', 'require("module")', 'export * from "vm"', 'export { "a" as b } from "vm"', 'await import("fs")', 'import.meta', '\\u0072equire("vm")', '({}).constructor', 'process.getBuiltinModule("vm")', 'process.execve("/bin/sh")']
+      .map((code) => `${R}${heredoc359('node -', `${code}\nlet a = ((1))`)}`),
+    `${R}${CLI_359} job start t -- node -e 'require("vm"); let a = ((1))'`,
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'import "./x.mjs";\nlet a = ((1))')}\nnode /tmp/f.mjs`, `${R}${heredoc359('cat > /tmp/f.test.mjs', 'import { test } from "node:test";\nlet a = ((1))')}\nnode --test /tmp/f.test.mjs`,
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'import v from "vm";\nlet a = ((1))')}`,
+    // program text the guard does not see: piped in, expanded, written by another command, or run by the other interpreter
+    `${R}${heredoc359('cat', 'let a = ((1))').replace("\n", " | node\n")}`, `${data('/tmp/f.mjs', 'let a = ((1))')}\necho 'x' | node`, `${data('/tmp/f.mjs', 'let a = ((1))')}\nnode -e "$x"`,
+    `${data('/tmp/f.mjs', 'let a = ((1))')}\necho 'x' > /tmp/g.mjs; node /tmp/g.mjs`, `${R}cat <<'E' | tr a b > /tmp/f.mjs\nlet a = ((1))\nE\nnpx vitest run x`,
+    `${data('/tmp/f.py', 'require("vm") // ((1))')}\nnode /tmp/f.py`, `${data('/tmp/f.mjs', 'let a = ((1))')}\npython3 /tmp/f.mjs`,
+    // an expansion that assigns
+    `${data()}\nx=\${EDITOR:=/tmp/f.txt}; git commit -m x`, `${data()}\nx="\${EDITOR:=/tmp/f.txt}"; git commit -m x`, `${data()}\nx=\${EDITOR=/tmp/f.txt}; git commit -m x`, `${data()}\nx=\${a[$i]:=1}; git commit -m x`,
+    // words that leave a message command as output: into a file, or down a pipe to anything but a lister
+    ...[`jq -rn '"(( x ))"' > /tmp/f.md`, `gh pr view 1 --json body -q '"((x))"' > /tmp/f.txt`, `rg -r '((x))' y notes.md > /tmp/f.txt`, `jq -rn '"(( x ))"' | node /tmp/x.mjs`, `(jq -rn '"(( x ))"') | node /tmp/x.mjs`,
+      `jq -rn '"(( x ))"' | cat > /tmp/f.md; npm test`, `jq -rn '"(( x ))"' | { cat; node /tmp/x.mjs; }`, `git commit -q -m "let x" > /tmp/f.md; npm test`, `grep -o 'let x' n.md > /tmp/f.md; npm test`]
+      .map((line) => `${R}${line}`),
   ].filter((cmd) => !arithRefused(cmd));
   assert.deepEqual(allowed, []);
   // (refused by an earlier rule as well: pinned so that hiding never opens them)
   for (const cmd of [
     `${R}cat <<'E' | sh\n(( x ))\nE`, `${R}echo '(( x ))' | sh`, `${R}eval "$(cat <<'E'\n(( x ))\nE\n)"`, `${R}$(cat <<'E'\n(( x ))\nE\n)`, `${R}l=let; $l 'let x'`, `${R}echo '(( x ))'; $l y`, `${data()}\nfor x (1) . /tmp/f.txt`,
+    `${data()}\n: \${EDITOR:=sh /tmp/f.txt}; git commit`, `${data()}\necho "\${EDITOR::=sh /tmp/f.txt}"; git commit`, `${data()}\ngit commit -m x > \${EDITOR:=/tmp/o.log}`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
@@ -2583,6 +2608,7 @@ test('#359 PR B hiding words in quoted data stays linear', () => {
     ['let lines', `${READ_359}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))\n'.repeat(12_800))}`],
     ['a ( run', `${READ_359}${heredoc359('cat > /tmp/f.mjs', '('.repeat(190_000))}`],
     ['-lt words', `${READ_359}echo '${' -lt'.repeat(48_000)}'`],
+    ['listed imports', `${READ_359}${heredoc359('cat > /tmp/f.mjs', `${'import "fs";\n'.repeat(12_000)}let a = ((1))`)}`],
   ]) {
     assert.ok(command.length < 200_000, what);
     const t0 = Date.now();

@@ -2792,8 +2792,49 @@ const PACKAGE_JSON = /(?:^|[/\\])package\.json$/i; // (npm runs its scripts in a
 const SPAWNS = /child_process|execSync|execFile|spawn|subprocess|popen|\bos\.exec|\bpty\b|\bsystem\b/i;
 // ... or reaches one through a computed name: attribute or module lookup, evaluated text, `require` / `import` of anything but one plain literal. A name built from pieces in other ways (an alias of require, Reflect.get) is the accepted risk
 // (#373), not covered. Every branch is linear: no nested quantifier, and a literal's scan ends at its next quote.
-const COMPUTED = /getattr|__import__|importlib|\beval\s*\(|(?<![\w$.])exec\s*\(|\bnew\s+Function\b|\bFunction\s*\(|\b(?:require|import)\s*\((?!\s*(?:'[^'\\\n]*'|"[^"\\\n]*"|`[^`\\$\n]*`)\s*\))|process\.binding|\bprocess\s*\[|\bglobalThis\s*\[/;
+const COMPUTED = /getattr|__import__|importlib|\beval\s*\(|(?<![\w$.])exec\s*\(|\bnew\s+Function\b|\bFunction\s*\(|\b(?:require|import)\s*\((?!\s*(?:'[^'\\\n]*'|"[^"\\\n]*"|`[^`\\$\n]*`)\s*\))|process\.binding|\bprocess\s*\[|\bglobalThis\s*\[|\bexec(?:l|le|lp|lpe|v|ve|vp|vpe)\b|__dict__|\bvars\s*\(|\bglobals\s*\(|\blocals\s*\(|__builtins__|sys\s*\.\s*modules|constructor|getBuiltinModule|mainModule|\bdlopen\b|\b_load\b|_linkedBinding|startfile/;
 const reachesSpawn = (text) => SPAWNS.test(text) || COMPUTED.test(text);
+// Those two name ways out and can always miss one, so program text the guard can read is safe only when EVERY import is on a short list. JavaScript: a static import or a `require` of one plain literal; a file that is only written
+// (node runs no file on the line) may also import its neighbours and the test libraries.
+const JS_MODULE = /^(?:node:)?(?:fs|path|url|util|assert|os|crypto)$/;
+const JS_WRITTEN_MODULE = /^(?:(?:\.\.?|@)\/[\w./@-]*|vitest|react|@testing-library\/[\w/-]+|node:test)$/;
+const JS_REQUIRE = /require\s*\(\s*(['"`])([^'"`\\\n$]*)\1\s*\)/y;
+const JS_IMPORT = /import(?![\w$])([\w$\s{},*]{0,600})(['"])([^'"\\\n]*)\2/y; // (the bound keeps a run of `import` words linear)
+const JS_EXPORT_LIST = /export\s*(?:type\b\s*)?[{*/]/y; // (`export … from` imports: a list or star export is not read at all)
+const matchAt = (re, text, index) => { re.lastIndex = index; return re.exec(text); };
+const jsImportsOk = (text, written) => {
+  if (/\\u/.test(text)) return false; // (`require` is `require`)
+  for (const { 0: word, index } of text.matchAll(/\b(?:import|require|export)\b/g)) {
+    if (word === 'export') { if (matchAt(JS_EXPORT_LIST, text, index)) return false; continue; }
+    const m = matchAt(word === 'require' ? JS_REQUIRE : JS_IMPORT, text, index);
+    if (!m || (word === 'import' && m[1].trim() !== '' && !/(?<![\w$])from\s*$/.test(m[1]))) return false;
+    const module = m[word === 'require' ? 2 : 3];
+    if (!JS_MODULE.test(module) && !(word === 'require' && module.endsWith('.json')) && !(written && JS_WRITTEN_MODULE.test(module))) return false;
+  }
+  return true;
+};
+// Python: `import a, b as c` / `from a import b` of the listed modules, and nothing that reaches past them (a coding comment re-reads the file; exec / eval as a value; a module another one carries; frames; dunder names)
+const PY_MODULE = /^(?:json|re|sys|io|pathlib|collections|textwrap|datetime|math|itertools|glob|difflib|hashlib)$/;
+const PY_PAST = /^[ \t\f]*#.*?coding[:=]|\\\n|\b(?:exec|eval)\b|\.\s*(?:_?os|builtins|modules)\b|\bf_(?:globals|builtins|locals)\b|_getframe/m;
+const pyImportsOk = (text) => !PY_PAST.test(text)
+  && !(text.match(/\w+/g) ?? []).some((w) => w.startsWith('__') && w.endsWith('__') && !/^__(?:name|file|main|init|doc)__$/.test(w))
+  && text.split(/[;\n]/).every((statement) => {
+    if (!/\bimport\b/.test(statement)) return true;
+    const line = statement.split('#')[0].trim();
+    const head = /^(?:from\s+(\w+)\s+)?import\s+/.exec(line);
+    return head !== null && (head[1] === undefined || PY_MODULE.test(head[1])) && line.slice(head[0].length).split(',').every((piece) => {
+      const name = /^(\w+)(?:\s+as\s+\w+)?$/.exec(piece.trim())?.[1];
+      return name !== undefined && (head[1] === undefined ? PY_MODULE.test(name) : !/^(?:_|(?:os|sys|builtins|modules)$)/.test(name));
+    });
+  });
+const programTextOk = (text, python, written) => {
+  const t = text.normalize('NFKC'); // (Python reads a full-width letter in a name as the plain one)
+  return !reachesSpawn(t) && (python ? pyImportsOk(t) : jsImportsOk(t, written));
+};
+// An expansion that assigns (`${X=w}`, `:=`, `::=`, with flags or a subscript) can set an exported name: a brace expansion that holds a `=`, a flag, a nested one, or is very long, is doubt
+const ASSIGNING_EXPANSION = /\$\{[($]|\$\{(?:[^}={\n]{0,200}[={]|[^}={\n]{200})/;
+// The word after a pipe
+const PIPED_TO = /\s*([^\s;&|<>()]*)/y;
 const PROGRAM_SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
 // Names whose value makes a program run or load something, or steers the shell itself (with PROGRAM_ENV and EDITOR_ENV)
 const LOADER_ENV = /^(?:BASH_ENV|ENV|ZDOTDIR|SHELL|SHELLOPTS|BASHOPTS|IFS|PATH|path|FPATH|fpath|CDPATH|cdpath|MODULE_PATH|module_path|HOME|XDG_\w*|PROMPT_COMMAND|PS4|NULLCMD|READNULLCMD|TMPPREFIX|BROWSER|LESSOPEN|LESSCLOSE|PERL5\w*|RUBY\w*|JAVA_TOOL_OPTIONS|RIPGREP_\w*|(?:npm_|NPM_|PYTHON|NODE_|GIT_|GH_|LD_|DYLD_)\w*|\w*(?:PAGER|EDITOR|VISUAL))$/;
@@ -2924,6 +2965,36 @@ function literalSpans(s) {
   }
   return out;
 }
+// Every program text on the line is one the guard can read and passes programTextOk: an inline program is one literal word, a program on stdin is that command's own quoted here-document and nothing else, a source file is written by
+// `cat` from a here-document and nothing else, and each interpreter runs its own language. `bodies[i]` belongs to `readers[i]`.
+function programTextsOk(raw, cmds, ctx, readers, bodies) {
+  const argvs = new Map(cmds.map((c) => [c, pipelineCall(c, ctx) ? c.argv.slice(c.argv.indexOf('--') + 1 || c.argv.length) : c.argv])); // (`job start NAME -- CMD…` runs CMD)
+  const runsFile = (a) => a.length > 1 && !['-', '-c', '-e', '-p', '--eval', '--print', '--check'].includes(a[1]);
+  let written = true;
+  for (const a of argvs.values()) {
+    const name = bareName(a[0] ?? '');
+    if (name === 'node' && runsFile(a)) {
+      written = false;
+      if (a.slice(1).some((w) => /\.py$/i.test(w) || (/[*?[{]/.test(w) && !/\.[cm]?[jt]sx?$/.test(w)))) return false;
+    }
+    if (/^python3?$/.test(name) && runsFile(a) && a.slice(1).some((w) => /\.[cm]?[jt]sx?$/i.test(w))) return false;
+  }
+  return cmds.every((c) => {
+    const argv = argvs.get(c);
+    const redirects = c.redirects ?? [];
+    const own = bodies.filter((_, i) => readers[i] === c);
+    // (zsh reads a pipe and every input redirect of one command as one stream, so the body is the whole of it only with neither)
+    const onlyBodies = own.length > 0 && !/^\|/.test(c.sep ?? '') && redirects.every((r) => !['<', '<<<', '<&', '<>'].includes(r.op));
+    const python = /^python3?$/.test(bareName(argv[0] ?? ''));
+    const program = programArg({ argv });
+    if (program === 2 && !(literalSpans(c.raw).some(([x, y]) => c.raw.slice(x, y) === argv[2]) && programTextOk(argv[2], python, false))) return false;
+    if (program === 0 && !(argv === c.argv && onlyBodies && own.every(([a, b, quoted]) => quoted && programTextOk(raw.slice(a, b), python, false)))) return false;
+    const sources = writeTargetsOf(c).filter(fileTarget).filter((t) => PROGRAM_SOURCE.test(t.target));
+    if (!sources.length) return true;
+    return bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-') && onlyBodies
+      && own.every(([a, b, quoted]) => { const text = raw.slice(a, b); return (quoted || !/[$`\\]/.test(text)) && sources.every((t) => programTextOk(text, /\.py$/i.test(t.target), written)); });
+  });
+}
 // { text: the line with the words hidden, tiles: command -> [start, end] on the line }, or null when nothing is hidden
 function maskData(raw, cmds, ctx) {
   if (hideWords(raw) === raw) return null; // (nothing to hide: most lines)
@@ -2934,9 +3005,22 @@ function maskData(raw, cmds, ctx) {
   if (programs && reachesSpawn(raw)) return null; // (a program on the line could run any text of the line)
   const spans = /<</.test(raw) ? cmds.heredocSpans : [];
   if (!Array.isArray(spans)) return null;
+  // the line outside its here-document bodies
+  const outside = spans.reduce((out, [a, b], i) => out + raw.slice(i ? spans[i - 1][1] : 0, a), '') + raw.slice(spans.at(-1)?.[1] ?? 0);
+  const expanding = blankQuoted(outside, true); // (single-quoted text and a quoted body do not expand)
+  if (expanding === null || [expanding, ...spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b))].some((t) => ASSIGNING_EXPANSION.test(t))) return null;
+  // (the bodies are matched to their readers by order, which holds for one body or for bodies all at the top level)
+  const here = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<' || r.op === '<<-').map(() => c));
+  if (here.length !== spans.length || (spans.length > 1 && here.some((c) => (c.depth ?? 0) !== 0))) return null;
+  if (!programTextsOk(raw, cmds, ctx, here, spans)) return null;
+  const code = blankQuoted(outside);
+  const onward = code === null || cmds.some((c) => /^\|/.test(c.sep ?? '') && writeTargetsOf(c).some(fileTarget))
+    || [...code.matchAll(/(?<![|>])\|&?(?!\|)/g)].some((m) => !LISTERS.has(bareName(matchAt(PIPED_TO, code, m.index + m[0].length)[1])));
+  // a command's output leaves the terminal: into its own file, or down a pipe to anything but a lister
+  const leaves = (c) => onward || writeTargetsOf(c).some(fileTarget);
   const edits = [];
   const readers = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<').map(() => c));
-  const okReader = (c) => (bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-')) || programArg(c) === 0 || (bareName(c.argv[0]) === 'git' && gitSub(c.argv) === 'commit');
+  const okReader = (c) => (bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-')) || programArg(c) === 0 || (bareName(c.argv[0]) === 'git' && gitSub(c.argv) === 'commit' && !leaves(c)); // (git prints the subject back)
   // With a program on the line, a body `cat` writes out is data only as that program's own source: a .md or .txt file can be handed to a shell by a name the text check does not see. A program's own output file is its business,
   // unless `cat` names no file of its own (then the body goes down a pipe).
   const sourceOnly = (c) => writeTargetsOf(c).filter(fileTarget).every((t) => PROGRAM_SOURCE.test(t.target));
@@ -2970,8 +3054,8 @@ function maskData(raw, cmds, ctx) {
   for (const [c, [a]] of at === raw.length ? tiles : []) {
     const program = programArg(c) === 2;
     const name = bareName(c.argv[0]);
-    // (the words after a `--` are a command, not a message; echo's words are its output, which the line may hand on: not hidden)
-    const message = pipelineCall(c, ctx) ? !c.argv.includes('--') : (LISTERS.has(name) && name !== 'echo') || name === 'jq' || name === 'gh' || (name === 'git' && gitSub(c.argv) === 'commit');
+    // (the words after a `--` are a command, not a message; echo's words are its output, which the line may hand on: not hidden. Nor are another command's once its output leaves the terminal: `jq -n`, `gh -q` and `rg -r` print their words)
+    const message = pipelineCall(c, ctx) ? !c.argv.includes('--') && !leaves(c) : ((LISTERS.has(name) && name !== 'echo') || name === 'jq' || name === 'gh' || (name === 'git' && gitSub(c.argv) === 'commit')) && !leaves(c);
     if (!program && !message) continue;
     // (a comment, a here-document or an expansion or escape outside single quotes: none of a message command's words is hidden, as maskQuotedLet reads it)
     if (message && ((c.redirects ?? []).some((r) => r.op === '<<') || (blankQuoted(c.raw) ?? '#').includes('#'))) continue;
