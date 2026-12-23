@@ -18,7 +18,7 @@
 // ancestor process); commands that unset or override CLAUDECODE are denied here.
 import fs from 'node:fs';
 import { frontmatterHooksValue } from './frontmatter.mjs';
-import { SQL_UNKNOWN_VAR } from './sql-clients.mjs';
+import { SQL_UNKNOWN_VAR, SQL_CLIENT_NAMES, sqlFamilyOf } from './sql-clients.mjs';
 import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames } from './package-scripts.mjs';
 import os from 'node:os';
 import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, loopHeadWords, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
@@ -2043,9 +2043,25 @@ function loopHeadersLiteral({ m, heads, long }) {
 // target or a wrapper's own output file (`time -o`, `script`) and its directory, or in a word naming a script the line runs keeps the refusal.
 function loopStandDownUnsafe(cmds, ctx) {
   return cmds.some((c) => {
-    const words = [...(isReadOnly(c, ctx) && !CD_CMDS.has(baseOf(c.argv[0] ?? '')) ? [] : [...c.argv, ...Object.values(c.env ?? {})]), ...(c.redirects ?? []).map((r) => r.target ?? ''), ...(c.wrapperOuts ?? []).flatMap((o) => [o.target ?? '', o.chdir ?? '']), scriptFileOf(c.argv)?.file ?? ''];
+    const literal = literalSqlWord(c, ctx);
+    const words = [...(isReadOnly(c, ctx) && !CD_CMDS.has(baseOf(c.argv[0] ?? '')) ? [] : [...c.argv.filter((w) => !literal(w)), ...Object.values(c.env ?? {})]), ...(c.redirects ?? []).map((r) => r.target ?? ''), ...(c.wrapperOuts ?? []).flatMap((o) => [o.target ?? '', o.chdir ?? '']), scriptFileOf(c.argv)?.file ?? ''];
     return words.some((w) => runTime(String(w)));
   });
+}
+// #1686: an argument of a database client written as ONE single-quoted word is passed on as text (`$id` there is a SQL parameter). Says which argv words are such; every doubt answers no.
+function literalSqlWord(c, ctx) {
+  const no = () => false;
+  const cmd = c.argv[0] ?? '';
+  const client = cmd.startsWith('/') ? baseOf(cmd) : cmd;
+  if (!SQL_CLIENT_NAMES.has(client) || c.wrapped || c.spawn || c.viaRunner || ctx.shadowed?.has(c)) return no;
+  const raw = String(c.raw ?? '');
+  const spans = quoteSpans(raw);
+  // (a comment outside the quotes can hold a quoted twin of a word the shell expands)
+  if (!spans || /#/.test(spans.reduceRight((s, [a, b]) => s.slice(0, a) + ' ' + s.slice(b + 1), raw))) return no;
+  // (bounded by blanks: a whole word, which also rules out `$'…'`)
+  const whole = spans.filter(([a, b, q]) => q === "'" && /^[ \t\n]?$/.test(raw[a - 1] ?? '') && /^[ \t\n]?$/.test(raw[b + 1] ?? '')).map(([a, b]) => raw.slice(a + 1, b));
+  const count = (list, w) => list.filter((x) => x === w).length;
+  return (w) => count(whole, w) === count(c.argv, w) && sqlShellEscapes(w, { family: sqlFamilyOf(client) }).length === 0;
 }
 function loopNameRefused(cmds) {
   return cmds.some((c) => {
@@ -4688,15 +4704,26 @@ function assignReadings(command, opts) {
 }
 const SKIP_READING = new Set(['HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME']); // (collectVars never records these)
 
+const MAX_LINE_DIRS = 32;
 // Directories the command line may be operating in: the hook's cwd plus every `cd` target (chained ones too).
 // cdOnly: the directories a cd / pushd leads to (where the shell can be), without those only a command option names (git -C DIR, tar -C DIR ...)
 function collectDirs(cmds, ctx, cdOnly = false) {
   const dirs = [ctx.cwd];
-  const addDir = (e, globAt = -1) => {
+  // Why: a directory past the cap is one the line may be in that no check below reads: the line's directory is unknown from here (unknownCwd), so it is also judged from the protected directories (#1715)
+  // Why: `git -C a status; git -C b status` never runs in a/b: a directory only a command's own option names (optionOnly) is not joined to those of the other commands' options (own: this command's),
+  // or six of them would fill the list although the shell never moved
+  const optionOnly = new Set();
+  const keep = (d, own) => {
+    if (own) { if (!dirs.includes(d)) optionOnly.add(d); own.add(d); } else optionOnly.delete(d);
+    if (dirs.includes(d)) return;
+    if (dirs.length < MAX_LINE_DIRS) dirs.push(d); else ctx.dirsFull = true;
+  };
+  const addDir = (e, globAt = -1, own = null) => {
     for (const d of [...dirs]) {
+      if (own && optionOnly.has(d) && !own.has(d)) continue;
       // (a cd target with glob-looking parts that leads to exactly one existing directory is that directory)
       const nd = (globAt >= 0 && /[*?[(]/.test(e) ? resolveGlobCd(e, [d], ctx, cmds, globAt) : null) ?? (isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e));
-      if (!dirs.includes(nd) && dirs.length < 32) dirs.push(nd);
+      keep(nd, own);
       // Why: `cd -P link/..`, `set -P`, zsh chaselinks: a `..` after a symlink goes to the target's parent, not the link's: that reading is a directory the line may be in too
       if (/(?:^|\/)\.\.(?:\/|$)/.test(e) && !/[*?[(]/.test(e)) {
         let cur = isAbs(e) ? '/' : d;
@@ -4704,13 +4731,14 @@ function collectDirs(cmds, ctx, cdOnly = false) {
           if (seg === '' || seg === '.') continue;
           cur = seg === '..' ? pathsFor().dirname(realResolve(cur, ctx.api)) : pathsFor().join(cur, seg);
         }
-        if (!dirs.includes(cur) && dirs.length < 32) dirs.push(cur);
+        keep(cur, own);
       }
     }
   };
   for (const [ci, c] of cmds.entries()) {
     // commands that run relative to another directory: git -C DIR, tar -C DIR, unzip -d DIR, make -C DIR, cp -t DIR
-    if (!cdOnly) for (const b of baseDirsOf(c.argv)) addDir(expandRefs(b, ctx));
+    const own = new Set();
+    if (!cdOnly) for (const b of baseDirsOf(c.argv)) addDir(expandRefs(b, ctx), -1, own);
     // (a wrapper's -C DIR / --chdir DIR, `env -C DIR cp x link/state.json`: the parser unwraps `env`, so the directory is on the command, not in its argv)
     if (!cdOnly && typeof c.chdir === 'string') addDir(expandRefs(c.chdir, ctx));
     const cdName = cdNameOf(c.argv[0]);
@@ -6568,7 +6596,7 @@ function absorbSourced(rec, dirs, ctx, rep = false) { // (rep: the command that 
       for (const d of [...dirs]) {
         const nd = isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e);
         if (dirs.includes(nd)) continue;
-        if (dirs.length < 32) dirs.push(nd); else ctx.dynamic = true;
+        if (dirs.length < MAX_LINE_DIRS) dirs.push(nd); else { ctx.dynamic = true; ctx.dirsFull = true; } // (#1715, as in collectDirs)
       }
     }
   }
@@ -6727,6 +6755,7 @@ function evaluateBashForFilesFrame(command, opts) {
   ctx.ghLine = typeof command === 'string' ? command : ''; // (ghReadOnly: what the line says about gh's variables and configuration)
   ctx.assigned = assigningDefaults(typeof command === 'string' ? command : ''); // (and those of the line this text was made from: `: ${X:=w}; G=bash; $G $X`)
   for (const [n, ws] of opts._assigned ?? []) ctx.assigned.set(n, [...(ctx.assigned.get(n) ?? []), ...ws]);
+  ctx.dirsFull = opts._dirsFull === true; // (#1715: the line that runs this text had a full directory list, so where the text starts is not known either)
   const seedDirs = opts._seedDirs ?? [];
   const reseeds = opts._reseeds ?? 0;
   const unknownSeeded = opts._unknownSeeded === true; // (R18-F1: this pass was started unknown by the pass above, which runs the assumed-directory pass for it)
@@ -6862,7 +6891,8 @@ function evaluateBashForFilesFrame(command, opts) {
   if (Object.keys(ctx.vars).length && setsAdmin(substVars(flat, ctx.vars, ctx.budget), ctx.platform)) return deny('the command sets PIPELINE_ADMIN through a variable; only the owner may set it, when launching Claude Code');
   const dirs = collectDirs(cmds, ctx);
   const cwdDirs = collectDirs(cmds, ctx, true);
-  for (const d of seedDirs) { if (!dirs.includes(d) && dirs.length < 32) dirs.push(d); if (!cwdDirs.includes(d) && cwdDirs.length < 32) cwdDirs.push(d); } // (R17-F7: a rerun starts with the directories a later sourced file moved the shell to)
+  // (R17-F7: a rerun starts with the directories a later sourced file moved the shell to. #1715: one that does not fit makes the list full, as in collectDirs)
+  for (const d of seedDirs) for (const list of [dirs, cwdDirs]) { if (list.includes(d)) continue; if (list.length < MAX_LINE_DIRS) list.push(d); else ctx.dirsFull = true; }
   const dirs0 = dirs.slice();
   const startUnknownAll = ctx.unknownAll === true;
   const frame = newWriteFrame(cmds, {
@@ -6930,7 +6960,7 @@ function evaluateBashForFilesFrame(command, opts) {
   let dirWordsAt = -1;
   let dirWordsVal = false;
   const dirWords = () => { if (dirWordsAt !== dirs.length) { dirWordsVal = cmds.some((_, i) => dirLikeWord(cmds, i, ctx, dirs)); dirWordsAt = dirs.length; } return dirWordsVal; }; // (once per frame, again when a sourced cd added directories)
-  const unknownCwd = () => {
+  const cdUnknown = () => {
     if (assumedCwd) return false; // (a rerun that already assumes a directory: the unknown cd is what it stands for)
     if (opts._unknownCwd === true || ctx.sourcedCdUnknown || psCdHidden) return true;
     const KNOWN = new Set(['HOME', 'USER', 'LOGNAME']);
@@ -6971,7 +7001,8 @@ function evaluateBashForFilesFrame(command, opts) {
       return [...t.matchAll(/\$\{?(\w+)/g)].some((x) => unknownName(x[1]));
     });
   };
-  const withLineVars = (o, c = null) => ({ ...o, _cdpath: opts._cdpath === true || ctx.cdpath === true, _unknownCwd: unknownCwd(), _vars: { ...ctx.vars }, _keptVars: { ...(ctx.keptVars ?? {}) }, _unknown: new Set([...ctx.unknownVars, ...ctx.pickUnknown]), _unknownW: new Set(ctx.unknownVars), _srcChanged: taintClosure(ctx.srcChanged, cmds, c?.env ?? {}, newName, ctx.srcChanged.size > 0 || ctx.unknownAll), _unknownAll: ctx.unknownAll, _assigned: ctx.assigned });
+  const unknownCwd = () => cdUnknown() || (!assumedCwd && ctx.dirsFull === true); // (#1715: a full directory list is an unknown directory too)
+  const withLineVars = (o, c = null) => ({ ...o, _cdpath: opts._cdpath === true || ctx.cdpath === true, _unknownCwd: cdUnknown(), _dirsFull: !assumedCwd && ctx.dirsFull === true, _vars: { ...ctx.vars }, _keptVars: { ...(ctx.keptVars ?? {}) }, _unknown: new Set([...ctx.unknownVars, ...ctx.pickUnknown]), _unknownW: new Set(ctx.unknownVars), _srcChanged: taintClosure(ctx.srcChanged, cmds, c?.env ?? {}, newName, ctx.srcChanged.size > 0 || ctx.unknownAll), _unknownAll: ctx.unknownAll, _assigned: ctx.assigned });
 
   // A startup file is judged once per evaluation. It is marked first: a startup file that starts shells itself would be judged again and
   // again otherwise (a denial ends the whole evaluation, so marking before the verdict is safe).
@@ -7322,7 +7353,11 @@ function evaluateBashForFilesFrame(command, opts) {
   // by name); inline interpreter code is refused (it can build any name at run time). Child frames inherit the flag and judge their own text the same way.
   // (FP: any relative write, or a command that is not read-only, after such a cd; an absolute path outside the protected set and reads stay allowed.)
   // (a pass that only judges the earlier files again, R17-F7, does not run the line's own commands in every assumed directory once more: the first pass already did, with the unknown state it ended in)
+  let lastPass = () => null; // (the assumed-directory reruns of a line with a full list, run only when nothing else refuses it)
   if (unknownCwd() && !unknownSeeded) { // (R18-F1: also in a rerun that found the unknown state itself; a rerun seeded unknown by the pass above leaves it to that pass)    // (a script or fed file named relative to the unknown directory is judged where it may be: step 7 looks in the protected directories too; inline code is judged by its own text)
+    // Why: when only the full directory list brought the line here, "a cd into a directory known only at run time" would send the reader looking for a cd that is not there (#1715)
+    const onlyFull = ctx.dirsFull === true && !cdUnknown();
+    const [when, fix] = onlyFull ? [`on a line that moves through more directories than the guard follows (${MAX_LINE_DIRS})`, '; split it into separate commands or use one absolute cd'] : ['after a cd into a directory known only at run time', ''];
     // Why: the directory may be BELOW a protected root (`cd $X` into ~/.claude/pipeline/hooks), where `echo x > ../guard.mjs` lands inside the root. With k = the `..` segments of the
     // relative write targets plus those of the `cd` steps, the line is also rerun with the cwd in each existing subdirectory of each protected root down to depth k (writes only).
     const ups = (w) => (typeof w === 'string' ? braceExpand(expandRefs(w, ctx), ctx).split(/\s+/).map((x) => (x && !isAbs(toPosix(x)) && !/^~(?:\/|$)/.test(x) ? toPosix(x).split('/').filter((s) => s === '..').length : 0)) : [0]);
@@ -7335,7 +7370,7 @@ function evaluateBashForFilesFrame(command, opts) {
         writeUps = Math.max(writeUps, ...ups(r.target));
         // (a relative target that still holds a run-time part may climb as far as it likes)
         const e = expandRefs(r.target ?? '', ctx);
-        if (/[`$]/.test(e) && !isAbs(toPosix(e)) && !/^~(?:\/|$)/.test(e) && (r.kind === 'wrapper' || !isFdDup(r, e))) return deny(r.kind === 'wrapper' ? `the command's wrapper (\`${r.wrapper}\`) writes a file at a relative path with a part only known at run time after a cd into a directory known only at run time, so the file it reaches cannot be checked; write the path out` : 'the command redirects output to a relative path with a part only known at run time after a cd into a directory known only at run time, so the file it reaches cannot be checked; write the path out');
+        if (/[`$]/.test(e) && !isAbs(toPosix(e)) && !/^~(?:\/|$)/.test(e) && (r.kind === 'wrapper' || !isFdDup(r, e))) return deny(`${r.kind === 'wrapper' ? `the command's wrapper (\`${r.wrapper}\`) writes a file at` : 'the command redirects output to'} a relative path with a part only known at run time ${when}, so the file it reaches cannot be checked; write the path out${fix}`);
       }
       if (!c.argv.length) continue;
       if (CD_CMDS.has(baseOf(c.argv[0]))) cdUps += Math.max(baseOf(c.argv[0]) === 'cd..' ? 1 : 0, ...c.argv.slice(1).flatMap(ups));
@@ -7351,7 +7386,7 @@ function evaluateBashForFilesFrame(command, opts) {
           for (const name of ctx.readDir(d) ?? []) {
             const sub = pathsFor().join(d, name);
             if (!Array.isArray(ctx.readDir(sub))) continue;
-            if (below.length >= MAX_BELOW_ROOT_DIRS) return deny('the command writes through a relative path with `..` after a cd into a directory known only at run time, and the protected directories hold too many subdirectories to check it in each; write the directory out');
+            if (below.length >= MAX_BELOW_ROOT_DIRS) return deny(`the command writes through a relative path with \`..\` ${when}, and the protected directories hold too many subdirectories to check it in each; write the directory out${fix}`);
             below.push(sub);
             next.push(sub);
           }
@@ -7359,13 +7394,23 @@ function evaluateBashForFilesFrame(command, opts) {
         level = next;
       }
       // (the listing ran out before depth k: a command on the line may make the directories a deeper cwd would need)
-      if (!level.length && cmds.some((c) => c.argv.length > 0 && MAKES_DIRS.has(baseOf(c.argv[0])))) return deny('the command writes through a relative path with `..` after a cd into a directory known only at run time, and the line may create directories below a protected one, so it cannot be checked; write the directory out');
+      if (!level.length && cmds.some((c) => c.argv.length > 0 && MAKES_DIRS.has(baseOf(c.argv[0])))) return deny(`the command writes through a relative path with \`..\` ${when}, and the line may create directories below a protected one, so it cannot be checked; write the directory out${fix}`);
     }
     const at = ctx.frames.indexOf(frame);
-    for (const d of unique([...assumedCwds(ctx), ...below])) {
-      countCdRun(ctx.budget);
-      const r = evaluateSameText(command, { ...opts, cwd: d, _assumedCwd: true, _writesOnly: true, _unknownCwd: false, _frames: ctx.frames.slice(0, at).map((f) => ({ ...f, recs: [...f.recs] })) });
-      if (r.decision === 'deny') return deny(`after a cd into a directory known only at run time, ${r.reason} (judged as if the directory were ${d})${ctx.bareCd ? BARE_CD_HINT : ''}`);
+    const outer = ctx.frames.slice(0, at).map((f) => ({ ...f, recs: [...f.recs] }));
+    const assumedPass = () => {
+      for (const d of unique([...assumedCwds(ctx), ...below])) {
+        countCdRun(ctx.budget);
+        const r = evaluateSameText(command, { ...opts, cwd: d, _assumedCwd: true, _writesOnly: true, _unknownCwd: false, _frames: outer.map((f) => ({ ...f, recs: [...f.recs] })) });
+        if (r.decision === 'deny') return deny(`${when}, ${r.reason} (judged as if the directory were ${d})${ctx.bareCd ? BARE_CD_HINT : ''}${fix}`);
+      }
+      return null;
+    };
+    // Why: the reruns cost several times the line's own checks, and only a refusal can come of them: a long `cd` chain the checks below refuse anyway need not pay for them (#1715)
+    if (onlyFull) lastPass = assumedPass;
+    else {
+      const refused = assumedPass();
+      if (refused) return refused;
     }
   }
 
@@ -7712,7 +7757,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return stack.length === 0;
   };
-  if (opts._writesOnly !== true && !cdUnsure && cmds.some(cdOf) && !unknownCwd()) {
+  if (opts._writesOnly !== true && !cdUnsure && cmds.some(cdOf) && !cdUnknown()) { // (#1715: a full list keeps this narrowed reading: it can pin a directory the list had no room for)
     if (!narrowShapes(cmds.filter((c) => !(c.depth > 0)))) narrowDirs.clear(); // (the commands inside a substitution are listed before the one that holds them)
   }
   // the command's own working directory, { ds, unknown }: its wrapper's directory (env -C DIR / --chdir, applied on top of the narrowed base), then git -C DIR / make -C DIR / tar -C DIR, each relative to the one
@@ -8138,15 +8183,41 @@ function evaluateBashForFilesFrame(command, opts) {
   const rsyncEmptiesHolder = (c, f) => {
     if (tooMany || opts._writesOnly === true) return false;
     if (rsyncDryRun(c)) return false; // (#1664: a preview deletes nothing)
-    if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, dirs, 'holder'));
+    const { ds, unknown } = dirsOf(c); // (#1667: the command's own folders, and the line's too when they are not known)
+    const from = unknown ? unique([...ds, ...dirs]) : ds;
+    if (f.rm || f.unknown) {
+      const sink = f.del || f.unknown ? null : rsyncReceiver(c, from);
+      return operandsOf(c).some((w) => w !== sink && m.pathHit(w, from, 'holder'));
+    }
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
       for (let i = r.pos.length - 1; i >= 1; i--) {
-        if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, dirs, 'holder'))) return true;
+        if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, from, 'holder'))) return true;
         if (!r.maybe.has(i)) break;
       }
       return false;
     });
+  };
+  // #1666: with --remove-source-files the destination only receives. That word, when it surely is no source too, nothing landing in it can replace the script, and every option is a known plain one
+  // (a backup, partial, temp or log option writes a second file elsewhere); else null (every word is then judged).
+  const rsyncReceiver = (c, from) => {
+    // (words the shell makes at run time: which one is last, or what a source is, cannot be told; a redefined rsync is not rsync)
+    if (c.fanWords || ctx.shadowed?.has(c) || unquotedGlob(c.raw) || /[{}]/.test(withoutQuotes(c.raw)) || c.argv.some((a) => /[{}]/.test(a) || RUNTIME_PART.test(a) || (a.startsWith('-') && a !== '--' && a !== '--remove-source-files' && !PLAIN_RSYNC.test(a)))) return null;
+    const words = wordsOf(c);
+    const r = rsyncOperands(words, ctx, c.quotedWords); // (with no run-time word, split and unsplit read the same)
+    const dest = r.pos[r.pos.length - 1];
+    if (r.pos.length < 2 || r.maybe.size || r.filesFrom || r.relative || words.filter((w) => w === dest).length !== 1) return null;
+    const replaces = r.pos.slice(0, -1).some((src) => {
+      const s = toPosix(src);
+      const b = posix.basename(trimSlashes(s));
+      // (#1696: a contents merge; `host:` and a bare `~+` stand for a folder the line does not name)
+      if (s.endsWith('/') || b === '.' || b === '..' || /^[^/]*:|^~[^/]*$/.test(s)) return true;
+      if (from.some((d) => posix.resolve(d, posix.dirname(s)) === posix.resolve(d, toPosix(dest)))) return true; // (a source taken from the destination: it does not only receive)
+      // (judged here: destsOf reads cp's options, so after `-t` or `--timeout 30` it misses where rsync lands)
+      const lands = `${trimSlashes(toPosix(dest))}/${b}`;
+      return m.pathHit(lands, from, 'holder');
+    });
+    return replaces ? null : dest;
   };
   // #1696: an rsync that deletes nothing still overwrites the script when it merges a folder's contents into a holder, as `cp -a SRC/. DEST/` does (#1607)
   const rsyncFillsHolder = (c) => {
@@ -8187,7 +8258,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // A reference no single command names lives in a heredoc body or in program text the shell parser cut into
   // pieces (a Python or JS one-liner): then every command on the line must be read-only.
   const unaccounted = protectedInRaw && !cmds.some((c) => names(c));
-  if (!mentioning.length && !unaccounted) return allow();
+  if (!mentioning.length && !unaccounted) return lastPass() ?? allow();
 
   // A read-only command can still feed a writer further down the pipe (find ... | xargs rm, ls ... | sh).
   // (#563: the word `parallel` / `xargs` in a quoted prose argument (a PR title in `pipeline summary --built "…"`) is data: quoted text of a plain data command is blanked)
@@ -8256,5 +8327,5 @@ function evaluateBashForFilesFrame(command, opts) {
       ? '; the only protected reference is a transcript path: copy it first (cp <transcript> "$TMPDIR/x.jsonl"; reading a copy is allowed) and pass the copy' : '';
     return deny(`${name} refers to a protected pipeline file (or the directory that holds it) and is not a read-only command (${PROTECTED_MSG}${literal})${copyAdvice}`);
   }
-  return allow();
+  return lastPass() ?? allow();
 }

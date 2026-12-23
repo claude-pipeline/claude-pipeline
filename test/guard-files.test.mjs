@@ -3032,6 +3032,58 @@ test('#1702 the value of install -g / -o / -m is no source; a word that may be o
   assert.equal(bash('install -m 644 -g deploy README.md .', { ...MAC, ...fake }), 'allow', 'macOS');
 });
 
+// #1667: failure caught = `cd /tmp/staging && rsync -a --delete /tmp/assets/ .`, an ordinary deploy into a staging folder, refused because the deleting rsync was judged in the folder the session started in; and, the
+// other way, reading the cd's folder where the cd is not sure (`;`, `||`, `cd -`, a folder only known at run time) would let a real deletion of the linked script's folder through.
+// #1666: failure caught = `rsync --remove-source-files /tmp/notes.txt .setup/` refused because the folder that only receives was judged as a source; and, the other way, leaving that word out where it may also be a
+// source, or where what lands there can replace the script, would let the script be removed or overwritten.
+test('#1667 #1666 a deleting rsync is judged in the folder it runs in, and a folder that only receives is no source', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  const verdicts = (cmds, opts = fake) => cmds.map((cmd) => [cmd, bash(cmd, opts)]);
+  const all = (cmds, verdict) => cmds.map((cmd) => [cmd, verdict]);
+  const open = ['cd /tmp/staging && rsync -a --delete /tmp/assets/ .', 'cd /tmp/staging && rsync -a --delete /tmp/assets/ ./'];
+  assert.deepEqual(verdicts(open), all(open, 'allow'));
+  const held = [
+    'cd /tmp/staging; rsync -a --delete /tmp/assets/ .', // the cd may have failed
+    'cd "$X" && rsync -a --delete /tmp/assets/ .',
+    'cd /tmp/staging || true; rsync -a --delete /tmp/assets/ .',
+    'cd /tmp/staging && cd - && rsync -a --delete /tmp/assets/ .',
+    `cd /tmp/staging && rsync -a --delete /tmp/assets/ ${M}/.setup/`,
+    'cd /tmp/staging && env -C "$D" rsync -a --delete /tmp/empty/ .setup/', // the folder is only known at run time: the session's folder counts too
+  ];
+  assert.deepEqual(verdicts(held), all(held, 'deny'));
+  const away = [`cd ${M} && rsync -a --delete /tmp/empty/ .setup/`, `cd ${M}/.setup && rsync -a --delete /tmp/empty/ .`]; // the cd leads INTO the repo
+  assert.deepEqual(verdicts(away, { ...fake, cwd: '/tmp' }), all(away, 'deny'));
+  // #1666
+  const rm = 'rsync -a --remove-source-files';
+  const received = [`${rm} /tmp/notes.txt .setup/`, `${rm} /tmp/notes.txt ${M}/.setup/`, `${rm} /tmp/a.txt /tmp/b.txt .setup/`, `${rm} -- /tmp/notes.txt .setup/`];
+  assert.deepEqual(verdicts(received), all(received, 'allow'));
+  const kept = [
+    `${rm} .setup/ /tmp/out/`, // the holder is the source
+    `${rm} /tmp/x/ .setup/`, `${rm} /tmp/x/. .setup/`, `${rm} '' .setup/`, `${rm} host: .setup/`, `${rm} ~+ .setup/`, // what lands cannot be told
+    `${rm} "$S" .setup/`, `${rm} /tmp/notes* .setup/`,
+    `${rm} /tmp/x/.setup .`, `${rm} /tmp/memory-sync.sh .setup/`, // lands as the holder, or as the script
+    `${rm} -t /tmp/memory-sync.sh .setup/`, `${rm} /tmp/memory-sync.sh .setup/ --timeout 30`, // (rsync's own words: -t takes no value, --timeout takes one)
+    'rsync -a --delete --remove-source-files /tmp/notes.txt .setup/', `rsync -a --delete /tmp/notes.txt --remove-source-files .setup/`,
+    `${rm} /tmp/notes.txt .setup/ /tmp/out/`, `${rm} /tmp/notes.txt .setup/ $X`, `${rm} /tmp/a {.setup/,/tmp/x/}`,
+    `${rm} --files-from=l /tmp .setup/`, `${rm} -R /tmp/notes.txt .setup/`, `${rm} /tmp/notes.txt /tmp/out --unknown-option .setup/`,
+    `${rm} "$D/notes.txt" .setup/`, `${rm} {/tmp/a,.setup/}`, `${rm} '/tmp/{a}' .setup/`, // a run-time word, or braces
+    `${rm} /tmp/x/.review .`, `${rm} -t /tmp/x/.review .`, // lands as a protected folder
+    `S=/tmp/notes.txt; ${rm} "$S" .setup/`,
+    `${rm} .setup/`, `${rm} .setup/ .setup/`, `${rm} .setup .setup`,
+    `${rm} .setup/notes.txt .setup/`, `${rm} .setup/notes.txt ${M}/.setup`, // the destination is where the source comes from
+    `echo /tmp/a | xargs ${rm} /tmp/notes.txt .setup/`, // xargs appends words: .setup/ is not the last
+    `rsync() { :; }; ${rm} /tmp/notes.txt .setup/`,
+    `${rm} --partial-dir=/tmp/p /tmp/notes.txt .setup/`, `${rm} -b /tmp/notes.txt .setup/`, // an option that is not a known plain one
+    `${rm} -- .setup/ /tmp/out/`, `${rm} -- /tmp/x/ .setup/`, `${rm} -- /tmp/notes.txt -b .setup/`, `${rm} -b -- /tmp/notes.txt .setup/`, // `--` changes nothing else
+  ];
+  // (a backup is a second file written: its folder is taken in the destination, not in the folder the command runs in, and its suffix can spell the script's name)
+  const backedUp = [`${rm} --backup-dir=.setup /tmp/staging/memory-sync.sh ${M}/`, `${rm} -b --backup-dir .setup /tmp/staging/memory-sync.sh ${M}/`, `${rm} -b --suffix=.sh /tmp/staging/memory-sync ${M}/.setup/`];
+  assert.deepEqual(verdicts(backedUp, { ...fake, cwd: '/tmp' }), all(backedUp, 'deny'));
+  assert.deepEqual(verdicts(kept), all(kept, 'deny'));
+});
+
 // #1605: failure caught = `git mv .setup .setup-old` moves the folder that holds a linked script (the scheduled link dangles) but movesHolder only judged commands named rm / rmdir / mv, and this one is named `git`.
 // The sources of a git mv (and the paths of git rm) are judged as for mv; git's own options and other git commands that merely name the folder stay open.
 test('#1605 git mv (and git rm) of the folder of a link target is refused; git add and unrelated git mv stay open', () => {
@@ -3086,6 +3138,44 @@ test('#1709 a plain unforced git mv of a wildcard into the folder of an existing
   assert.equal(bash(plain, two), 'deny', 'a second linked script in DEST is missing');
   const folder = { ...fake, readDir: (d) => (d === script ? [] : fake.readDir(d)) };
   assert.equal(bash(plain, folder), 'deny', 'the link target is a folder, not a plain file');
+});
+
+// #1715: failure caught = the list of folders a line may be in holds 32 and dropped the rest without a word, so a line with enough `cd`s (five relative ones double the list past 32)
+// that then walks into a protected folder wrote or removed there unjudged. A full list is an unknown directory: writes are refused, reads and test runs stay open.
+test('#1715 a line that moves through more directories than the guard follows is judged as one in an unknown directory', () => {
+  const home = { cwd: '/home/u' };
+  const rel = Array.from({ length: 5 }, (_, i) => `cd d${i}; `).join('');
+  const abs = (n) => Array.from({ length: n }, (_, i) => `cd /tmp/d${i}; `).join('');
+  const into = 'cd ~; cd .claude; cd pipeline; ';
+  for (const fill of [rel, abs(40)]) {
+    for (const w of ['echo x > a.mjs', 'rm -rf bin']) assert.equal(bash(`${fill}${into}${w}`, home), 'deny', `${fill}${into}${w}`);
+    for (const r of ['cat a.mjs', 'git status', 'npm test']) assert.equal(bash(`${fill}${r}`, home), 'allow', `${fill}${r}`);
+    const { reason } = evaluateBashForFiles(`${fill}${into}echo x > a.mjs`, { ...LINUX, ...home });
+    assert.match(reason, /more directories than the guard follows \(32\).*one absolute cd/);
+    assert.doesNotMatch(reason, /known only at run time/);
+  }
+  // (at the cap nothing is dropped, so an ordinary write is judged where it lands)
+  assert.equal(bash(`${abs(31)}echo x > out.txt`), 'allow');
+  // a directory only a command's own option names does not move the shell: however many there are, the line's directory stays known (failure: an ordinary write after six `git -C` is refused)
+  const many = `${['api', 'web', 'core', 'tools', 'docs'].map((d) => `git -C ${d} status --short; `).join('')}git -C cli status --short`;
+  for (const l of [`${many} > status.txt`, `${many}; cd app; echo x > out.txt`, `${many}; cd app; env -C sub script -q x.log ls`]) assert.equal(bash(l), 'allow', l);
+  // (and a cd after them is still judged: failure: the full list of option directories crowds out the folder the shell walks into)
+  assert.equal(bash(`${many}; ${into}echo x > a.mjs`, home), 'deny');
+  // so is the folder a later command's own option names, with room left or a full list (failure: it was dropped, so the write below it was read only against the other folders)
+  const optFill = Array.from({ length: 40 }, (_, i) => `git -C /tmp/d${i} status`).join('; ');
+  for (const pre of [many, optFill]) for (const w of ['cp /tmp/x pipeline/a.mjs', 'rm -rf pipeline']) assert.equal(bash(`${pre}; env -C ~/.claude ${w}`), 'deny', `${pre}; ${w}`);
+  // R2-B1: six `git -C` leave room for the folder a sourced file walks into (failure: the write in /tmp is refused as if its folder were unknown)
+  const enter = { existsSync: (p) => p === '/repo/enter.sh', readText: (p) => (p === '/repo/enter.sh' ? 'cd /tmp\n' : null) };
+  assert.equal(bash(`${many}; . /repo/enter.sh; echo x > out.txt`, enter), 'allow');
+  // the cds of a sourced file fill the same list: the folder it ends in is the dropped one
+  const files = { '/repo/fill.sh': `${abs(40)}cd ~/.claude/pipeline\n` };
+  const opts = { existsSync: (p) => p in files, readText: (p) => files[p] ?? null };
+  assert.equal(bash('source fill.sh; echo x > a.mjs', opts), 'deny');
+  assert.equal(bash('source fill.sh; ls', opts), 'allow');
+  // R4-F1: a full list is not a run-time cd: a chain of `&&` still pins the folder a command runs in, also in a script the line runs (failure: moving the home folder away from `/` is allowed)
+  const chain = `${Array.from({ length: 5 }, (_, i) => `cd ./d${i} && `).join('')}cd / && mv home /tmp/x`;
+  const run = { existsSync: (p) => p === '/repo/away.sh', readText: (p) => (p === '/repo/away.sh' ? `${chain}\n` : null) };
+  for (const l of [chain, `${abs(40)}bash /repo/away.sh`]) assert.equal(bash(l, run), 'deny', l);
 });
 
 // cp #1697: failure caught = `git rm -r :/.setup` (git's pathspec magic, or a pathspec list read from a file) deleted the folder of a link target, because every word was read as a plain path.
