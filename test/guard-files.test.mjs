@@ -2452,6 +2452,8 @@ test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped q
     `rg -F -e "<<\\"EOF" ${P}; eval 'let' x=1`, `rg $'\\'' -e 'let' ${P} | awk 1 <<EOF`,
     // (R1-B1: an unterminated ANSI-C body or a `$$'` opener keeps the scan null, so the whole-line look stays)
     `rg -F -e 'let' -e $'<< ${P}`, `rg -F -e 'let' -e $$'<<' ${P}`,
+    // (#1689: failure caught = a line that redefines a lister's name (`cat` is now eval) still had that command's own text skipped, so the planted `let` ran unjudged)
+    `aliases[cat]=eval\ncat 'let' 'x=1' ${P}/x.mjs`,
   ]) {
     const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
     assert.equal(r.decision, 'deny', cmd);
