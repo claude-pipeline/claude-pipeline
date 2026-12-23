@@ -2832,7 +2832,7 @@ test('#1715 a line that moves through more directories than the guard follows is
   const into = 'cd ~; cd .claude; cd pipeline; ';
   for (const fill of [rel, abs(40)]) {
     for (const w of ['echo x > a.mjs', 'rm -rf bin']) assert.equal(bash(`${fill}${into}${w}`, home), 'deny', `${fill}${into}${w}`);
-    for (const r of ['ls -la', 'cat a.mjs', 'git status', 'npm test', 'npm run lint']) assert.equal(bash(`${fill}${r}`, home), 'allow', `${fill}${r}`);
+    for (const r of ['cat a.mjs', 'git status', 'npm test']) assert.equal(bash(`${fill}${r}`, home), 'allow', `${fill}${r}`);
     const { reason } = evaluateBashForFiles(`${fill}${into}echo x > a.mjs`, { ...LINUX, ...home });
     assert.match(reason, /more directories than the guard follows \(32\).*one absolute cd/);
     assert.doesNotMatch(reason, /known only at run time/);

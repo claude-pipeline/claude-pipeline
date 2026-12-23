@@ -7196,9 +7196,11 @@ function evaluateBashForFilesFrame(command, opts) {
   // by name); inline interpreter code is refused (it can build any name at run time). Child frames inherit the flag and judge their own text the same way.
   // (FP: any relative write, or a command that is not read-only, after such a cd; an absolute path outside the protected set and reads stay allowed.)
   // (a pass that only judges the earlier files again, R17-F7, does not run the line's own commands in every assumed directory once more: the first pass already did, with the unknown state it ended in)
+  let lastPass = () => null; // (the assumed-directory reruns of a line with a full list, run only when nothing else refuses it)
   if (unknownCwd() && !unknownSeeded) { // (R18-F1: also in a rerun that found the unknown state itself; a rerun seeded unknown by the pass above leaves it to that pass)    // (a script or fed file named relative to the unknown directory is judged where it may be: step 7 looks in the protected directories too; inline code is judged by its own text)
     // Why: when only the full directory list brought the line here, "a cd into a directory known only at run time" would send the reader looking for a cd that is not there (#1715)
-    const [when, fix] = ctx.dirsFull && !cdUnknown() ? [`on a line that moves through more directories than the guard follows (${MAX_LINE_DIRS})`, '; split it into separate commands or use one absolute cd'] : ['after a cd into a directory known only at run time', ''];
+    const onlyFull = ctx.dirsFull === true && !cdUnknown();
+    const [when, fix] = onlyFull ? [`on a line that moves through more directories than the guard follows (${MAX_LINE_DIRS})`, '; split it into separate commands or use one absolute cd'] : ['after a cd into a directory known only at run time', ''];
     // Why: the directory may be BELOW a protected root (`cd $X` into ~/.claude/pipeline/hooks), where `echo x > ../guard.mjs` lands inside the root. With k = the `..` segments of the
     // relative write targets plus those of the `cd` steps, the line is also rerun with the cwd in each existing subdirectory of each protected root down to depth k (writes only).
     const ups = (w) => (typeof w === 'string' ? braceExpand(expandRefs(w, ctx), ctx).split(/\s+/).map((x) => (x && !isAbs(toPosix(x)) && !/^~(?:\/|$)/.test(x) ? toPosix(x).split('/').filter((s) => s === '..').length : 0)) : [0]);
@@ -7238,10 +7240,20 @@ function evaluateBashForFilesFrame(command, opts) {
       if (!level.length && cmds.some((c) => c.argv.length > 0 && MAKES_DIRS.has(baseOf(c.argv[0])))) return deny(`the command writes through a relative path with \`..\` ${when}, and the line may create directories below a protected one, so it cannot be checked; write the directory out${fix}`);
     }
     const at = ctx.frames.indexOf(frame);
-    for (const d of unique([...assumedCwds(ctx), ...below])) {
-      countCdRun(ctx.budget);
-      const r = evaluateSameText(command, { ...opts, cwd: d, _assumedCwd: true, _writesOnly: true, _unknownCwd: false, _frames: ctx.frames.slice(0, at).map((f) => ({ ...f, recs: [...f.recs] })) });
-      if (r.decision === 'deny') return deny(`${when}, ${r.reason} (judged as if the directory were ${d})${ctx.bareCd ? BARE_CD_HINT : ''}${fix}`);
+    const outer = ctx.frames.slice(0, at).map((f) => ({ ...f, recs: [...f.recs] }));
+    const assumedPass = () => {
+      for (const d of unique([...assumedCwds(ctx), ...below])) {
+        countCdRun(ctx.budget);
+        const r = evaluateSameText(command, { ...opts, cwd: d, _assumedCwd: true, _writesOnly: true, _unknownCwd: false, _frames: outer.map((f) => ({ ...f, recs: [...f.recs] })) });
+        if (r.decision === 'deny') return deny(`${when}, ${r.reason} (judged as if the directory were ${d})${ctx.bareCd ? BARE_CD_HINT : ''}${fix}`);
+      }
+      return null;
+    };
+    // Why: the reruns cost several times the line's own checks, and only a refusal can come of them: a long `cd` chain the checks below refuse anyway need not pay for them (#1715)
+    if (onlyFull) lastPass = assumedPass;
+    else {
+      const refused = assumedPass();
+      if (refused) return refused;
     }
   }
 
@@ -7945,7 +7957,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // A reference no single command names lives in a heredoc body or in program text the shell parser cut into
   // pieces (a Python or JS one-liner): then every command on the line must be read-only.
   const unaccounted = protectedInRaw && !cmds.some((c) => names(c));
-  if (!mentioning.length && !unaccounted) return allow();
+  if (!mentioning.length && !unaccounted) return lastPass() ?? allow();
 
   // A read-only command can still feed a writer further down the pipe (find ... | xargs rm, ls ... | sh).
   // (#563: the word `parallel` / `xargs` in a quoted prose argument (a PR title in `pipeline summary --built "…"`) is data: quoted text of a plain data command is blanked)
@@ -8014,5 +8026,5 @@ function evaluateBashForFilesFrame(command, opts) {
       ? '; the only protected reference is a transcript path: copy it first (cp <transcript> "$TMPDIR/x.jsonl"; reading a copy is allowed) and pass the copy' : '';
     return deny(`${name} refers to a protected pipeline file (or the directory that holds it) and is not a read-only command (${PROTECTED_MSG}${literal})${copyAdvice}`);
   }
-  return allow();
+  return lastPass() ?? allow();
 }
