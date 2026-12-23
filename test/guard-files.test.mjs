@@ -3148,6 +3148,9 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'X="l --no-dry-run"; git rm -n -r --pathspec-from-file ""$X .setup',
     'git rm -n -r .setup | uniq - /tmp/p.sh', 'git rm -n -r .setup | sort -o /tmp/p.sh',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // a preview inside a script is judged without the line that runs the script, which may pipe what it prints to a shell
+  const scripted = { ...fake, existsSync: (p) => p === '/tmp/x.sh' || fake.existsSync(p), readText: (p) => (p === '/tmp/x.sh' ? 'git rm -n -r .setup\n' : fake.readText(p)) };
+  for (const cmd of ['sh /tmp/x.sh | sh', 'sh /tmp/x.sh > /tmp/p.sh; sh /tmp/p.sh', 'bash /tmp/x.sh | source /dev/stdin', 'eval "$(sh /tmp/x.sh)"']) assert.equal(bash(cmd, scripted), 'deny', cmd);
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.

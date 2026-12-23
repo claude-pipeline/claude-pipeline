@@ -8092,7 +8092,8 @@ function evaluateBashForFilesFrame(command, opts) {
   // wins; a path after `--` / `--end-of-options` and the value of --pathspec-from-file are no options; and no word before those may turn into --no-dry-run when it runs: a variable or substitution (but a literal `$HOME/`),
   // a brace, an unquoted word that starts with a wildcard, a word xargs adds; nor is it sure where the line can make `git` run something else (a function, an alias).
   const gitDryRun = (c, words) => {
-    if (c.fanWords || cmds.redef === true || cmds.fns?.has('git')) return false;
+    // (_depth: inside a script or a held command line, the line that receives the output is not seen here)
+    if (opts._depth || c.fanWords || cmds.redef === true || cmds.fns?.has('git')) return false;
     // #1766 R1-F1: a preview prints runnable `rm '…'` lines: not sure unless every other command is a non-writer or read-only (`source` / `.` run what they read) and no stdout on the line goes to a file, as on main
     if (!cmds.every((x) => !(x.redirects ?? []).some(stdoutToFile) && (x === c || !x.argv.length || isReadOnly(x, ctx) || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0])))))) return false;
     const oddHome = homeNamed(raw);
