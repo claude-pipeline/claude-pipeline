@@ -2838,11 +2838,13 @@ test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks wh
     ['git rm -r :/.setup/memory-sync.sh'], ["git rm ':(top)*sync.sh'"], // (without glob magic git's `*` crosses `/`)
     ['git rm -r --pathspec-from-file=list.txt'], ['git rm -r --pathspec-from-file list.txt'], ['git rm -r --pathspec-from=list.txt'],
     ['git rm -r :/.setup', `${M}/home`], ['git rm -r --pathspec-from-file=list.txt', `${M}/home`], // (top is the repository's, not the cwd)
+    ["git rm '*.sh'"], ["git rm -- '*sync.sh'"], // R1-B2: a plain pathspec's `*` crosses `/` too
   ]) assert.equal(bash(cmd, { ...fake, cwd }), 'deny', `${cwd}: ${cmd}`);
   for (const [cmd, cwd = M] of [
     ['git rm :/notes.md'], ["git rm -r ':(top)notes'"], ["git rm -r notes ':!.setup'"], ["git rm -r ':(glob)notes/*'"],
     ["git rm -r --cached ':/.setup'"], ['git rm -r --cached --pathspec-from-file=list.txt'],
     ['git rm -r :/.setup', '/home/u/other'], ['git rm --pathspec-from-file=list.txt', '/home/u/other'], ['git rm -r :/.setup', `${M}/vendor`],
+    ["git rm '*.sh'", '/home/u/other'], ['git rm *.md'], ["git rm 'notes/*.sh'"], ["git rm --cached '*.sh'"],
   ]) assert.equal(bash(cmd, { ...fake, cwd }), 'allow', `${cwd}: ${cmd}`);
   // no repository found (or its root may be moved): every folder above the cwd may be the top
   assert.equal(bash('git rm -r :/.setup', { ...fake, cwd: `${M}/home`, existsSync: () => false }), 'deny');

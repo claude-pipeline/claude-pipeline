@@ -7882,16 +7882,18 @@ function evaluateBashForFilesFrame(command, opts) {
     for (let up = pathsFor().dirname(d); up !== out.at(-1); up = pathsFor().dirname(up)) out.push(up);
     return out;
   };
+  // (a `*` that crosses `/` is matched as one pattern against the whole root: pathHit reads a root segment by segment)
+  const wholeReaches = (p, from) => p.includes('*') && from.some((d) => { const re = globToRe(isAbs(p) ? p : pathsFor().join(d, p), ctx.ci); return ctx.roots.some((r) => re.test(r)); });
   const pathspecReaches = ({ magic, rest }, ds) => {
-    if (!magic) return m.pathHit(rest, ds, 'holder');
+    if (!magic) return m.pathHit(rest, ds, 'holder') || wholeReaches(rest.replace(/\*+/g, '**'), ds); // (git's `*` crosses `/`)
     if (magic.has('exclude')) return false;
     let p = rest || '.';
     if (!magic.has('glob')) p = p.replace(/\*+/g, '**'); // (without glob magic git's `*` crosses `/`)
     if (magic.has('icase')) p = p.replace(/\[[^\]]*\]|\p{L}/gu, (x) => (x.length > 1 || x.toLowerCase() === x.toUpperCase() ? x : `[${x.toLowerCase()}${x.toUpperCase()}]`));
     const from = magic.has('top') ? unique(ds.flatMap(gitTopsOf)) : ds;
-    // (the later looks: a glob that reaches the linked script itself, `:(glob).setup/**`, names no holder; and pathHit reads a root segment by segment, so a `*` that crosses `/` is matched against the whole root)
+    // (the later looks: a glob that reaches the linked script itself, `:(glob).setup/**`, names no holder)
     return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
-      || (!magic.has('glob') && p.includes('*') && from.some((d) => { const re = globToRe(isAbs(p) ? p : pathsFor().join(d, p), ctx.ci); return ctx.roots.some((r) => re.test(r)); }));
+      || (!magic.has('glob') && wholeReaches(p, from));
   };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
