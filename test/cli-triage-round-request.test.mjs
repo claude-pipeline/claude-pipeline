@@ -13,6 +13,7 @@ import { emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { presentedRoundRequest } from '../pipeline/hooks/lib/owner-go.mjs';
 import { readAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
+import { currentContentHash } from '../pipeline/lib/review-context.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
 import { aFile, findingsOf, low, roundWorld } from './helpers/round-world.mjs';
@@ -659,10 +660,20 @@ test('round-request nextRound: a catch-up prediction for a PR that targets anoth
 
 // Failure caught (#1646): certainty required the PR to target the default branch even for the free test-only round, which admission also admits on a PR that targets another branch (a stack, nothing left out of the
 // range), so the owner was sent a click for an extra round codex-review would not count. The deny case: a merge in the range brings non-test changes of the other branch, which admission counts.
+// Round 2 is made to have reviewed h2 (checked out here), every item of it deferred: its toHead and the content hash recorded with it move together, as admission's `empty-range` compares that hash.
+// accepted: false defers round 1's implemented items too (no ACCEPT anywhere in the state).
+const reviewedAt = (w, h2, { accepted = true } = {}) => {
+  const hash = currentContentHash(w.repo.dir, { default_branch: 'main', agent_log: 'docs/agent-log.md' });
+  w.edit((s) => {
+    Object.assign(s.rounds[1], { toHead: h2, contentHashAtToHead: hash });
+    s.currentContentHash = hash;
+    for (const r of accepted ? [s.rounds[1]] : s.rounds) for (const i of r.items) { i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; delete i.implemented; }
+  });
+};
 const stackedWorld = (t, { merge = false } = {}) => {
   const w = roundWorld(t);
   const { h2 } = w.atCap();
-  w.edit((s) => { s.rounds[1].toHead = h2; for (const i of s.rounds[1].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
+  reviewedAt(w, h2);
   w.repo.git(['branch', 'release', w.base]);
   if (merge) {
     w.repo.checkout('release');
@@ -696,6 +707,72 @@ test('round-request nextRound: a PR on another branch whose range holds a merge 
   const capped = w.codex(3, findingsOf(), { from: h2, to: head });
   assertExit(capped, 2, capped.stdout);
   assert.equal(capped.json.error, 'round-cap');
+});
+
+// Failure caught (#1708): certainty was consulted only for a catch-up or test-only PREDICTION, which models the default branch as the PR's base. On a stack admission measures the raw range, so a clean main merge
+// (predicted base-only) that brings only a small test is the free test-only round, and the owner was still sent a click for an extra round. Deny: main's update holds source too. Unchanged: the PR targets the default branch.
+const mergedMainWorld = (t, { source = false, base = 'release', accepted = false } = {}) => {
+  const w = roundWorld(t);
+  const { h2 } = w.atCap();
+  reviewedAt(w, h2, { accepted });
+  w.repo.git(['branch', 'release', w.base]);
+  w.repo.checkout('main');
+  w.repo.write('src/y.test.js', "test('y', () => {});\n");
+  if (source) w.repo.write('src/from-main.js', 'export const other = 1;\n');
+  w.repo.commit('main moves on');
+  w.repo.checkout('feat/x');
+  w.repo.git(['merge', '--no-ff', '-q', '-m', 'Merge main into feat/x', 'main']);
+  const head = w.repo.git(['rev-parse', 'HEAD']).trim();
+  w.fake.setScript([
+    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: base, headRefOid: head } },
+    { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: w.slug, url: `https://github.com/${w.slug}` } },
+  ]);
+  return { w, h2, head };
+};
+test('round-request nextRound: a main merge bringing only a small test into a PR that targets another branch is the free test-only round: no extra round is asked for, and codex-review admits it as testOnly', (t) => {
+  const { w, h2, head } = mergedMainWorld(t);
+  const r = ask(w);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.match(r.json.reason, /round 3 is a free test-only round: reviewed in full, not counted, no owner grant: run codex-review --round 3/);
+  assert.equal(r.json.line, undefined, 'no extra-round line to approve');
+  const admitted = w.codex(3, findingsOf(), { from: h2, to: head });
+  assertExit(admitted, 0, admitted.stderr + admitted.stdout);
+  assert.equal(w.state().rounds[2].testOnly, true);
+});
+test('round-request nextRound: a main merge that brings source into a PR on another branch, or any such merge into a PR on the default branch, keeps the ask line', (t) => {
+  for (const opts of [{ source: true }, { base: 'main' }]) {
+    const { w } = mergedMainWorld(t, opts);
+    const r = ask(w);
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
+    assert.match(r.json.summary, /Prediction: the next round would be base-only/);
+  }
+});
+
+// R1-B1 of #1708: failure caught = the merge leaves the PR's own content hash where the last round saw it, so with an ACCEPT in the state admission refuses `empty-range`, yet round-request promised the free round and named that command.
+test('round-request nextRound: the same merge after an implemented ACCEPT is no free-round promise: codex-review at that head answers empty-range', (t) => {
+  const { w, h2, head } = mergedMainWorld(t, { accepted: true });
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
+  const refused = w.codex(3, findingsOf(), { from: h2, to: head });
+  assertExit(refused, 2, refused.stdout);
+  assert.equal(refused.json.error, 'empty-range');
+});
+
+// R1-B2 of #1708: failure caught = a published round with no items (another checkout's free round) is invisible to the decision comparison, so a stale copy was told to run the round number the PR already holds.
+test('round-request nextRound: a published free round this checkout lacks is refused as stale-history: no ask line, no free-round promise', (t) => {
+  const { w, h2, head } = mergedMainWorld(t);
+  const free = w.codex(3, findingsOf(), { from: h2, to: head });
+  assertExit(free, 0, free.stderr + free.stdout);
+  const published = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(published, 0, published.stderr + published.stdout);
+  w.edit((s) => { s.rounds.pop(); });
+  const r = ask(w);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'stale-history');
+  assert.match(r.json.message, /pipeline state show --pr 7/);
+  assert.equal(r.json.line, undefined);
 });
 
 // #423: "changed since the last review" counts the PR's own changes (the default branch's merges left out), not main's commits and files (EW #1901 round 16 reported 11 commits,

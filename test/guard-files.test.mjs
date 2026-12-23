@@ -1885,6 +1885,19 @@ test('#111: a glob write target through a link to the review folder (or in a glo
   ]) assert.equal(w.bash(cmd), 'allow', cmd);
 });
 
+// #1710 R1-B5: failure caught = the entries a wildcard really matches are judged for the cwd's own review folder only, so a cleanup through a link into a SIBLING checkout's .review removed its state.json.
+test('#1710 a wildcard through a link into another checkout\'s review folder is refused as the spelled-out folder is, with or without a review folder in the cwd', (t) => {
+  for (const review of [true, false]) {
+    const w = reviewAliasWorld(t, { review });
+    if (!w) return;
+    const sibling = path.join(w.tmp, 'sibling', '.review');
+    fs.mkdirSync(sibling, { recursive: true });
+    fs.writeFileSync(path.join(sibling, 'state.json'), '{}');
+    fs.symlinkSync(sibling, path.join(w.tmp, 'salias'), 'dir');
+    assert.equal(w.bash(`rm ${w.tmp}/salias/*.json`), 'deny', `cwd .review: ${review}`);
+  }
+});
+
 test('#111 (Codex recheck): a last-name glob is judged by the entries it really matches: protected names off the sample list, hard links elsewhere', (t) => {
   const w = reviewAliasWorld(t);
   if (!w) return;
@@ -2775,6 +2788,21 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   const nm = { readDir: (d) => ({ '/home/u': ['.claude', 'project'], [S]: ['local-job.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/local-job.sh` ? `${NM}/local-job/run.sh` : null) };
   assert.equal(bash('npm ci', { ...nm, cwd: '/home/u/project' }), 'deny', 'npm ci over a node_modules that holds a link target');
   assert.equal(bash('npm ci', { ...nm, cwd: '/home/u/other' }), 'allow', 'npm ci elsewhere');
+});
+
+// #1710: failure caught = a wildcard word was never read through a symlinked folder, so `rm <link>/.setup/*.sh` or a `git mv -f` into `<link>/.setup/` removed or replaced a linked script the exact path refuses.
+test('#1710 a wildcard path through a symlinked folder is judged at the folder it really is', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const links = { [`${S}/memory-sync.sh`]: `${M}/.setup/memory-sync.sh`, '/home/u/link': M, '/home/u/a[1]': M };
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory', 'link', 'a[1]'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => links[p] ?? null };
+  assert.equal(bash('rm /home/u/link/.setup/memory-sync.sh', fake), 'deny', 'control: the exact path through the link');
+  for (const cmd of ['rm /home/u/link/.setup/*.sh', 'git mv -f staging/*.sh /home/u/link/.setup/', 'cd /home/u/link/.setup && rm *.sh', 'rm -rf /home/u/link/.set*', 'rm /home/u/a[1]/.setup/memory-sync.sh']) {
+    assert.equal(bash(cmd, fake), 'deny', cmd);
+  }
+  for (const cmd of ['rm /home/u/link/home/*.md', 'ls /home/u/link/.setup/*.sh', 'rm /home/u/link/.setup/*.txt']) {
+    assert.equal(bash(cmd, fake), 'allow', cmd);
+  }
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code

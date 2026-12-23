@@ -38,7 +38,7 @@ import {
   currentContentHash, ensureRoundDir, findItem, findRound, readFileOrFail, refreshBaseRef, refreshTrustedDefault, requireState, reviewBaseRef, roundDir, setAsideRemedy, sha256, withRouteLock, withStateLock, writeFileAtomic, writeJson,
 } from '../lib/review-context.mjs';
 import { assertCurrentAttempt, finishAttempt, modelRefusalMessage, readRoute, startAttempt, substituteEligibility, superseded, writeFinalRoute } from '../lib/route-record.mjs';
-import { catchUpIsCertain, headMoved, modelNoteFor, routeConfigFor } from '../lib/review-round.mjs';
+import { certainFreeRound, headMoved, modelNoteFor, routeConfigFor } from '../lib/review-round.mjs';
 import { noteCodexAnswered, noteQuotaStop, recordCodexRun } from '../lib/codex-usage.mjs';
 import { floorOutput, judgeAndPublish } from '../lib/floor-proof.mjs';
 import { effortRan, proofEfforts, proveSubstituteRun,refuseTestOnlyFlags } from '../lib/substitute-proof.mjs';
@@ -1228,7 +1228,10 @@ async function roundRequest(rest, ctx) {
       warnings.push(`the next-round prediction could not be computed (${asciiLine(err?.message, 160)})`);
     }
     // Only when admission would see it the same way (the real base branch, no escalation, the published decisions): otherwise the round may be a counted one, and the ask stays (its prediction line is worded as conditional).
-    if ((nextRound?.catchUp === true || nextRound?.testOnly === true) && await catchUpIsCertain({ root, config, gh, pr, state, head, testOnly: nextRound.catchUp !== true })) return refuse(`round ${n} is a ${nextRound.catchUp === true ? 'catch-up' : 'free test-only'} round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
+    // Asked whatever was predicted, a failed prediction included (#1708): on a PR that targets another branch admission may give the free test-only round where the prediction saw none.
+    const predicted = nextRound?.catchUp === true ? 'catch-up' : nextRound?.testOnly === true ? 'test-only' : null;
+    const free = await certainFreeRound({ root, config, gh, pr, state, head, predicted });
+    if (free !== null) return refuse(`round ${n} is a ${free === 'catch-up' ? 'catch-up' : 'free test-only'} round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
     const line = `🔁 Extra review round needed #${pr}: round ${k} · head ${head.slice(0, 12)} · repo ${slug}`;
     let shown = {};
     let longReview = null; // counted round 6 or later: the last rounds' findings and the blocking-loop flag (round-ask.mjs#longReviewOf)
