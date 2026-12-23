@@ -8079,6 +8079,25 @@ function evaluateBashForFilesFrame(command, opts) {
       || (!magic.has('glob') && wholeReaches(p, from))
       || ((anyCase || magic.has('icase') || !magic.has('glob') || rest.includes('\\')) && readReaches(rest || '.', from, anyCase || magic.has('icase'), magic.has('glob')));
   };
+  // #1694 #1724: `git mv` / `git rm` with -n / --dry-run only report. A SURE preview only: of -n, --dry-run and --no-dry-run (short clusters and git's abbreviations count; a shortened --no- is read as the last) the last one
+  // wins; a path after `--` / `--end-of-options` and the value of --pathspec-from-file are no options; and no word before those may turn into --no-dry-run when it runs: a variable or substitution (but a literal `$HOME/`),
+  // a brace, an unquoted word that starts with a wildcard, a word xargs adds.
+  const gitDryRun = (c, words) => {
+    if (c.fanWords) return false;
+    const oddHome = homeNamed(raw);
+    let dry = false;
+    for (let k = 0; k < words.length; k++) {
+      const a = words[k];
+      if (a === '--' || a === '--end-of-options') break;
+      const value = /^--pathspec-fr[a-z-]*$/.test(a);
+      for (const w of value ? words.slice(k, k + 2) : [a]) if (!c.quotedWords?.has(w) && /^[*?[]/.test(w)) return false;
+      if (/[$`{]/.test(oddHome ? a : noHome(a))) return false;
+      if (value) { if (!c.quotedWords?.has(words[k + 1]) && /[$`{]/.test(words[k + 1] ?? '')) return false; k++; }
+      else if (a.startsWith('--')) { if ('--no-dry-run'.startsWith(a)) dry = false; else if (a.length > 2 && '--dry-run'.startsWith(a)) dry = true; }
+      else if (/^-[A-Za-z]+$/.test(a) && a.includes('n')) dry = true;
+    }
+    return dry;
+  };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
   // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).
@@ -8088,7 +8107,7 @@ function evaluateBashForFilesFrame(command, opts) {
     let i = 0;
     while (i < args.length && args[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(args[i]) ? 2 : 1;
     const sub = args[i];
-    if (sub !== 'mv' && sub !== 'rm') return false;
+    if ((sub !== 'mv' && sub !== 'rm') || gitDryRun(c, args.slice(i + 1))) return false;
     const flags = [];
     const pos = [];
     for (let k = i + 1; k < args.length; k++) {
