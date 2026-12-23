@@ -2748,6 +2748,21 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
     'rsync -a /tmp/src/ .setup/', // no deletion flag: copies in, removes nothing
     'rsync -a --delete /tmp/empty/ ~/work/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // cp #1668: a source with no trailing slash is synced into DEST/basename(SRC), and --delete clears only inside it, so `rsync -a --delete /tmp/assets .` leaves .setup/ alone
+  for (const cmd of [
+    'rsync -a --delete /tmp/assets .', `rsync -a --delete /tmp/assets ${M}`, `rsync -a --delete /tmp/assets ${M}/`, 'rsync -a --delete /tmp/assets /tmp/more .',
+    'rsync -a --delete-after /tmp/assets .', 'rsync -a --delete /tmp/assets .setup/', 'rsync -a --delete "$HOME/assets" .', "rsync -a --delete --exclude '*.log' /tmp/assets .",
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // ... and every source or destination that cannot be told keeps the destination itself judged
+  for (const cmd of [
+    'rsync -a --delete /tmp/assets/ .', 'rsync -a --delete /tmp/assets/. .', 'rsync -a --delete /tmp/x/.. .', 'rsync -a --delete /tmp/.setup .', 'rsync -a --delete /tmp/a /tmp/b/ .',
+    'rsync -aR --delete /tmp/assets .', 'rsync -a --delete --files-from=/tmp/list /tmp/assets .', 'rsync -a --delete --read-batch=/tmp/batch /tmp/assets .',
+    'rsync -a --delete "$S" .', 'S=/tmp/assets; read S; rsync -a --delete "$S" .', "HOME='/tmp/empty/ x'; rsync -a --delete $HOME .", 'read HOME; rsync -a --delete "$HOME/assets" .',
+    'rsync -a --delete /tmp/a* .', 'rsync -a --delete /tmp/{assets,empty/} .', 'rsync -a --delete ~+ .', 'rsync -a --delete host:dir .', 'rsync -a --delete host::mod .',
+    'rsync -a --remove-source-files .setup /tmp/out', 'rsync -a --delete --frobnicate /tmp/assets .', 'echo x | xargs rsync -a --delete assets .',
+    "rsync -a --delete --exclude x$(printf ' /tmp/empty/') assets .", 'rsync -a --delete assets .set*',
+    'rsync -a --delete /tmp/memory-sync.sh .setup/', // overwrites the link target itself
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.

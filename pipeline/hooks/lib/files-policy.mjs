@@ -7705,13 +7705,27 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
   // its options, so the last operand that is no option's value, as for a contents merge below): a holder that is only READ as the source (a backup of it) stays open.
+  // #1668: a source written with no trailing slash is synced to DEST/basename(SRC), and --delete clears only inside it: those paths are judged instead of DEST. null (judge DEST) unless every word can be told:
+  // no run-time part but an untouched `$HOME/`, no unquoted glob or brace, no --read-batch (`--rea…`), no words xargs may add, and every source a plain local name.
+  const syncedInto = (c, r, i) => {
+    const dest = r.pos[i];
+    const oddHome = homeNamed(raw);
+    if (!dest || r.relative || r.filesFrom || r.maybe.size || c.fanWords || unquotedGlob(c.raw) || c.argv.some((a) => RUNTIME_PART.test(oddHome ? a : noHome(a)) || a.includes('{') || a.startsWith('--rea'))) return null;
+    const paths = [];
+    for (const src of r.expanded.slice(0, i)) {
+      const b = posix.basename(src);
+      if (!src || src.endsWith('/') || b === '.' || b === '..' || /^[~=]/.test(b) || GLOB_CHARS.test(src) || /[$`\]{}:\\]/.test(src)) return null;
+      paths.push(`${trimSlashes(dest)}/${b}`);
+    }
+    return paths;
+  };
   const rsyncEmptiesHolder = (c, f) => {
     if (tooMany || opts._writesOnly === true) return false;
     if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, dirs, 'holder'));
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
       for (let i = r.pos.length - 1; i >= 1; i--) {
-        if (m.pathHit(r.pos[i], dirs, 'holder')) return true;
+        if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, dirs, 'holder'))) return true;
         if (!r.maybe.has(i)) break;
       }
       return false;
