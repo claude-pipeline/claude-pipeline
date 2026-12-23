@@ -1885,6 +1885,19 @@ test('#111: a glob write target through a link to the review folder (or in a glo
   ]) assert.equal(w.bash(cmd), 'allow', cmd);
 });
 
+// #1710 R1-B5: failure caught = the entries a wildcard really matches are judged for the cwd's own review folder only, so a cleanup through a link into a SIBLING checkout's .review removed its state.json.
+test('#1710 a wildcard through a link into another checkout\'s review folder is refused as the spelled-out folder is, with or without a review folder in the cwd', (t) => {
+  for (const review of [true, false]) {
+    const w = reviewAliasWorld(t, { review });
+    if (!w) return;
+    const sibling = path.join(w.tmp, 'sibling', '.review');
+    fs.mkdirSync(sibling, { recursive: true });
+    fs.writeFileSync(path.join(sibling, 'state.json'), '{}');
+    fs.symlinkSync(sibling, path.join(w.tmp, 'salias'), 'dir');
+    assert.equal(w.bash(`rm ${w.tmp}/salias/*.json`), 'deny', `cwd .review: ${review}`);
+  }
+});
+
 test('#111 (Codex recheck): a last-name glob is judged by the entries it really matches: protected names off the sample list, hard links elsewhere', (t) => {
   const w = reviewAliasWorld(t);
   if (!w) return;

@@ -1831,12 +1831,13 @@ function makeMatchers(ctx) {
   // An ancestor dir named exactly in a Windows-style command (backslashes are lost from argv, so read the raw text).
   const ancestorRaw = (text) => !!text && refVariants(String(text), ctx).some((v) => ancRes.some((re) => re.test(v)));
 
-  // (`named: false`, #1710: a reading that exists only because a folder is a link. The `.review` spelling rule is about what the line wrote; through another name, hitReviewGlob judges by the entries really matched, #111)
+  // (`named: false`, #1710: a reading that exists only because a folder is a link. In the cwd's OWN review folder, and only there, hitReviewGlob judges by the entries really matched (#111), so the `.review` spelling rule is
+  // left to it; in any other folder, a sibling checkout's `.review` included, the rule applies to the resolved reading as to the folder spelled out.)
   const globHit = (g, named = true) => {
     const star = g.search(/[*?[]/);
     const lit = g.slice(0, g.lastIndexOf('/', star) + 1) || '/';
     if (ctx.hit(lit)) return true;
-    if ((named && reviewGlob(g)) || transcriptGlob(g) || configDirGlob(g)) return true;
+    if (((named || !isInside(lit, realOf(pathsFor().join(ctx.cwd, '.review')), ctx.platform)) && reviewGlob(g)) || transcriptGlob(g) || configDirGlob(g)) return true;
     if (ctx.hitReviewGlob(g)) return true; // (#111: the same glob through another name for the review folder)
     // a glob that can match a protected root or anything inside one (~/.claude/skills/*/SKILL.md, ~/.c*/pipeline/x) ...
     if (ctx.roots.some((r) => globReaches(g, r, ctx.ci))) return true;
