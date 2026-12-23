@@ -368,8 +368,9 @@ test('processTable on a real Windows host lists this process with its parent and
 // Windows PowerShell 5.1's redirected stdout on a non-CJK OEM code page; only a live child and the real query can.
 test('processTable and realLookup on a real Windows host return a CJK command-line argument intact (UTF-8 stdout)', { skip: process.platform !== 'win32' }, (t) => {
   const cjk = '测试中文引数';
-  // The child outlives two 60 s queries (t.after kills it).
-  const child = spawnChild(process.execPath, ['-e', 'setTimeout(()=>{},150000)', cjk], { windowsHide: true, stdio: 'ignore' });
+  // R1-B1: the child outlives all three queries below (two table tries, then realLookup), each up to SLOW_RUNNER_QUERY_MS, plus a margin (t.after kills it).
+  const childLifeMs = 3 * SLOW_RUNNER_QUERY_MS + 30_000;
+  const child = spawnChild(process.execPath, ['-e', `setTimeout(()=>{},${childLifeMs})`, cjk], { windowsHide: true, stdio: 'ignore' });
   t.after(() => { child.kill(); });
   assert.ok(Number.isInteger(child.pid), 'the child started');
   const row = realTable()?.get(child.pid);
