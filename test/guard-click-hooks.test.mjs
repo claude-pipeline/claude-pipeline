@@ -835,6 +835,71 @@ test('R10: [[ .. && .. ]] pieces, function definitions, loop / match variables a
   ]) assert.equal(bash(cmd), 'allow', cmd);
 });
 
+// (#359, owner decision 2026-12-18, option (a) "literal quotes only") Failure caught: the text-level loop refusal fired on a header inside quotes (`grep -nE "foo|for x, y"`, SQL `(select a, b ...`), refusing
+// harmless lines daily; and, the other way, a stand-down that is too wide lets a real positional-alias loop (`for 1` binds $1) through. Synthetic lines only.
+test('#359: a loop header inside a provably literal quoted argument stands down; every other shape keeps the refusal', () => {
+  const allowed = [
+    'grep -nE "foo|for x, y" notes.md',
+    "grep -n '|select 1' notes.md",
+    'sqlite3 db.sqlite "with a as (select 1, 2) select 1"',
+    "node -e 'const s = \"x\"; for (const k of [1]) {}'",
+    'grep "|for 1" f; echo done',
+  ];
+  const denied = [
+    // (a positional alias with the header quoted but the line reaching: the `$1` / `$argv` / `$@` / `$*` of a later command)
+    'grep "|for 1 in x" f; for x in a; do cp /tmp/payload ~/.cla$1/settings.json; done',
+    "set -- x; grep '|for argv in y' f; cp /tmp/payload ~/.cla$argv/settings.json",
+    "grep '|for 1 in y' f; cp /tmp/payload ~/.cla$@/settings.json",
+    "grep '|for 1 in y' f; cp /tmp/payload \"~/.cla$*/settings.json\"",
+    'grep "|for 1" f > $1',
+    'grep "|for 1" f; cd $1; echo x',
+    // (a span that is not one whole word, or not provably literal)
+    "grep \"|for 1 in\"' x' f",
+    'grep a"|for 1 in x" f',
+    "grep '|for 1'\"in x\" f",
+    "grep 'x''|for 1' f",
+    "grep {a,'|for 1'} f",
+    'grep "|for 1 in $X" f',
+    'grep "|for 1 in `x`" f',
+    'grep "|for 1 in \\x" f',
+    // (a header after a heredoc, a comment start or a backslash)
+    'cat <<EOF\nx\nEOF\ngrep "|for 1" f',
+    'grep x f # a \' b\ngrep "|for 1" f',
+    'grep \\"x "|for 1" f',
+    // (the text is code in another frame)
+    "bash -c 'for 1 in x; do echo $1; done'",
+    'sh -c "for 1 in x; do :; done"',
+    "eval 'for 1 in x; do :; done'",
+    "xargs sh -c 'for 1 in x; do :; done'",
+    "find . -exec sh -c 'for 1 in x; do :; done' \\;",
+    "echo 'for 1 in ude; do cp /tmp/p ~/.cla$1/settings.json; done' > /tmp/f; bash /tmp/f",
+    "echo 'for 1 in ude; do :; done' | tee /tmp/f; bash /tmp/f",
+    "echo 'for 1 in ude; do :; done' > /tmp/f; . /tmp/f",
+    "grep() { eval \"$1\"; }; grep '|for 1 in x; do :; done'",
+    // (the text is fed to a shell on a pipe: the carrier is read-only, so only the parser's own reading of the fed text refuses)
+    "echo 'for 1 in ude; do cp /tmp/p ~/.cla$1/settings.json; done' | zsh",
+    "printf '%s\\n' 'for 1 in ude; do :; done' | sh",
+    // (the same with `:; ` first: the outer scan SEES the header inside a literal quote, so the stand-down engages and only the fed-text judgement refuses)
+    "echo ':; for 1 in ude; do cp /tmp/p ~/.cla$1/settings.json; done' | zsh",
+    "printf '%s\\n' ':; for 1 in ude; do :; done' | sh",
+    // (a wrapper's own output file is a run-time word like the target of a `>`)
+    "/usr/bin/time -o \"$REPORT\" grep -E 'foo|for x, y' notes.md",
+    "script \"$LOG\" -c true; grep '|for 1' f",
+    "env -C \"$D\" time -o out grep '|for 1' f",
+    // (a protected path or a hook file on the line)
+    'grep "|for 1" ~/.claude/settings.json',
+    'grep "|for 1" f > ~/.claude/settings.json',
+    'grep "|for 1" f; rm -rf ~/.cl""aude/skills',
+  ];
+  assert.deepEqual(allowed.filter((c) => bash(c, {}, '/home/u') !== 'allow'), [], 'these lines are still refused');
+  assert.deepEqual(denied.filter((c) => bash(c, {}, '/home/u') !== 'deny'), [], 'these lines were not refused');
+  // (cwd inside a protected folder: a relative word reaches it, so the quoted header keeps the refusal)
+  assert.equal(bash('grep "|for 1" f', {}, '/home/u/.claude'), 'deny');
+  // (the refusal keeps its message and its hint)
+  const r = evaluateBashForFiles('grep "|for 1 in $X" f', { ...LINUX, cwd: '/repo' });
+  assert.match(r.reason, /a loop variable that is a positional parameter.*-f query\.sql/);
+});
+
 test('R11-F1: a quoted ]] in a [[ condition does not hide the command after the real closing ]]', () => {
   const failures = [];
   // R11-F1: a quoted ']]' inside the condition (the parser has lost the quotes) must not hide the cd after the real closing ]]; run from the home folder, where `cd .claude/plans` lands in a protected place

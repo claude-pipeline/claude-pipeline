@@ -3045,10 +3045,13 @@ const withFiles746 = (files) => ({ existsSync: (p) => p in files, readText: (p) 
 
 // A'. Failure caught: the refusal of a quoted SQL line that starts with `select` says nothing about how to pass it, so the user is left guessing (the refusal itself is the R14 rule and stays).
 test('#746 A\': a loop-name refusal read from text carries the -f hint; one read from the parser does not; both are still refused', () => {
-  const sql = verdictOf('supabase db query --read-only --remote=R "with x as (\nselect 1\n) select 1"');
+  // (#359, owner decision 2026-12-18: the same SQL in literal double quotes stands down; one with a `$X` in the quotes is not provably literal, so it keeps the refusal and its hint)
+  const sql = verdictOf('supabase db query --read-only --remote=R "with x as (\nselect 1, $X\n) select 1"');
   assert.equal(sql.decision, 'deny');
   assert.match(sql.reason, /a loop variable that is a positional parameter/);
   assert.match(sql.reason, /pass it from a file instead \(e\.g\. -f query\.sql\)/);
+  const literal = verdictOf('grep -c "with x as (\nselect 1\n) select 1" notes.sql');
+  assert.equal(literal.decision, 'allow', 'literal quotes: the loop rule stands down');
   const loop = verdictOf('for 1 in a; do echo x; done');
   assert.equal(loop.decision, 'deny');
   assert.match(loop.reason, /a loop variable that is a positional parameter/);

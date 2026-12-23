@@ -77,6 +77,10 @@ const BOTH = [
   "cd /home/u/proj && while read f; do rm -f \"$f\"; done < list.txt",
   "cd /home/u/proj && git worktree remove .worktrees/x",
   "chdir ./x && rm -rf dist",
+  // (#359) a loop keyword inside a literal quoted argument is text, not a loop: a grep pattern, a SQL text
+  "grep -nE \"foo|for x, y\" notes.md",
+  "grep -n '|select 1' notes.md",
+  "sqlite3 db.sqlite \"with a as (select 1, 2) select 1\"",
 ];
 // relative to the cwd (no cd first): allowed from the project directory; from the home directory they are denied on purpose (a relative write there reaches the protected folders)
 const FROM_PROJECT = [
