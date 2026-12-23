@@ -3832,15 +3832,18 @@ const RSYNC_VALUE_SHORT = new Set(['e', 'f', 'B', 'T', 'M', '@']);
 const SUBST_TEXT = /[`]|\$\(/;
 // R2-B1 / #459: bash splits an UNQUOTED word that a same-line name changed on blanks (an empty value is no word), and each piece is an argument of its own: `FLAGS='-a --include n'; rsync $FLAGS SRC/ ~/`
 // is not a cluster with an n in it, `A='-a /tmp/x/'` holds an operand, `X=; … $X` leaves no last word. A quoted word (cmd.quotedWords) stays one.
+// #1720: ... unless an expansion in it is also written unquoted (ctx.partQuoted: `""$X`, `"a"$X`), which bash splits; an empty value next to quoting is still one empty word.
 // R3-F1: zsh (the shell of the Bash tool here) does not split an unquoted name, so the caller reads the words BOTH ways (split = true / false) and calls the line a dry run only when both readings agree. The text of a
 // backtick or $( ) substitution is never cut up (what it prints is only known at run time: no dry run). R3-B1: the shell splits on space, tab and newline only (no \s: U+00A0 is no blank to it).
 function rsyncOperands(words, ctx, quoted, split = true) {
   const items = []; // [as written (or the piece), as expanded, the index of its word]
+  const oneWord = (w) => quoted?.has(w) && !ctx.partQuoted?.has(w);
   for (const [n, w] of words.slice(1).entries()) {
     if (ctx.budget) checkDeadline(ctx.budget);
     if (!RUNTIME_PART.test(w)) { items.push([w, w, n]); continue; }
     const e = expandRefs(w, ctx);
-    if (e === w || quoted?.has(w)) items.push([w, e, n]);
+    if (e === w || oneWord(w)) items.push([w, e, n]);
+    else if (quoted?.has(w) && /^[ \t\n]*$/.test(e)) items.push([w, '', n]);
     else if (!split) { if (e !== '') items.push([w, e, n]); } // (zsh keeps the value whole, and drops an empty unquoted one)
     else if (SUBST_TEXT.test(e)) items.push([w, e, n]);
     else for (const piece of e.split(/[ \t\n]+/)) if (piece !== '') items.push([piece, piece, n]);
@@ -3888,11 +3891,11 @@ function rsyncOperands(words, ctx, quoted, split = true) {
       continue;
     }
     if (unsure) maybe.add(pos.length);
-    pos.push(w);
-    expanded.push(e);
+    pos.push(e === '' ? '.' : w); // (#1706: a quoted empty name is an empty word, which rsync reads as the current folder)
+    expanded.push(e || '.');
   }
   // own: the words that may be an option of rsync: all but a quoted word that is an option's value, on its own (`--exclude "$P"`) or attached (`--exclude="$P"`): one argument whatever it holds
-  const own = words.slice(1).filter((w, n) => !(quoted?.has(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value')));
+  const own = words.slice(1).filter((w, n) => !(oneWord(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value')));
   return { pos, expanded, dry, filesFrom, relative, maybe, own };
 }
 
@@ -6680,7 +6683,30 @@ function evaluateBashForFilesFrame(command, opts) {
   const proseValues = [...prose.values()].flatMap((p) => p.values);
   const scanRaw = proseValues.length ? maskProse(raw, proseValues) : raw;
   const rawOfCmd = (c) => maskProse(c.raw, prose.get(c).values);
-  const wordsOf = (c) => { const d = prose.get(c).drop; return d.size ? c.argv.filter((_, i) => !d.has(i)) : c.argv; };
+  // #1706: rsync reads an empty word as the current folder (`rsync -a --delete EMPTY/ ""` clears it), so every check sees `.`
+  const wordsOf = (c) => {
+    const d = prose.get(c).drop;
+    const ws = d.size ? c.argv.filter((_, i) => !d.has(i)) : c.argv;
+    return baseOf(c.argv[0] ?? '') === 'rsync' && ws.includes('') ? ws.map((w) => w || '.') : ws;
+  };
+  // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands)
+  ctx.partQuoted = new Set();
+  for (const c of cmds) {
+    const held = baseOf(c.argv[0] ?? '') === 'rsync' ? c.argv.filter((w) => RUNTIME_PART.test(w) && c.quotedWords?.has(w)) : [];
+    if (!held.length) continue;
+    // (the space after a plain name keeps a quoted span that is cut out from joining the name to what follows, and reads `"${X}"` as `"$X"`; \x01 marks a name written against a quote or a backslash
+    // (`$X"ude"`), which the word's own text does join to what follows: there the name is matched by its start)
+    const t = withoutQuotes(c.raw?.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g, (_, a, b, q) => `$${a ?? b}${q ? '\x01' : ''} `))?.replace(/\\[\s\S]/g, '');
+    // (null: cannot be told -- unreadable text, a substitution, or an expansion that is no plain name; every such word may be several)
+    const unknown = t === undefined || /`|\$(?![\w@*#?$!-])/.test(t);
+    const whole = new Set();
+    const starts = new Set();
+    for (const [, n, joined] of unknown ? [] : t.matchAll(/\$([A-Za-z_]\w*|[\d@*#?$!-])(\x01?)/g)) (joined ? starts : whole).add(n);
+    for (const w of held) {
+      checkDeadline(ctx.budget);
+      if (unknown || [...w.matchAll(/\$\{?([A-Za-z_]\w*|[\d@*#?$!-])/g)].some(([, r]) => whole.has(r) || [...starts].some((n) => r.startsWith(n)))) ctx.partQuoted.add(w);
+    }
+  }
   for (const c of cmds) {
     checkDeadline(ctx.budget); // (the one deadline of the evaluation (CPU limit and hard wall cap), checked at every command: a hook past its timeout is ALLOWED)
     const words = [c.argv.join(' '), ...Object.entries(c.env).map(([k, v]) => `${k}=${v}`)].join(' ');
@@ -7910,7 +7936,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = r.pos[i];
     const oddHome = homeNamed(raw);
     const bare = (a) => (oddHome ? a : noHome(a)); // (`${HOME}/` is no brace expansion, and no `${` that unquotedGlob cannot follow)
-    if (!dest || r.relative || r.filesFrom || r.maybe.size || c.fanWords || unquotedGlob(bare(c.raw)) || c.argv.some((a) => RUNTIME_PART.test(bare(a)) || bare(a).includes('{') || (a.startsWith('-') && !PLAIN_RSYNC.test(a)))) return null;
+    if (!dest || r.relative || r.filesFrom || r.maybe.size || c.fanWords || unquotedGlob(bare(c.raw)) || c.argv.some((a) => RUNTIME_PART.test(bare(a)) || bare(a).includes('{') || (a.startsWith('-') && a !== '--' && !PLAIN_RSYNC.test(a)))) return null; // (#1714: a lone `--` only ends the options; a later `-word` still has to be a plain one)
     const paths = [];
     for (const src of r.expanded.slice(0, i)) {
       const b = posix.basename(src);

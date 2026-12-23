@@ -2514,6 +2514,44 @@ test('#1685 ls -lt on a $HOME/ path is read like its ~ spelling; a test, another
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
+// cp #1720: failure caught = `rsync -a --delete --exclude ""$X -n /tmp/empty/ .setup/` read as a preview, though bash splits $X, --exclude can take the -n, and the deletion is real.
+// cp #1706: failure caught = `rsync -a --delete /tmp/empty/ ""` (the real rsync clears the current folder) read as naming nothing.
+// cp #1714: failure caught = `rsync -a --delete -- /tmp/assets .` refused because a lone `--` was read as an unknown option.
+test('#1720 #1706 #1714 an rsync word bash may split makes no preview, an empty rsync word is the current folder, and a lone -- keeps the named-folder reading', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  const X = "X='a --exclude'; ";
+  const run = (ex, dest = '.setup/') => `rsync -a --delete --exclude ${ex} -n /tmp/empty/ ${dest}`;
+  for (const cmd of [
+    X + run('""$X'), X + run('"a"$X'), X + run('""${X}'), X + run('$X""'), X + 'rsync -a --delete --exclude="a"$X -n /tmp/empty/ .setup/',
+    run('""$X'), run('""$(cat f)'), // (X comes from the environment)
+    "X='a --excl'; " + run('""$X"ude"'), // (the quoted rest of the word is part of no name)
+    X + run('""$X', '~/'),
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'rsync -an --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -an --delete --exclude="$PATTERN" /tmp/empty/ .setup/', run('"$PATTERN"'), run('"a$PATTERN"'),
+    run('"${PATTERN}"'), 'N=-n; rsync -a --delete $N --exclude "$PATTERN" /tmp/empty/ .setup/', 'N=-n; rsync -a --delete $N --exclude "$NAME" /tmp/empty/ .setup/',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1706
+  for (const cmd of [
+    'rsync -a --delete /tmp/empty/ ""', "rsync -a --delete /tmp/empty/ ''", 'D=; rsync -a --delete /tmp/empty/ "$D"', 'D=; rsync -a --delete /tmp/empty/ ""$D',
+    'rsync -a /tmp/empty/ "" --delete',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  const atHome = { ...fake, cwd: '/home/u' };
+  for (const head of ['rsync -a --delete /tmp/empty/', 'rsync -a /tmp/x/']) {
+    assert.equal(bash(`${head} .`, atHome), 'deny', `${head} . (home)`);
+    assert.equal(bash(`${head} ""`, atHome), 'deny', `${head} "" (home)`);
+  }
+  assert.equal(bash('rsync -a --delete /tmp/empty/ ""', { ...fake, cwd: '/repo' }), 'allow', 'an unrelated folder');
+  assert.equal(bash('rsync -a --delete /tmp/assets ""', fake), 'allow', 'a named folder clears only ./assets');
+  // #1714
+  for (const cmd of ['rsync -a --delete -- /tmp/assets .', 'rsync -a --delete -- /tmp/assets .setup/']) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    'rsync -a --delete -- /tmp/empty/ .', 'rsync -a --delete -- /tmp/.setup .', 'rsync -a --delete --backup-dir=.setup -- /tmp/assets .', 'rsync -a --delete -- --backup-dir=.setup /tmp/assets .',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+});
+
 // cp #1691: failure caught = `rg -F "foo $HOME/a" ~/.claude/pipeline` refused as "not a read-only command": the expanded word holds a blank, so it was read as one the shell may split, though the blank was quoted.
 test('#1691 a quoted word holding a blank and $HOME/ stays a read-only search; a split value, a set HOME, a glob or a home with a blank stays refused', () => {
   const P = '~/.claude/pipeline';
