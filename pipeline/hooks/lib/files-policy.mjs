@@ -8104,8 +8104,8 @@ function evaluateBashForFilesFrame(command, opts) {
     const bare = (w) => (oddHome ? w : noHome(w));
     // no `$`, backtick or brace at all; a glob character (or the `(` of `<(…)`) only in a word the parser saw wholly quoted and unexpanded (`'*.sh'` passes, `""*` does not)
     const literal = (w) => { const t = bare(w).replace(/^~(?=\/|$)/, ''); return !/[$`{]/.test(t) && (!/[*?[(^#~]/.test(t) || (c.quotedWords?.has(w) === true && c.litWords?.has(w) === true)); };
-    // (R3-B1: every match of an unquoted glob behind a folder, `docs/*.md`, holds that `/`, so it is no option; no qualifier, extended glob or quoting)
-    const underDir = (w) => /^[^-*?[][^*?[]*(?=[*?[])/.exec(w)?.[0].includes('/') === true && !/[$`{}(^#]/.test(w) && c.quotedWords?.has(w) !== true;
+    // (R3-B1, R4-B1: every match of a glob behind a literal folder, `docs/*.md` or `"My Notes"/*.md`, starts as that folder does, not with `-`, so it is no option; no qualifier or extended glob)
+    const underDir = (w) => /^[^-*?[][^*?[]*(?=[*?[])/.exec(w)?.[0].includes('/') === true && !/[$`{}(^#]/.test(w);
     for (let k = 0; k < sub; k++) {
       if (args[k] === '-C' && literal(args[k + 1] ?? '')) k++;
       else if (!/^--(?:no-pager|(?:literal|glob|noglob|icase)-pathspecs)$/.test(args[k])) return false; // (R3-B2: these only change how git reads names)

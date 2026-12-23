@@ -3132,6 +3132,7 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'export PATH=/opt/homebrew/bin:$PATH; git rm -n -r .setup',
     // PR #1766 R3-B1: every match of a glob behind a literal folder starts with that folder, so none is --no-dry-run
     'git rm -n -r .setup docs/*.md', 'git rm -n -r .setup ./*.md', 'git mv -n .setup docs/v? x',
+    'git rm -n -r .setup "Project Notes"/*.md', 'git rm -n -r .setup ""docs/*', 'git rm -n -r .setup docs/"x"*', 'git rm -n -r .setup Project\\ Notes/*.md', // R4-B1: quoting changes nothing about that
     // R3-B2: the switches that only change how git reads names
     'git --literal-pathspecs rm --dry-run -r -- .setup', 'git --glob-pathspecs rm -n -r .setup', 'git --noglob-pathspecs rm -n -r .setup', 'git --icase-pathspecs rm -n -r .setup', 'git --no-pager --literal-pathspecs -C . rm -n -r .setup',
     'git rm -n -r .setup | head', 'git rm -n -r .setup | grep x', 'git rm -n -r .setup && echo ok', 'git rm -n -r .setup; git status', 'git rm -n -r .setup 2>&1 | head', 'git rm -n -r .setup > /dev/null',
@@ -3163,9 +3164,9 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     // ... nor a word the shell changes, at any position: a wildcard may find a file named --no-dry-run
     'git rm -n -r .setup ""*', 'git rm -n -r .setup --no-dry-ru?', 'git rm -n -r .setup -*', 'git mv -n .setup .setup-old --no-dry-ru?', 'git rm -n -r .setup x*', "git rm -n -r .setup ''[-]-no-dry-run", 'git rm -n -r .setup ""$X', "git rm -n -r '*.sh' *.sh",
     'git rm -n -r .setup $=X', 'git rm -n -r .setup $+X', 'git rm -n -r .setup $"--x"', 'git rm -n -r .setup <(cat f)','path=(/tmp/x $path); git rm -n -r .setup',
-    // PR #1766 round 3: only a plain unquoted folder before the glob counts, and only for a pathspec; only the pathspec switches join the global options
+    // PR #1766 round 3: only a literal folder before the glob counts, one that does not start with `-`, and only for a pathspec; only the pathspec switches join the global options
     'git rm -n -r .setup ?-no-dry-run', 'git rm -n -r .setup [-]-no-dry-run', 'git rm -n -r .setup docs*', 'git rm -n -r .setup docs[/]x', 'git rm -n -r .setup -x/*', 'git rm -n -r .setup docs/*(e:cmd:)', 'git rm -n -r .setup docs/(a|b)*',
-    'git rm -n -r .setup docs/^x*', 'git rm -n -r .setup docs/x#*', 'git rm -n -r .setup ""docs/*', 'git rm -n -r .setup docs/"x"*', 'git rm -n -r .setup $D/*', 'git rm -n -r .setup docs/`cat f`*',
+    'git rm -n -r .setup docs/^x*', 'git rm -n -r .setup docs/x#*', 'git rm -n -r .setup "--no-dry-run/"*', "git rm -n -r .setup ''-x/*", 'git rm -n -r .setup "$D/"*', 'git rm -n -r .setup $D/*', 'git rm -n -r .setup docs/`cat f`*',
     'git rm -n -r --pathspec-from-file docs/*.txt .setup', 'git -C ./* rm -n -r .setup', 'git --literal-pathspecs -p rm -n -r .setup', 'git --literal-pathspecs rm -r .setup', 'git --no-optional-locks rm -n -r .setup',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // a pager the session already exports does not page `git rm` / `git mv` without -p
