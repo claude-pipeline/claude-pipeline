@@ -2505,6 +2505,14 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
     `echo $?; ${R}node -e 'console.log((a||b).c)'`,
     `${R}python3 -c "print((1))"`,
     `${R}git commit -q -m "fix: let the reader retry"`,
+    // a quoted message holding a character an unquoted word would split on
+    ...[`'why?' -m '- let it retry'`, `'Fix [#359]' -m '- let it retry'`, `"keep * and ~" -m '- let it retry'`, `'$x {a,b}' -m '- let it retry'`].map((args) => `${R}git commit -q -m ${args}`),
+    `${R}git status > /tmp/status.txt; git commit -q -m 'why?' -m ${message359()}`,
+    `${R}git status > /tmp/status.txt; git commit -q -m ${message359()} -m 'why [x]?'`,
+    // the `-C` folder stands before `commit` and cannot split
+    `${R}git status > /tmp/status.txt; git -C "$WT" commit -q -m ${message359()}`,
+    `${R}git status > /tmp/status.txt; git -C ~/repo commit -q -m ${message359()}`,
+    `${R}git -C ~/repo commit -q -m 'why?' -m '- let it retry'`,
     `${R}git commit -q -m "$(cat <<'E'\nfix: let it be\nE\n)"`,
     `${R}${heredoc359('git commit -q -F -', 'fix: let it be')}`,
     `${R}${CLI_359} agent-log publish --line 'kept the -lt case'`,
@@ -2619,7 +2627,10 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     `${R}${heredoc359('git commit -q -F -', 'let the system retry')}\nnpm test`, `${R}${heredoc359('git commit -q -F -', 'let the system retry').replace('\n', ' > /tmp/summary.log\n')}`,
     data('/tmp/f.txt', 'let the system retry'), `${R}git commit -q -m "$(cat <<'E'\nlet the system retry\nE\n)"`,
     // an unquoted word that can vanish or split shifts every option after it
-    ...['-m $unset -m -e', '-m $(true) -m -e', '$x -m -t/tmp/f.txt', '-m `true` -m -e', '-m x$y -m -e', '-m ~x -m -e', '-m *.none -m -e', '-m ? -m -e', '-m [z] -m -e', '-m {,} -m -e'].map((args) => `${data()}\ngit commit ${args}`),
+    ...['-m $unset -m -e', '-m $(true) -m -e', '$x -m -t/tmp/f.txt', '-m `true` -m -e', '-m x$y -m -e', '-m ~x -m -e', '-m *.none -m -e', '-m ? -m -e', '-m [z] -m -e', '-m {,} -m -e',
+      // ... also beside a quoted twin of the same text, before or after it
+      `-m '$x' -m $x -m -e`, `-m $x -m -e -m '$x'`, '-m "$x" -m -e', `-m 'why?' $x -m -t/tmp/f.txt`].map((args) => `${data()}\ngit commit ${args}`),
+    `${R}${CLI_359} job start x -- git commit -m *.none -m -e; rg -n '((x))' notes.md`,
     // not proven to be one commit's message (here with another command's output in a file): the commit's own output leaves, by redirect or pipe
     ...[
       ...['> /tmp/summary.log', '| npx vitest run x', '| cat > /tmp/f.md', '| tail -3 | tr a b', '| { cat; tr a b; }', '| (cat; tr a b)', '> >(tr a b)'].map((to) => `git commit -q -m ${message359()} ${to}`),
@@ -2627,7 +2638,9 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
       `git commit -q -m ${message359()} \\\n| tr a b`, `{ git commit -q -m ${message359()}; git status; } \\\n| tr a b`,
       // the word is not exactly the value of -m
       ...[`-F <(cat <<'E'\nlet reviewers retry\nE\n)`, `-m "x $(cat <<'E'\nlet reviewers retry\nE\n)"`, `-m "$(cat <<'E'\nlet reviewers retry\nE\n) y"`, `-m ${message359()}y`, `--message=${message359()}`,
-        `-m ${message359().slice(1, -1)}`, `-m "$(cat <<'E'\nlet reviewers retry\nE\n)$(cat <<'E'\nlet it be\nE\n)"`, `--author ${message359()} -m x`, `-F ${message359()}`, `$x -m ${message359()}`, `-- -m ${message359()}`].map((args) => `git commit -q ${args}`),
+        `-m ${message359().slice(1, -1)}`, `-m "$(cat <<'E'\nlet reviewers retry\nE\n)$(cat <<'E'\nlet it be\nE\n)"`, `--author ${message359()} -m x`, `-F ${message359()}`, `$x -m ${message359()}`, `-- -m ${message359()}`,
+        // the quotes around the substitution close before it (it splits), or the whole is inside another quote
+        ...['""@""', 'x""@""', '"a"@"b"', `''"@"''`, `' "@" '`].map((word) => `-m ${word.replace('@', () => message359('let -e').slice(1, -1))}`)].map((args) => `git commit -q ${args}`),
       // or not a commit's argument at all
       `x=$(cat <<'E'\nlet reviewers retry\nE\n); git commit -q -m "$x"`, `npx vitest run ${message359()}`, `echo ${message359()} > /tmp/f.md`, `x=$(git commit -q -m ${message359()})`,
     ].map((line) => `${R}git status > /tmp/status.txt; ${line}`),

@@ -2839,8 +2839,17 @@ const PIPED_TO = /\s*([^\s;&|<>()]*)/y;
 const COMMAND_END = /[ \t]*(?:$|[;\n)}]|&|\|\|)/y;
 const OWN_PIPE = /[ \t]*\|&?[ \t\n]*/y;
 const GROUP_PIPED = /(?:[})]|(?<![\w-])(?:done|fi|esac))(?:\s*\d*[<>]&[\d-])*\s*\|(?!\|)/;
-// The text around the body of a whole double-quoted `"$(cat <<'E' … )"` word
+// The text before the body of a `"$(cat <<'E' … )"` word (this only finds it: whether the quotes make one whole word is catWordClose's, through gitOpensOrWrites)
 const CAT_WORD_OPEN = /"(\$\(cat <<'([A-Za-z_]\w*)'\n)$/;
+// The closing quote of the `"$(cat <<'E' … E )"` text that opens at `i`, or -1. The body ends at the first line that is the delimiter alone, and only the `)` may follow it.
+const catWordClose = (s, i) => {
+  const head = matchAt(/"\$\(cat <<'([A-Za-z_]\w*)'(?=\n)/y, s, i);
+  if (!head) return -1;
+  const last = new RegExp(`\\n${head[1]}(?=\\n)`, 'g');
+  if (!matchAt(last, s, i + head[0].length)) return -1;
+  const tail = /\n[ \t]*\)"/y;
+  return matchAt(tail, s, last.lastIndex) ? tail.lastIndex - 1 : -1;
+};
 const PROGRAM_SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
 // Names whose value makes a program run or load something, or steers the shell itself (with PROGRAM_ENV and EDITOR_ENV)
 const LOADER_ENV = /^(?:BASH_ENV|ENV|ZDOTDIR|SHELL|SHELLOPTS|BASHOPTS|IFS|PATH|path|FPATH|fpath|CDPATH|cdpath|MODULE_PATH|module_path|HOME|XDG_\w*|PROMPT_COMMAND|PS4|NULLCMD|READNULLCMD|TMPPREFIX|BROWSER|LESSOPEN|LESSCLOSE|PERL5\w*|RUBY\w*|JAVA_TOOL_OPTIONS|RIPGREP_\w*|(?:npm_|NPM_|PYTHON|NODE_|GIT_|GH_|LD_|DYLD_)\w*|\w*(?:PAGER|EDITOR|VISUAL))$/;
@@ -2879,16 +2888,27 @@ const COMMIT_TAKES_NEXT = /^(?:-[aqvsnioz]*[mFC]|--(?:message|file|reuse-message
 // An unquoted word with one of these can vanish or split, which shifts every option after it (`-m $unset -m -e`)
 const MAY_SPLIT = /[$`*?[{~]/;
 const MESSAGE_OPTION = /^(?:-[aqvsnioz]*m|--message)$/;
-// `messages` collects the words that are for certain the value of a commit's `-m` / `--message`
-const gitOpensOrWrites = ({ argv, raw }, messages = []) => {
+// `git [-C DIR]… commit` with a folder that cannot split (`~/x`, `"$WT"`): the words before `commit` shift none of its words, so they are not judged
+const BEFORE_COMMIT = /^(?:\s|[({!]|(?:then|do|else)\s)*git(?:\s+-C\s+(?:~?[\w./-]+|"(?:[^"$`\\]|\$(?=[A-Za-z_]|\{\w+\}))*"))*\s+commit(?=\s)/;
+// A character that can split or substitute stands after it, outside the whole quoted words: then no word holding one is surely quoted (an unquoted twin of a quoted text cannot borrow its quotes)
+const splitsUnquoted = (command) => {
+  const text = command.slice(BEFORE_COMMIT.exec(command)?.[0].length ?? 0);
+  let bare = '';
+  let at = 0;
+  for (const [x, y] of literalSpans(text, true)) { bare += `${text.slice(at, x - 1)} `; at = y + 1; }
+  return MAY_SPLIT.test(bare + text.slice(at));
+};
+// `messages` collects the words that are for certain the value of a commit's `-m` / `--message`. `sourceText` is the command as written, where `raw` is rebuilt from its words.
+const gitOpensOrWrites = ({ argv, raw, sourceText = raw }, messages = []) => {
   const sub = gitSub(argv);
+  const splits = splitsUnquoted(sourceText);
   const long = GIT_PLAIN.has(sub) ? GIT_OPENS : ['output'];
   const [refused, valued] = Object.hasOwn(GIT_OPENING_LETTERS, sub ?? '') ? GIT_OPENING_LETTERS[sub] : ['', ''];
   let certain = sub === 'commit'; // (every word so far is read for certain)
   let option = ''; // the option whose value this word is (`-m '- let it be'`: the message, not a cluster of options)
   return argv.slice(argv.indexOf(sub) + 1).some((w) => {
-    // (argv does not show the quoting, so such a word is doubt, but for the one surely quoted: a double-quoted message substitution)
-    certain &&= !MAY_SPLIT.test(w) || (w.startsWith("$(cat <<'") && raw.includes(`"${w}"`));
+    // (argv does not show the quoting, so such a word is doubt unless the text shows every such character inside a whole quoted word)
+    certain &&= !MAY_SPLIT.test(w) || !splits;
     const taking = option;
     option = '';
     if (taking && certain) {
@@ -2932,7 +2952,7 @@ const noShellText = (c, ctx) => {
     const k = words.indexOf('--');
     if (k < 0) return true;
     const argv = words.slice(k + 1); // (`job start NAME -- CMD…` runs CMD: judged like a command of the line)
-    return words[0] === 'job' && words[1] === 'start' && argv.length > 0 && noShellText({ ...c, argv, raw: argv.map(shellQuote).join(' '), redirects: [] }, ctx);
+    return words[0] === 'job' && words[1] === 'start' && argv.length > 0 && noShellText({ ...c, argv, raw: argv.map(shellQuote).join(' '), sourceText: c.sourceText ?? c.raw, redirects: [] }, ctx);
   }
   if (baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && c.argv.includes('--')) return false; // (a copy the guard does not trust runs its words too)
   if (baseOf(c.argv[0]) === 'pipeline.mjs' && c.argv.some((w) => w === '--' || w.startsWith('--test-cmd'))) return false; // (the CLI run by its own path runs them as well)
@@ -2974,14 +2994,16 @@ const zshRunsInWord = (s) => ZSH_WORD_CODE.test(blankQuoted(s) ?? '(');
 // Same length, one linear pass each: a `((…` run not after `$` keeps its first `(` (so a lone `_` before it stays lone) and the rest become `.`, which starts no gate word.
 const hideWords = (t) => t.replace(/(?<![$(])\((\(+)/g, (_, rest) => `(${'.'.repeat(rest.length)}`).replace(QUOTED_WORD, (w) => MASKED_WORD[w]).replace(/(\s-)(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)/g, '$1XX');
 // The inside of each whole-word literal quote (single-quoted, or double-quoted with no `$`, backtick or backslash) in one command's raw text, up to the first doubt. Not quoteSpans (every pair, no doubt rules) nor loopHeadersLiteral's scan
-// (it stops at the last bad header and allows an unquoted `(`; here that is doubt).
-function literalSpans(s) {
+// (it stops at the last bad header and allows an unquoted `(`; here that is doubt). `catWords` (a commit's word scan) also takes a whole `"$(cat <<'E' … )"` word as one.
+function literalSpans(s, catWords = false) {
   const out = [];
   const start = (k) => k === 0 || ' \t\n;|&'.includes(s[k - 1]);
   const end = (k) => k >= s.length || ' \t\n;|&<>'.includes(s[k]);
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (ch === "'" || ch === '"') {
+      const cat = catWords && ch === '"' && start(i) ? catWordClose(s, i) : -1;
+      if (cat >= 0 && (end(cat + 1) || s[cat + 1] === ')')) { out.push([i + 1, cat]); i = cat; continue; }
       const close = s.indexOf(ch, i + 1);
       if (close < 0 || !start(i) || !end(close + 1)) return out;
       const inner = s.slice(i + 1, close);
