@@ -3058,6 +3058,31 @@ test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks wh
   assert.equal(bash('git --literal-pathspecs rm -r :archive', literal), 'deny');
 });
 
+// #1722: failure caught = `git rm "$HOME/…/*.sh"`, `git rm '.setup?memory-sync.sh'`, `git rm '*\.sh'` or `git --icase-pathspecs rm -r .SETUP` deleted the linked script, because git reads these pathspecs more widely than the guard did.
+test('#1722 git rm reads a variable or un-normalised path before a wildcard, `?` / `[…]` across `/`, a backslash escape and the icase switch as git does', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const repos = [M, '/home/u/other'];
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M,
+    existsSync: (p) => repos.some((r) => p === `${r}/.git`), readText: (p) => (repos.some((r) => p === `${r}/.git/config`) ? '' : null) };
+  for (const cmd of [
+    'git rm "$HOME/claude-memory/*.sh"', 'git rm "${HOME}/claude-memory/*sync.sh"', `git rm '/home/u/./claude-memory/*.sh'`, `git rm '/home/u//claude-memory/*.sh'`, `git rm '/home/u/x/../claude-memory/*.sh'`,
+    "git rm '.setup?memory-sync.sh'", "git rm '.setup[/]memory-sync.sh'", "git rm ':(top).setup?memory-sync.sh'", "git rm ':/.setup[/]memory-sync.sh'",
+    "git rm '*\\.sh'", "git rm '*sync\\.sh'", "git rm ':/*\\.sh'", "git rm '.setup\\?memory-sync.sh'",
+    'git --icase-pathspecs rm -r .SETUP', 'git --icase-pathspecs rm .SETUP/MEMORY-SYNC.SH', "git --icase-pathspecs rm '*SYNC.SH'", "git --icase-pathspecs rm ':(glob).SETUP/*'",
+    'git --icase-pathspecs rm -r "$HOME/claude-memory/.SETUP"', 'git rm -r ":(icase)$HOME/claude-memory/.SETUP"', 'git --glob-pathspecs --icase-pathspecs rm -r .SETUP', 'git --noglob-pathspecs --icase-pathspecs rm -r .SETUP',
+    'GIT_ICASE_PATHSPECS=1 git rm -r .SETUP', 'export GIT_ICASE_PATHSPECS=1 && git rm -r .SETUP', 'env GIT_ICASE_PATHSPECS=1 git rm -r .SETUP', 'GIT_ICASE_PATHSPECS=1; export GIT_ICASE_PATHSPECS; git rm -r .SETUP',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'git rm "$HOME/other/*.sh"', "git rm 'a?b.md'", "git rm '[ab].md'", "git rm '*\\.sh'", 'git --icase-pathspecs rm -r .SETUP', 'GIT_ICASE_PATHSPECS=1 git rm -r .SETUP',
+  ]) assert.equal(bash(cmd, { ...fake, cwd: '/home/u/other' }), 'allow', `other: ${cmd}`);
+  for (const cmd of [
+    "git rm 'notes?.md'", "git rm 'notes/[ab]?.sh'", "git rm 'notes\\.md'", 'git rm "$HOME/claude-memory/notes/*.sh"', // cannot reach the script
+    'git rm -r .SETUP', 'git --icase-pathspecs rm -r readme', 'git --icase-pathspecs rm NOTES.md', // without the switch another name; with it, only the name it spells in another case
+    "git rm --cached '.setup?memory-sync.sh'",
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';
