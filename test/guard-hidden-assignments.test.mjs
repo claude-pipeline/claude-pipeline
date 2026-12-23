@@ -258,7 +258,8 @@ const assertRefusedByReadingCap = (command, fsOpts) => {
   const r = files(command, fsOpts, { now: clock.now });
   assert.equal(r.decision, 'deny');
   assert.match(r.reason, /too many readings/, r.reason); // (the cap refused it, not the deadline)
-  assert.ok(clock.elapsed() < EVAL_DEADLINE_MS / 2, `the refusal came after ${clock.calls()} clock readings (${clock.elapsed()} virtual ms of the ${EVAL_DEADLINE_MS} ms deadline)`);
+  // (#1598 R1-B1: every context built for a nested script now reads the clock once per folder of the link walk, so the same refusal costs ~5% more readings: the bound is three quarters of the deadline, the cap still refuses well before it, and the reason is asserted above)
+  assert.ok(clock.elapsed() < EVAL_DEADLINE_MS * 0.75, `the refusal came after ${clock.calls()} clock readings (${clock.elapsed()} virtual ms of the ${EVAL_DEADLINE_MS} ms deadline)`);
 };
 test('the virtual clock advances per call, and a clock past the deadline is refused by the deadline, not the reading cap (the proof above is not vacuous)', () => {
   const clock = virtualClock();

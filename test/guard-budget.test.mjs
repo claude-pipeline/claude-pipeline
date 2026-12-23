@@ -651,10 +651,10 @@ test('#1033 guard-files: with the clock gone at lookup N of a many-word writer, 
     let nowCalls = 0, n = 0;
     const now = () => (++nowCalls > clockAfter ? EVAL_DEADLINE_MS * 2 : 0);
     const r = files(line, { readText: () => null, pathExists: () => { n++; return false; }, readDir: () => null }, { now, cpu: now });
-    return { r, n };
+    return { r, n, nowCalls };
   };
   const one = roots('true', Infinity); // (what one context costs in lookups)
-  const parsed = roots(long, 2);
+  const parsed = roots(long, one.nowCalls); // (#1598: the clock is gone once a context has been built, as many readings as the link walk and one short line take: a fixed 2 expired it inside the walk, before the parser ran)
   assert.equal(parsed.r.decision, 'deny');
   assert.match(parsed.r.reason, /parser gave up/);
   assert.ok(parsed.n <= one.n + 5, `${parsed.n} lookups with the parser cut off, ${one.n} for one context`);

@@ -252,10 +252,11 @@ const WALK_DEPTH = 3;
 const WALK_ENTRIES = 512;
 const WALK_FIRST = new Set(['scripts', 'hooks', 'pipeline-local', 'settings.json', 'settings.local.json']);
 const MAX_LINK_HOPS = 8; // (as realResolve)
-function linkTargetRoots(lexRoots, api, readDir) {
+function linkTargetRoots(lexRoots, api, readDir, budget) {
   const out = [];
   let left = WALK_ENTRIES;
-  const readLink = (p) => { try { const l = api.readlink(p); return typeof l === 'string' && l ? l : null; } catch { return null; } };
+  // (#1598: the evaluation's deadline is read before each lookup of the disk, so a slow disk ends the walk with the usual GuardLimit denial instead of running past the hook timeout; the throw is never swallowed by the catch below)
+  const readLink = (p) => { checkDeadline(budget); try { const l = api.readlink(p); return typeof l === 'string' && l ? l : null; } catch { return null; } };
   const ordered = [...lexRoots.filter((r) => WALK_FIRST.has(posix.basename(r))), ...lexRoots.filter((r) => !WALK_FIRST.has(posix.basename(r)))];
   const follow = (entry) => {
     let cur = entry;
@@ -264,18 +265,20 @@ function linkTargetRoots(lexRoots, api, readDir) {
       if (link === null) return;
       const l = toPosix(link).replace(DEVICE_PREFIX, '');
       // (R1-B1: a relative link is read from the folder the link file really sits in: its folder may itself be a link, and `..` climbs out of the real one)
-      const target = pathsFor().normalize(isAbs(l) ? l : pathsFor().join(realResolve(pathsFor().dirname(cur), api), l));
+      const target = pathsFor().normalize(isAbs(l) ? l : pathsFor().join(realResolve(pathsFor().dirname(cur), api, 0, budget), l));
       // the spelling as written; where the link file really sits (its folder resolved, the name kept: a hop is a file that must not be retargeted); and, at the end of the chain, the resolved target
-      out.push(target, pathsFor().join(realResolve(pathsFor().dirname(target), api), posix.basename(target)));
-      if (readLink(target) === null) { out.push(realResolve(target, api)); return; }
+      out.push(target, pathsFor().join(realResolve(pathsFor().dirname(target), api, 0, budget), posix.basename(target)));
+      if (readLink(target) === null) { out.push(realResolve(target, api, 0, budget)); return; }
       cur = target;
     }
   };
   for (const root of ordered) {
+    checkDeadline(budget); // (#1598 R1-B1: the clock is read before each folder read, a missing root or an ordinary file included: each is a disk call)
     let level = Array.isArray(readDir(root)) ? [root] : [];
     for (let depth = 0; depth < WALK_DEPTH && level.length && left > 0; depth++) {
       const next = [];
       for (const dir of level) {
+        checkDeadline(budget);
         const names = readDir(dir);
         if (!Array.isArray(names)) continue;
         for (const name of names) {
@@ -326,6 +329,7 @@ function defaultReadBytes(file) {
 }
 
 function makeCtx(opts) {
+  const budget = opts._budget ?? newEvalBudget(opts.now, opts.cpu, opts.wall0); // (made first: the link walk below reads its deadline)
   const platform = opts.platform ?? process.platform;
   drivePaths = platform === 'win32';
   const homeNative = opts.home || os.homedir();
@@ -353,7 +357,8 @@ function makeCtx(opts) {
   const lexAncestors = ANCESTOR_REL.map((r) => `${base}/${r}`);
   // (a caller that fakes the file system without a directory reader gets no walk of the real disk, as for lstat above)
   // (R1-F1: one walk per evaluation, not per frame of it: kept on the evaluation's budget, by the roots and the platform, and only where the disk is read as is; an injected reader is never cached)
-  const walk = () => unique(linkTargetRoots(lexRoots, api, opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir)));
+  // (R1-B2 of #1598: the owner's admin switch allows everything and is answered before any judgement, so it must not meet the walk's deadline refusal first: no walk then, as the MCP entry point reads the flag before it builds a context)
+  const walk = () => ((opts.env ?? process.env).PIPELINE_ADMIN === '1' ? [] : unique(linkTargetRoots(lexRoots, api, opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir), budget)));
   const cacheable = opts._budget && !opts.readDir && !opts.readlink && !opts.existsSync && !opts.realpath;
   let linked;
   if (cacheable) {
@@ -533,7 +538,7 @@ function makeCtx(opts) {
     readHead: opts.readHead ?? defaultReadHead, // the first bytes of a file readText refused (over the cap)
     ignoreUnmodelled: opts._ignoreUnmodelled === true, // inside a real-home startup file's judgment: see judgeStartupFile
     frames: opts._frames ?? [], // the files each command list being evaluated writes (see line-writes.mjs), outermost first
-    budget: opts._budget ?? newEvalBudget(opts.now, opts.cpu, opts.wall0), // script reads, deadline and expansion allowance of this evaluation (shared with nested calls)
+    budget, // script reads, deadline and expansion allowance of this evaluation (shared with nested calls)
     readDir: opts.readDir ?? defaultReadDir,
     nodePrefix: opts.nodePrefix, // #89 t3: where this node binary's npm keeps its global configuration; undefined: from process.execPath, null: none (tests)
     admin: (opts.env ?? process.env).PIPELINE_ADMIN === '1',
@@ -7686,6 +7691,21 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = name === 'mv' ? destsOf(wordsOf(c), name)[0] : undefined;
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, dirs, 'holder'));
   };
+  // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
+  // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
+  // its options, so the last operand that is no option's value, as for a contents merge below): a holder that is only READ as the source (a backup of it) stays open.
+  const rsyncEmptiesHolder = (c, f) => {
+    if (tooMany || opts._writesOnly === true) return false;
+    if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, dirs, 'holder'));
+    return [true, false].some((split) => {
+      const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
+      for (let i = r.pos.length - 1; i >= 1; i--) {
+        if (m.pathHit(r.pos[i], dirs, 'holder')) return true;
+        if (!r.maybe.has(i)) break;
+      }
+      return false;
+    });
+  };
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {
     const name = baseOf(c.argv[0] ?? '');
@@ -7697,7 +7717,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (usesLast(c)) return true; // (T1.7 b)
       if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
-      if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if ((f.del || f.rm || f.unknown) && wordsOf(c).some(tokenHitAll)) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
+      if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
       // (#111: `cp x .review/{state,y}.json` -- the parser keeps only the last expansion as the destination, but a brace form is a family of targets: each expansion is judged as one)
       const bw = braceWordsOf(rawOfCmd(c));
       return (bw.over && ctx.hasReviewDir()) || bw.words.some(tokenHitAll);

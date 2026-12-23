@@ -2599,6 +2599,67 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   assert.equal(bash('npm ci', { ...nm, cwd: '/home/u/other' }), 'allow', 'npm ci elsewhere');
 });
 
+// #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
+// treated the hook as allowing. A clock that jumps past the deadline at the first link check must end the evaluation in the fail-closed "took too long" denial, with no further link check.
+test('#1598 the link-target walk polls the evaluation deadline between link checks: a deadline passing mid-walk denies (never allows) and the walk stops reading', () => {
+  const S = '/home/u/.claude/scripts';
+  const names = Array.from({ length: 300 }, (_, i) => `f${i}.sh`);
+  const run = (clockStep) => {
+    let t = 1_000;
+    let reads = 0;
+    const r = evaluateBashForFiles('echo hi', {
+      ...LINUX, cwd: '/repo', now: () => t, cpu: () => t, wall0: 0, // (the injected clock: every cheap line costs nothing, a link check costs `clockStep`)
+      readDir: (d) => (d === S ? names : null),
+      readlink: () => { reads++; t += clockStep; return null; },
+    });
+    return { r, reads };
+  };
+  const slow = run(60_000);
+  assert.equal(slow.r.decision, 'deny', slow.r.reason);
+  assert.match(slow.r.reason, /took too long/);
+  assert.ok(slow.reads <= 2, `the walk went on after the deadline: ${slow.reads} link checks`);
+  const fast = run(0); // (the same tree on a clock that stands still is walked in full and allowed)
+  assert.equal(fast.r.decision, 'allow', fast.r.reason);
+  assert.ok(fast.reads >= 300, `${fast.reads} link checks`);
+  // R1-B1: a tree of ordinary files (no link, so a failed folder read for each of up to 512 entries) is polled too: the disk calls stop within a few reads of the deadline
+  let dirReads = 0;
+  let t = 1_000;
+  const plain = evaluateBashForFiles('echo hi', {
+    ...LINUX, cwd: '/repo', now: () => t, cpu: () => t, wall0: 0,
+    readDir: (d) => { if (d.startsWith(`${S}/`)) { dirReads++; t += 60_000; } return d === S ? names : null; }, // (the slow reads are the failed ones: each ordinary file)
+    readlink: () => null,
+  });
+  assert.equal(plain.decision, 'deny', plain.reason);
+  assert.match(plain.reason, /took too long/);
+  assert.ok(dirReads <= 3, `${dirReads} folder reads after the deadline`);
+});
+
+// #1606: failure caught = `rsync -a --delete /tmp/empty/ .setup/` empties the folder that holds a linked script (memory-sync.sh), so the protected link dangles and the next scheduled run loses its script. The rsync
+// branch judged its words with the holder-blind check, so only an rm / rmdir / mv of the holder was refused. A deleting rsync into (or over) a holder is refused; the same copy without a deletion flag, a deleting rsync
+// elsewhere, and a deleting rsync that only READS a holder as its source stay open.
+test('#1606 a deleting rsync whose destination is or holds the folder of a link target is refused; non-deleting and unrelated rsyncs keep their verdict', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'rsync -a --delete /tmp/empty/ .setup/', // the issue's command, from the repo
+    `rsync -a --delete /tmp/empty/ ${M}/.setup/`,
+    `rsync -a --delete /tmp/empty/ ${M}/.setup`,
+    `rsync -a --delete /tmp/new/ ${M}/`, // a destination that holds the holder
+    'rsync -a --delete-before /tmp/empty/ .setup/', 'rsync -a --delete-during /tmp/empty/ .setup/', 'rsync -a --delete-after /tmp/empty/ .setup/',
+    'rsync -a --delete-delay /tmp/empty/ .setup/', 'rsync -a --delete-excluded /tmp/empty/ .setup/', 'rsync -a --del /tmp/empty/ .setup/',
+    'rsync -a /tmp/empty/ .setup/ --delete', // rsync permutes its options
+    'rsync -a --remove-source-files .setup/ /tmp/out/', // the sources are removed file by file
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'rsync -a --delete /tmp/empty/ /tmp/other/', // a deleting rsync elsewhere
+    `rsync -a --delete /tmp/empty/ ${M}/home/`,
+    'rsync -a --delete .setup/ /tmp/backup/', // the holder is only read
+    'rsync -a /tmp/src/ .setup/', // no deletion flag: copies in, removes nothing
+    'rsync -a --delete /tmp/empty/ ~/work/',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';
@@ -3934,4 +3995,25 @@ test('#1562: a command or gh group named like an Object.prototype member is judg
     const v = evaluateBashForFiles(l, { ...LINUX, cwd: '/repo' });
     assert.equal(v.decision, 'allow', `${l}: ${v.reason ?? ''}`);
   }
+});
+
+// #1598 R1-B2 / R2-S1: failure caught = the link walk runs while the context is built, before the admin switch is answered, so on a slow disk the walk's
+// "took too long" refusal denied the owner's admin-mode edit that main allowed. With the admin switch on, the same slow tree allows a file-tool edit and a Bash
+// write; without it, they are denied. (Owner-written: the guard refuses Claude writes that name the admin switch.)
+test('#1598 admin mode is answered before the link walk: a walk past the deadline never denies an admin-mode edit', () => {
+  const S = '/home/u/.claude/scripts';
+  const names = Array.from({ length: 300 }, (_, i) => `f${i}.sh`);
+  const slowOpts = (env) => {
+    let t = 1_000;
+    return {
+      env, now: () => t, cpu: () => t, wall0: 0,
+      readDir: (d) => (d === S ? names : null),
+      readlink: () => { t += 60_000; return null; },
+    };
+  };
+  const admin = { PIPELINE_ADMIN: '1' };
+  assert.equal(file('Edit', { file_path: '/tmp/notes.txt', old_string: 'a', new_string: 'b' }, slowOpts(admin)), 'allow');
+  assert.equal(bash('echo x > /tmp/notes.txt', slowOpts(admin)), 'allow');
+  assert.equal(file('Edit', { file_path: '/tmp/notes.txt', old_string: 'a', new_string: 'b' }, slowOpts({})), 'deny');
+  assert.equal(bash('echo x > /tmp/notes.txt', slowOpts({})), 'deny');
 });
