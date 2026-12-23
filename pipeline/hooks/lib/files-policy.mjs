@@ -3946,6 +3946,15 @@ const SUBST_TEXT = /[`]|\$\(/;
 const RSYNC_LIST_WORD = /\$(?:[@=^]|\{[!(=^@])|\[@\]/;
 // #1754: `$` before `/` starts no expansion (`/Volumes/backup$/`); every other `$` form may (`$$/`, `$[`, `$=X`, `${X}`)
 const holdsRuntime = (w) => RUNTIME_PART.test(w.replaceAll('$/', ''));
+// #1744: a word made only of characters no shell expands or splits (and a leading `~/`, which is always one word)
+const RSYNC_PLAIN_WORD = /^(?:~(?=\/|$))?[\w./:=@,+%-]*$/;
+// #1744: a brace list or sequence in the command's text: the words below are already expanded (a list) or not expanded at all (`{e..e}`), so neither can be told apart from a plain word (one pass; no text to read counts as one)
+const mayHoldBraces = (raw) => {
+  if (typeof raw !== 'string') return true;
+  const text = raw.replaceAll('\\\n', '');
+  const at = text.indexOf('{');
+  return at >= 0 && /,|\.\./.test(text.slice(at));
+};
 // R2-B1 / #459: bash splits an UNQUOTED word that a same-line name changed on blanks (an empty value is no word), and each piece is an argument of its own: `FLAGS='-a --include n'; rsync $FLAGS SRC/ ~/`
 // is not a cluster with an n in it, `A='-a /tmp/x/'` holds an operand, `X=; … $X` leaves no last word. A quoted word (cmd.quotedWords) stays one.
 // #1720: ... unless an expansion in it is also written unquoted (ctx.partQuoted: `""$X`, `"a"$X`), which bash splits; an empty value next to quoting is still one empty word.
@@ -4034,8 +4043,14 @@ function rsyncOperands(words, ctx, c, split = true) {
   // #1755: a preview is sure on its own when its flag is a literal word and every word before it is literal or a one-word quoted value of an option (else only rsyncDryRun can tell)
   const unread = words.slice(1).findIndex((w, n) => holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))));
   const surely = dryAt < (unread < 0 ? Infinity : unread);
-  // #1744: an empty word that is surely an option's value: the option and every word before it are read as written, and no earlier word may split
-  const emptyValues = new Set([...optionValues].filter((n) => words[n + 1] === '' && n < loose && !(unread >= 0 && unread < n)));
+  // #1744: an empty word that is surely an option's value. An allow-list: every word before it is plain, or surely one literal or quoted word, so no shell can change which option takes it.
+  const emptyValues = new Set();
+  for (const [n, w] of mayHoldBraces(c.raw) ? [] : words.slice(1).entries()) {
+    if (w === '') { if (!optionValues.has(n)) break; emptyValues.add(n); continue; }
+    if (RSYNC_PLAIN_WORD.test(w)) continue;
+    const one = (literal?.has(w) || quoted?.has(w)) && !patterns?.has(w) && !ctx.partQuoted?.has(w) && !RSYNC_LIST_WORD.test(w);
+    if (!one || (holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))))) break;
+  }
   return { pos, expanded, dry, surely, emptyValues, filesFrom, relative, maybe, own };
 }
 

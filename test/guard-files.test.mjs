@@ -2619,7 +2619,7 @@ test('#1744 an empty rsync word that is surely an option value names no folder; 
     "rsync -a --delete --exclude '*.tmp' --out-format '' /tmp/src/ /tmp/dst/",
   ]) assert.equal(at(cmd, '/home/u'), 'allow', cmd);
   // (an earlier word the shell may change can take the option before the empty word, which is then the destination)
-  for (const word of ['-[e]', '-?', '--exclude *.tmp']) {
+  for (const word of ['-[e]', '-?', '-{e,v}', '-{e..e}', '--exclude *.tmp', '[-]e']) {
     const cmd = `rsync -a --delete /tmp/empty/ ${word} --out-format ''`;
     assert.equal(at(cmd, '/home/u'), 'deny', cmd);
   }
