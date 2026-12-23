@@ -5112,6 +5112,8 @@ const gitOutputAfterSetup = (cmds, c, raw) => {
     && !braceText(cmds, raw);
 };
 const OUTPUT_DISCARD_OPS = new Set(['>', '>|', '>>', '&>', '&>>']);
+// does this redirect send stdout into a file a later command can read? (R3-B1: one to exactly /dev/null discards it; `/dev/stdout`, `/dev/fd/N`, `$…` count; #1361: `1<&3` copies a descriptor opened elsewhere onto stdout)
+const stdoutToFile = (r) => (WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1') && !(OUTPUT_DISCARD_OPS.has(r.op) && r.target === '/dev/null')) || (r.op === '<&' && String(r.fd) === '1');
 // #1350: true when every wrapper the parser stripped in front of this command is `timeout` or `nice` (no other wrapper anywhere in the chain, no assignment carried by one, no wrapper output file). The chain is re-read from the typed words, one wrapper at a time
 // through the parser's own table, and must end exactly on the parsed argv; anything the walk cannot read exactly (an unknown wrapper, an alternative reading, a changed directory, a typed word list that does not end on argv) is false, so the quoted-word check stays.
 const FOREGROUND_WRAPPERS = new Set(['timeout', 'nice']);
@@ -5217,7 +5219,7 @@ const outputRead = (cmds, c, raw) => {
   if (gitInner ? !gitWritesOutput(g) : !inner) return false;
   if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
   const stdoutFile = (gitInner && (gitSub(g) !== 'grep' || g.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])))) // (`-o` is only-matching for grep, a file option for any other subcommand)
-    || (c.redirects ?? []).some((r) => (WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1') && !(OUTPUT_DISCARD_OPS.has(r.op) && r.target === '/dev/null')) || (r.op === '<&' && String(r.fd) === '1')); // (R3-B1: a stdout redirect to exactly /dev/null discards the output, so it is no file a later command reads; any other target, `/dev/stdout`, `/dev/fd/N`, `$…`, keeps counting; #1361: `1<&3` copies a descriptor opened elsewhere onto stdout)
+    || (c.redirects ?? []).some(stdoutToFile);
   const terminal = gitStaysOnTerminal(cmds, c, raw, stdoutFile, !stdoutFile && onlyTerminalConsumers(cmds, c));
   return !terminal;
 };
@@ -8059,6 +8061,32 @@ function evaluateBashForFilesFrame(command, opts) {
       });
     });
   };
+  // #1703: macOS ditto always merges the CONTENTS of a source folder into DEST (`ditto /tmp/backup .setup` replaces the script; `-x` unpacks into it), so a DEST that is a holder, or a folder above one (home and up included),
+  // is refused. It reads options anywhere, long ones abbreviated or with one dash, so none is known to take no value: a last operand that follows an option word may be its value, and then the operand before it is judged too.
+  // Open there: a plain copy of files only, each PROVEN one by reading it (the source as written, so a `..` is read as the kernel does), with no option but the harmless ones and nothing else on the line that could change it.
+  const DITTO_FILE_OPT = /^(?:-[vVX]+|--(?:no)?(?:rsrc|extattr|qtn|acl))$/;
+  const dittoFillsHolder = (c) => {
+    if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
+    const { ds, unknown } = dirsOf(c);
+    const args = wordsOf(c).slice(1);
+    const dash = args.indexOf('--');
+    // (#1766: after an option word `--` may be its value (`--bom --`), so the words are then read both ways, with that terminator and with none)
+    const before = args[dash - 1] ?? '';
+    const ends = dash >= 0 && /^-./.test(before) && !before.includes('=') && !DITTO_FILE_OPT.test(before) ? [dash, -1] : [dash];
+    return ends.some((end) => {
+      const isOption = (k) => k >= 0 && args[k].length > 1 && args[k][0] === '-' && (end < 0 || k < end);
+      const pos = args.flatMap((a, k) => (isOption(k) || k === end ? [] : [k]));
+      const filesOnly = (sources) => !unknown && !c.fanWords && args.every((a, k) => !isOption(k) || DITTO_FILE_OPT.test(a))
+        && cmds.every((x) => x === c || !x.argv.length || NOT_WRITERS.has(baseOf(x.argv[0])) || isReadOnly(x, ctx))
+        && sources.every((k) => { const e = expandRefs(args[k], ctx); return !RUNTIME_NAME.test(args[k]) && ds.every((d) => ctx.readText(isAbs(e) ? e : `${trimSlashes(d)}/${e}`) !== null); });
+      for (let j = pos.length - 1; j >= 1; j--) {
+        const dest = args[pos[j]];
+        if ((m.pathHit(dest, ds, 'holder') || homeWord(dest, ds, 'ditto', unknown)) && !filesOnly(pos.slice(0, j))) return true;
+        if (!isOption(pos[j] - 1) || args[pos[j] - 1].includes('=')) break;
+      }
+      return false;
+    });
+  };
   // #1697: `git rm` also reads magic at the head of a pathspec, long (`:(top,icase)x`) or short (`:/x`, `:!x`): top = from the repository's top folder, exclude = selects nothing, icase = any case. A list read from a file is
   // not read: it may name anything in the repository, as `:/` does. -> { magic: Set | null (a plain path), rest }
   const gitPathspec = (w) => {
@@ -8077,8 +8105,24 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // (a `*` that crosses `/` is matched as one pattern against the whole root: pathHit reads a root segment by segment)
   const wholeReaches = (p, from) => p.includes('*') && from.some((d) => { const re = globToRe(isAbs(p) ? p : pathsFor().join(d, p), ctx.ci); return ctx.roots.some((r) => re.test(r)); });
-  const pathspecReaches = ({ magic, rest }, ds) => {
-    if (!magic) return m.pathHit(rest, ds, 'holder') || wholeReaches(rest.replace(/\*+/g, '**'), ds); // (git's `*` crosses `/`)
+  // #1722: the word as git reads it, not as written: `\x` in a pattern is x (`*\.sh`), a variable expanded (`$PWD`: a folder of the shell, not only git's -C one) and the path normalised; without glob magic `*`, `?` and `[…]`
+  // match `/` as any character does, so there `/` is made an ordinary one on both sides. In any case (`anyCase`) a holder is named by a plain word too. Asked BESIDE the checks on the written word: it only adds a refusal.
+  const PWD_HEAD = /^\$(?:PWD|\{PWD\})(?=\/|$)/;
+  // (#1766: inside a bracket `\]` is a member and a first `]` is literal, so each complete bracket is read as `?` (broader) before the escapes go; group 1 is its closing `]`, optional so the scan never goes back)
+  const GIT_BRACKET = /\\[^]|\[[!^]?\]?(?:\[:[a-z]*:\]|\\[^]|[^\\\]])*(\])?/g;
+  const readReaches = (word, from, anyCase, glob) => [word, expandKeepingBackslash(word, ctx)].some((written) => { // (PR #1766: and as the variables hold it: their `\]` and `\.` are git's to read too)
+    const plain = written.replace(GIT_BRACKET, (x, close) => (close ? '?' : x)).replace(/\\(.)/g, '$1');
+    const flat = (x) => (glob ? x : x.replace(/\//g, '\x01'));
+    const targets = (anyCase ? [...ctx.roots, ...ctx.holders] : ctx.roots).map(flat);
+    return from.some((d) => (PWD_HEAD.test(plain) ? unique([d, ...dirs]) : [d]).some((pwd) => {
+      const e = expandRefs(plain.replace(PWD_HEAD, () => pwd), ctx);
+      if (!anyCase && plain === word && !/[*?[]/.test(e)) return false;
+      const re = globToRe(flat(trimSlashes(isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e))), ctx.ci || anyCase);
+      return targets.some((t) => re.test(t));
+    }));
+  });
+  const pathspecReaches = ({ magic, rest }, ds, anyCase) => {
+    if (!magic) return m.pathHit(rest, ds, 'holder') || wholeReaches(rest.replace(/\*+/g, '**'), ds) || readReaches(rest, ds, anyCase, false); // (git's `*` crosses `/`)
     if (magic.has('exclude')) return false;
     let p = rest || '.';
     if (!magic.has('glob')) p = p.replace(/\*+/g, '**'); // (without glob magic git's `*` crosses `/`)
@@ -8086,7 +8130,41 @@ function evaluateBashForFilesFrame(command, opts) {
     const from = magic.has('top') ? unique(ds.flatMap(gitTopsOf)) : ds;
     // (the later looks: a glob that reaches the linked script itself, `:(glob).setup/**`, names no holder)
     return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
-      || (!magic.has('glob') && wholeReaches(p, from));
+      || (!magic.has('glob') && wholeReaches(p, from))
+      || ((anyCase || magic.has('icase') || !magic.has('glob') || mayHoldBackslash(rest, ctx)) && readReaches(rest || '.', from, anyCase || magic.has('icase'), magic.has('glob')));
+  };
+  // #1694 #1724: `git mv` / `git rm` with -n / --dry-run only report. A SURE preview only, by an allowlist (PR #1766): the words before the subcommand (`args[0..sub)`) are --no-pager, a pathspec-mode switch and `-C <literal>` and no other (-p or
+  // -c core.pager= runs a program on what is printed); git is named as git, with no prefix assignment or wrapper, and the line sets nothing its tools or its configuration lookup read; every word up to `--` /
+  // `--end-of-options` is literal to the shell (a wildcard, variable, substitution or brace may become --no-dry-run; a literal `$HOME/` or `~/` is no such part). Of -n, --dry-run and --no-dry-run (short clusters and
+  // git's abbreviations count; a shortened --no- is read as the last) the last one wins; the value of --pathspec-from-file is no option. A pager already exported is no concern: without -p these do not page.
+  const gitDryRun = (c, args, sub) => {
+    // (_depth: inside a script or a held command line, the line that receives the output is not seen here)
+    // (ctx.shadowed: an earlier alias or PATH move; `$"…"` is translated as it runs)
+    if (opts._depth || c.fanWords || c.wrapped || c.spawn || c.viaRunner || Object.keys(c.env ?? {}).length || ctx.shadowed.has(c) || cmds.redef === true || cmds.fns?.has('git') || c.raw.includes('$"')) return false;
+    if (!/^(?:\/(?:usr\/|usr\/local\/|opt\/homebrew\/)?bin\/)?git(?:\.exe)?$/.test(c.argv[0])) return false;
+    // #1766 R1-F1: a preview prints runnable `rm '…'` lines: not sure unless every other command is a non-writer or read-only (`source` / `.` run what they read) and no stdout on the line goes to a file, as on main
+    if (!cmds.every((x) => !(x.redirects ?? []).some(stdoutToFile) && (x === c || !x.argv.length || isReadOnly(x, ctx) || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0])))))) return false;
+    if (lineTouches(GIT_MOVERS.filter((n) => n !== 'PATH'), cmds, ctx) || toolEnvTouched(c, { ...ctx, env: {} }, GIT_TOOL_ENV)) return false; // (the line's own settings only; a moved PATH is ctx.shadowed's)
+    const oddHome = homeNamed(raw);
+    const bare = (w) => (oddHome ? w : noHome(w));
+    // no `$`, backtick or brace at all; a glob character (or the `(` of `<(…)`) only in a word the parser saw wholly quoted and unexpanded (`'*.sh'` passes, `""*` does not)
+    const literal = (w) => { const t = bare(w).replace(/^~(?=\/|$)/, ''); return !/[$`{]/.test(t) && (!/[*?[(^#~]/.test(t) || (c.quotedWords?.has(w) === true && c.litWords?.has(w) === true)); };
+    // (R3-B1, R4-B1: every match of a glob behind a literal folder, `docs/*.md` or `"My Notes"/*.md`, starts as that folder does, not with `-`, so it is no option; no qualifier or extended glob)
+    const underDir = (w) => /^[^-*?[][^*?[]*(?=[*?[])/.exec(w)?.[0].includes('/') === true && !/[$`{}(^#]/.test(w);
+    for (let k = 0; k < sub; k++) {
+      if (args[k] === '-C' && literal(args[k + 1] ?? '')) k++;
+      else if (!/^--(?:no-pager|(?:literal|glob|noglob|icase)-pathspecs)$/.test(args[k])) return false; // (R3-B2: these only change how git reads names)
+    }
+    let dry = false;
+    for (let k = sub + 1; k < args.length; k++) {
+      const a = args[k];
+      if (a === '--' || a === '--end-of-options') break;
+      if (!literal(a) && !underDir(a)) return false;
+      if (/^--pathspec-fr[a-z-]*$/.test(a)) { if (!literal(args[++k] ?? '')) return false; }
+      else if (a.startsWith('--')) { if ('--no-dry-run'.startsWith(a)) dry = false; else if (a.length > 2 && '--dry-run'.startsWith(a)) dry = true; }
+      else if (/^-[A-Za-z]+$/.test(a) && a.includes('n')) dry = true;
+    }
+    return dry;
   };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
@@ -8097,7 +8175,7 @@ function evaluateBashForFilesFrame(command, opts) {
     let i = 0;
     while (i < args.length && args[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(args[i]) ? 2 : 1;
     const sub = args[i];
-    if (sub !== 'mv' && sub !== 'rm') return false;
+    if ((sub !== 'mv' && sub !== 'rm') || gitDryRun(c, args, i)) return false;
     const flags = [];
     const pos = [];
     for (let k = i + 1; k < args.length; k++) {
@@ -8114,7 +8192,9 @@ function evaluateBashForFilesFrame(command, opts) {
       if (specs.length && specs.every((s) => s.magic?.has('exclude'))) specs.push(gitPathspec('.')); // (exclusions alone: git takes everything else under `.`)
       if (flags.some((f) => /^--pathspec-fr/.test(f))) specs.push(gitPathspec(':/'));
       // (--literal-pathspecs turns magic off, so `:archive` is a file name: each word is read literally too)
-      return pos.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds));
+      // #1722: the global switch or its variable (on the line or already exported, in any spelling and with any value) makes every pathspec read in any case
+      const anyCase = args.slice(0, i).includes('--icase-pathspecs') || ctx.env.GIT_ICASE_PATHSPECS !== undefined || lineTouches(['GIT_ICASE_PATHSPECS'], cmds, ctx);
+      return pos.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds, anyCase));
     }
     const srcs = pos.slice(0, -1);
     const dest = pos[pos.length - 1];
@@ -8211,7 +8291,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || (name === 'mv' && landsInHolder(c, name)) || (name === 'git' && gitMovesHolder(c));
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || (name === 'mv' && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c));
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:

@@ -3148,6 +3148,124 @@ test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks wh
   assert.equal(bash('git --literal-pathspecs rm -r :archive', literal), 'deny');
 });
 
+// #1722: failure caught = `git rm "$HOME/…/*.sh"`, `git rm '.setup?memory-sync.sh'`, `git rm '*\.sh'` or `git --icase-pathspecs rm -r .SETUP` deleted the linked script, because git reads these pathspecs more widely than the guard did.
+test('#1722 git rm reads a variable or un-normalised path before a wildcard, `?` / `[…]` across `/`, a backslash escape and the icase switch as git does', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const repos = [M, '/home/u/other'];
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M,
+    existsSync: (p) => repos.some((r) => p === `${r}/.git`), readText: (p) => (repos.some((r) => p === `${r}/.git/config`) ? '' : null) };
+  for (const cmd of [
+    'git rm "$HOME/claude-memory/*.sh"', 'git rm "${HOME}/claude-memory/*sync.sh"', `git rm '/home/u/./claude-memory/*.sh'`, `git rm '/home/u//claude-memory/*.sh'`, `git rm '/home/u/x/../claude-memory/*.sh'`,
+    "git rm '.setup?memory-sync.sh'", "git rm '.setup[/]memory-sync.sh'", "git rm ':(top).setup?memory-sync.sh'", "git rm ':/.setup[/]memory-sync.sh'",
+    "git rm '*\\.sh'", "git rm '*sync\\.sh'", "git rm ':/*\\.sh'", "git rm '.setup\\?memory-sync.sh'",
+    "git rm '*syn[c\\]].sh'", "git rm ':(glob).setup/memory-syn[c\\]].sh'", "git rm '*syn[!\\]].sh'", // git reads `\]` inside a bracket as a member, not its end
+    'git --icase-pathspecs rm -r .SETUP', 'git --icase-pathspecs rm .SETUP/MEMORY-SYNC.SH', "git --icase-pathspecs rm '*SYNC.SH'", "git --icase-pathspecs rm ':(glob).SETUP/*'",
+    'git --icase-pathspecs rm -r "$HOME/claude-memory/.SETUP"', 'git rm -r ":(icase)$HOME/claude-memory/.SETUP"', 'git --glob-pathspecs --icase-pathspecs rm -r .SETUP', 'git --noglob-pathspecs --icase-pathspecs rm -r .SETUP',
+    'GIT_ICASE_PATHSPECS=1 git rm -r .SETUP', 'export GIT_ICASE_PATHSPECS=1 && git rm -r .SETUP', 'env GIT_ICASE_PATHSPECS=1 git rm -r .SETUP', 'GIT_ICASE_PATHSPECS=1; export GIT_ICASE_PATHSPECS; git rm -r .SETUP',
+    'git rm "$PWD/*.sh"', 'git rm "${PWD}/*.sh"', 'git -C home rm "$PWD/*.sh"', // $PWD is the shell's folder, not -C's
+    // PR #1766: the brackets and escapes a variable brings in are read after it is expanded
+    "P='*syn[c\\]].sh'; git rm \"$P\"", "P='*\\.sh'; git rm \"$P\"", "P='*syn[!\\]].sh'; git rm -- \"${P}\"", "P='memory-syn[c\\]].sh'; git rm \":(glob).setup/$P\"",
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'git rm "$HOME/other/*.sh"', "git rm 'a?b.md'", "git rm '[ab].md'", "git rm '*\\.sh'", 'git --icase-pathspecs rm -r .SETUP', 'GIT_ICASE_PATHSPECS=1 git rm -r .SETUP',
+  ]) assert.equal(bash(cmd, { ...fake, cwd: '/home/u/other' }), 'allow', `other: ${cmd}`);
+  for (const cmd of [
+    "git rm 'notes?.md'", "git rm 'notes/[ab]?.sh'", "git rm 'notes\\.md'", 'git rm "$HOME/claude-memory/notes/*.sh"', // cannot reach the script
+    'git rm -r .SETUP', 'git --icase-pathspecs rm -r readme', 'git --icase-pathspecs rm NOTES.md', // without the switch another name; with it, only the name it spells in another case
+    "git rm -r '\\.setup'", 'git rm "$PWD/notes/*.sh"', // an escape makes a pattern, which names files, never a folder
+    "git rm --cached '.setup?memory-sync.sh'", "git rm 'notes/[a\\]].md'", "P='notes/[a\\]].md'; git rm \"$P\"",
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // PR #1766 R1-B1: the variable already exported before the line runs counts as the switch does
+  assert.equal(bash('git rm -r .SETUP', { ...fake, env: { GIT_ICASE_PATHSPECS: '1' } }), 'deny');
+});
+
+// #1703: failure caught = `ditto /tmp/backup .setup` merges the CONTENTS of the backup into the folder of a linked script and replaces memory-sync.sh (macOS ditto never lands a source folder as a subfolder).
+test('#1703 a ditto into the folder of a link target, or a folder above it, is refused; a proven plain file, a subfolder and the folder as a source stay open', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M,
+    readText: (p) => ([`${M}/notes.md`, `${M}/two.md`, '/tmp/notes.md'].includes(p) ? 'x' : null) };
+  for (const cmd of [
+    'ditto /tmp/backup .setup', 'ditto /tmp/backup .setup/', `ditto /tmp/backup ${M}/.setup`, // the issue's command
+    `ditto /tmp/backup ${M}`, 'ditto /tmp/backup .', 'ditto /tmp/backup ..', 'ditto /tmp/backup ~', // folders above it
+    'ditto /tmp/a /tmp/b .setup', 'ditto notes.md /tmp/backup .setup',
+    'ditto -V --norsrc /tmp/backup .setup', 'ditto --arch arm64 /tmp/backup .setup', 'ditto -- /tmp/backup .setup',
+    // options may follow the operands, and their values are not the destination
+    'ditto /tmp/backup .setup --arch arm64', 'ditto /tmp/backup .setup -arch arm64', 'ditto /tmp/backup .setup --zlib 5', 'ditto /tmp/backup .setup --bom /tmp/x.bom -V',
+    'ditto -x -k /tmp/a.zip .setup', 'ditto -xk notes.md .setup', // extraction: a source file is an archive
+    // no proof that every source is a plain file
+    'ditto missing.md .setup/', 'ditto "$F" .setup/', 'ditto *.md .setup/', 'cd /tmp/staging && ditto notes.md /home/u/claude-memory/.setup',
+    'rm notes.md && mv /tmp/backup notes.md && ditto notes.md .setup/', 'echo x | xargs -I notes.md ditto notes.md .setup/',
+    'D=.setup; ditto /tmp/backup "$D"', 'cd "$X" && ditto /tmp/backup .',
+    'ditto /tmp/backup --bom -- .setup --arch arm64', 'ditto /tmp/backup --bom -- .setup', // `--` is the value of --bom, not the end of the options
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'ditto /tmp/backup /tmp/other', 'ditto /tmp/backup notes', 'ditto /tmp/backup .setup/backup', 'ditto -x -k /tmp/a.zip /tmp/out', 'cd /tmp/staging && ditto /tmp/template .',
+    'ditto .setup /tmp/backup', 'ditto .setup /tmp/backup --arch arm64', 'ditto -c -k .setup /tmp/a.zip', // the holder is only read
+    'ditto notes.md .setup/', 'ditto -V --norsrc notes.md two.md .setup', 'ditto /tmp/notes.md .setup', 'cd .setup && ditto ../notes.md .', 'ls && ditto notes.md .setup/', 'ditto -V -- notes.md .setup/',
+  ]) assert.equal(bash(cmd, { ...fake, readText: (p) => fake.readText(p) ?? (p === `${M}/.setup/../notes.md` ? 'x' : null) }), 'allow', cmd);
+});
+
+// #1694 #1724: failure caught = `git mv -n` / `git rm --dry-run`, which only report, were refused as the move or removal they preview.
+test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target is allowed; anything that may run for real is refused', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M,
+    existsSync: (p) => p === `${M}/.git`, readText: (p) => (p === `${M}/.git/config` ? '' : null) };
+  for (const cmd of [
+    'git mv -n .setup .setup-old', 'git mv --dry-run .setup .setup-old', 'git mv .setup .setup-old -n', 'git mv --dry .setup x', 'git -C . mv -kn .setup x', 'git mv -n staging/memory-sync.sh .setup/',
+    'git rm --dry-run -r .setup', 'git rm -rn .setup', 'git rm -n -r .setup', 'git rm -fnr .setup', 'git rm .setup -r --d', 'git rm --no-dry-run -n -r .setup',
+    'git rm -n -r --pathspec-from-file=list.txt', 'git rm -r --pathspec-from-file list.txt -n', 'git rm -n -r :/.setup', "git rm -n '*.sh'", 'git rm -n -r "$HOME/claude-memory/.setup"',
+    'git rm -n -r --pathspec-from-file "$HOME/list.txt"',
+    'git --no-pager rm -n -r .setup', 'git -C /home/u/claude-memory rm -n -r .setup', 'git -C "$HOME/claude-memory" rm -n -r .setup', 'git rm -n -r -- .setup *.md', 'git rm -n -r ~/claude-memory/.setup', "git rm -n ':(glob).setup/**'",
+    'export PATH=/opt/homebrew/bin:$PATH; git rm -n -r .setup',
+    // PR #1766 R3-B1: every match of a glob behind a literal folder starts with that folder, so none is --no-dry-run
+    'git rm -n -r .setup docs/*.md', 'git rm -n -r .setup ./*.md', 'git mv -n .setup docs/v? x',
+    'git rm -n -r .setup "Project Notes"/*.md', 'git rm -n -r .setup ""docs/*', 'git rm -n -r .setup docs/"x"*', 'git rm -n -r .setup Project\\ Notes/*.md', // R4-B1: quoting changes nothing about that
+    // R3-B2: the switches that only change how git reads names
+    'git --literal-pathspecs rm --dry-run -r -- .setup', 'git --glob-pathspecs rm -n -r .setup', 'git --noglob-pathspecs rm -n -r .setup', 'git --icase-pathspecs rm -n -r .setup', 'git --no-pager --literal-pathspecs -C . rm -n -r .setup',
+    'git rm -n -r .setup | head', 'git rm -n -r .setup | grep x', 'git rm -n -r .setup && echo ok', 'git rm -n -r .setup; git status', 'git rm -n -r .setup 2>&1 | head', 'git rm -n -r .setup > /dev/null',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    // the last of the three decides
+    'git rm -n --no-dry-run -r .setup', 'git rm --dry-run --no-d -r .setup', 'git mv -n --no-dry-run .setup x', 'git rm -n --no -r .setup',
+    // not an option: a path after `--`, the list file
+    'git rm -r -- -n .setup', 'git rm -r .setup -- --dry-run', 'git rm -r --end-of-options -n .setup', 'git mv -- -n .setup x', 'git rm -r --pathspec-from-file -n .setup',
+    // a word that may be --no-dry-run when it runs
+    'git rm -n $X -r .setup', 'git rm -n "$X" -r .setup', 'git rm -n -r .setup "$@"', 'git rm -n $(cat f) -r .setup', 'git rm -n {--no-dry-run,-r} .setup', 'git rm -n -r * .setup',
+    'git rm -n -r --pathspec-from-file $LIST', 'echo --no-dry-run | xargs git rm -n -r .setup', 'echo --no-dry-run | xargs git mv -n .setup x',
+    'git() { command git "$1" --no-dry-run "${@:2}"; }; git rm -n -r .setup', // a redefined git may drop the preview
+    // the rest of the line, and the other checks, are judged on their own
+    'git rm -n -r .setup && git rm -r .setup', 'git rm -n -r .setup; git mv .setup x', 'git rm -n .setup/memory-sync.sh',
+    // PR #1766 R1-F1: a preview prints runnable `rm '...'` lines, so nothing on the line may run them or keep them in a file
+    'git rm -n -r .setup | sh', 'eval "$(git rm -n -r .setup)"', 'git rm -n -r .setup > /tmp/p.sh; sh /tmp/p.sh', 'git rm -n -r .setup > /tmp/p.sh; . /tmp/p.sh',
+    'git rm -n -r .setup | source /dev/stdin', 'source <(git rm -n -r .setup)', 'bash -c "git rm -n -r .setup" | sh', 'eval "git rm -n -r .setup" | sh', '(git rm -n -r .setup) | sh',
+    'git rm -n -r .setup > /tmp/p.sh', 'git rm -n -r .setup >> /tmp/p.sh', 'git rm -n -r .setup | cat > /tmp/p.sh', '{ git rm -n -r .setup; } > /tmp/p.sh',
+    // the list-file value may be several words when it runs, quoted or not
+    'git rm -n -r --pathspec-from-file "$@"', 'git rm -n -r --pathspec-from-file "${a[@]}"', 'git rm -n -r --pathspec-from-file ""$X', 'git rm -n -r --pathspec-from-file ""*',
+    'X="l --no-dry-run"; git rm -n -r --pathspec-from-file ""$X .setup',
+    'git rm -n -r .setup | uniq - /tmp/p.sh', 'git rm -n -r .setup | sort -o /tmp/p.sh',
+    // PR #1766: a pager is a program that receives the runnable lines; no global option but --no-pager and -C <literal dir>
+    'git -p -c core.pager=sh rm -n -r .setup', 'GIT_PAGER=sh git -p rm -n -r .setup', 'git -p rm -n -r .setup', 'git --paginate rm -n -r .setup', 'git -c pager.rm=sh rm -n -r .setup', 'git --config-env=pager.rm=X rm -n -r .setup',
+    'git -C "$D" rm -n -r .setup', 'git --exec-path=/tmp/x rm -n -r .setup', 'git --git-dir=.git mv -n .setup x',
+    // ... nor an assignment, a wrapper or a line that sets what git's tools read or where git finds its configuration
+    'GIT_PAGER=sh git rm -n -r .setup', 'env GIT_CONFIG_COUNT=1 git rm -n -r .setup', 'export GIT_PAGER=sh; git rm -n -r .setup', 'X=1 git rm -n -r .setup', 'sudo git rm -n -r .setup', 'export HOME=/tmp/h; git rm -n -r .setup', './git rm -n -r .setup',
+    // ... nor a word the shell changes, at any position: a wildcard may find a file named --no-dry-run
+    'git rm -n -r .setup ""*', 'git rm -n -r .setup --no-dry-ru?', 'git rm -n -r .setup -*', 'git mv -n .setup .setup-old --no-dry-ru?', 'git rm -n -r .setup x*', "git rm -n -r .setup ''[-]-no-dry-run", 'git rm -n -r .setup ""$X', "git rm -n -r '*.sh' *.sh",
+    'git rm -n -r .setup $=X', 'git rm -n -r .setup $+X', 'git rm -n -r .setup $"--x"', 'git rm -n -r .setup <(cat f)','path=(/tmp/x $path); git rm -n -r .setup',
+    // PR #1766 round 3: only a literal folder before the glob counts, one that does not start with `-`, and only for a pathspec; only the pathspec switches join the global options
+    'git rm -n -r .setup ?-no-dry-run', 'git rm -n -r .setup [-]-no-dry-run', 'git rm -n -r .setup docs*', 'git rm -n -r .setup docs[/]x', 'git rm -n -r .setup -x/*', 'git rm -n -r .setup docs/*(e:cmd:)', 'git rm -n -r .setup docs/(a|b)*',
+    'git rm -n -r .setup docs/^x*', 'git rm -n -r .setup docs/x#*', 'git rm -n -r .setup "--no-dry-run/"*', "git rm -n -r .setup ''-x/*", 'git rm -n -r .setup "$D/"*', 'git rm -n -r .setup $D/*', 'git rm -n -r .setup docs/`cat f`*',
+    'git rm -n -r --pathspec-from-file docs/*.txt .setup', 'git -C ./* rm -n -r .setup', 'git --literal-pathspecs -p rm -n -r .setup', 'git --literal-pathspecs rm -r .setup', 'git --no-optional-locks rm -n -r .setup',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // a pager the session already exports does not page `git rm` / `git mv` without -p
+  assert.equal(bash('git rm -n -r .setup', { ...fake, env: { PAGER: 'sh', GIT_PAGER: 'delta' } }), 'allow');
+  // a preview inside a script is judged without the line that runs the script, which may pipe what it prints to a shell
+  const scripted = { ...fake, existsSync: (p) => p === '/tmp/x.sh' || fake.existsSync(p), readText: (p) => (p === '/tmp/x.sh' ? 'git rm -n -r .setup\n' : fake.readText(p)) };
+  for (const cmd of ['sh /tmp/x.sh | sh', 'sh /tmp/x.sh > /tmp/p.sh; sh /tmp/p.sh', 'bash /tmp/x.sh | source /dev/stdin', 'eval "$(sh /tmp/x.sh)"']) assert.equal(bash(cmd, scripted), 'deny', cmd);
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';
