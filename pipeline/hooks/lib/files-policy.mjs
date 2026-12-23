@@ -2066,15 +2066,25 @@ function wholeQuoted(raw, q, lead = (l) => l === '') {
   }
   return { words, bare };
 }
+// A command's text without its trailing comment: the first `#` outside quotes that starts a word, to the end. Kept whole (every reader then stands down on the `#`) unless the comment ends the text as written:
+// a continuation does not carry a comment on to the next line, and neither does a newline.
+function dropTrailingComment(written) {
+  const raw = written.replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1');
+  const hash = [...raw.matchAll(/\\[\s\S]|\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|(?<![^ \t\n])#/g)].find((t) => t[0] === '#');
+  const tail = hash ? raw.slice(hash.index) : '';
+  return tail && !tail.includes('\n') && written.endsWith(tail) ? written.slice(0, -tail.length) : written;
+}
 // #1745: which words of this rsync command stand in its text as one double-quoted word in EVERY occurrence, however a name in them is written elsewhere (`--exclude "$N" /tmp/$N/`). Every doubt answers no.
 function quotedInPlace(c, ctx) {
   const no = () => false;
   if (ctx.shell === 'powershell' || c.wrapped || c.spawn || c.viaRunner || c.fanWords || ctx.shadowed?.has(c)) return no;
-  const raw = String(c.raw ?? '').replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1'); // (a continued line is one line)
+  const raw = dropTrailingComment(String(c.raw ?? '')).replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1'); // (a continued line is one line)
   // (a plain literal start: no expansion, glob or quoting, and no `NAME=`, which before the command name is no argument)
   const read = wholeQuoted(raw, '"', (l) => /^[\w./:=@,+-]*$/.test(l) && !/^[A-Za-z_]\w*\+?=/.test(l));
   // (outside the quotes: an escape can join a blank to a word; a substitution, a subshell, a heredoc or another `{ }` group holds text that is no word of this command)
   if (!read || /[\\`()]|<<|(?:^|[ \t\n])[{}](?:[ \t\n]|$)/.test(read.bare)) return no;
+  // (inside them: the shell takes an escape out, so the text written is not the argument, and may be the text of another one: `"a\$X"` beside `"a\\"$X`)
+  if (quoteSpans(raw).some(([a, b, q]) => q === '"' && raw.slice(a + 1, b).includes('\\'))) return no;
   // (a redirect target is no argument: `> "$X"`, `2>> "$X"`, `>| "$X"`, `&> "$X"`)
   const redirected = (at) => {
     let k = at;
@@ -6857,7 +6867,7 @@ function evaluateBashForFilesFrame(command, opts) {
     if (!held.length) continue;
     // (the space after a plain name keeps a quoted span that is cut out from joining the name to what follows, and reads `"${X}"` as `"$X"`; \x01 marks a name written against a quote or a backslash
     // (`$X"ude"`), which the word's own text does join to what follows: there the name is matched by its start)
-    const t = withoutQuotes(c.raw?.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g, (_, a, b, q) => `$${a ?? b}${q ? '\x01' : ''} `))?.replace(/\\[\s\S]/g, '');
+    const t = withoutQuotes((c.raw === undefined ? undefined : dropTrailingComment(c.raw))?.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g, (_, a, b, q) => `$${a ?? b}${q ? '\x01' : ''} `))?.replace(/\\[\s\S]/g, '');
     // (null: cannot be told -- unreadable text, a substitution, or an expansion that is no plain name; every such word may be several)
     const unknown = t === undefined || /`|\$(?![\w@*#?$!-])/.test(t);
     const whole = new Set();

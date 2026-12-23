@@ -2623,7 +2623,12 @@ test('#1745 a word quoted where it stands stays one word although its name is wr
   for (const cmd of [
     'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ ~/', 'rsync -an --delete --exclude="$NAME" /tmp/$NAME/ ~/', 'rsync -a --exclude "$NAME" -n /tmp/$NAME/ ~/', 'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ .setup/',
     'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ .setup/ 2>&1', 'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ .setup/ > /tmp/log',
+    ...[' # preview', " # don't", ' # "one', ' # `x` (y) <<z'].map((tail) => `rsync -an --delete --exclude "$NAME" /tmp/$NAME/ ~/${tail}`),
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    'rsync -a --exclude "a\\\\"$X -n --exclude "a\\$X" /tmp/x/ ~/', 'rsync -a --exclude \'a\\\'$X -n /tmp/x/ ~/ --exclude "a\\$X"', 'rsync -a --delete --exclude "a\\\\"$X -n --exclude "a\\$X" /tmp/x/ .setup/',
+    'rsync -an --delete --exclude "$NAME" /tmp/$NAME#old/ ~/', 'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ ~/ \\\n# a \\\n"$NAME"',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   const run = (ex, tail = '') => `rsync -a --exclude ${ex} -n /tmp/x/ ~/${tail}`;
   for (const cmd of [
     run('""$X'), run('"a"$X'), run('"$X" --exclude $X'), run('"$X" --exclude ""$X'),
