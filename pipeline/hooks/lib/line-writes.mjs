@@ -279,6 +279,55 @@ function getopt(args, shortVal = '', longVal = []) {
   }
   return { pos, opts };
 }
+// `file` as read from inside `dir`; an absolute, `~`, drive or run-time-led name may be a place of its own and is left as it is
+const underDir = (dir, file) => (dir && !/^(?:[/\\~$`]|[A-Za-z]:)/.test(file) ? `${dir.replace(/\/+$/, '')}/${file}` : file);
+// The words of a perl / ruby line, read once: the operands, whether a program was given, the in-place suffixes, and the directories a relative operand may be in (ruby -C / -X).
+// Why one walk: what a word is depends on the words before it (`-I --` takes the `--`), and the letters of an attached value are no switches (`-rdate`, `-MEncode`)
+function interpInPlaceArgs(args, ruby) {
+  const pos = [];
+  const sufs = [];
+  let hasProgram = false;
+  let dir = '';
+  let dirAtOperand; // (a -C read after an operand may be a file name: the directory without it stays possible)
+  const valued = ruby ? 'eEIrCX' : 'eEI'; // the value is attached, else the next word
+  const attached = ruby ? 'Fx' : 'FMmxCD'; // the value is attached only
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i];
+    if (t === '--') { pos.push(...args.slice(i + 1)); break; }
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      const nm = eq > 0 ? t.slice(2, eq) : t.slice(2);
+      if (nm === 'expression' || nm === 'file') hasProgram = true;
+      if (nm === 'in-place' && eq > 0) sufs.push(t.slice(eq + 1));
+      if (eq < 0 && ['expression', 'file', 'line-length'].includes(nm)) i++;
+    } else if (t.length > 1 && t[0] === '-') {
+      for (let k = 1; k < t.length; k++) {
+        const c = t[k];
+        // Why: the rest of an in-place word after its `i` is the backup suffix, not more switches (`-0777i.save`: the `e` of `.save` is no -e)
+        if (c === 'i') { sufs.push(t.slice(k + 1)); break; }
+        if (valued.includes(c)) {
+          if (c === 'e' || (c === 'E' && !ruby)) hasProgram = true; // (ruby's -E is an encoding)
+          let value = t.slice(k + 1);
+          if (value === '' && ++i < args.length) {
+            value = args[i];
+            if (pos.length && c !== 'e') pos.push(value); // (read on after an operand, the word may be a file, not a value)
+          }
+          if (c === 'C' || c === 'X') dir = underDir(dir, value); // (relative ones compound)
+          break;
+        }
+        if (attached.includes(c) || c === ':') break;
+        if (c === 'K' && ruby) k++; // (one character of encoding)
+      }
+    } else {
+      dirAtOperand ??= dir;
+      // Why: perl and ruby stop reading options at the first file word. This word may not be it, and reading goes on: before a program (the script, `--disable gems`),
+      // a `$VAR` (it may be options, or nothing; not `dynamic`, which takes `$p` for a sed address) or the word after a long option (it may be its value)
+      if (hasProgram && !/[$`]/.test(t) && !/^--[^=]+$/.test(args[i - 1] ?? '')) { pos.push(...args.slice(i)); break; }
+      pos.push(t);
+    }
+  }
+  return { pos, hasProgram, sufs, dirs: [...new Set([dirAtOperand ?? dir, dir])] };
+}
 // Strict getopt for a command whose options we know completely (GNU getopt_long): a long option may be written as any unique prefix of a known one (--target-d); `longVal` take a value
 // (next word or =), `longOpt` only with =, `longSwitch` none. `negate`: --no-X negates a known X (git). `bad`: an option we cannot place (unknown, ambiguous, a short option not listed): the
 // operands may be shifted, so the caller treats the command as unmodelled. Opt names are the resolved full names.
@@ -641,20 +690,13 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
       const copies = targets.flatMap((dest) => bk.sufs.map((suf) => ({ idx, dest: dest + suf, backup: true, items: [{ file: dest }] })));
       return orAnywhere([...targets.map((dest) => unknown(dest, { edit: true, sed: { args, word: dest, posix: Object.keys({ ...cmd.env, ...lineEnv }).includes('POSIXLY_CORRECT') } })), ...wfiles.map((dest) => unknown(dest)), ...copies], idx, bk.odd);
     }
-    // Why: the rest of an in-place word after its `i` is the backup suffix, not more switches (`-0777i.save`: the `e` of `.save` is no -e taking the file name), so getopt sees the word only up to its `i`
-    // (only the words before a `--`: after it they are file names, `-- -input.txt`)
-    const dd = args.indexOf('--');
-    const optEnd = dd < 0 ? args.length : dd;
-    const cut = args.map((a, i) => (i < optEnd && PERL_IN_PLACE.test(a) ? a.slice(0, a.indexOf('i') + 1) : a));
-    const { pos, opts } = getopt(cut, 'eIlF', ['expression', 'file', 'line-length']);
-    const hasProgram = hasOpt(opts, 'e', 'f', 'expression', 'file');
-    const targets = hasProgram ? pos : pos.slice(1);
+    const { pos, hasProgram, sufs: found, dirs } = interpInPlaceArgs(args, name === 'ruby');
+    const targets = (hasProgram ? pos : pos.slice(1)).flatMap((file) => dirs.map((d) => underDir(d, file)));
     // Why: perl / ruby -i[SUF] / --in-place=SUF first copies the file's ORIGINAL text to FILE+SUF, as sed does (`perl -0777pi.bak -e 's/a/b/' n.sh; bash n.sh.bak`): a record that holds the pre-edit text.
-    // The suffix is what follows the first `i` of the word; one with a * or / (or only known at run time) puts the copy where we cannot tell: it may be anywhere
+    // A suffix with a * or / (or only known at run time) puts the copy where we cannot tell: it may be anywhere
     const sufs = new Set();
     let odd = false;
-    for (const a of args.slice(0, optEnd)) {
-      const v = a.startsWith('--in-place=') ? a.slice('--in-place='.length) : PERL_IN_PLACE.test(a) ? a.replace(/^-[^i]*i/, '') : '';
+    for (const v of found) {
       if (v === '') continue;
       if (dynamic(v) || !PLAIN_SUFFIX.test(v)) odd = true;
       else sufs.add(v);
