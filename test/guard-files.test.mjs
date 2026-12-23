@@ -3228,12 +3228,15 @@ test('#1762 git rm and git mv read their paths in the work tree git is pointed a
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // a work tree the session already has in its environment (failure: only what the line sets was read)
   const inherited = { ...fake, env: { GIT_WORK_TREE: M, GIT_DIR: `${M}/.git` } };
-  for (const [cmd, want] of [['git rm -r .setup', 'deny'], ['git status', 'allow'], ['git rm notes.md', 'allow']]) assert.equal(bash(cmd, inherited), want, cmd);
+  for (const [cmd, want] of [['git rm -r .setup', 'deny'], ['git status', 'allow'], ['git rm notes.md', 'allow'],
+    ['env -u GIT_WORK_TREE -u GIT_DIR git rm -r .setup', 'allow'], ['env -u GIT_DIR git rm -r .setup', 'deny'], // (one the command removed is not inherited)
+  ]) assert.equal(bash(cmd, inherited), want, cmd);
   // a git directory whose own config names the tree (failure: its config was not read)
   const meta = (text) => ({ ...fake, readText: (p) => (p === '/repos/meta.git/config' ? text : fake.readText(p)) });
   const named = 'git --git-dir=/repos/meta.git rm -r .setup';
   for (const text of [`[core]\n\tworktree = ${M}\n`, '[include]\n\tpath = x\n', null]) assert.equal(bash(named, meta(text)), 'deny', String(text));
   assert.equal(bash('git --git-dir="$X" rm -r .setup', fake), 'deny');
+  assert.equal(bash(`env -u GIT_WORK_TREE ${named}`, { ...meta(`[core]\n\tworktree = ${M}\n`), env: { GIT_WORK_TREE: '/home/u/other' } }), 'deny'); // (the removed variable no longer overrides the config)
   assert.equal(bash(named, meta('[core]\n\tbare = false\n')), 'allow');
   assert.equal(bash('git --git-dir="$X" status', fake), 'allow');
 });
