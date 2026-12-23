@@ -4280,8 +4280,9 @@ function testShadow(loose, off, level, own, starts) {
   }
   const open = []; // the open braces: the index of a `${`, -1 for any other `{`
   let dollars = 0; // how many of them are `${`: an outermost `${…}` is blanked at its own `}`, the ones it holds with it
-  // (R3: the pairing is untrustworthy once a `}` is hidden from it (a `}` of another quoting level inside an open `${`: the ' #' of `${a%% #*}` reads as a comment) or a bare `{` is pushed inside an open `${` (`${a#{}`): a later `}` then
-  // closes the span too wide or never. `unclean` is the index of the first such `${` (or one still open at the end): the caller counts every case after it as the loop reader did before the second look, never refuses on a shadow it cannot trust)
+  // (R3: the pairing is untrustworthy once a `}` is hidden from it inside an open `${` by a comment (the ' #' of `${a%% #*}` reads as one; so does any frame begun before `off`) or a bare `{` is pushed inside an open `${` (`${a#{}`): a later `}` then
+  // closes the span too wide or never. `unclean` is the index of the first such `${` (or one still open at the end): the caller counts every case after it as the loop reader did before the second look, never refuses on a shadow it cannot trust.
+  // #1698: a `}` hidden in quotes (`${a%'}'}`) is pattern text, the real `}` still pairs)
   let unclean = Infinity;
   const firstDollar = () => open.find((o) => o >= 0);
   for (let k = 0; k < chars.length; k++) {
@@ -4290,7 +4291,7 @@ function testShadow(loose, off, level, own, starts) {
     else if (chars[k] === '}' && open.length) {
       const from = open.pop();
       if (from >= 0 && --dollars === 0) chars.fill('_', from, k + 1);
-    } else if (loose[k] === '}' && dollars && level[off + k] !== own) unclean = Math.min(unclean, firstDollar());
+    } else if (loose[k] === '}' && dollars && level[off + k] !== own && (level[off + k] < off || loose[level[off + k] - off] === '#')) unclean = Math.min(unclean, firstDollar());
   }
   if (dollars) unclean = Math.min(unclean, firstDollar());
   // (`$[…]` is zsh's old arithmetic form: its `&` and `;` are no separators; nested `[` `]` are counted)
