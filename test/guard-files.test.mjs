@@ -2830,6 +2830,9 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   const deep = { readDir: (d) => tree[d] ?? dirs[d] ?? null, readlink: (p) => (p === '/home/u/pkgs/team/service/current' ? `${M}/.setup` : fake.readlink(p)) };
   assert.equal(bash('rm /home/u/pkgs/**/current/*.sh', deep), 'deny', 'a link two folders below **');
   assert.equal(bash('rm /home/u/pkgs/**/*.tmp', { ...deep, readlink: fake.readlink }), 'allow', 'no link in the tree');
+  // Windows: a `//server/share` root is listed as written, not as `/server/share` on the current drive
+  const share = { ...WIN, readDir: (d) => (d === '//server/share/build' ? ['link'] : null), readlink: (p) => (p === '//server/share/build/link' ? 'C:/Users/u/.claude/skills' : null) };
+  assert.equal(bash('rm //server/share/build/lin*/review/SKILL.md', share), 'deny', 'a link on a UNC share');
   // a folder too big to list in full may hide the link: refused, not waved through
   const big = { ...fake, readDir: (d) => (d === '/tmp/big' ? Array.from({ length: 4001 }, (_, i) => `f${i}`) : dirs[d] ?? null) };
   assert.equal(bash('rm /tmp/big/lin*/x', big), 'deny', 'over the listing cap');

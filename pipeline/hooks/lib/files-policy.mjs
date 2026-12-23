@@ -1931,7 +1931,7 @@ function makeMatchers(ctx) {
       if (real !== lex) readings.add(real);
       return false;
     };
-    const root = /^(?:[A-Za-z]:)?\//.exec(raw)?.[0];
+    const root = ((drivePaths && /^\/\/[^/*?[]+\/[^/*?[]+\//.exec(raw)) || /^(?:[A-Za-z]:)?\//.exec(raw))?.[0]; // (Windows: a `//server/share/` root is one piece, as drivePosix reads it)
     const over = root !== undefined && withoutQualifier(raw).some((q) => walk(root, root, q.slice(root.length).split('/'), 0));
     const got = over ? null : [...readings];
     linkGlobMemo.set(raw, got);
