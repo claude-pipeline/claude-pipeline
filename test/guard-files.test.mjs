@@ -2504,6 +2504,7 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
     `echo $?; ${R}node -e 'console.log((a||b).c)'`,
     `${R}python3 -c "print((1))"`,
     `${R}git commit -q -m "fix: let the reader retry"`,
+    `${R}git commit -q -m "$(cat <<'E'\nfix: let it be\nE\n)"`,
     `${R}${heredoc359('git commit -q -F -', 'fix: let it be')}`,
     `${R}${CLI_359} agent-log publish --line 'kept the -lt case'`,
     `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\n${CLI_359} job start t -- npx vitest run x`,
@@ -2538,6 +2539,8 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     // a program that can start a shell
     `${R}${heredoc359('python3 -', 'import os\nos.system("let x")')}`, `${R}node -e 'require("child_process").execSync("test 1 -lt 2")'`, `${R}python3 -c 'import os; os.system("((x))")'`, `${R}echo 'require("child_process").execSync("let x")' | node`,
     `${data('/tmp/f.txt', 'let x')}\nnode -e 'require("child_process").execSync(require("fs").readFileSync("/tmp/f.txt"))'`, data('/tmp/f.mjs', 'require("child_process").execSync("let x")'),
+    // zsh code inside a word of a listed command: a glob qualifier, an evaluating or globbing expansion, a short `for`
+    `${data()}\nls /tmp/f.txt(+run)`, `${data()}\nx='$(. /tmp/f.txt)'; echo \${(e)x}`, `${data()}\nx='$(. /tmp/f.txt)'; echo "\${(e)x}"`, `${data()}\necho $~v`,
     // words the shell itself reads, and a lone _ even in data
     `${R}printf %d "_"`, `${R}printf %d 1 -lt`, `${R}[ 1 -lt 2 ]`, data('/tmp/f.txt', 'let a = _'),
     // no proof: an env prefix, a glob qualifier, a trap, find -exec, a run-time command word, PowerShell, a bare redirect, a tool variable
@@ -2547,7 +2550,7 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
   assert.deepEqual(allowed, []);
   // (refused by an earlier rule as well: pinned so that hiding never opens them)
   for (const cmd of [
-    `${R}cat <<'E' | sh\n(( x ))\nE`, `${R}echo '(( x ))' | sh`, `${R}eval "$(cat <<'E'\n(( x ))\nE\n)"`, `${R}$(cat <<'E'\n(( x ))\nE\n)`, `${R}l=let; $l 'let x'`, `${R}echo '(( x ))'; $l y`,
+    `${R}cat <<'E' | sh\n(( x ))\nE`, `${R}echo '(( x ))' | sh`, `${R}eval "$(cat <<'E'\n(( x ))\nE\n)"`, `${R}$(cat <<'E'\n(( x ))\nE\n)`, `${R}l=let; $l 'let x'`, `${R}echo '(( x ))'; $l y`, `${data()}\nfor x (1) . /tmp/f.txt`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 

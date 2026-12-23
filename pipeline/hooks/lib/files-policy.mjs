@@ -2826,16 +2826,32 @@ const noShellText = (c, ctx) => {
   if (name === 'npx' && JS_TOOLS.has(c.argv[1])) return true;
   if (name === 'npm' && ((c.argv[1] === 'run' && c.argv.length === 3 && /^[\w:-]+$/.test(c.argv[2])) || (c.argv.length === 2 && ['test', 'ci'].includes(c.argv[1])))) return true;
   if (name === 'node' && ['--check', '--test'].includes(c.argv[1]) && c.argv.slice(2).every((w) => !w.startsWith('-') || /^--test-(?:name-pattern|reporter)=/.test(w))) return true;
-  if (name === 'sed' && !sedArgsUnsafe(c.argv.slice(1))) return true;
   if (name === 'git' && GIT_PLAIN.has(gitSub(c.argv))) return true;
   const tool = baseOf(c.argv[0]);
-  return !SHELL_NAMES.has(tool) && !PS_READ_ONLY.has(tool) && isReadOnly(c, ctx); // (isReadOnly passes a read-only `pwsh -c`: a shell is not on this list)
+  // (isReadOnly also passes a read-only `pwsh -c`, `sed` and `awk`: not on this list, since a shell, sed's `e` and awk's system() run text)
+  return !SHELL_NAMES.has(tool) && !PS_READ_ONLY.has(tool) && !PROGRAM_TOOLS.has(tool) && isReadOnly(c, ctx);
 };
 const dataTargets = (c) => writeTargetsOf(c).filter(fileTarget).every((t) => DATA_FILE.test(t.target) && !PACKAGE_JSON.test(t.target));
+// A zsh glob qualifier (`*(e:'…':)`, `*(+f)`) or `$~v` runs code from a word of a listed command: an unquoted `(` (not `$(`) or that flag in any command is doubt.
+const ZSH_WORD_CODE = /(?<![$\\])\(|\$\{?~/;
+// the text with its quoted spans blanked (keepDouble: only the single-quoted ones), or null when the quotes do not pair up
+const blankQuoted = (s, keepDouble = false) => {
+  const quotes = quoteSpans(s);
+  if (!quotes) return null;
+  let out = '';
+  let at = 0;
+  for (const [a, b, q] of quotes) {
+    if (keepDouble && q === '"') continue;
+    out += `${s.slice(at, a)} `;
+    at = b + 1;
+  }
+  return out + s.slice(at);
+};
+const zshRunsInWord = (s) => ZSH_WORD_CODE.test(blankQuoted(s) ?? '(');
 // Same length, one linear pass each: a `((…` run not after `$` keeps its first `(` (so a lone `_` before it stays lone) and the rest become `.`, which starts no gate word.
 const hideWords = (t) => t.replace(/(?<![$(])\((\(+)/g, (_, rest) => `(${'.'.repeat(rest.length)}`).replace(QUOTED_WORD, (w) => MASKED_WORD[w]).replace(/(\s-)(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)/g, '$1XX');
 // The inside of each whole-word literal quote (single-quoted, or double-quoted with no `$`, backtick or backslash) in one command's raw text, up to the first doubt. Not quoteSpans (every pair, no doubt rules) nor loopHeadersLiteral's scan
-// (it allows an unquoted `(`; here that is doubt: a zsh glob qualifier `*(e:'…':)` runs code).
+// (it stops at the last bad header and allows an unquoted `(`; here that is doubt).
 function literalSpans(s) {
   const out = [];
   const start = (k) => k === 0 || ' \t\n;|&'.includes(s[k - 1]);
@@ -2857,6 +2873,7 @@ function literalSpans(s) {
 function maskData(raw, cmds, ctx) {
   if (hideWords(raw) === raw) return null; // (nothing to hide: most lines)
   if (cmds.truncated || cmds.undecidable || cmds.dynamic || cmds.ctlBroken || !cmds.length || ctx.shell === 'powershell' || raw.includes('\r') || ctx.shadowed?.size) return null;
+  if (indirectExpansionOnLine(raw, cmds) || cmds.some((c) => zshRunsInWord(c.raw ?? '('))) return null; // (`${(e)v}` and friends)
   if (!cmds.every((c) => noShellText(c, ctx) && dataTargets(c))) return null; // (every command's files: a pipe hands the data to the next one)
   if (SPAWNS.test(raw) && cmds.some((c) => runsProgram(c, ctx))) return null; // (a program on the line could run any text of the line)
   const spans = /<</.test(raw) ? cmds.heredocSpans : [];
@@ -2886,13 +2903,18 @@ function maskData(raw, cmds, ctx) {
     tiles.set(c, [at, at + c.raw.length]);
     at += c.raw.length;
   }
-  for (const [c, [a]] of tiles) {
+  skip();
+  // (quoted words only on a line tiled to its end: a comment or any text no command owns is doubt)
+  for (const [c, [a]] of at === raw.length ? tiles : []) {
     if (Object.keys(c.env ?? {}).length > 0) continue; // (`x='let y' cat FILE`: no consumer)
     const program = programArg(c) === 2;
     const name = bareName(c.argv[0]);
     // (the words after a `--` are a command, not a message)
     const message = pipelineCall(c, ctx) ? !c.argv.includes('--') : LISTERS.has(name) || name === 'jq' || name === 'gh' || (name === 'git' && gitSub(c.argv) === 'commit');
     if (!program && !message) continue;
+    // (a comment, a here-document or an expansion or escape outside single quotes: none of a message command's words is hidden, as maskQuotedLet reads it)
+    if (message && ((c.redirects ?? []).some((r) => r.op === '<<') || (blankQuoted(c.raw) ?? '#').includes('#'))) continue;
+    if (message && /[$`\\]/.test(noHome(blankQuoted(c.raw, true) ?? '$'))) continue;
     for (const [x, y] of literalSpans(c.raw)) if (message || c.raw.slice(x, y) === c.argv[2]) edits.push([a + x, a + y]);
   }
   if (!edits.length) return null;
