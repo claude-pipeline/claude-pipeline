@@ -7691,6 +7691,18 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = name === 'mv' ? destsOf(wordsOf(c), name)[0] : undefined;
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, dirs, 'holder'));
   };
+  // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.`,
+  // and a destination folder is no holder to the check of what is written, so it is judged here: a source `.` / `…/.` (the folder's contents), a trailing slash on macOS (BSD cp copies the contents), or -T (the source IS the
+  // destination). A copy of named files lands as DEST/basename, which the destination check already reads. (rsync keeps its own reading: only a deleting one empties a holder, #1606.)
+  const copiesContentsIntoHolder = (c, name) => {
+    if (tooMany || opts._writesOnly === true || name === 'rsync') return false;
+    const r = splitOperands(wordsOf(c), name);
+    if (!r.dests.some((d) => m.pathHit(d, dirs, 'holder'))) return false;
+    return r.noTarget || r.sources.some((src) => {
+      const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
+      return posix.basename(trimSlashes(s)) === '.' || (s.endsWith('/') && ctx.platform === 'darwin');
+    });
+  };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
   // its options, so the last operand that is no option's value, as for a contents merge below): a holder that is only READ as the source (a backup of it) stays open.
@@ -7715,6 +7727,7 @@ function evaluateBashForFilesFrame(command, opts) {
     // (a destination word is never filtered: a writer may create a protected name that does not exist yet)
     if (DEST_ONLY.has(name)) {
       if (usesLast(c)) return true; // (T1.7 b)
+      if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
       if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)

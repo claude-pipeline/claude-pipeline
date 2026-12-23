@@ -2660,6 +2660,32 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
+// #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
+// destination it reports is `.setup/`, which (R3-B3) is no longer judged as a holder. A contents copy (source `/.`, or a trailing slash on macOS, or -T) into a holder, or a folder that holds one, is refused; a copy of one
+// plain file into it, a folder copy that lands as a named subfolder, and a contents copy elsewhere stay open.
+test('#1607 a contents copy (cp -a SRC/. DEST/) into the folder of a link target is refused; a single-file copy into it and unrelated copies stay open', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'cp -a /tmp/backup/. .setup/', // the issue's command, from the repo
+    'cp -a /tmp/backup/. .setup',
+    `cp -a /tmp/backup/. ${M}/.setup/`,
+    `cp -R /tmp/backup/. ${M}`, // a destination that holds the holder
+    'cp -r /tmp/backup/. .setup/',
+    'cp -rT /tmp/backup .setup',
+    'cp -a -t .setup/ /tmp/backup/.',
+    'install -m 644 /tmp/backup/. .setup/',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'cp /tmp/notes.md .setup/', // one plain file that is not the protected name
+    'cp -a /tmp/backup/. /tmp/other/', // a contents copy elsewhere
+    `cp -a /tmp/backup/. ${M}/home/`,
+    'cp -a .setup/. /tmp/backup/', // the holder is only read
+    'cp -r /tmp/backup .setup/', // lands as .setup/backup
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';
