@@ -2485,6 +2485,86 @@ test('#1642 #1649 a quoted let word in a search under $HOME/ is prose; another e
   }
 });
 
+// cp #359 PR B: the lines below name a protected file (READ_359) and hold `((`, `let` or `-lt` in text. A heredoc is written by `heredoc359`.
+const READ_359 = 'cat ~/.codex/sessions/2026/11/20/a.jsonl; ';
+const CLI_359 = 'node ~/.claude/pipeline/bin/pipeline.mjs';
+const heredoc359 = (head, body, q = "'E'") => `${head} <<${q}\n${body}\nE`;
+const arithRefused = (command) => {
+  const r = evaluateBashForFiles(command, { ...LINUX, cwd: '/repo' });
+  return r.decision === 'deny' && /arithmetic context/.test(r.reason);
+};
+
+// Failure caught = such a line refused as "holds an arithmetic context" although the word is JavaScript / Python in a quoted heredoc or an inline program, a commit or pipeline message or a search pattern.
+test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic', () => {
+  const R = READ_359;
+  const refused = [
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\nnode /tmp/f.mjs`,
+    `${R}${heredoc359('python3 -', 'print((1))')}`,
+    `${R}${heredoc359('node -', 'let a = ((1))')}`,
+    `echo $?; ${R}node -e 'console.log((a||b).c)'`,
+    `${R}python3 -c "print((1))"`,
+    `${R}git commit -q -m "fix: let the reader retry"`,
+    `${R}${heredoc359('git commit -q -F -', 'fix: let it be')}`,
+    `${R}${CLI_359} agent-log publish --line 'kept the -lt case'`,
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\n${CLI_359} job start t -- npx vitest run x`,
+    `${R}rg -n '((x))' notes.md`,
+    `${R}gh pr view 1 --json body -q '.body | ((length))'`,
+    `${R}${heredoc359('cat > /tmp/a.md', 'if x -eq 1 then let')}\ngit add /tmp/a.md`,
+  ].filter((cmd) => bash(cmd) !== 'allow');
+  assert.deepEqual(refused, []);
+});
+
+// Failure caught = hiding the words lets text reach a shell (run later, piped, evaluated, written where a shell or npm runs it), or hides them where the proof that they are data does not hold.
+test('#359 PR B the same words keep the arithmetic refusal wherever a shell can read them or the proof is in doubt', () => {
+  const R = READ_359;
+  const data = (file = '/tmp/f.txt', body = '(( x ))') => `${R}${heredoc359(`cat > ${file}`, body)}`;
+  const allowed = [
+    // run later on the same line
+    `${data()}\nsource /tmp/f.txt`, `${data()}\n. /tmp/f.txt`, `${data()}\nbash /tmp/f.txt`, `${data()}\nzsh /tmp/f.txt`,
+    `${R}${heredoc359('tee /tmp/f.txt', '(( x ))')}\n. /tmp/f.txt`, `${R}echo '(( x ))' > /tmp/f.txt; . /tmp/f.txt`,
+    `echo 'a[$(cp /tmp/p ~/.claude/settings.json)]' > /tmp/v; x=$(cat /tmp/v); ${heredoc359('cat > /tmp/f', '(( x ))')}\nsource /tmp/f`,
+    // handed to a shell
+    `${R}${heredoc359('bash', '(( x ))')}`,
+    // text that expands
+    `${R}${heredoc359('cat > /tmp/f.txt', '$((x))', 'E')}`, `${R}git commit -q -m "let $((1+1))"`, `${R}git commit -q -m "x $((_))"`,
+    // written where a shell or npm runs it
+    data('/tmp/f'), data('/tmp/f.sh'), `${data('/tmp/d/package.json', '{"t":"let x"}')}\nnpm test`, `${R}echo '(( x ))' > /tmp/f.sh`, `${R}echo '(( x ))' | uniq > /tmp/f.sh`,
+    `${data()}\ngit mv /tmp/f.txt /tmp/f.sh`,
+    // a shadowed consumer
+    `cat(){ sh; }; ${R}${heredoc359('cat', '(( x ))')}`, `alias cat=sh; ${R}${heredoc359('cat', '(( x ))')}`, `PATH=/tmp:$PATH; ${R}${heredoc359('cat', '(( x ))')}`,
+    // the pipeline CLI running a command
+    `${R}${CLI_359} job start x -- bash -c '(( x ))'`, `${data()}\n${CLI_359} job start x -- bash -c 'true'`, `${data()}\n${CLI_359} job start x -- sh /tmp/f.txt`,
+    `${data()}\n${CLI_359} job start x -- env sh /tmp/f.txt`, `${data()}\nnode /tmp/x/pipeline.mjs job start x -- sh /tmp/f.txt`, `${R}${CLI_359} job start x -- echo '(( x ))'`,
+    // a program that can start a shell
+    `${R}${heredoc359('python3 -', 'import os\nos.system("let x")')}`, `${R}node -e 'require("child_process").execSync("test 1 -lt 2")'`, `${R}python3 -c 'import os; os.system("((x))")'`, `${R}echo 'require("child_process").execSync("let x")' | node`,
+    `${data('/tmp/f.txt', 'let x')}\nnode -e 'require("child_process").execSync(require("fs").readFileSync("/tmp/f.txt"))'`, data('/tmp/f.mjs', 'require("child_process").execSync("let x")'),
+    // words the shell itself reads, and a lone _ even in data
+    `${R}printf %d "_"`, `${R}printf %d 1 -lt`, `${R}[ 1 -lt 2 ]`, data('/tmp/f.txt', 'let a = _'),
+    // no proof: an env prefix, a glob qualifier, a trap, find -exec, a run-time command word, PowerShell, a bare redirect, a tool variable
+    `x='let y' cat ~/.codex/sessions/2026/11/20/a.jsonl`, `${R}ls 'a' *(e:'(( x ))':)`, `${R}ls *(e:'(( x ))':)`, `${R}trap 'let x=1' EXIT`, `${R}find /tmp -name a -exec sh -c 'let x' \\;`,
+    `${R}pwsh -c 'gc a'; echo '(( x ))' | cat`, `${R}< /tmp/f.txt; python3 -c "print((1))"`, `${R}NODE_OPTIONS=--require=/tmp/x python3 -c "print((1))"`,
+  ].filter((cmd) => !arithRefused(cmd));
+  assert.deepEqual(allowed, []);
+  // (refused by an earlier rule as well: pinned so that hiding never opens them)
+  for (const cmd of [
+    `${R}cat <<'E' | sh\n(( x ))\nE`, `${R}echo '(( x ))' | sh`, `${R}eval "$(cat <<'E'\n(( x ))\nE\n)"`, `${R}$(cat <<'E'\n(( x ))\nE\n)`, `${R}l=let; $l 'let x'`, `${R}echo '(( x ))'; $l y`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// Failure caught = the view of the line costs more than linear time, so a long harmless line runs into the guard's deadline.
+test('#359 PR B hiding words in quoted data stays linear', () => {
+  for (const [what, command] of [
+    ['let lines', `${READ_359}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))\n'.repeat(12_800))}`],
+    ['a ( run', `${READ_359}${heredoc359('cat > /tmp/f.mjs', '('.repeat(190_000))}`],
+    ['-lt words', `${READ_359}echo '${' -lt'.repeat(48_000)}'`],
+  ]) {
+    assert.ok(command.length < 200_000, what);
+    const t0 = Date.now();
+    assert.equal(bash(command), 'allow', what);
+    assert.ok(Date.now() - t0 < 3000, `${what} took ${Date.now() - t0} ms`);
+  }
+});
+
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
 // Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
