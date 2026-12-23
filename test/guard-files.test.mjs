@@ -2578,7 +2578,7 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     // program text the guard sees: an import that is not on the short list, or a way round one
     ...['from os import execlp', 'import os\nvars(os)["sys" + "tem"]', 'from pathlib import os', 'import shutil', 'if 1: import json', 'from json import *', 'import sys\nsys.modules', 'import pathlib\npathlib.os', 'e = exec', '().__class__', 'ｅxec("1")', '# coding: utf-7', 'globals()', 'locals()']
       .map((code) => `${R}${heredoc359('python3 -', `${code}\nprint((1))`)}`),
-    ...['import v from "node:vm"', 'import x from "child\\x5fprocess"', 'const r = require; r("vm")', 'require("module")', 'export * from "vm"', 'export { "a" as b } from "vm"', 'await import("fs")', 'import.meta', '\\u0072equire("vm")', '({}).constructor', 'process.getBuiltinModule("vm")', 'process.execve("/bin/sh")']
+    ...['import v from "node:vm"', 'import x from "child\\x5fprocess"', 'const r = require; r("vm")', 'require("module")', 'export * from "vm"', 'export { "a" as b } from "vm"', 'await import("fs")', 'import.meta', '\\u0072equire("vm")', '({}).constructor', 'process.getBuiltinModule("vm")', 'process.execve("/bin/sh")', 'const e = eval; e(s)', '(0, Function)(s)']
       .map((code) => `${R}${heredoc359('node -', `${code}\nlet a = ((1))`)}`),
     `${R}${CLI_359} job start t -- node -e 'require("vm"); let a = ((1))'`,
     `${R}${heredoc359('cat > /tmp/f.mjs', 'import "./x.mjs";\nlet a = ((1))')}\nnode /tmp/f.mjs`, `${R}${heredoc359('cat > /tmp/f.test.mjs', 'import { test } from "node:test";\nlet a = ((1))')}\nnode --test /tmp/f.test.mjs`,

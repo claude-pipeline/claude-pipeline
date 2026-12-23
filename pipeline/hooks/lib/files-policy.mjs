@@ -2803,7 +2803,7 @@ const JS_IMPORT = /import(?![\w$])([\w$\s{},*]{0,600})(['"])([^'"\\\n]*)\2/y; //
 const JS_EXPORT_LIST = /export\s*(?:type\b\s*)?[{*/]/y; // (`export … from` imports: a list or star export is not read at all)
 const matchAt = (re, text, index) => { re.lastIndex = index; return re.exec(text); };
 const jsImportsOk = (text, written) => {
-  if (/\\u/.test(text)) return false; // (`require` is `require`)
+  if (/\\u|\beval\b|\bFunction\b/.test(text)) return false; // (`require` is `require`; `eval` / `Function` kept as a value run any text)
   for (const { 0: word, index } of text.matchAll(/\b(?:import|require|export)\b/g)) {
     if (word === 'export') { if (matchAt(JS_EXPORT_LIST, text, index)) return false; continue; }
     const m = matchAt(word === 'require' ? JS_REQUIRE : JS_IMPORT, text, index);
