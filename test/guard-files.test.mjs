@@ -3205,6 +3205,26 @@ test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks wh
   assert.equal(bash('git --literal-pathspecs rm -r :archive', literal), 'deny');
 });
 
+// cp #1762: failure caught = `git --work-tree=DIR rm -r .setup`, run elsewhere, deleted the folder of a link target in DIR, because the paths were read against the command's own folder only
+test('#1762 git rm and git mv read their paths in the work tree git is pointed at, too', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const repos = [M, '/home/u/other'];
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: '/home/u/other',
+    existsSync: (p) => repos.some((r) => p === `${r}/.git`), readText: (p) => (repos.some((r) => p === `${r}/.git/config`) ? '' : null) };
+  for (const cmd of [
+    `git --work-tree=${M} --git-dir=${M}/.git rm -r .setup`, `git --work-tree ${M} rm -r :/.setup`, `git -c core.worktree=${M} mv .setup x`, `WT=${M} git --config-env=core.worktree=WT rm -r .setup`,
+    `GIT_WORK_TREE=${M} GIT_DIR=${M}/.git git rm -r .setup`, `export GIT_WORK_TREE=${M}; git rm -r .setup`, `env GIT_WORK_TREE=${M} git rm -r :/.setup`, 'git --work-tree=../claude-memory rm -r .setup', 'git -C /home/u --work-tree=claude-memory rm -r .setup',
+    'git --work-tree="$X" rm -r .setup', 'git --config-env=core.worktree=UNSET mv .setup x',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // (a git directory alone: the command's folder is the top, not the repository a .git walk finds)
+  assert.equal(bash('git --git-dir=/home/u/other/.git rm -r :/.setup', { ...fake, cwd: `${M}/home`, existsSync: (p) => p === `${M}/.git` }), 'deny');
+  for (const cmd of [
+    'git --work-tree="$X" status', 'git --work-tree=/home/u/other --git-dir=/home/u/other/.git rm -r .setup', 'git -c core.worktree=/home/u/other mv .setup x', 'GIT_WORK_TREE=/home/u/other git rm -r :/.setup',
+    `git --work-tree=${M} rm -r notes`, `git --work-tree=${M} rm -r --cached .setup`,
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';

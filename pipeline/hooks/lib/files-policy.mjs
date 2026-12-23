@@ -8127,6 +8127,33 @@ function evaluateBashForFilesFrame(command, opts) {
     return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
       || (!magic.has('glob') && wholeReaches(p, from));
   };
+  // #1762: git pointed at another work tree may read its paths there too, so those folders are ADDED to the command's own; a git directory alone makes the command's folder the top. unknown: a tree only known at run time
+  const gitWorkTrees = (c, globals, ds) => {
+    const bound = (n) => c.env?.[n] ?? (Object.hasOwn(ctx.vars, n) || ctx.unknownVars.has(n) || ctx.pickUnknown.has(n) || ctx.srcChanged.has(n) ? `$${n}` : undefined);
+    const named = [bound('GIT_WORK_TREE')];
+    let gitDir = bound('GIT_DIR') !== undefined;
+    for (const [k, a] of globals.entries()) {
+      const [, opt, glued] = /^(-c|--work-tree|--git-dir|--config-env)(?:=(.*))?$/s.exec(a) ?? [];
+      const v = glued ?? globals[k + 1] ?? '';
+      const set = /^core\.worktree=(.*)$/is.exec(v)?.[1];
+      if (opt === '--git-dir') gitDir = true;
+      else if (opt === '--work-tree') named.push(v);
+      else if (opt === '-c' && set !== undefined) named.push(set);
+      else if (opt === '--config-env' && set !== undefined) named.push(bound(set) ?? `$${set}`);
+    }
+    const trees = [];
+    let unknown = false;
+    for (const v of named) {
+      if (v === undefined) continue;
+      const e = expandRefs(v, ctx);
+      if (!e || /[$`(){}\\*?[]/.test(e) || (e.startsWith('~') && !isAbs(e))) unknown = true;
+      else for (const d of ds) trees.push(isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e));
+    }
+    if (gitDir && !trees.length) trees.push(...ds);
+    // (a tree only known at run time may be any folder above a link target's)
+    if (unknown) for (const h of ctx.holders) for (let d = posix.dirname(h); !trees.includes(d); d = posix.dirname(d)) trees.push(d);
+    return { trees: unique(trees), unknown };
+  };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
   // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).
@@ -8147,13 +8174,18 @@ function evaluateBashForFilesFrame(command, opts) {
       } else pos.push(args[k]);
     }
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
-    const { ds } = dirsOf(c);
+    const { ds: own } = dirsOf(c);
+    const { trees, unknown } = gitWorkTrees(c, args.slice(0, i), own);
+    const ds = unique([...own, ...trees]);
+    if (unknown && (pos.some((w) => homeWord(w, ds, 'git', true)) || flags.some((f) => /^--pathspec-fr/.test(f)))) return true;
     if (sub === 'rm') {
       const specs = pos.map(gitPathspec);
       if (specs.length && specs.every((s) => s.magic?.has('exclude'))) specs.push(gitPathspec('.')); // (exclusions alone: git takes everything else under `.`)
       if (flags.some((f) => /^--pathspec-fr/.test(f))) specs.push(gitPathspec(':/'));
       // (--literal-pathspecs turns magic off, so `:archive` is a file name: each word is read literally too)
-      return pos.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds));
+      // (a top pathspec also starts at a named work tree that holds no .git)
+      const fromTree = (s) => trees.length > 0 && s.magic?.has('top') && pathspecReaches({ magic: new Set([...s.magic].filter((x) => x !== 'top')), rest: s.rest }, trees);
+      return pos.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds) || fromTree(s));
     }
     const srcs = pos.slice(0, -1);
     const dest = pos[pos.length - 1];
