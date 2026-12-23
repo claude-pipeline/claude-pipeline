@@ -2889,7 +2889,7 @@ test('#1667 #1666 a deleting rsync is judged in the folder it runs in, and a fol
   assert.deepEqual(verdicts(away, { ...fake, cwd: '/tmp' }), all(away, 'deny'));
   // #1666
   const rm = 'rsync -a --remove-source-files';
-  const received = [`${rm} /tmp/notes.txt .setup/`, `${rm} /tmp/notes.txt ${M}/.setup/`, `${rm} /tmp/a.txt /tmp/b.txt .setup/`];
+  const received = [`${rm} /tmp/notes.txt .setup/`, `${rm} /tmp/notes.txt ${M}/.setup/`, `${rm} /tmp/a.txt /tmp/b.txt .setup/`, `${rm} -- /tmp/notes.txt .setup/`];
   assert.deepEqual(verdicts(received), all(received, 'allow'));
   const kept = [
     `${rm} .setup/ /tmp/out/`, // the holder is the source
@@ -2908,6 +2908,7 @@ test('#1667 #1666 a deleting rsync is judged in the folder it runs in, and a fol
     `echo /tmp/a | xargs ${rm} /tmp/notes.txt .setup/`, // xargs appends words: .setup/ is not the last
     `rsync() { :; }; ${rm} /tmp/notes.txt .setup/`,
     `${rm} --partial-dir=/tmp/p /tmp/notes.txt .setup/`, `${rm} -b /tmp/notes.txt .setup/`, // an option that is not a known plain one
+    `${rm} -- .setup/ /tmp/out/`, `${rm} -- /tmp/x/ .setup/`, `${rm} -- /tmp/notes.txt -b .setup/`, `${rm} -b -- /tmp/notes.txt .setup/`, // `--` changes nothing else
   ];
   // (a backup is a second file written: its folder is taken in the destination, not in the folder the command runs in, and its suffix can spell the script's name)
   const backedUp = [`${rm} --backup-dir=.setup /tmp/staging/memory-sync.sh ${M}/`, `${rm} -b --backup-dir .setup /tmp/staging/memory-sync.sh ${M}/`, `${rm} -b --suffix=.sh /tmp/staging/memory-sync ${M}/.setup/`];

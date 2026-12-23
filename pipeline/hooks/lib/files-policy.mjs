@@ -7957,7 +7957,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // (a backup, partial, temp or log option writes a second file elsewhere); else null (every word is then judged).
   const rsyncReceiver = (c, from) => {
     // (words the shell makes at run time: which one is last, or what a source is, cannot be told; a redefined rsync is not rsync)
-    if (c.fanWords || ctx.shadowed?.has(c) || unquotedGlob(c.raw) || /[{}]/.test(withoutQuotes(c.raw)) || c.argv.some((a) => /[{}]/.test(a) || RUNTIME_PART.test(a) || (a.startsWith('-') && a !== '--remove-source-files' && !PLAIN_RSYNC.test(a)))) return null;
+    if (c.fanWords || ctx.shadowed?.has(c) || unquotedGlob(c.raw) || /[{}]/.test(withoutQuotes(c.raw)) || c.argv.some((a) => /[{}]/.test(a) || RUNTIME_PART.test(a) || (a.startsWith('-') && a !== '--' && a !== '--remove-source-files' && !PLAIN_RSYNC.test(a)))) return null;
     const words = wordsOf(c);
     const r = rsyncOperands(words, ctx, c.quotedWords); // (with no run-time word, split and unsplit read the same)
     const dest = r.pos[r.pos.length - 1];
