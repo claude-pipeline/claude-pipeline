@@ -23,7 +23,7 @@ import {
   GitError, NETWORK_TIMEOUT_MS, conflictReviewBase, diffFiles, effectiveReviewBase, git, headSha, isAncestor, mergeBase, resolutionReviewBase, reviewPatch, showFile,
 } from './git.mjs';
 import { createGitHub } from './github.mjs';
-import { assertPublishedHistory, decisionsArePublished } from './review-publish.mjs';
+import { assertPublishedHistory, decisionsArePublished, readPublished } from './review-publish.mjs';
 import { isRateLimited } from './gh-retry.mjs';
 import { GhError } from './proc.mjs';
 import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase, trustedDefaultBranch } from './risk.mjs';
@@ -79,13 +79,17 @@ export const decisionsPublished = ({ gh, pr, state }) => {
   }
 };
 
-// What admission would certainly answer for the next round, asked before the owner is (#716, #1646, #1708, #1750): -> 'catch-up' | 'test-only' (certainly free) | null (the ask stays). It THROWS admission's own Fail when admission would certainly refuse this head, so no click is asked for a round that cannot run:
-// `empty-range` (every PR kind, whatever was predicted), then, for a free round only, `stale-history` / `unpublished-history` (each with its remedy), never a silent null that would send an ask from a stale checkout.
+// What admission would certainly answer for the next round, asked before the owner is (#716, #1646, #1708, #1750, #1751): -> 'catch-up' | 'test-only' (certainly free) | null (the ask stays). It THROWS admission's own Fail when admission would certainly refuse this head, so no click is asked for a round that cannot run:
+// `empty-range` (every PR kind, whatever was predicted), then `history-unreadable` (a triage comment nothing can decode, whatever was predicted), then, for an otherwise free round only, `stale-history` / `unpublished-history` (each with its remedy), never a silent null that would send an ask from a stale checkout.
 // `predicted` (the same free values) is what round-status.mjs#predictNextRound said: it models the PR as targeting the trusted default branch with no judge-to-Fable escalation and assumes, for a free test round only (admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions;
 // admission (admitRound) reads the PR's real base branch, the escalation and the published history. On a PR that targets the default branch a free prediction stands only when all of those agree, with the same inputs admission uses.
 // On a PR that targets another branch (a stack) admission leaves nothing out of the range (classifyReview trusted: false) and admits the free test-only round only, so that range is measured here from git, whatever was predicted (a base-only or conflict prediction included). Anything unreadable or uncertain (GitHub, git, an unanchored default branch) is null: the ask then stays, worded as conditional.
 // With nothing predicted, the trusted default branch (risk.mjs#trustedDefaultBranch, as admission reads it) as the PR's base and no sign of an empty range (reviewsNothing's cheap part) nothing is fetched or rated: only an unneeded prompt can follow from that shortcut, never an unneeded waiver. Reads git and GitHub, writes nothing.
 export async function certainFreeRound({ root, config, gh, pr, state, head, predicted }) {
+  let published = null; // (the triage comment, read once; null: GitHub could not be read, so nothing is said from it)
+  try {
+    published = readPublished(gh, pr);
+  } catch { /* the ask stays */ }
   let free = predicted;
   let empty = false;
   try {
@@ -115,15 +119,9 @@ export async function certainFreeRound({ root, config, gh, pr, state, head, pred
     empty = false;
   }
   if (empty) throw emptyRangeFail(state); // (admission's order: an empty range is refused before the history is read)
-  if (free === null) return null;
-  try {
-    if (!decisionsArePublished({ gh, pr, state })) return null;
-    assertPublishedHistory({ gh, pr, state });
-  } catch (err) {
-    if (err instanceof Fail) throw err;
-    return null;
-  }
-  return free;
+  if (published === null || (free === null && !published.undecodable)) return null;
+  assertPublishedHistory({ gh, pr, state, published });
+  return decisionsArePublished({ gh, pr, state, published }) ? free : null;
 }
 
 // Would this round review nothing (admission's `empty-range`; the why is at its use in admitRound)? Shared with certainFreeRound, so no round is promised or asked for on a range admission refuses.

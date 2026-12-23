@@ -8,7 +8,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { UsageError } from '../pipeline/lib/cli.mjs';
-import { MARKERS } from '../pipeline/lib/render.mjs';
+import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
+import { SUPPORTED_STATE_VERSION } from '../pipeline/lib/state.mjs';
 import { emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { presentedRoundRequest } from '../pipeline/hooks/lib/owner-go.mjs';
 import { readAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
@@ -785,6 +786,28 @@ test('round-request: on a PR to the default branch an unchanged head is answered
   assert.equal(recorded.json.baseOnly, true);
 });
 
+// #1751: failure caught = a triage comment nothing can decode only counted as "decisions differ", so the owner was sent an approval click for a round admission refuses as history-unreadable, with repair steps a click cannot run.
+test('round-request: an undecodable triage comment is answered history-unreadable with its repair steps, whatever was predicted; a readable one a counted round lacks still asks', (t) => {
+  const counted = (tt) => { const w = roundWorld(tt); w.atCap(); return w; };
+  const damaged = () => `${MARKERS.triage}\nnot a state`;
+  const newer = (w) => triageComment({ ...w.state(), version: SUPPORTED_STATE_VERSION + 1 });
+  for (const [name, world, body, says] of [['counted', counted, damaged, /holds no readable review state.*pipeline comment --pr 7 --kind triage/], ['predicted catch-up', typedMergeWorld, damaged, /holds no readable review state/], ['counted, newer format', counted, newer, /newer pipeline.*pipeline update/]]) {
+    const w = world(t);
+    w.fake.addComment({ body: body(w) });
+    const r = ask(w);
+    assertExit(r, 2, name + r.stderr + r.stdout);
+    assert.deepEqual([r.json.error, r.json.line], ['history-unreadable', undefined], name);
+    assert.match(r.json.message, says, name);
+  }
+  const w = counted(t);
+  const ahead = w.state();
+  ahead.rounds.push({ ...ahead.rounds[1], n: 3, items: [] });
+  w.fake.addComment({ body: triageComment(ahead) });
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
+});
+
 // R1-B2 of #1708: failure caught = a published round with no items (another checkout's free round) is invisible to the decision comparison, so a stale copy was told to run the round number the PR already holds.
 test('round-request nextRound: a published free round this checkout lacks is refused as stale-history: no ask line, no free-round promise', (t) => {
   const { w, h2, head } = mergedMainWorld(t);
@@ -798,6 +821,11 @@ test('round-request nextRound: a published free round this checkout lacks is ref
   assert.equal(r.json.error, 'stale-history');
   assert.match(r.json.message, /pipeline state show --pr 7/);
   assert.equal(r.json.line, undefined);
+  // #1751: failure caught = the decisions were compared first, so a stale copy that also held another decision got a silent ask instead of the remedy
+  w.edit((s) => { s.rounds[0].items[0].final.decision = 'REJECT'; });
+  const differing = ask(w);
+  assertExit(differing, 2, differing.stderr + differing.stdout);
+  assert.deepEqual([differing.json.error, differing.json.line], ['stale-history', undefined]);
 });
 
 // #423: "changed since the last review" counts the PR's own changes (the default branch's merges left out), not main's commits and files (EW #1901 round 16 reported 11 commits,
