@@ -2663,6 +2663,10 @@ const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--prin
 // the raw line has no `<<`, process substitution or unquoted `#`, no `$`, backtick or backslash anywhere but INSIDE a single-quoted span (#1637: single-quoted text is literal, so `rg 'let \w+' DIR` stays prose; an unquoted or double-quoted one can expand or escape), and its quotes pair up (quoteSpans, a simple scan, as for the node -e rewrite below); and EVERY command is known not to evaluate its argument text as shell code: the installed pipeline CLI (`node <…>/pipeline.mjs`, no `job`, `--` or
 // `--test-cmd`, which run their words), a read-only lister, a plain `cd DIR` / `cd -- DIR` (#1621) or a plain `sort` / `uniq` / `jq` (#1637), plain (no env prefix, wrapper, pager / preprocessor option, group or substitution). The word is rewritten in place (same length: `lXt`), so every other alternative of ARITH_CONTEXT is unchanged.
 // #1637: the whole-word set is let, integer, typeset, declare and local, so the second look (ARITH_SECOND_LOOK, which reads the line without its quotes) does not fire on prose like `rg 'local' -i DIR`. NOT accepted as no-evaluators: sed (its `e` command runs a shell) and awk (`system()`); sort refuses any word starting `--co` (`--compress-program` runs a program and GNU accepts abbreviations such as `--comp`) and a bare `--c` / `--c=…` (ambiguous, sort rejects it; kept refused to fail closed); R1-B2: `--check` runs nothing and stays accepted. R1-B1: the second look is also skipped when every command is such a no-evaluator (see the gate before the arithmetic deny).
+// #1642: a literal `$HOME/` / `${HOME}/` is the home folder, as ~ is (the R19 home rule below): it does not count as a `$` that turns the mask off, unquoted or double-quoted, so `rg -F "… 'let x=1'" "$HOME/.claude/pipeline"`
+// is read like its ~ spelling. No command on such a line can set HOME (an env prefix or an assignment is no no-evaluator). Any other name, `${HOME…}` with an operator, `$HOME` with no `/` after it, and every other expansion keep the mask off.
+const HOME_PREFIX = /\$(?:HOME|\{HOME\})(?=\/)/g;
+const noHome = (s) => s.replace(HOME_PREFIX, '');
 const QUOTED_WORD = /(?<!\w)(let|integer|typeset|declare|local)(?!\w)/g;
 const MASKED_WORD = { let: 'lXt', integer: 'inXeger', typeset: 'tXpeset', declare: 'dXclare', local: 'lXcal' };
 const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
@@ -2691,12 +2695,12 @@ function maskQuotedLet(raw, cmds, ctx) {
   for (const [i, j, q] of spans) {
     const unquoted = raw.slice(at, i);
     const inner = raw.slice(i + 1, j);
-    if (/[#$`\\]/.test(unquoted) || (q === '"' && /[$`\\]/.test(inner))) return raw; // (an unquoted comment: a quote scan cannot tell what it hides)
+    if (/[#$`\\]/.test(noHome(unquoted)) || (q === '"' && /[$`\\]/.test(noHome(inner)))) return raw; // (an unquoted comment: a quote scan cannot tell what it hides)
     out += unquoted + q + inner.replace(QUOTED_WORD, (w) => MASKED_WORD[w]) + q;
     at = j + 1;
   }
   const rest = raw.slice(at);
-  return /[#$`\\]/.test(rest) ? raw : out + rest;
+  return /[#$`\\]/.test(noHome(rest)) ? raw : out + rest;
 }
 function arithView(line, cmds, ctx) {
   const raw = maskQuotedLet(line, cmds, ctx);
