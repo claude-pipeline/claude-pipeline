@@ -660,3 +660,4 @@ full record.
 - 2026-12-23 · #1682 · Guard: quoted search patterns and SQL that only look like a loop header are no longer refused (#359 part A) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 1) · merged · Codex 7d: 305 runs (112 high)
 - 2026-12-23 · #1716 · Guard: perl/ruby in-place edits keep their file and backup whatever option comes before it (#1643 #1652) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 309 runs (112 high)
 - 2026-12-23 · #1692 · Guard: a folder-contents copy or a git mv can no longer replace or move a protected script's folder (#1607, #1605) · risk high · rounds 4 · arbiter 4 · merged · Codex 7d: 311 runs (114 high)
+- 2026-12-23 · #1721 · Guard: git rm with special path forms is checked, a redefined lister gets the stricter look, a quoted closing brace is no longer refused (#1697 #1689 #1698) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 334 runs (128 high)
