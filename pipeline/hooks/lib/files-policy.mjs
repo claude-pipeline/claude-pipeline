@@ -7848,6 +7848,22 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = name === 'mv' ? destsOf(wordsOf(c), name)[0] : undefined;
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, dirs, 'holder'));
   };
+  // #1695: a source known only as a wildcard or a run-time name can land on the protected script (`cp /tmp/backup/* .setup/`, `mv "staging/$F" .setup/`). What lands, DEST/basename(SRC), is judged as a written file; a run-time name is
+  // any name directly in DEST (DEST/*). A name that is written out, or a wildcard that starts with a dot (`.*`), can also land AS a dot-named holder. Asked only of a DEST that is, or holds, a holder (elsewhere `cp "$f" ~/` is everyday work).
+  const landsOnTarget = (dest, sources, ds) => sources.some((src) => {
+    const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
+    const last = posix.basename(trimSlashes(s));
+    if (!last || last === '.' || last === '..') return false; // (a folder's contents: copiesContentsIntoHolder / mergesContents)
+    const name = RUN_TIME.test(last) || (RUN_TIME.test(s) && /`|\$[({]/.test(s)) ? '*' : last; // (a substitution or `${…}` may hold a `/`, which cuts the basename out of it)
+    const land = `${trimSlashes(dest)}/${name}`;
+    return m.pathHit(land, ds) || ((name.startsWith('.') || !/[*?[]/.test(name)) && m.pathHit(land, ds, 'holder'));
+  });
+  const landsInHolder = (c, name) => {
+    if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
+    const r = splitOperands(wordsOf(c), name);
+    const { ds } = dirsOf(c);
+    return r.dests.some((d) => m.pathHit(d, ds, 'holder') && landsOnTarget(d, r.sources, ds));
+  };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
   // and a destination folder is no holder to the check of what is written, so it is judged here: a source `.` / `…/.` / `…/..` (the folder's contents), a trailing slash on macOS (BSD cp copies the contents), or -T (the source IS the
   // destination). A named folder that lands AS the holder (`cp -r /tmp/x/.setup .`, DEST/basename) is refused too; one that lands inside it (`cp -r /tmp/backup .setup/`) is not. Paths are read from the command's own directory
@@ -7889,7 +7905,8 @@ function evaluateBashForFilesFrame(command, opts) {
     if (dest === undefined) return false;
     const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..').map((b) => `${trimSlashes(dest)}/${b}`);
     // (a glob landing may expand to the script's name, so it is judged as written; not as a holder: `git mv notes/* .` would match the holder folder itself)
-    return [dest, ...lands].some((w) => m.rawHit(w, ds) || m.pathHit(w, ds)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'));
+    return [dest, ...lands].some((w) => m.rawHit(w, ds) || m.pathHit(w, ds)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
+      || (ctx.holders.length > 0 && m.pathHit(dest, ds, 'holder') && landsOnTarget(dest, srcs, ds)); // (#1695: a run-time name, a dot wildcard)
   };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
@@ -7917,6 +7934,7 @@ function evaluateBashForFilesFrame(command, opts) {
     if (DEST_ONLY.has(name)) {
       if (usesLast(c)) return true; // (T1.7 b)
       if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
+      if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
       if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
@@ -7926,7 +7944,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || (name === 'git' && gitMovesHolder(c));
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || (name === 'mv' && landsInHolder(c, name)) || (name === 'git' && gitMovesHolder(c));
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
