@@ -3891,6 +3891,8 @@ const rsyncLongKind = (o) => {
 };
 const RSYNC_VALUE_SHORT = new Set(['e', 'f', 'B', 'T', 'M', '@']);
 const SUBST_TEXT = /[`]|\$\(/;
+// #1755: a list expansion makes several words even inside quotes: `"$@"`, `"${A[@]}"`, `"${@:2}"`, `"${!P@}"`, zsh `"${(f)X}"`, `"$=X"`, `"$^X"` (`"$*"` and `"$P"` stay one word)
+const RSYNC_LIST_WORD = /\$(?:[@=^]|\{[!(=^@])|\[@\]/;
 // R2-B1 / #459: bash splits an UNQUOTED word that a same-line name changed on blanks (an empty value is no word), and each piece is an argument of its own: `FLAGS='-a --include n'; rsync $FLAGS SRC/ ~/`
 // is not a cluster with an n in it, `A='-a /tmp/x/'` holds an operand, `X=; … $X` leaves no last word. A quoted word (cmd.quotedWords) stays one.
 // #1720: ... unless an expansion in it is also written unquoted (ctx.partQuoted: `""$X`, `"a"$X`), which bash splits; an empty value next to quoting is still one empty word.
@@ -3898,13 +3900,13 @@ const SUBST_TEXT = /[`]|\$\(/;
 // backtick or $( ) substitution is never cut up (what it prints is only known at run time: no dry run). R3-B1: the shell splits on space, tab and newline only (no \s: U+00A0 is no blank to it).
 function rsyncOperands(words, ctx, quoted, split = true) {
   const items = []; // [as written (or the piece), as expanded, the index of its word]
-  const oneWord = (w) => quoted?.has(w) && !ctx.partQuoted?.has(w);
+  const oneWord = (w) => quoted?.has(w) && !ctx.partQuoted?.has(w) && !RSYNC_LIST_WORD.test(w);
   let loose = Infinity; // (#1720 R1-B1: the index of the first word bash may split into words nobody can tell (`a$X`, `"a"$X`, X from outside the line): one of them can be an option that takes a later `-n` as its value)
   for (const [n, w] of words.slice(1).entries()) {
     if (ctx.budget) checkDeadline(ctx.budget);
     if (!RUNTIME_PART.test(w)) { items.push([w, w, n]); continue; }
     const e = expandRefs(w, ctx);
-    if (loose === Infinity && !oneWord(w) && RUNTIME_PART.test(e)) loose = n;
+    if (loose === Infinity && !oneWord(w) && (RUNTIME_PART.test(e) || RSYNC_LIST_WORD.test(w))) loose = n;
     if (e === w || oneWord(w)) items.push([w, e, n]);
     else if (quoted?.has(w) && /^[ \t\n]*$/.test(e)) items.push([w, '', n]);
     else if (!split) { if (e !== '') items.push([w, e, n]); } // (zsh keeps the value whole, and drops an empty unquoted one)
@@ -3914,6 +3916,8 @@ function rsyncOperands(words, ctx, quoted, split = true) {
   const pos = [];
   const expanded = [];
   let dry = false;
+  let dryAt = Infinity; // (#1755: the index of the first word that is read as a dry-run flag)
+  const optionValues = new Set(); // (#1755: the values of an option that is surely read as one)
   let filesFrom = false;
   let relative = false; // (#464: the last of -R / --relative and --no-relative / --no-R wins; one that holds a substitution is only known at run time, so it sets and never clears)
   const maybe = new Set(); // (#465: the operands that follow an unknown or ambiguous long option: its value, or an operand, as far as can be told)
@@ -3922,8 +3926,9 @@ function rsyncOperands(words, ctx, quoted, split = true) {
   let rest = false;
   for (let i = 0; i < items.length; i++) {
     const [w, e] = items[i];
-    const takeNext = () => { if (++i < items.length) values.add(items[i][2]); };
     const unsure = after; // (this word follows an unknown or ambiguous long option: it is never read as a dry-run flag, and it may be an operand)
+    const takeNext = () => { if (++i < items.length) { values.add(items[i][2]); if (!unsure) optionValues.add(items[i][2]); } };
+    const preview = () => { dry = true; dryAt = Math.min(dryAt, items[i][2]); };
     const sure = !unsure && items[i][2] < loose; // (only then can this word be the dry-run flag)
     after = false;
     if (!rest && e === '--') { rest = true; continue; }
@@ -3934,7 +3939,7 @@ function rsyncOperands(words, ctx, quoted, split = true) {
         const o = eq < 0 ? e.slice(2) : e.slice(2, eq);
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
         if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) takeNext(); } // (its value is the next word)
-        else if (o === 'dry-run' && eq < 0 && !sub && sure) dry = true;
+        else if (o === 'dry-run' && eq < 0 && !sub && sure) preview();
         else if (eq < 0 && o.length >= 3 && 'relative'.startsWith(o)) relative = true; // (#464: `--rel` is only relative)
         else if (eq < 0 && !sub && (o === 'no-R' || (o.length >= 6 && 'no-relative'.startsWith(o)))) relative = false;
         else if (eq < 0) { // (#465: rsync takes any unambiguous abbreviation, `--timeo 30`, `--exclud x`)
@@ -3947,8 +3952,8 @@ function rsyncOperands(words, ctx, quoted, split = true) {
           const ch = e[j];
           if (RSYNC_VALUE_SHORT.has(ch)) { if (j === e.length - 1) takeNext(); break; }
           if (!/[A-Za-z0-9@ \t\n-]/.test(ch)) break; // (a word held whole by zsh may hold the shell's blanks, `-a -n`; any other character, a U+00A0 included, is no option letter: no dry run in it)
-          if (ch === ' ' || ch === '\t' || ch === '\n') { if (!sub && sure) dry = true; break; } // (#460: zsh passes `-a -n` as ONE word, and a cluster that reaches a blank before a value letter is a usage error: rsync writes nothing, as bash's real dry run does)
-          if (ch === 'n' && !sub && sure) dry = true;
+          if (ch === ' ' || ch === '\t' || ch === '\n') { if (!sub && sure) preview(); break; } // (#460: zsh passes `-a -n` as ONE word, and a cluster that reaches a blank before a value letter is a usage error: rsync writes nothing, as bash's real dry run does)
+          if (ch === 'n' && !sub && sure) preview();
           else if (ch === 'R') relative = true;
         }
       }
@@ -3959,8 +3964,12 @@ function rsyncOperands(words, ctx, quoted, split = true) {
     expanded.push(e || '.');
   }
   // own: the words that may be an option of rsync: all but a quoted word that is an option's value, on its own (`--exclude "$P"`) or attached (`--exclude="$P"`): one argument whatever it holds
-  const own = words.slice(1).filter((w, n) => !(oneWord(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value')));
-  return { pos, expanded, dry, filesFrom, relative, maybe, own };
+  const attached = (w) => rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value';
+  const own = words.slice(1).filter((w, n) => !(oneWord(w) && (values.has(n) || attached(w))));
+  // #1755: a preview is sure on its own when its flag is a literal word and every word before it is literal or a one-word quoted value of an option (else only rsyncDryRun can tell)
+  const unread = words.slice(1).findIndex((w, n) => RUNTIME_PART.test(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))));
+  const surely = dryAt < (unread < 0 ? Infinity : unread);
+  return { pos, expanded, dry, surely, filesFrom, relative, maybe, own };
 }
 
 // R4-B1 / item 6 (#288): rsync's options as the shell passes them. A same-line name is replaced by its value (`D=--delete; rsync -a "$D" SRC ~/`) and a value that holds blanks is several words; a word that
@@ -7948,7 +7957,8 @@ function evaluateBashForFilesFrame(command, opts) {
     // R3-F1: bash and zsh read a changed unquoted word differently; each reading that is no dry run is judged, and either one finding a contents merge counts
     return [true, false].some((split) => {
       const r = rsyncOperands(words, ctx, c.quotedWords, split);
-      if ((ds === null ? r.dry : rsyncDryRun(c)) || r.pos.length < 2) return false;
+      // #1755: the home check too asks for a sure preview: `[ -n "$D" ] && N=-n` may leave no -n
+      if ((r.dry && ((ds === null && r.surely) || rsyncDryRun(c))) || r.pos.length < 2) return false;
       // #465: the last operand is the destination, unless it follows an unknown or ambiguous long option and is that option's value: then the one before it is (every such word is judged as a possible destination, R5-F2)
       // R6-B1: --files-from copies each listed name, relative to the source directory, directly beneath the destination (a slash on the source or not, -r or not: it implies --relative): a contents merge of the source
       // #464: --relative (-R) recreates the source's own path below the destination (`rsync -aR .stage-dir/x ~/`), the same landing, and --files-from implies it

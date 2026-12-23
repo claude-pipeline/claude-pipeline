@@ -2578,7 +2578,24 @@ test('#1720 #1706 #1714 an rsync word bash may split makes no preview, an empty 
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
-// cp #1691: failure caught = `rg -F "foo $HOME/a" ~/.claude/pipeline` refused as "not a read-only command": the expanded word holds a blank, so it was read as one the shell may split, though the blank was quoted.
+// cp #1755: failure caught = a merge into home read as a preview though it can be real: a quoted LIST expansion (`"a$@"`) is several words and one can be an option that takes the -n; a -n from a name that
+// is only sometimes set (`[ -n "$D" ] && N=-n`) may not be there at run time. Allow side: a quoted word that stays one word, a sure -n name, a literal -n before a run-time source.
+test('#1755 a quoted list expansion or a -n that is only sometimes set makes no preview of a merge into home', () => {
+  const home = (cmd, cwd) => bash(cmd, { readDir: () => null, cwd });
+  const run = (ex) => `rsync -a --exclude ${ex} -n /tmp/x/ ~/`;
+  for (const cwd of ['/repo', '/home/u']) {
+    for (const cmd of [
+      ...['"a$@"', '"a$A[@]"', '"a${@}"', '"a${@:2}"', '"a${A[@]}"', '"a${!P@}"', '"a${X:-$@}"', '"a${(f)X}"', '"a${=X}"', '"a${^X}"', '"a$=X"', '"a$^X"'].map(run),
+      '[ -n "$D" ] && N=-n; rsync -a $N /tmp/x/ ~/',
+    ]) assert.equal(home(cmd, cwd), 'deny', `${cmd} (${cwd})`);
+    for (const cmd of [
+      'N=-n; rsync -a $N /tmp/x/ ~/', run('"$P"'), run('"${P}"'), run('"a$*"'),
+      'rsync -an "/tmp/$1/" ~/', 'rsync -an "/tmp/${SRC%/}/" ~/', 'rsync -a -n "/tmp/`pwd`/" ~/',
+    ]) assert.equal(home(cmd, cwd), 'allow', `${cmd} (${cwd})`);
+  }
+});
+
+// cp #1691: failure caught =`rg -F "foo $HOME/a" ~/.claude/pipeline` refused as "not a read-only command": the expanded word holds a blank, so it was read as one the shell may split, though the blank was quoted.
 test('#1691 a quoted word holding a blank and $HOME/ stays a read-only search; a split value, a set HOME, a glob or a home with a blank stays refused', () => {
   const P = '~/.claude/pipeline';
   for (const cmd of [
