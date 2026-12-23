@@ -2067,10 +2067,11 @@ function wholeQuoted(raw, q, lead = (l) => l === '') {
   return { words, bare };
 }
 // A command's text without its trailing comment: the first `#` outside quotes that starts a word, to the end. Kept whole (every reader then stands down on the `#`) unless the comment ends the text as written:
-// a continuation does not carry a comment on to the next line, and neither does a newline.
+// a continuation does not carry a comment on to the next line, and neither does a newline. Kept whole too when a backslash is left after the continued lines are joined: an escaped blank before `#` starts no word.
 function dropTrailingComment(written) {
   const raw = written.replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1');
-  const hash = [...raw.matchAll(/\\[\s\S]|\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|(?<![^ \t\n])#/g)].find((t) => t[0] === '#');
+  if (raw.includes('\\')) return written;
+  const hash = [...raw.matchAll(/'[^']*'|"[^"]*"|(?<![^ \t\n])#/g)].find((t) => t[0] === '#');
   const tail = hash ? raw.slice(hash.index) : '';
   return tail && !tail.includes('\n') && written.endsWith(tail) ? written.slice(0, -tail.length) : written;
 }
@@ -3954,7 +3955,7 @@ function rsyncOperands(words, ctx, c, split = true) {
   const { quotedWords: quoted, quotedPatternWords: patterns, litWords: literal } = c;
   const items = []; // [as written (or the piece), as expanded, the index of its word]
   const oneWord = (w) => quoted?.has(w) && !ctx.partQuoted?.has(w) && !RSYNC_LIST_WORD.test(w);
-  let loose = Infinity; // (#1720 R1-B1: the index of the first word bash may split into words nobody can tell (`a$X`, `"a"$X`, X from outside the line): one of them can be an option that takes a later `-n` as its value)
+  let loose = Infinity; // (#1720 R1-B1: the index of the first word bash may split into words nobody can tell (`a$X`, `"a"$X`, X from outside the line) or a glob may rename: it can be an option that takes a later `-n` as its value)
   for (const [n, w] of words.slice(1).entries()) {
     if (ctx.budget) checkDeadline(ctx.budget);
     if (!RUNTIME_PART.test(w)) { items.push([w, w, n]); continue; }
@@ -3982,18 +3983,21 @@ function rsyncOperands(words, ctx, c, split = true) {
     const [w, e] = items[i];
     const unsure = after; // (this word follows an unknown or ambiguous long option: it is never read as a dry-run flag, and it may be an operand)
     // (R1-B1: an unquoted glob that matches no file is no word at all under nullglob, so where it is (or may be) an option's value, that option takes the next word instead: no later -n is sure)
-    const noteGlobValue = () => {
-      const [word, piece, n] = items[i];
+    const noteGlobValue = (text = items[i][1]) => {
+      const [word, , n] = items[i];
       const globbed = RUNTIME_PART.test(word) ? !oneWord(word) || patterns?.has(word) : patterns?.has(word) || (!quoted?.has(word) && !literal?.has(word));
-      if (globbed && GLOB_IN_WORD.test(piece)) loose = Math.min(loose, n);
+      if (globbed && GLOB_IN_WORD.test(text)) loose = Math.min(loose, n);
     };
     const takeNext = () => { if (++i < items.length) { values.add(items[i][2]); if (!shifted) optionValues.add(items[i][2]); noteGlobValue(); } };
     if (unsure) noteGlobValue();
+    const option = !rest && e.length > 1 && e[0] === '-';
+    // (an option whose NAME is an unquoted glob can become another one, which takes the next word: neither it nor a later word is surely the dry-run flag)
+    if (option) noteGlobValue(e.split('=', 1)[0]);
     const preview = () => { dry = true; dryAt = Math.min(dryAt, items[i][2]); };
     const sure = !unsure && items[i][2] < loose; // (only then can this word be the dry-run flag)
     after = false;
     if (!rest && e === '--') { rest = true; continue; }
-    if (!rest && e.length > 1 && e[0] === '-') {
+    if (option) {
       const sub = SUBST_TEXT.test(e); // (an option word that holds a substitution is only known at run time: it is no dry run)
       if (e[1] === '-') {
         const eq = e.indexOf('=');

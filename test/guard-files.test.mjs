@@ -2596,6 +2596,7 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
     for (const cmd of [
       ...['*.tmp', 'x?', '[ab]', '"a"*', '"$X"*'].map(run), 'P=\'*.tmp\'; rsync -a --exclude $P -n /tmp/x/ ~/', 'rsync -a -f *.rules -n /tmp/x/ ~/', 'rsync -a --frob *.tmp -n /tmp/x/ ~/',
       'rsync -a --delete --exclude *.tmp -n /tmp/x ~/', 'rsync -a --delete --exclude *.tmp --dry-run /tmp/x ~/',
+      'rsync -a -[e] -n /tmp/x/ ~/', 'rsync -a -n* /tmp/x/ ~/', // (a glob-spelled option word can be another option, or take the -n)
     ]) assert.equal(home(cmd, cwd), 'deny', `${cmd} (${cwd})`);
     for (const cmd of [
       ...['\'*.tmp\'', '"*.tmp"', '\\*.tmp', '"$D/*.tmp"'].map(run), 'rsync -a --exclude=\'*.tmp\' -n /tmp/x/ ~/', 'rsync -a --exclude=*.tmp -n /tmp/x/ ~/', 'rsync -a -n --exclude *.tmp /tmp/x/ ~/',
@@ -2615,7 +2616,13 @@ test('#1744 an empty rsync word that is surely an option value names no folder; 
   for (const cmd of [
     "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/", "rsync -a --delete -f '' /tmp/src/ /tmp/dst/", "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/ -v",
     "rsync -a --delete /tmp/src/ /tmp/dst/ --out-format ''", "rsync -a --delete --log-format '' /tmp/src/ /tmp/dst/",
+    "rsync -a --delete --exclude '*.tmp' --out-format '' /tmp/src/ /tmp/dst/",
   ]) assert.equal(at(cmd, '/home/u'), 'allow', cmd);
+  // (an earlier word the shell may change can take the option before the empty word, which is then the destination)
+  for (const word of ['-[e]', '-?', '--exclude *.tmp']) {
+    const cmd = `rsync -a --delete /tmp/empty/ ${word} --out-format ''`;
+    assert.equal(at(cmd, '/home/u'), 'deny', cmd);
+  }
   for (const [cwd, setup] of [['/home/u', 'claude-memory/.setup/'], [M, '.setup/']]) {
     for (const cmd of [
       "rsync -a --delete /tmp/src/ ~/ --out-format ''", `rsync -a --delete /tmp/src/ ${setup} --out-format ''`, `rsync -a /tmp/memory-sync.sh ${setup} --out-format ''`,
@@ -2659,6 +2666,8 @@ test('#1745 a word quoted where it stands stays one word although its name is wr
     run('""$X'), run('"a"$X'), run('"$X" --exclude $X'), run('"$X" --exclude ""$X'),
     ...[' # "$X"', ' <<< "$X"', ' > "$X"', ' 2>> "$X"', ' >| "$X"', ' &> "$X"'].map((tail) => run('""$X', tail)),
     run('""$X --exclude x\\ "$X"'), `E="$X" ${run('E=""$X')}`, `{ ${run('""$X')} } always { : "$X" }`,
+    // (an escaped blank before `#` starts no comment)
+    'rsync -a > /tmp/l\\ #1 --exclude "a"$X -n /tmp/x/ ~/', 'V=a\\ #b rsync -a --exclude "a"$X -n /tmp/x/ ~/',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
