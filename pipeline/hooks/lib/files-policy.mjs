@@ -1869,8 +1869,9 @@ function makeMatchers(ctx) {
   };
   // #1743: a wildcard may itself match a link (`lin*/.setup/x`, `scrip?-link`), so each entry on disk that a wildcard segment matches is read as the exact path would be. `raw` is absolute and NOT
   // normalised: `..` after a matched link is the physical parent. -> the readings that went through a link (where they differ from the lexical path), or null past a cap / for an unreadable pattern
-  // (the caller fails closed). Caps as hitReviewGlob. `**` is read as `*` and as no folder at all. Residuals: deeper `**` (bash globstar and zsh `**` do not follow links); a `..` written after a
-  // wildcard is applied only along entries that exist; zsh forms globToRe does not model (`(a|b)`, a qualifier before the last name).
+  // (the caller fails closed). Caps as hitReviewGlob. `**` is read as `*` and as any depth of folders (below). Residuals: a link met by `**` itself is matched as by `*` but not descended (bash globstar and zsh `**` do not
+  // follow it; zsh `***` does, and is refused); a dot folder is descended only when the line can switch dot matching on; a `..` written after a wildcard is applied only along entries that exist; zsh forms globToRe does not
+  // model (`(a|b)`, a qualifier before the last name).
   const MAX_LINK_GLOB = 4000;
   const linkGlobMemo = new Map();
   const linkGlobReadings = (raw) => {
@@ -1878,6 +1879,25 @@ function makeMatchers(ctx) {
     const P = pathsFor();
     const readings = new Set();
     let work = 0;
+    const listed = (p) => { checkDeadline(ctx.budget); return ctx.linkReadDir(p); };
+    const isLink = (p) => { checkDeadline(ctx.budget); try { const l = ctx.api.readlink(p); return typeof l === 'string' && l !== ''; } catch { return false; } };
+    // `**`: the rest is judged in every folder reached through real folders only. A queue, so the depth of the tree is no recursion depth; the work cap counts folders and links, not every file listed.
+    const below = (top, topLex, topNames, after, depth) => {
+      const queue = [[top, topLex, topNames]];
+      for (let q = 0; q < queue.length; q++) {
+        const [dir, text, names] = queue[q];
+        if (!Array.isArray(names) || names.length > MAX_LINK_GLOB) return true;
+        for (const e of names) {
+          const child = P.join(dir, e);
+          const link = isLink(child);
+          const inside = link ? null : listed(child);
+          if (!link && inside === null) continue; // (a plain file holds nothing)
+          if (++work > MAX_LINK_GLOB || walk(child, P.join(text, e), after, depth + 1)) return true;
+          if (!link && (ctx.dotGlob === true || !e.startsWith('.'))) queue.push([child, P.join(text, e), inside]);
+        }
+      }
+      return false;
+    };
     // `at`: where the word really is so far; `lex`: the same names joined as text. -> true: give up (fail closed)
     const walk = (at, lex, segs, depth) => {
       for (let i = 0; i < segs.length; i++) {
@@ -1895,10 +1915,10 @@ function makeMatchers(ctx) {
         if (deep && (++work > MAX_LINK_GLOB || walk(at, lex, after, depth + 1))) return true;
         const re = globToRe(deep ? '*' : s, ctx.ci);
         if (re.unreadable) return true;
-        checkDeadline(ctx.budget);
-        const names = ctx.linkReadDir(real);
+        const names = listed(real);
         if (names === null) return false;
         if (!Array.isArray(names) || names.length > MAX_LINK_GLOB) return true;
+        if (deep) return s.length > 2 || below(real, lex, names, after, depth); // (zsh `***` follows links: given up on)
         for (const e of s.startsWith('.') ? [...names, '.', '..'] : names) {
           if (e !== s && !re.test(e)) continue; // (a folder may really be named `a[1]`)
           if (++work > MAX_LINK_GLOB) return true;

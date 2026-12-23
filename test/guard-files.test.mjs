@@ -2825,6 +2825,11 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   for (const cmd of ['rm /home/u/lin*/home/*.md', 'rm /home/u/wor*/plain/*.log', 'cp x /home/u/wor?/notes.md', 'ls /home/u/lin*/.setup/*.sh']) {
     assert.equal(bash(cmd, fake), 'allow', cmd);
   }
+  // `**` stands for any depth of ordinary folders: a link two or more levels down is still reached; an ordinary tree with no link stays usable
+  const tree = { '/home/u/pkgs': ['team', 'n.tmp'], '/home/u/pkgs/team': ['service'], '/home/u/pkgs/team/service': ['current', 'a.tmp'] };
+  const deep = { readDir: (d) => tree[d] ?? dirs[d] ?? null, readlink: (p) => (p === '/home/u/pkgs/team/service/current' ? `${M}/.setup` : fake.readlink(p)) };
+  assert.equal(bash('rm /home/u/pkgs/**/current/*.sh', deep), 'deny', 'a link two folders below **');
+  assert.equal(bash('rm /home/u/pkgs/**/*.tmp', { ...deep, readlink: fake.readlink }), 'allow', 'no link in the tree');
   // a folder too big to list in full may hide the link: refused, not waved through
   const big = { ...fake, readDir: (d) => (d === '/tmp/big' ? Array.from({ length: 4001 }, (_, i) => `f${i}`) : dirs[d] ?? null) };
   assert.equal(bash('rm /tmp/big/lin*/x', big), 'deny', 'over the listing cap');
