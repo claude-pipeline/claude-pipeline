@@ -220,6 +220,18 @@ test('defer-fixes: a working-tree default_branch edit does not change the refusa
   refused(w, () => defer(w, 'R2-S1', h3), /has the reviewed content/, 'the reverted head, config naming another default branch');
 });
 
+// After a refused deferral the tree is still the reviewed content. #1750: round-request answers that head `empty-range`, as codex-review would, and asks nothing; once there is something to review again the ask stops recommending the follow-up path.
+const askOnceThereIsWork = (w) => {
+  const empty = w.cli(['triage', 'round-request', '--pr', '7']);
+  assertExit(empty, 2, empty.stderr + empty.stdout);
+  assert.deepEqual([empty.json.error, empty.json.line], ['empty-range', undefined]);
+  w.repo.write('src/c.js', 'export const c = 1;\n');
+  w.repo.commit('more work');
+  const again = w.cli(['triage', 'round-request', '--pr', '7']);
+  assertExit(again, 0, again.stderr + again.stdout);
+  assert.equal(again.json.recommend, 'extra-round');
+};
+
 test('defer-fixes: a typed "extra round" always wins: ask -> owner grants -> revert -> defer-fixes is refused (the grant is for the head before the revert)', (t) => {
   const w = roundWorld(t);
   const { h2 } = w.atCap();
@@ -232,10 +244,7 @@ test('defer-fixes: a typed "extra round" always wins: ask -> owner grants -> rev
   t.after(() => rmSync(markerPath(grantIdOf(record)), { force: true }));
   w.revert(h2); // the head moved: only an any-head lookup still sees the grant
   refused(w, () => defer(w, 'R2-S1', h2), /owner granted extra round 3 \(unspent\)/, 'grant at the old head');
-  // and the ask itself now stops recommending the follow-up path
-  const again = w.cli(['triage', 'round-request', '--pr', '7']);
-  assertExit(again, 0, again.stderr + again.stdout);
-  assert.equal(again.json.recommend, 'extra-round');
+  askOnceThereIsWork(w);
 });
 
 test('defer-fixes: accepts carried across a resolution-only round are included; the issues are filed per round and a retry after an interruption files nothing twice', (t) => {
@@ -334,9 +343,7 @@ test('defer-fixes: an extra round recorded for this PR whose provenance cannot b
   t.after(() => rmSync(markerPath(grantIdOf(record)), { force: true }));
   w.revert(h2);
   refused(w, () => defer(w, 'R2-S1', h2), /recorded for round 3 but cannot be confirmed as typed by the owner/, 'unconfirmed grant');
-  const again = w.cli(['triage', 'round-request', '--pr', '7']);
-  assertExit(again, 0, again.stderr + again.stdout);
-  assert.equal(again.json.recommend, 'extra-round');
+  askOnceThereIsWork(w);
 });
 
 test('defer-fixes: --fix-head must descend from the last reviewed head: an older head (the original feature head, round 1\'s) is refused (R1-F3)', (t) => {

@@ -2815,6 +2815,42 @@ test('#1710 a wildcard path through a symlinked folder is judged at the folder i
   }
 });
 
+// #1743: failure caught = only the folder before the first wildcard was resolved, so a wildcard that itself matched a linked folder or file (`lin*`, `lin?`) removed or overwrote the linked script the exact path refuses.
+test('#1743 a wildcard that itself matches a symlinked folder or file is judged at what it links to', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const links = { [`${S}/memory-sync.sh`]: `${M}/.setup/memory-sync.sh`, '/home/u/link': M, '/home/u/work/link': M, '/home/u/s-link': `${M}/.setup/memory-sync.sh`, '/tmp/w/deep': `${M}/home` };
+  const dirs = { '/home': ['u'], '/home/u': ['.claude', 'claude-memory', 'link', 's-link', 'work'], '/home/u/work': ['link', 'plain'], '/tmp/w': ['deep'], [S]: ['memory-sync.sh'] };
+  const fake = { readDir: (d) => dirs[d] ?? null, readlink: (p) => links[p] ?? null };
+  for (const cmd of [
+    'rm /home/u/lin*/.setup/*.sh', 'cp x /home/u/lin?/.setup/memory-sync.sh', 'cd /home/u/lin* && rm .setup/*.sh',
+    'rm /home/*/lin*/.setup/memory-sync.sh', // a second wildcard level
+    'rm /home/u/wor*/link/.setup/memory-sync.sh', // a literal link below a matched folder
+    'cp x /home/u/s-l*', 'rm -rf /home/u/lin?', // the wildcard is the last segment
+    'rm /tmp/w/dee*/../.setup/memory-sync.sh', // `..` after a matched link is the target's parent
+    'rm /home/u/work/**/.setup/memory-sync.sh',
+  ]) {
+    assert.equal(bash(cmd, fake), 'deny', cmd);
+  }
+  for (const cmd of ['rm /home/u/lin*/home/*.md', 'rm /home/u/wor*/plain/*.log', 'cp x /home/u/wor?/notes.md', 'ls /home/u/lin*/.setup/*.sh']) {
+    assert.equal(bash(cmd, fake), 'allow', cmd);
+  }
+  // `**` stands for any depth of ordinary folders: a link two or more levels down is still reached; an ordinary tree with no link stays usable
+  const tree = { '/home/u/pkgs': ['team', 'n.tmp'], '/home/u/pkgs/team': ['service'], '/home/u/pkgs/team/service': ['current', 'a.tmp'] };
+  const deep = { readDir: (d) => tree[d] ?? dirs[d] ?? null, readlink: (p) => (p === '/home/u/pkgs/team/service/current' ? `${M}/.setup` : fake.readlink(p)) };
+  assert.equal(bash('rm /home/u/pkgs/**/current/*.sh', deep), 'deny', 'a link two folders below **');
+  assert.equal(bash('rm /home/u/pkgs/**/*.tmp', { ...deep, readlink: fake.readlink }), 'allow', 'no link in the tree');
+  // Windows: a `//server/share` root is listed as written, not as `/server/share` on the current drive
+  const share = { ...WIN, readDir: (d) => (d === '//server/share/build' ? ['link'] : null), readlink: (p) => (p === '//server/share/build/link' ? 'C:/Users/u/.claude/skills' : null) };
+  assert.equal(bash('rm //server/share/build/lin*/review/SKILL.md', share), 'deny', 'a link on a UNC share');
+  // a dot wildcard can match `..`: the file reached is not the one written although no link was crossed
+  assert.equal(bash('rm /home/u/work/.?/claude-memory/.setup/memory-sync.sh', fake), 'deny', '`.?` matching `..`');
+  assert.equal(bash('rm /home/u/work/.?/claude-memory/home/notes.md', fake), 'allow', 'the same shape onto an unprotected file');
+  // a folder too big to list in full may hide the link: refused, not waved through
+  const big = { ...fake, readDir: (d) => (d === '/tmp/big' ? Array.from({ length: 4001 }, (_, i) => `f${i}`) : dirs[d] ?? null) };
+  assert.equal(bash('rm /tmp/big/lin*/x', big), 'deny', 'over the listing cap');
+});
+
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
 // treated the hook as allowing. A clock that jumps past the deadline at the first link check must end the evaluation in the fail-closed "took too long" denial, with no further link check.
 test('#1598 the link-target walk polls the evaluation deadline between link checks: a deadline passing mid-walk denies (never allows) and the walk stops reading', () => {

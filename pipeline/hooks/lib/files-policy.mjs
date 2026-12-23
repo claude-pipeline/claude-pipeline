@@ -540,6 +540,7 @@ function makeCtx(opts) {
     frames: opts._frames ?? [], // the files each command list being evaluated writes (see line-writes.mjs), outermost first
     budget, // script reads, deadline and expansion allowance of this evaluation (shared with nested calls)
     readDir: opts.readDir ?? defaultReadDir,
+    linkReadDir: opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir), // (#1743: as the link walk above, a caller that fakes the file system never has the real disk listed)
     nodePrefix: opts.nodePrefix, // #89 t3: where this node binary's npm keeps its global configuration; undefined: from process.execPath, null: none (tests)
     admin: (opts.env ?? process.env).PIPELINE_ADMIN === '1',
     env: opts.env ?? process.env,
@@ -1866,6 +1867,83 @@ function makeMatchers(ctx) {
     if (/^[A-Za-z]:$/.test(dir)) dir += '/';
     return [pathsFor().join(realOf(dir), p.slice(cut + 1)), realOf(p)];
   };
+  // #1743: a wildcard may itself match a link (`lin*/.setup/x`, `scrip?-link`), so each entry on disk that a wildcard segment matches is read as the exact path would be. `raw` is absolute and NOT
+  // normalised: `..` after a matched link is the physical parent. -> [reading, viaLink] for the readings that went through a link (they differ from the lexical path) or through a wildcard that matched `.` / `..` on the way
+  // (`viaLink` false: judged as the folder spelled out), or null past a cap / for an unreadable pattern
+  // (the caller fails closed). Caps as hitReviewGlob. `**` is read as `*` and as any depth of folders (below). Residuals: a link met by `**` itself is matched as by `*` but not descended (bash globstar and zsh `**` do not
+  // follow it; zsh `***` does, and is refused); a dot folder is descended only when the line can switch dot matching on; a `..` written after a wildcard is applied only along entries that exist; zsh forms globToRe does not
+  // model (`(a|b)`, a qualifier before the last name).
+  const MAX_LINK_GLOB = 4000;
+  const linkGlobMemo = new Map();
+  const linkGlobReadings = (raw) => {
+    if (linkGlobMemo.has(raw)) return linkGlobMemo.get(raw);
+    const P = pathsFor();
+    const readings = new Map(); // reading -> it came through a link
+    const note = (p, viaLink) => readings.set(p, viaLink && (readings.get(p) ?? true));
+    let work = 0;
+    const listed = (p) => { checkDeadline(ctx.budget); return ctx.linkReadDir(p); };
+    const isLink = (p) => { checkDeadline(ctx.budget); try { const l = ctx.api.readlink(p); return typeof l === 'string' && l !== ''; } catch { return false; } };
+    // `**`: the rest is judged in every folder reached through real folders only. A queue, so the depth of the tree is no recursion depth; the work cap counts folders and links, not every file listed.
+    const below = (top, topLex, topNames, after, depth, dotted) => {
+      const queue = [[top, topLex, topNames]];
+      for (let q = 0; q < queue.length; q++) {
+        const [dir, text, names] = queue[q];
+        if (!Array.isArray(names) || names.length > MAX_LINK_GLOB) return true;
+        for (const e of names) {
+          const child = P.join(dir, e);
+          const link = isLink(child);
+          const inside = link ? null : listed(child);
+          if (!link && inside === null) continue; // (a plain file holds nothing)
+          if (++work > MAX_LINK_GLOB || walk(child, P.join(text, e), after, depth + 1, dotted)) return true;
+          if (!link && (ctx.dotGlob === true || !e.startsWith('.'))) queue.push([child, P.join(text, e), inside]);
+        }
+      }
+      return false;
+    };
+    // `at`: where the word really is so far; `lex`: the same names joined as text; `dotted`: a wildcard stood for `.` or `..` on the way, so `lex` is not the path written. -> true: give up (fail closed)
+    const walk = (at, lex, segs, depth, dotted = false) => {
+      for (let i = 0; i < segs.length; i++) {
+        const s = segs[i];
+        if (s === '' || s === '.') continue;
+        if (s === '..') { at = P.dirname(realOf(at)); lex = P.dirname(lex); continue; }
+        if (!/[*?[]/.test(s)) { at = P.join(at, s); lex = P.join(lex, s); continue; }
+        const real = realOf(at);
+        const rest = segs.slice(i);
+        // the wildcard kept, the folder before it resolved: judged by the glob rules, which also cover a name that does not exist yet
+        if (!rest.includes('..')) {
+          const kept = P.join(real, ...rest);
+          const viaLink = kept !== P.join(lex, ...rest);
+          if (viaLink || dotted) note(kept, viaLink);
+        }
+        if (depth >= 8) return true;
+        const after = segs.slice(i + 1);
+        const deep = isDeepSeg(s);
+        if (deep && (++work > MAX_LINK_GLOB || walk(at, lex, after, depth + 1, dotted))) return true;
+        const re = globToRe(deep ? '*' : s, ctx.ci);
+        if (re.unreadable) return true;
+        const names = listed(real);
+        if (names === null) return false;
+        if (!Array.isArray(names) || names.length > MAX_LINK_GLOB) return true;
+        if (deep) return s.length > 2 || below(real, lex, names, after, depth, dotted); // (zsh `***` follows links: given up on)
+        for (const e of s.startsWith('.') ? [...names, '.', '..'] : names) {
+          if (e !== s && !re.test(e)) continue; // (a folder may really be named `a[1]`)
+          if (++work > MAX_LINK_GLOB) return true;
+          const dot = e === '.' || e === '..';
+          const onTheWay = dot && after.some((x) => x !== '' && x !== '.'); // (a last name `..` is no file: rm and cp refuse it)
+          if (walk(dot ? at : P.join(at, e), dot ? lex : P.join(lex, e), dot ? [e, ...after] : after, depth + 1, dotted || onTheWay)) return true;
+        }
+        return false;
+      }
+      const real = realOf(at);
+      if (real !== lex || dotted) note(real, real !== lex);
+      return false;
+    };
+    const root = ((drivePaths && /^\/\/[^/*?[]+\/[^/*?[]+\//.exec(raw)) || /^(?:[A-Za-z]:)?\//.exec(raw))?.[0]; // (Windows: a `//server/share/` root is one piece, as drivePosix reads it)
+    const over = root !== undefined && withoutQualifier(raw).some((q) => walk(root, root, q.slice(root.length).split('/'), 0));
+    const got = over ? null : [...readings];
+    linkGlobMemo.set(raw, got);
+    return got;
+  };
   const pathHit = (tok, dirs, withAncestors = true, plausible = null) => {
     let parts = [tok];
     if (tok.startsWith('-')) {
@@ -1897,10 +1975,14 @@ function makeMatchers(ctx) {
           // R6-F4 / R7-B2: a word that reaches a protected place through a symlink (`/tmp/link/settings.json`, the link being the home directory; `cp x s` from /tmp with s a link to a protected file) is read the way the
           // kernel resolves it too: `full` is already absolute whether the word was written absolute or joined to a directory, so this holds for every reading
           through(full);
-          for (const fl of fulls) {
-            // (R3-B3: 'holder' is asked ONLY of what a command moves or removes: the folder that holds a link target, or a glob that can match one; no other word counts as naming it)
-            if (/[*?[]/.test(fl) ? (withAncestors === 'holder' ? holderGlob(fl) : globHit(fl, !linked.has(fl))) : (ctx.hit(fl) || (withAncestors === 'holder' ? ctx.hitHolder(fl) : withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e))) return true;
-          }
+          // (R3-B3: 'holder' is asked ONLY of what a command moves or removes: the folder that holds a link target, or a glob that can match one; no other word counts as naming it)
+          const judge = (fl, viaLink) => (/[*?[]/.test(fl) ? (withAncestors === 'holder' ? holderGlob(fl) : globHit(fl, !viaLink)) : (ctx.hit(fl) || (withAncestors === 'holder' ? ctx.hitHolder(fl) : withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e)));
+          if (fulls.some((fl) => judge(fl, linked.has(fl)))) return true;
+          // #1743: the entries the wildcards really match, only when nothing above refused the word (the hook runs on every tool call)
+          const raw = isAbs(e) ? e : `${trimSlashes(d)}/${e}`;
+          if (!/[*?[]/.test(raw)) continue;
+          const matched = linkGlobReadings(raw);
+          if (matched === null || matched.some(([fl, viaLink]) => !fulls.includes(fl) && judge(fl, viaLink))) return true;
         }
       }
     }
