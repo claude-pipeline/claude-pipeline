@@ -79,26 +79,28 @@ export const decisionsPublished = ({ gh, pr, state }) => {
   }
 };
 
-// Is the next round's catch-up or free test-only prediction the one admission would make (#716, #1646)? The prediction (round-status.mjs#predictNextRound) models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
-// assumes, for a free test round only (`testOnly`: admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
-// unreadable is false (the ask then stays, worded as conditional). A catch-up needs the default branch as the PR's base. A free test-only round is also admitted on a PR that targets another branch (a stack), where admission leaves nothing out of the range (classifyReview
-// trusted: false): that range is measured here from git, as admission does, rather than taken from the prediction. Reads git and GitHub, writes nothing.
-export async function catchUpIsCertain({ root, config, gh, pr, state, head, testOnly = false }) {
+// Is the next round certainly a free one, the way admission would see it (#716, #1646, #1708)? -> 'catch-up' | 'test-only' | null. `predicted` (the same values) is what round-status.mjs#predictNextRound said: it models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
+// assumes, for a free test round only (admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. On a PR that targets the default branch the prediction stands only when all of those agree, with the same inputs admission uses.
+// On a PR that targets another branch (a stack) admission leaves nothing out of the range (classifyReview trusted: false) and admits the free test-only round only, so that range is measured here from git, whatever was predicted (a base-only or conflict prediction included). Anything unreadable is null (the ask then stays, worded as conditional).
+// With nothing predicted and the PR's base named like the config's default_branch nothing is fetched or rated: only an unneeded prompt can follow from that shortcut, never an unneeded waiver. Reads git and GitHub, writes nothing.
+export async function certainFreeRound({ root, config, gh, pr, state, head, predicted }) {
   try {
     const view = gh.prView(pr, ['baseRefName']);
+    if (predicted === null && view.baseRefName === config.default_branch) return null;
     const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
     const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
+    const stacked = prBase !== rated.defaultBranch;
     const escalated = state.rounds.length > 0 && state.reviewer === 'judge' && rated.reviewer === 'fable';
-    const same = rated.untrusted === null && (!testOnly || rated.baseConfig?.ok === true) && !escalated && decisionsArePublished({ gh, pr, state });
-    if (prBase === rated.defaultBranch) return same;
-    if (!testOnly || !same) return false;
+    const same = rated.untrusted === null && (!(stacked || predicted === 'test-only') || rated.baseConfig?.ok === true) && !escalated && decisionsArePublished({ gh, pr, state });
+    if (!same) return null;
+    if (!stacked) return predicted;
     const o = { cwd: root };
     const { review, conflict, baseMergeOwed } = classifyReview({
       state, wholePr: state.rounds.length > 0 && wholePrOwed(state), base: requiredBase(state, forkPoint), forkPoint, trusted: false, head,
     }, o);
-    return isFreeTestRound({ state, review, conflict, largeBinaries: reviewPatch(review.base, head, o).skipped, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o);
+    return isFreeTestRound({ state, review, conflict, largeBinaries: reviewPatch(review.base, head, o).skipped, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o) ? 'test-only' : null;
   } catch {
-    return false;
+    return null;
   }
 }
 

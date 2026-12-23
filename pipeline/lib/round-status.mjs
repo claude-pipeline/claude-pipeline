@@ -176,7 +176,7 @@ export function predictNextRound({ root, config, state, head }) {
   // #728: the same predicate admitRound applies (the trusted config is the default branch's fork point here, as `trusted: true` above models it).
   const testOnly = !baseOnly && !catchUp && isFreeTestRound({ state, review, conflict, baseMergeOwed, head: headFull, configs: roundConfigs(config, { baseConfig: { ok: true }, trustedFork: forkPoint }, root) }, o);
   if (testOnly) nextRound.testOnly = true;
-  // The free kinds are conditional: a judge-to-Fable escalation and a PR that does not target the default branch are not modelled above, and either makes the real round counted (whole-PR for the escalation, the range since the last reviewed head for another base branch). The exception is the free test-only round: admission also admits it on another base branch, when the range since the last reviewed head (nothing left out) is still test-only.
+  // The free kinds are conditional: a judge-to-Fable escalation and a PR that does not target the default branch are not modelled above, and either makes the real round counted (whole-PR for the escalation, the range since the last reviewed head for another base branch). The exception is the free test-only round: admission also admits it on another base branch, when the range since the last reviewed head (nothing left out) is still test-only, whatever is predicted here (#1708: certainFreeRound measures that range itself).
   const unlessCounted = ' (unless the reviewer escalates from judge to Fable, or the PR does not target the default branch: then it is a counted round, whole-PR when the reviewer escalates)';
   // Nothing to revert once the range is already free (base-only), or, with no merge in it, once the content is back to what the last round reviewed (a revert was already made).
   let contentRestored = false;
@@ -209,7 +209,7 @@ export function predictNextRound({ root, config, state, head }) {
   }
   const nothingNew = contentRestored && !owed && baseMergeOwed.length === 0; // contentRestored alone still hides the alternative (a revert was made); an owed whole-PR round or base-merge confirmation keeps the counted prediction
   if (nothingNew) nextRound.contentRestored = true;
-  // The catch-up wording also names the third reason the ask stays (triage.mjs round-request: review-round.mjs#catchUpIsCertain is false).
+  // The catch-up wording also names the third reason the ask stays (triage.mjs round-request: review-round.mjs#certainFreeRound does not say so).
   const testOnlyUnless = unlessCounted.replace('or the PR does not target the default branch:', 'or the PR does not target the default branch and its range since the last reviewed head holds more than small test changes:');
   const catchUpUnless = `${unlessCounted.slice(0, -1)}; the ask also stays when this copy's decisions are not the published ones or GitHub or git could not be read)`;
   const words = {

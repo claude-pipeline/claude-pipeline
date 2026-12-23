@@ -698,6 +698,46 @@ test('round-request nextRound: a PR on another branch whose range holds a merge 
   assert.equal(capped.json.error, 'round-cap');
 });
 
+// Failure caught (#1708): certainty was consulted only for a catch-up or test-only PREDICTION, which models the default branch as the PR's base. On a stack admission measures the raw range, so a clean main merge
+// (predicted base-only) that brings only a small test is the free test-only round, and the owner was still sent a click for an extra round. Deny: main's update holds source too. Unchanged: the PR targets the default branch.
+const mergedMainWorld = (t, { source = false, base = 'release' } = {}) => {
+  const w = roundWorld(t);
+  const { h2 } = w.atCap();
+  w.edit((s) => { s.rounds[1].toHead = h2; for (const i of s.rounds[1].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
+  w.repo.git(['branch', 'release', w.base]);
+  w.repo.checkout('main');
+  w.repo.write('src/y.test.js', "test('y', () => {});\n");
+  if (source) w.repo.write('src/from-main.js', 'export const other = 1;\n');
+  w.repo.commit('main moves on');
+  w.repo.checkout('feat/x');
+  w.repo.git(['merge', '--no-ff', '-q', '-m', 'Merge main into feat/x', 'main']);
+  const head = w.repo.git(['rev-parse', 'HEAD']).trim();
+  w.fake.setScript([
+    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: base, headRefOid: head } },
+    { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: w.slug, url: `https://github.com/${w.slug}` } },
+  ]);
+  return { w, h2, head };
+};
+test('round-request nextRound: a main merge bringing only a small test into a PR that targets another branch is the free test-only round: no extra round is asked for, and codex-review admits it as testOnly', (t) => {
+  const { w, h2, head } = mergedMainWorld(t);
+  const r = ask(w);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.match(r.json.reason, /round 3 is a free test-only round: reviewed in full, not counted, no owner grant: run codex-review --round 3/);
+  assert.equal(r.json.line, undefined, 'no extra-round line to approve');
+  const admitted = w.codex(3, findingsOf(), { from: h2, to: head });
+  assertExit(admitted, 0, admitted.stderr + admitted.stdout);
+  assert.equal(w.state().rounds[2].testOnly, true);
+});
+test('round-request nextRound: a main merge that brings source into a PR on another branch, or any such merge into a PR on the default branch, keeps the ask line', (t) => {
+  for (const opts of [{ source: true }, { base: 'main' }]) {
+    const { w } = mergedMainWorld(t, opts);
+    const r = ask(w);
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
+    assert.match(r.json.summary, /Prediction: the next round would be base-only/);
+  }
+});
+
 // #423: "changed since the last review" counts the PR's own changes (the default branch's merges left out), not main's commits and files (EW #1901 round 16 reported 11 commits,
 // 232 files, 13405 lines for one function and three tests). Failure caught: the owner is told a tiny PR is huge because main moved.
 const changedLine = (r) => r.json.notClean.find((l) => l.startsWith('changed since the last review'));
