@@ -3765,6 +3765,10 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
 function destsOf(argv, name) {
   return splitOperands(argv, name).written;
 }
+// R1-B2 (#1726): the path an rsync source on another machine names: `host:path`, `user@host:path`, `host::module/path` (a colon before the first slash, an `[IPv6]` host included) and `rsync://host/path` write the path's
+// name, never the host's; nothing after the host is that folder's contents. (To cp / mv / install `a:b` is a file name.) Readers judge it BESIDE the word as written, so it only ever adds a refusal (`$HOST:x`).
+const RSYNC_REMOTE = /^(?:rsync:\/\/[^/]*\/?|(?:[^/:[]*\[[^\]/]*\]|[^/:]+):(?::(?:[^/]*\/)?)?)/;
+const remoteSource = (s) => (RSYNC_REMOTE.test(s) ? s.replace(RSYNC_REMOTE, '') || './' : s);
 // (R4 #288: the same split, with the sources too: rsync --remove-source-files deletes them)
 function splitOperands(argv, name) {
   const args = argv.slice(1);
@@ -3789,8 +3793,8 @@ function splitOperands(argv, name) {
   let sources;
   if (target) { dests = [target]; sources = pos; } else if (dirMode) { dests = pos; sources = []; } else if (pos.length >= 2) { dests = [pos[pos.length - 1]]; sources = pos.slice(0, -1); } else { dests = []; sources = []; }
   const written = [...dests];
-  for (const d of dests) for (const src of sources) {
-    const b = posix.basename(trimSlashes(toPosix(src)));
+  for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), name === 'rsync' ? remoteSource(toPosix(src)) : toPosix(src)])) {
+    const b = posix.basename(trimSlashes(s));
     if (b && b !== '.' && b !== '..' && !/[*?[]/.test(b)) written.push(`${trimSlashes(d)}/${b}`);
   }
   return { written, dests, sources, noTarget };
@@ -7737,7 +7741,8 @@ function evaluateBashForFilesFrame(command, opts) {
   }) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx);
   // #1695: a source known only as a wildcard or a run-time name can land on the protected script (`cp /tmp/backup/* .setup/`, `mv "staging/$F" .setup/`). What lands, DEST/basename(SRC), is judged: in a DEST that is, or holds, a holder
   // as a written file (elsewhere `cp "$f" ~/` is everyday work), a run-time name being any name directly in DEST (DEST/*). A name written out, or a wildcard that starts with a dot (`.*`), can also land AS a dot-named holder, wherever DEST is.
-  const landsOnTarget = (dest, sources, ds) => {
+  // R1-B1 (#1726): a merging copy (rsync, cp -r / -a) writes INTO an existing folder of the same name, so there (`merges`) a wildcard that can name a holder folder directly in DEST is judged as that folder, a visible one too.
+  const landsOnTarget = (dest, sources, ds, merges = false) => {
     const intoHolder = m.pathHit(dest, ds, 'holder');
     return sources.some((src) => {
       const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
@@ -7745,14 +7750,25 @@ function evaluateBashForFilesFrame(command, opts) {
       if (!last || last === '.' || last === '..') return false; // (a folder's contents: copiesContentsIntoHolder / mergesContents)
       const name = RUN_TIME.test(last) || (RUN_TIME.test(s) && /`|\$[({]/.test(s)) ? '*' : last; // (a substitution or `${…}` may hold a `/`, which cuts the basename out of it)
       const land = `${trimSlashes(dest)}/${name}`;
-      return (intoHolder && m.pathHit(land, ds)) || ((name.startsWith('.') || !/[*?[]/.test(name)) && m.pathHit(land, ds, 'holder'));
+      if ((intoHolder && m.pathHit(land, ds)) || ((name.startsWith('.') || !/[*?[]/.test(name)) && m.pathHit(land, ds, 'holder'))) return true;
+      if (!merges || !/[*?[]/.test(name)) return false;
+      // (each holder's name the wildcard matches; one that starts with `*`, `?` or `[` matches no dot name, which pathHit's own glob reading does not tell)
+      const re = globToRe(name, ctx.ci);
+      return ctx.holders.some((h) => { const b = posix.basename(h); return !(b.startsWith('.') && /^[*?[]/.test(name)) && re.test(b) && m.pathHit(`${trimSlashes(dest)}/${b}`, ds, 'holder'); });
     });
   };
+  // a recursive cp merges; plain cp and install skip folders, and mv's rename onto a filled folder fails. An option word only known at run time may be -r (`cp $OPTS SRC DEST`: beside it, a source is left).
+  const cpRecurses = (c, sources) => wordsOf(c).slice(1).some((w) => {
+    const e = RUNTIME_PART.test(w) ? expandRefs(w, ctx) : w;
+    if (e.split(/\s+/).some((p) => /^-[^-tS]*[rRa]/.test(p) || /^--(?:rec|ar)/.test(p))) return true;
+    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && sources.length > 1));
+  });
   const landsInHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
     const r = splitOperands(wordsOf(c), name);
     const { ds } = dirsOf(c);
-    return r.dests.some((d) => landsOnTarget(d, r.sources, ds));
+    const merges = name === 'cp' && cpRecurses(c, r.sources);
+    return r.dests.some((d) => landsOnTarget(d, r.sources, ds, merges));
   };
   // #300: a CONTENTS merge into home or a parent of it (`rsync -a /tmp/x/ ~/`, `cp -a /tmp/x/. ~/`, `cp /tmp/x/.* ~/`) writes what the source holds (a `.claude/settings.json` staged there included) straight into the protected tree, and
   // destsOf cannot see it: it writes DIR/basename(SRC) and skips a basename of `.` or a glob. The sources that are a contents form: an rsync source with a trailing slash, a source whose basename is `.` or a glob that starts with a dot
@@ -7785,8 +7801,10 @@ function evaluateBashForFilesFrame(command, opts) {
       // #464: --relative (-R) recreates the source's own path below the destination (`rsync -aR .stage-dir/x ~/`), the same landing, and --files-from implies it
       for (let ci = r.pos.length - 1; ci >= 1; ci--) {
         if ((r.filesFrom || r.relative) && hit(r.pos[ci])) return true;
-        if (contents([r.pos[ci]], r.expanded.slice(0, ci))) return true;
-        if (ds !== null && landsOnTarget(r.pos[ci], r.expanded.slice(0, ci), ds)) return true;
+        const from = r.expanded.slice(0, ci);
+        const sources = [...from, ...from.map(remoteSource)]; // (R1-B2 of #1726)
+        if (contents([r.pos[ci]], sources)) return true;
+        if (ds !== null && landsOnTarget(r.pos[ci], sources, ds, true)) return true;
         if (!r.maybe.has(ci)) break;
       }
       return false;

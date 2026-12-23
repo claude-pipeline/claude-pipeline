@@ -2778,6 +2778,20 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     // earlier command fills, or a folder synced into home, replaced the protected script. Allowing the harmless ones is #1665.)
     'rsync -a --delay-updates /tmp/src/ .setup/', 'tar -xf b.tar -C /tmp/stage && rsync -a --delay-updates /tmp/stage/ .setup/', 'rsync -a --delay-updates /tmp/claude-memory ~/',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // R1-B2 of #1726: failure caught = a source on another machine kept its host in the landing name (`backup:memory-sync.sh`), so the copy that writes memory-sync.sh was allowed
+  for (const cmd of [
+    'rsync -a backup:memory-sync.sh .setup/', 'rsync -a u@h:memory-sync.sh .setup/', 'rsync -a rsync://h/memory-sync.sh .setup/', 'rsync -a h::mod/memory-sync.sh .setup/',
+    'rsync -a backup: .setup/', 'rsync -a h::mod/ .setup/', // nothing after the host: the folder's contents
+    'rsync -a "$HOST:report.txt" .setup/', // (a host only known at run time stays refused)
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'rsync -a backup:report.txt .setup/', 'rsync -a .setup/memory-sync.sh backup:', // another name; the script is only read
+    'cp a:memory-sync.sh .setup/', // (to cp, `a:memory-sync.sh` is a file name)
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // the same name in the plain protected-path check: a link target directly in home has no holder folder
+  const inHome = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? '/home/u/memory-sync.sh' : null) };
+  assert.equal(bash('rsync -a backup:memory-sync.sh ~/', inHome), 'deny');
+  assert.equal(bash('rsync -a backup:report.txt ~/', inHome), 'allow');
 });
 
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
@@ -2816,7 +2830,19 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     // #1695: a wildcard that cannot name the script, or a landing that is not in the script's own folder
     'cp notes/*.md .setup/', 'cp notes/* .', 'cp notes/* archive/', 'mv notes/* archive/', 'cp "$f" /tmp/out/', 'cp "notes/$F" .', 'cp "notes/$F" home/', 'cp .setup/* /tmp/backup/',
     'cp "$f" ~/', // the everyday copy of one file into home
+    'cp -r notes/* .', 'rsync -a notes/* .', // a wildcard that starts with `*` never matches the dot-named holder
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
+  const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };
+  for (const cmd of [
+    'cp -r backup/job* .', 'cp -a backup/* .', 'rsync -a backup/job* .', 'cp -pR backup/job? .', 'cp --recursive backup/job[s] .', 'cp --archive -t /home/u/repo backup/j*',
+    'cp $OPTS backup/job* .', // an option only known at run time may be -r
+  ]) assert.equal(bash(cmd, jobs), 'deny', cmd);
+  for (const cmd of ['cp -r /tmp/x/claude-mem* ~/', 'rsync -a /tmp/x/claude-mem* ~/']) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'cp backup/job* .', 'mv backup/job* .', 'git mv backup/job* .', 'install backup/job* .', // none of these merges a folder into an existing one
+    'cp -r backup/doc* .', // cannot name the holder
+  ]) assert.equal(bash(cmd, jobs), 'allow', cmd);
   // a trailing slash on the source is a contents copy on macOS only (BSD cp), as for the home check
   assert.equal(bash('cp -R /tmp/backup/ .setup/', { ...MAC, ...fake }), 'deny', 'macOS: trailing slash');
   assert.equal(bash('cp -R /tmp/backup/ .setup/', fake), 'allow', 'Linux: trailing slash');
