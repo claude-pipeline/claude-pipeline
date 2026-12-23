@@ -7735,45 +7735,67 @@ function evaluateBashForFilesFrame(command, opts) {
     const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
     return r.dry && !rsyncFlags([c.argv[0], ...r.own], ctx, c.raw).unknown;
   }) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx);
+  // #1695: a source known only as a wildcard or a run-time name can land on the protected script (`cp /tmp/backup/* .setup/`, `mv "staging/$F" .setup/`). What lands, DEST/basename(SRC), is judged: in a DEST that is, or holds, a holder
+  // as a written file (elsewhere `cp "$f" ~/` is everyday work), a run-time name being any name directly in DEST (DEST/*). A name written out, or a wildcard that starts with a dot (`.*`), can also land AS a dot-named holder, wherever DEST is.
+  const landsOnTarget = (dest, sources, ds) => {
+    const intoHolder = m.pathHit(dest, ds, 'holder');
+    return sources.some((src) => {
+      const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
+      const last = posix.basename(trimSlashes(s));
+      if (!last || last === '.' || last === '..') return false; // (a folder's contents: copiesContentsIntoHolder / mergesContents)
+      const name = RUN_TIME.test(last) || (RUN_TIME.test(s) && /`|\$[({]/.test(s)) ? '*' : last; // (a substitution or `${…}` may hold a `/`, which cuts the basename out of it)
+      const land = `${trimSlashes(dest)}/${name}`;
+      return (intoHolder && m.pathHit(land, ds)) || ((name.startsWith('.') || !/[*?[]/.test(name)) && m.pathHit(land, ds, 'holder'));
+    });
+  };
+  const landsInHolder = (c, name) => {
+    if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
+    const r = splitOperands(wordsOf(c), name);
+    const { ds } = dirsOf(c);
+    return r.dests.some((d) => landsOnTarget(d, r.sources, ds));
+  };
+  // #300: a CONTENTS merge into home or a parent of it (`rsync -a /tmp/x/ ~/`, `cp -a /tmp/x/. ~/`, `cp /tmp/x/.* ~/`) writes what the source holds (a `.claude/settings.json` staged there included) straight into the protected tree, and
+  // destsOf cannot see it: it writes DIR/basename(SRC) and skips a basename of `.` or a glob. The sources that are a contents form: an rsync source with a trailing slash, a source whose basename is `.` or a glob that starts with a dot
+  // (`.*`: a visible-file glob never matches a dot folder), and a cp / install source with a trailing slash on macOS (BSD cp copies its contents). A dry run (rsync -n / --dry-run) writes nothing.
+  // #1696: the same reading for a holder (rsync only: `hit` asks for a holder, `ds` = the command's own directories): there only a sure preview writes nothing (rsyncDryRun), a `..` source is a folder's contents too (as for cp,
+  // #1607), and what lands as DEST/basename(SRC) is judged as well (a wildcard that can name the script, a named folder that lands as the holder).
+  const mergesContents = (c, name, hit, ds = null) => {
+    const words = wordsOf(c);
+    // R1-B3 / R1-B2: rsync reads its own options (rsyncOperands: a value is no operand and no dry-run flag, `-t` is no target directory)
+    const contents = (dests, sources) => dests.some(hit) && sources.some((src) => {
+      const s = toPosix(src);
+      if (s.endsWith('/') && (name === 'rsync' || ctx.platform === 'darwin')) return true;
+      // R1-B4: a source only known at run time may be a folder with a trailing slash (an rsync call only: `cp "$f" ~/` is an everyday copy of one file)
+      if (name === 'rsync' && RUN_TIME.test(s) && (/[`]|\$\(/.test(s) || RUN_TIME.test(s.slice(s.lastIndexOf('/') + 1)))) return true;
+      const b = posix.basename(trimSlashes(s));
+      return b === '.' || (ds !== null && b === '..') || /^\.[^/]*[*?[]/.test(b);
+    });
+    if (name !== 'rsync') {
+      const r = splitOperands(words, name);
+      // #457: cp / install -T (--no-target-directory) copy the CONTENTS of a folder source onto the destination: `cp -rT /tmp/x ~` writes the staged protected files over the real ones, whatever the source is called
+      if (r.noTarget && (name === 'cp' || name === 'install') && r.dests.some(hit)) return true;
+      return contents(r.dests, r.sources.map((s) => (RUNTIME_PART.test(s) ? expandRefs(s, ctx) : s))); // (R1-B4: the source as the shell will pass it)
+    }
+    // R3-F1: bash and zsh read a changed unquoted word differently; each reading that is no dry run is judged, and either one finding a contents merge counts
+    return [true, false].some((split) => {
+      const r = rsyncOperands(words, ctx, c.quotedWords, split);
+      if ((ds === null ? r.dry : rsyncDryRun(c)) || r.pos.length < 2) return false;
+      // #465: the last operand is the destination, unless it follows an unknown or ambiguous long option and is that option's value: then the one before it is (every such word is judged as a possible destination, R5-F2)
+      // R6-B1: --files-from copies each listed name, relative to the source directory, directly beneath the destination (a slash on the source or not, -r or not: it implies --relative): a contents merge of the source
+      // #464: --relative (-R) recreates the source's own path below the destination (`rsync -aR .stage-dir/x ~/`), the same landing, and --files-from implies it
+      for (let ci = r.pos.length - 1; ci >= 1; ci--) {
+        if ((r.filesFrom || r.relative) && hit(r.pos[ci])) return true;
+        if (contents([r.pos[ci]], r.expanded.slice(0, ci))) return true;
+        if (ds !== null && landsOnTarget(r.pos[ci], r.expanded.slice(0, ci), ds)) return true;
+        if (!r.maybe.has(ci)) break;
+      }
+      return false;
+    });
+  };
   // The ordinary (short) path: a command that is not read-only and is given home or a parent of it as an operand (the command name itself is no operand: the parser reports the code of a glob
   // qualifier, `out(/)`, as a command named `/`). Read-only commands on home stay allowed (`ls ~`, `du -sh ~`, `find ~ -name x`), and a file directly in home is no ancestor. cp / install into home write
   // DIR/basename(SRC), which the scan below judges; rsync --delete into home or a parent of it also removes whatever the source lacks, the protected tree included.
   if (opts._writesOnly !== true) {
-    // #300: a CONTENTS merge into home or a parent of it (`rsync -a /tmp/x/ ~/`, `cp -a /tmp/x/. ~/`, `cp /tmp/x/.* ~/`) writes what the source holds (a `.claude/settings.json` staged there included) straight into the protected tree, and
-    // destsOf cannot see it: it writes DIR/basename(SRC) and skips a basename of `.` or a glob. The sources that are a contents form: an rsync source with a trailing slash, a source whose basename is `.` or a glob that starts with a dot
-    // (`.*`: a visible-file glob never matches a dot folder), and a cp / install source with a trailing slash on macOS (BSD cp copies its contents). A dry run (rsync -n / --dry-run) writes nothing.
-    const mergesContents = (c, name, hit) => {
-      const words = wordsOf(c);
-      // R1-B3 / R1-B2: rsync reads its own options (rsyncOperands: a value is no operand and no dry-run flag, `-t` is no target directory)
-      const contents = (dests, sources) => dests.some(hit) && sources.some((src) => {
-        const s = toPosix(src);
-        if (s.endsWith('/') && (name === 'rsync' || ctx.platform === 'darwin')) return true;
-        // R1-B4: a source only known at run time may be a folder with a trailing slash (an rsync call only: `cp "$f" ~/` is an everyday copy of one file)
-        if (name === 'rsync' && RUN_TIME.test(s) && (/[`]|\$\(/.test(s) || RUN_TIME.test(s.slice(s.lastIndexOf('/') + 1)))) return true;
-        const b = posix.basename(trimSlashes(s));
-        return b === '.' || /^\.[^/]*[*?[]/.test(b);
-      });
-      if (name !== 'rsync') {
-        const r = splitOperands(words, name);
-        // #457: cp / install -T (--no-target-directory) copy the CONTENTS of a folder source onto the destination: `cp -rT /tmp/x ~` writes the staged protected files over the real ones, whatever the source is called
-        if (r.noTarget && (name === 'cp' || name === 'install') && r.dests.some(hit)) return true;
-        return contents(r.dests, r.sources.map((s) => (RUNTIME_PART.test(s) ? expandRefs(s, ctx) : s))); // (R1-B4: the source as the shell will pass it)
-      }
-      // R3-F1: bash and zsh read a changed unquoted word differently; each reading that is no dry run is judged, and either one finding a contents merge counts
-      return [true, false].some((split) => {
-        const r = rsyncOperands(words, ctx, c.quotedWords, split);
-        if (r.dry || r.pos.length < 2) return false;
-        // #465: the last operand is the destination, unless it follows an unknown or ambiguous long option and is that option's value: then the one before it is (every such word is judged as a possible destination, R5-F2)
-        // R6-B1: --files-from copies each listed name, relative to the source directory, directly beneath the destination (a slash on the source or not, -r or not: it implies --relative): a contents merge of the source
-        // #464: --relative (-R) recreates the source's own path below the destination (`rsync -aR .stage-dir/x ~/`), the same landing, and --files-from implies it
-        for (let ci = r.pos.length - 1; ci >= 1; ci--) {
-          if ((r.filesFrom || r.relative) && hit(r.pos[ci])) return true;
-          if (contents([r.pos[ci]], r.expanded.slice(0, ci))) return true;
-          if (!r.maybe.has(ci)) break;
-        }
-        return false;
-      });
-    };
     const homeWriter = cmds.find((c) => {
       const name = c.argv.length ? baseOf(c.argv[0]) : '';
       if (!name || NOT_WRITERS.has(name) || isReadOnly(c, ctx)) return false;
@@ -7848,26 +7870,10 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = name === 'mv' ? destsOf(wordsOf(c), name)[0] : undefined;
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, dirs, 'holder'));
   };
-  // #1695: a source known only as a wildcard or a run-time name can land on the protected script (`cp /tmp/backup/* .setup/`, `mv "staging/$F" .setup/`). What lands, DEST/basename(SRC), is judged as a written file; a run-time name is
-  // any name directly in DEST (DEST/*). A name that is written out, or a wildcard that starts with a dot (`.*`), can also land AS a dot-named holder. Asked only of a DEST that is, or holds, a holder (elsewhere `cp "$f" ~/` is everyday work).
-  const landsOnTarget = (dest, sources, ds) => sources.some((src) => {
-    const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
-    const last = posix.basename(trimSlashes(s));
-    if (!last || last === '.' || last === '..') return false; // (a folder's contents: copiesContentsIntoHolder / mergesContents)
-    const name = RUN_TIME.test(last) || (RUN_TIME.test(s) && /`|\$[({]/.test(s)) ? '*' : last; // (a substitution or `${…}` may hold a `/`, which cuts the basename out of it)
-    const land = `${trimSlashes(dest)}/${name}`;
-    return m.pathHit(land, ds) || ((name.startsWith('.') || !/[*?[]/.test(name)) && m.pathHit(land, ds, 'holder'));
-  });
-  const landsInHolder = (c, name) => {
-    if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
-    const r = splitOperands(wordsOf(c), name);
-    const { ds } = dirsOf(c);
-    return r.dests.some((d) => m.pathHit(d, ds, 'holder') && landsOnTarget(d, r.sources, ds));
-  };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
   // and a destination folder is no holder to the check of what is written, so it is judged here: a source `.` / `…/.` / `…/..` (the folder's contents), a trailing slash on macOS (BSD cp copies the contents), or -T (the source IS the
   // destination). A named folder that lands AS the holder (`cp -r /tmp/x/.setup .`, DEST/basename) is refused too; one that lands inside it (`cp -r /tmp/backup .setup/`) is not. Paths are read from the command's own directory
-  // (`cd /tmp/staging && cp -a /tmp/template/. .` is no copy into the repo the session started in). (rsync keeps its own reading: only a deleting one empties a holder, #1606.)
+  // (`cd /tmp/staging && cp -a /tmp/template/. .` is no copy into the repo the session started in). (rsync has its own reading of a contents source: rsyncFillsHolder, #1696.)
   const copiesContentsIntoHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || name === 'rsync' || !ctx.holders.length) return false; // (#951: with no link target there is no holder, and reading each path would still spend the expansion budget)
     const r = splitOperands(wordsOf(c), name);
@@ -7906,7 +7912,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..').map((b) => `${trimSlashes(dest)}/${b}`);
     // (a glob landing may expand to the script's name, so it is judged as written; not as a holder: `git mv notes/* .` would match the holder folder itself)
     return [dest, ...lands].some((w) => m.rawHit(w, ds) || m.pathHit(w, ds)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
-      || (ctx.holders.length > 0 && m.pathHit(dest, ds, 'holder') && landsOnTarget(dest, srcs, ds)); // (#1695: a run-time name, a dot wildcard)
+      || (ctx.holders.length > 0 && landsOnTarget(dest, srcs, ds)); // (#1695: a run-time name, a dot wildcard)
   };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
@@ -7924,6 +7930,12 @@ function evaluateBashForFilesFrame(command, opts) {
       return false;
     });
   };
+  // #1696: an rsync that deletes nothing still overwrites the script when it merges a folder's contents into a holder, as `cp -a SRC/. DEST/` does (#1607)
+  const rsyncFillsHolder = (c) => {
+    if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
+    const { ds } = dirsOf(c);
+    return mergesContents(c, 'rsync', (w) => m.pathHit(w, ds, 'holder'), ds);
+  };
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {
     const name = baseOf(c.argv[0] ?? '');
@@ -7937,6 +7949,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
       if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
+      if (name === 'rsync' && rsyncFillsHolder(c)) return true; // (#1696)
       if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
       // (#111: `cp x .review/{state,y}.json` -- the parser keeps only the last expansion as the destination, but a brace form is a family of targets: each expansion is judged as one)
       const bw = braceWordsOf(rawOfCmd(c));

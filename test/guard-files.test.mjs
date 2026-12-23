@@ -2725,8 +2725,8 @@ test('#1598 the link-target walk polls the evaluation deadline between link chec
 });
 
 // #1606: failure caught = `rsync -a --delete /tmp/empty/ .setup/` empties the folder that holds a linked script (memory-sync.sh), so the protected link dangles and the next scheduled run loses its script. The rsync
-// branch judged its words with the holder-blind check, so only an rm / rmdir / mv of the holder was refused. A deleting rsync into (or over) a holder is refused; the same copy without a deletion flag, a deleting rsync
-// elsewhere, and a deleting rsync that only READS a holder as its source stay open.
+// branch judged its words with the holder-blind check, so only an rm / rmdir / mv of the holder was refused. A deleting rsync into (or over) a holder is refused; a deleting rsync elsewhere,
+// and a deleting rsync that only READS a holder as its source stay open.
 // #1696: failure caught = `rsync -a /tmp/backup/ .setup/` (no deletion flag) merges a folder's contents into the holder and replaces memory-sync.sh, though `cp -a /tmp/backup/. .setup/` is refused (#1607). A source
 // that is, or may be, a contents form (or a wildcard, or a named folder that lands as the holder) is refused; one plain file, a folder that lands as a subfolder, and a preview stay open.
 test('#1606 #1696 an rsync that empties or overwrites the folder of a link target is refused; a single file, a subfolder copy, previews and unrelated rsyncs stay open', () => {
@@ -2748,7 +2748,7 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a /tmp/backup/* .setup/', 'rsync -a staging/memory-*.sh .setup/', // a wildcard can expand to the protected name
     'rsync -a "$SRC" .setup/', // a source only known at run time may end in a slash
     'rsync -a --files-from=list /tmp/x .setup/',
-    'rsync -a /tmp/x/.setup .', // lands as the holder
+    'rsync -a /tmp/x/.setup .', 'rsync -a /tmp/x/claude-memory ~/', // lands as the holder
     'rsync -a /tmp/backup/ .setup/ --timeout 30',
     '[ -n "$DRY" ] && N=-n; rsync -a $N /tmp/src/ .setup/', // no sure preview
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
