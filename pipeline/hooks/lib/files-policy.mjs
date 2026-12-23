@@ -7703,6 +7703,25 @@ function evaluateBashForFilesFrame(command, opts) {
       return posix.basename(trimSlashes(s)) === '.' || (s.endsWith('/') && ctx.platform === 'darwin');
     });
   };
+  // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay): the folder that holds a link target, as a source, is refused. git's own options
+  // (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives. Paths are read from the command's own directory (git -C).
+  const gitMovesHolder = (c) => {
+    if (tooMany || opts._writesOnly === true) return false;
+    const args = wordsOf(c).slice(1);
+    let i = 0;
+    while (i < args.length && args[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(args[i]) ? 2 : 1;
+    const sub = args[i];
+    if (sub !== 'mv' && sub !== 'rm') return false;
+    const flags = [];
+    const pos = [];
+    for (let k = i + 1; k < args.length; k++) {
+      if (args[k] === '--') { pos.push(...args.slice(k + 1)); break; }
+      if (args[k].startsWith('-') && args[k].length > 1) flags.push(args[k]); else pos.push(args[k]);
+    }
+    if (sub === 'rm' && flags.includes('--cached')) return false;
+    const { ds } = dirsOf(c);
+    return (sub === 'mv' ? pos.slice(0, -1) : pos).some((w) => m.pathHit(w, ds, 'holder'));
+  };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
   // its options, so the last operand that is no option's value, as for a contents merge below): a holder that is only READ as the source (a backup of it) stays open.
@@ -7737,7 +7756,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name);
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || (name === 'git' && gitMovesHolder(c));
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:

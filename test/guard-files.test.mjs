@@ -2686,6 +2686,25 @@ test('#1607 a contents copy (cp -a SRC/. DEST/) into the folder of a link target
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
+// #1605: failure caught = `git mv .setup .setup-old` moves the folder that holds a linked script (the scheduled link dangles) but movesHolder only judged commands named rm / rmdir / mv, and this one is named `git`.
+// The sources of a git mv (and the paths of git rm) are judged as for mv; git's own options and other git commands that merely name the folder stay open.
+test('#1605 git mv (and git rm) of the folder of a link target is refused; git add and unrelated git mv stay open', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'git mv .setup .setup-old', // the issue's command, from the repo
+    `git mv ${M}/.setup ${M}/.setup-old`,
+    'git mv -f .setup .setup-old', 'git mv -k -v .setup x', 'git mv -- .setup x', 'git mv x .setup2 .setup /tmp/dir/',
+    'git -C . mv .setup .setup-old', `git -c core.x=y -C ${M} mv .setup x`, 'git --no-pager mv .setup x',
+    'git rm -r .setup', 'git rm -rf .setup',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'git mv notes old-notes', 'git mv home/a.md home/b.md', 'git mv notes .setup/', // an unrelated folder; a file INTO the holder only lands there
+    'git add .', 'git add .setup', 'git status', 'git diff -- .setup', 'git rm notes.md', 'git rm -r --cached .setup', // --cached leaves the files on disk
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';
