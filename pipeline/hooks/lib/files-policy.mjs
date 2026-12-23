@@ -8053,16 +8053,21 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // (a `*` that crosses `/` is matched as one pattern against the whole root: pathHit reads a root segment by segment)
   const wholeReaches = (p, from) => p.includes('*') && from.some((d) => { const re = globToRe(isAbs(p) ? p : pathsFor().join(d, p), ctx.ci); return ctx.roots.some((r) => re.test(r)); });
-  // #1722: the word as git reads it, not as written: a variable expanded and the path normalised; without glob magic `*`, `?` and `[…]` match `/` as any character does, so there `/` is made an ordinary one on both
-  // sides. In any case (`icase`) a holder is named by a plain word too. Asked BESIDE the checks on the written word, so it only adds a refusal.
-  const readReaches = (word, from, icase, glob) => {
-    const e = expandRefs(word, ctx);
-    if (!icase && !/[*?[]/.test(e)) return false;
+  // #1722: the word as git reads it, not as written: `\x` in a pattern is x (`*\.sh`), a variable expanded (`$PWD`: a folder of the shell, not only git's -C one) and the path normalised; without glob magic `*`, `?` and `[…]`
+  // match `/` as any character does, so there `/` is made an ordinary one on both sides. In any case (`anyCase`) a holder is named by a plain word too. Asked BESIDE the checks on the written word: it only adds a refusal.
+  const PWD_HEAD = /^\$(?:PWD|\{PWD\})(?=\/|$)/;
+  const readReaches = (word, from, anyCase, glob) => {
+    const plain = word.replace(/\\(.)/g, '$1');
     const flat = (x) => (glob ? x : x.replace(/\//g, '\x01'));
-    const targets = (icase ? [...ctx.roots, ...ctx.holders] : ctx.roots).map(flat);
-    return from.some((d) => { const re = globToRe(flat(trimSlashes(isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e))), ctx.ci || icase); return targets.some((t) => re.test(t)); });
+    const targets = (anyCase ? [...ctx.roots, ...ctx.holders] : ctx.roots).map(flat);
+    return from.some((d) => (PWD_HEAD.test(plain) ? unique([d, ...dirs]) : [d]).some((pwd) => {
+      const e = expandRefs(plain.replace(PWD_HEAD, () => pwd), ctx);
+      if (!anyCase && plain === word && !/[*?[]/.test(e)) return false;
+      const re = globToRe(flat(trimSlashes(isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e))), ctx.ci || anyCase);
+      return targets.some((t) => re.test(t));
+    }));
   };
-  const specReaches = ({ magic, rest }, ds, anyCase) => {
+  const pathspecReaches = ({ magic, rest }, ds, anyCase) => {
     if (!magic) return m.pathHit(rest, ds, 'holder') || wholeReaches(rest.replace(/\*+/g, '**'), ds) || readReaches(rest, ds, anyCase, false); // (git's `*` crosses `/`)
     if (magic.has('exclude')) return false;
     let p = rest || '.';
@@ -8072,10 +8077,8 @@ function evaluateBashForFilesFrame(command, opts) {
     // (the later looks: a glob that reaches the linked script itself, `:(glob).setup/**`, names no holder)
     return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
       || (!magic.has('glob') && wholeReaches(p, from))
-      || ((anyCase || magic.has('icase') || !magic.has('glob')) && readReaches(rest || '.', from, anyCase || magic.has('icase'), magic.has('glob')));
+      || ((anyCase || magic.has('icase') || !magic.has('glob') || rest.includes('\\')) && readReaches(rest || '.', from, anyCase || magic.has('icase'), magic.has('glob')));
   };
-  // #1722: git reads `\x` in a pattern as a plain x (`*\.sh`), where expandRefs takes the backslash for a separator: both readings are judged
-  const pathspecReaches = (spec, ds, anyCase) => specReaches(spec, ds, anyCase) || (spec.rest.includes('\\') && specReaches({ ...spec, rest: spec.rest.replace(/\\(.)/g, '$1') }, ds, anyCase));
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
   // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).

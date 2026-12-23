@@ -3072,6 +3072,7 @@ test('#1722 git rm reads a variable or un-normalised path before a wildcard, `?`
     'git --icase-pathspecs rm -r .SETUP', 'git --icase-pathspecs rm .SETUP/MEMORY-SYNC.SH', "git --icase-pathspecs rm '*SYNC.SH'", "git --icase-pathspecs rm ':(glob).SETUP/*'",
     'git --icase-pathspecs rm -r "$HOME/claude-memory/.SETUP"', 'git rm -r ":(icase)$HOME/claude-memory/.SETUP"', 'git --glob-pathspecs --icase-pathspecs rm -r .SETUP', 'git --noglob-pathspecs --icase-pathspecs rm -r .SETUP',
     'GIT_ICASE_PATHSPECS=1 git rm -r .SETUP', 'export GIT_ICASE_PATHSPECS=1 && git rm -r .SETUP', 'env GIT_ICASE_PATHSPECS=1 git rm -r .SETUP', 'GIT_ICASE_PATHSPECS=1; export GIT_ICASE_PATHSPECS; git rm -r .SETUP',
+    'git rm "$PWD/*.sh"', 'git rm "${PWD}/*.sh"', 'git -C home rm "$PWD/*.sh"', // $PWD is the shell's folder, not -C's
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'git rm "$HOME/other/*.sh"', "git rm 'a?b.md'", "git rm '[ab].md'", "git rm '*\\.sh'", 'git --icase-pathspecs rm -r .SETUP', 'GIT_ICASE_PATHSPECS=1 git rm -r .SETUP',
@@ -3079,6 +3080,7 @@ test('#1722 git rm reads a variable or un-normalised path before a wildcard, `?`
   for (const cmd of [
     "git rm 'notes?.md'", "git rm 'notes/[ab]?.sh'", "git rm 'notes\\.md'", 'git rm "$HOME/claude-memory/notes/*.sh"', // cannot reach the script
     'git rm -r .SETUP', 'git --icase-pathspecs rm -r readme', 'git --icase-pathspecs rm NOTES.md', // without the switch another name; with it, only the name it spells in another case
+    "git rm -r '\\.setup'", 'git rm "$PWD/notes/*.sh"', // an escape makes a pattern, which names files, never a folder
     "git rm --cached '.setup?memory-sync.sh'",
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
