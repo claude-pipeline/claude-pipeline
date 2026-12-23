@@ -3969,7 +3969,9 @@ function rsyncOperands(words, ctx, quoted, split = true) {
   // #1755: a preview is sure on its own when its flag is a literal word and every word before it is literal or a one-word quoted value of an option (else only rsyncDryRun can tell)
   const unread = words.slice(1).findIndex((w, n) => RUNTIME_PART.test(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))));
   const surely = dryAt < (unread < 0 ? Infinity : unread);
-  return { pos, expanded, dry, surely, filesFrom, relative, maybe, own };
+  // #1744: an empty word that is surely an option's value: the option and every word before it are read as written, and no earlier word may split
+  const emptyValues = new Set([...optionValues].filter((n) => words[n + 1] === '' && n < loose && !(unread >= 0 && unread < n)));
+  return { pos, expanded, dry, surely, emptyValues, filesFrom, relative, maybe, own };
 }
 
 // R4-B1 / item 6 (#288): rsync's options as the shell passes them. A same-line name is replaced by its value (`D=--delete; rsync -a "$D" SRC ~/`) and a value that holds blanks is several words; a word that
@@ -6798,10 +6800,15 @@ function evaluateBashForFilesFrame(command, opts) {
   const scanRaw = proseValues.length ? maskProse(raw, proseValues) : raw;
   const rawOfCmd = (c) => maskProse(c.raw, prose.get(c).values);
   // #1706: rsync reads an empty word as the current folder (`rsync -a --delete EMPTY/ ""` clears it), so every check sees `.`
+  // #1744: ... except one that both readings of the words take as an option's value (`--out-format ''`). One that no name follows stays `.`: the destination check (destsOf) takes the last name, a value included.
+  // (worked out at each call, never kept: the reading asks ctx.partQuoted, which is filled below)
   const wordsOf = (c) => {
     const d = prose.get(c).drop;
     const ws = d.size ? c.argv.filter((_, i) => !d.has(i)) : c.argv;
-    return baseOf(c.argv[0] ?? '') === 'rsync' && ws.includes('') ? ws.map((w) => w || '.') : ws;
+    if (baseOf(c.argv[0] ?? '') !== 'rsync' || !ws.includes('')) return ws;
+    const readings = [true, false].map((split) => rsyncOperands(ws, ctx, c.quotedWords, split).emptyValues);
+    const lastName = ws.findLastIndex((w) => w !== '' && !w.startsWith('-'));
+    return ws.map((w, i) => w || (i < lastName && readings.every((values) => values.has(i - 1)) ? '' : '.'));
   };
   // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands)
   ctx.partQuoted = new Set();

@@ -2595,7 +2595,29 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
   }
 });
 
-// cp #1691: failure caught =`rg -F "foo $HOME/a" ~/.claude/pipeline` refused as "not a read-only command": the expanded word holds a blank, so it was read as one the shell may split, though the blank was quoted.
+// cp #1744: failure caught = `rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/` from home refused because the empty option value was read as the current folder. Deny side: an empty word that is an operand, or
+// that only may be a value (the option before it is itself a value, unknown, or only known at run time; no name follows it), is still the current folder.
+test('#1744 an empty rsync word that is surely an option value names no folder; an empty operand is still the current folder', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null) };
+  const at = (cmd, cwd) => bash(cmd, { ...fake, cwd });
+  for (const cmd of [
+    "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/", "rsync -a --delete -f '' /tmp/src/ /tmp/dst/", "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/ -v",
+  ]) assert.equal(at(cmd, '/home/u'), 'allow', cmd);
+  for (const cwd of ['/home/u', M]) {
+    for (const cmd of ['rsync -a --delete /tmp/empty/ ""', "rsync -a --delete /tmp/empty/ --include --exclude ''"]) assert.equal(at(cmd, cwd), 'deny', `${cmd} (${cwd})`);
+  }
+  for (const cmd of [
+    "rsync -a --delete --include --exclude '' /tmp/x/", "rsync -a --delete --frob '' /tmp/src/ /tmp/dst/", "rsync -a --delete /tmp/empty/ $O ''",
+    "O=--exclude; [ -n \"$D\" ] && O=; rsync -a --delete /tmp/empty/ $O ''",
+  ]) assert.equal(at(cmd, '/home/u'), 'deny', cmd);
+  // (nothing follows the value: the destination check takes it, and `.` keeps what it lands on judged: here /repo/jobs is a link into the pipeline folder)
+  const linked = { ...fake, cwd: '/repo', realpath: (p) => p.replace(/^\/repo\/jobs(?=\/|$)/, '/home/u/.claude/pipeline') };
+  assert.equal(bash("rsync -a /tmp/x/jobs . --out-format ''", linked), 'deny', 'no name follows the empty value');
+});
+
+// cp #1691: failure caught = `rg -F "foo $HOME/a" ~/.claude/pipeline` refused as "not a read-only command": the expanded word holds a blank, so it was read as one the shell may split, though the blank was quoted.
 test('#1691 a quoted word holding a blank and $HOME/ stays a read-only search; a split value, a set HOME, a glob or a home with a blank stays refused', () => {
   const P = '~/.claude/pipeline';
   for (const cmd of [
