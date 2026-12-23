@@ -2624,6 +2624,7 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     ...[
       ...['> /tmp/summary.log', '| npx vitest run x', '| cat > /tmp/f.md', '| tail -3 | tr a b', '| { cat; tr a b; }', '| (cat; tr a b)', '> >(tr a b)'].map((to) => `git commit -q -m ${message359()} ${to}`),
       ...['{ @; git status; } | tr a b', '{ @; git status; } 2>&1 | tr a b', '(@; git status) | tr a b', 'for f in a; do @; done | tr a b', 'if true; then @; fi | tr a b'].map((group) => group.replace('@', () => `git commit -q -m ${message359()}`)),
+      `git commit -q -m ${message359()} \\\n| tr a b`, `{ git commit -q -m ${message359()}; git status; } \\\n| tr a b`,
       // the word is not exactly the value of -m
       ...[`-F <(cat <<'E'\nlet reviewers retry\nE\n)`, `-m "x $(cat <<'E'\nlet reviewers retry\nE\n)"`, `-m "$(cat <<'E'\nlet reviewers retry\nE\n) y"`, `-m ${message359()}y`, `--message=${message359()}`,
         `-m ${message359().slice(1, -1)}`, `-m "$(cat <<'E'\nlet reviewers retry\nE\n)$(cat <<'E'\nlet it be\nE\n)"`, `--author ${message359()} -m x`, `-F ${message359()}`, `$x -m ${message359()}`, `-- -m ${message359()}`].map((args) => `git commit -q ${args}`),

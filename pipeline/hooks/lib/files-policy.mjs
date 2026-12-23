@@ -3106,7 +3106,7 @@ function maskData(raw, cmds, ctx) {
       return true;
     };
     for (const [c, [a, end]] of tiles) {
-      if (!quoted || a > x || end < y || !commits(c) || writeTargetsOf(c).some(fileTarget) || code === null || GROUP_PIPED.test(code) || !keepsOutput(end)) continue;
+      if (!quoted || a > x || end < y || !commits(c) || writeTargetsOf(c).some(fileTarget) || code === null || code.includes('\\\n') || GROUP_PIPED.test(code) || !keepsOutput(end)) continue; // (a continued line can put a pipe after the newline that seems to end the command)
       const open = CAT_WORD_OPEN.exec(raw.slice(a, x));
       const close = open && new RegExp(`^\\n?${open[2]}\\n[ \\t]*\\)(?=")`).exec(raw.slice(y, end));
       const messages = [];
