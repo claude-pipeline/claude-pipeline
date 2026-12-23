@@ -2823,6 +2823,29 @@ test('#1605 git mv (and git rm) of the folder of a link target is refused; git a
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
+// #1715: failure caught = the list of folders a line may be in holds 32 and dropped the rest without a word, so a line with enough `cd`s (five relative ones double the list past 32)
+// that then walks into a protected folder wrote or removed there unjudged. A full list is an unknown directory: writes are refused, reads and test runs stay open.
+test('#1715 a line that moves through more directories than the guard follows is judged as one in an unknown directory', () => {
+  const home = { cwd: '/home/u' };
+  const rel = Array.from({ length: 5 }, (_, i) => `cd d${i}; `).join('');
+  const abs = (n) => Array.from({ length: n }, (_, i) => `cd /tmp/d${i}; `).join('');
+  const into = 'cd ~; cd .claude; cd pipeline; ';
+  for (const fill of [rel, abs(40)]) {
+    for (const w of ['echo x > a.mjs', 'rm -rf bin']) assert.equal(bash(`${fill}${into}${w}`, home), 'deny', `${fill}${into}${w}`);
+    for (const r of ['ls -la', 'cat a.mjs', 'git status', 'npm test', 'npm run lint']) assert.equal(bash(`${fill}${r}`, home), 'allow', `${fill}${r}`);
+    const { reason } = evaluateBashForFiles(`${fill}${into}echo x > a.mjs`, { ...LINUX, ...home });
+    assert.match(reason, /more directories than the guard follows \(32\).*one absolute cd/);
+    assert.doesNotMatch(reason, /known only at run time/);
+  }
+  // (at the cap nothing is dropped, so an ordinary write is judged where it lands)
+  assert.equal(bash(`${abs(31)}echo x > out.txt`), 'allow');
+  // the cds of a sourced file fill the same list: the folder it ends in is the dropped one
+  const files = { '/repo/fill.sh': `${abs(40)}cd ~/.claude/pipeline\n` };
+  const opts = { existsSync: (p) => p in files, readText: (p) => files[p] ?? null };
+  assert.equal(bash('source fill.sh; echo x > a.mjs', opts), 'deny');
+  assert.equal(bash('source fill.sh; ls', opts), 'allow');
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';
