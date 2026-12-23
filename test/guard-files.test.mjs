@@ -3136,7 +3136,10 @@ test('#1761 a full directory list hides neither an absolute cd nor the installer
   const filled = { existsSync: (p) => p === '/repo/fill.sh', readText: (p) => (p === '/repo/fill.sh' ? rel.replaceAll('cd ', 'cd ./') : null) };
   assert.equal(bash('for i in 1; do source fill.sh; echo install.mjs; done', filled), 'deny');
   // very many option directories on one command end in a verdict, not a hang (a hook past its timeout is allowed)
-  assert.equal(bash(`git ${times(8000, (i) => `-C /t/${i} `)}status`), 'deny'); // (refused at the evaluation deadline)
+  assert.equal(bash(`git ${times(8000, (i) => `-C /t/${i} `)}status`), 'deny');
+  // every word is read against every listed directory, so a line with a great many of both is refused before those passes (failure: the hook runs past its timeout and the line is allowed)
+  const huge = `${times(300, (i) => `cd /tmp/d${i}; `)}rm -rf ${times(3000, (i) => `o${i} `)}`;
+  assert.match(evaluateBashForFiles(huge, { ...LINUX, cwd: '/repo' }).reason, /too many directories to check/);
 });
 
 // #1753: failure caught = six `(cd pkg && …)` groups were joined to each other, filled the list, and a harmless relative write was refused

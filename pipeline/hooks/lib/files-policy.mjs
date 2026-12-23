@@ -4684,6 +4684,7 @@ function assignReadings(command, opts) {
 const SKIP_READING = new Set(['HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME']); // (collectVars never records these)
 
 const MAX_LINE_DIRS = 32;
+const MAX_DIR_WORDS = 200_000; // (listed directories times words on the line, asked only past MAX_LINE_DIRS)
 // Why: an absolute target adds one directory (two with the symlink `..` reading), so it cannot multiply and is always kept: only what a relative target is joined to counts against the cap (#1761)
 function addLineDir(dirs, d, absolute, ctx) {
   if (dirs.includes(d)) return true;
@@ -4718,6 +4719,7 @@ function collectDirs(cmds, ctx, cdOnly = false) {
     const absolute = isAbs(e);
     const at = groupsOf(c);
     for (const d of absolute ? [ctx.cwd] : [...dirs]) { // (an absolute target reads the same from every directory: once)
+      checkDeadline(ctx.budget); // (a relative target after many absolute ones is joined to each of them)
       // (a command a wrapper's script runs, chdir null, may run in the wrapper's own directory: it is joined to those of other commands' options too)
       if (own && c.chdir !== null && optionOnly.has(d) && !own.has(d)) continue;
       if (at && inGroups.has(d) && !inGroups.get(d).some((g) => g.every((id) => at.includes(id)))) continue;
@@ -6895,6 +6897,8 @@ function evaluateBashForFilesFrame(command, opts) {
   const cwdDirs = collectDirs(cmds, ctx, true);
   // (R17-F7: a rerun starts with the directories a later sourced file moved the shell to; they are resolved paths, so each is kept, #1761)
   for (const d of seedDirs) for (const list of [dirs, cwdDirs]) addLineDir(list, d, true, ctx);
+  // Why: the checks below read each word against each listed directory, some with no deadline read between, and a hook past its timeout is ALLOWED: past this much the line is refused at once (#1761)
+  if (dirs.length > MAX_LINE_DIRS && dirs.length * cmds.reduce((n, c) => n + c.argv.length, 0) > MAX_DIR_WORDS) return deny('the command line has too many directories to check against all of its words; use one absolute cd, or split it into simpler commands');
   const dirs0 = dirs.slice();
   const startUnknownAll = ctx.unknownAll === true;
   const frame = newWriteFrame(cmds, {
