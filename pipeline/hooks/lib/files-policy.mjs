@@ -7897,11 +7897,13 @@ function evaluateBashForFilesFrame(command, opts) {
   const rsyncEmptiesHolder = (c, f) => {
     if (tooMany || opts._writesOnly === true) return false;
     if (rsyncDryRun(c)) return false; // (#1664: a preview deletes nothing)
-    if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, dirs, 'holder'));
+    const { ds, unknown } = dirsOf(c); // (#1667: the command's own folders, and the line's too when they are not known)
+    const from = unknown ? unique([...ds, ...dirs]) : ds;
+    if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, from, 'holder'));
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
       for (let i = r.pos.length - 1; i >= 1; i--) {
-        if (m.pathHit(r.pos[i], dirs, 'holder')) return true;
+        if (m.pathHit(r.pos[i], from, 'holder')) return true;
         if (!r.maybe.has(i)) break;
       }
       return false;

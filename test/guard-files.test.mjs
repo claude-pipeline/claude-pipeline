@@ -2799,6 +2799,29 @@ test('#1607 a contents copy (cp -a SRC/. DEST/) into the folder of a link target
   assert.equal(bash('cp -R /tmp/backup/ .setup/', fake), 'allow', 'Linux: trailing slash');
 });
 
+// #1667: failure caught = `cd /tmp/staging && rsync -a --delete /tmp/assets/ .`, an ordinary deploy into a staging folder, refused because the deleting rsync was judged in the folder the session started in; and, the
+// other way, reading the cd's folder where the cd is not sure (`;`, `||`, `cd -`, a folder only known at run time) would let a real deletion of the linked script's folder through.
+test('#1667 a deleting rsync is judged in the folder it runs in', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  const verdicts = (cmds, opts = fake) => cmds.map((cmd) => [cmd, bash(cmd, opts)]);
+  const all = (cmds, verdict) => cmds.map((cmd) => [cmd, verdict]);
+  const open = ['cd /tmp/staging && rsync -a --delete /tmp/assets/ .', 'cd /tmp/staging && rsync -a --delete /tmp/assets/ ./'];
+  assert.deepEqual(verdicts(open), all(open, 'allow'));
+  const held = [
+    'cd /tmp/staging; rsync -a --delete /tmp/assets/ .', // the cd may have failed
+    'cd "$X" && rsync -a --delete /tmp/assets/ .',
+    'cd /tmp/staging || true; rsync -a --delete /tmp/assets/ .',
+    'cd /tmp/staging && cd - && rsync -a --delete /tmp/assets/ .',
+    `cd /tmp/staging && rsync -a --delete /tmp/assets/ ${M}/.setup/`,
+    'cd /tmp/staging && env -C "$D" rsync -a --delete /tmp/empty/ .setup/', // the folder is only known at run time: the session's folder counts too
+  ];
+  assert.deepEqual(verdicts(held), all(held, 'deny'));
+  const away = [`cd ${M} && rsync -a --delete /tmp/empty/ .setup/`, `cd ${M}/.setup && rsync -a --delete /tmp/empty/ .`]; // the cd leads INTO the repo
+  assert.deepEqual(verdicts(away, { ...fake, cwd: '/tmp' }), all(away, 'deny'));
+});
+
 // #1605: failure caught = `git mv .setup .setup-old` moves the folder that holds a linked script (the scheduled link dangles) but movesHolder only judged commands named rm / rmdir / mv, and this one is named `git`.
 // The sources of a git mv (and the paths of git rm) are judged as for mv; git's own options and other git commands that merely name the folder stay open.
 test('#1605 git mv (and git rm) of the folder of a link target is refused; git add and unrelated git mv stay open', () => {
