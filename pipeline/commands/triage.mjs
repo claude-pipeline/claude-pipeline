@@ -1229,6 +1229,7 @@ async function roundRequest(rest, ctx) {
     }
     // Only when admission would see it the same way (the real base branch, no escalation, the published decisions): otherwise the round may be a counted one, and the ask stays (its prediction line is worded as conditional).
     // Asked whatever was predicted, a failed prediction included (#1708): on a PR that targets another branch admission may give the free test-only round where the prediction saw none.
+    // It also THROWS admission's own refusal of a head that cannot run (empty-range #1750): nothing below (line, ask file, process-review record) then happens.
     const predicted = nextRound?.catchUp === true ? 'catch-up' : nextRound?.testOnly === true ? 'test-only' : null;
     const free = await certainFreeRound({ root, config, gh, pr, state, head, predicted });
     if (free !== null) return refuse(`round ${n} is a ${free === 'catch-up' ? 'catch-up' : 'free test-only'} round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);

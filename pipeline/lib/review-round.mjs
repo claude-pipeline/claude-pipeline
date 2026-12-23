@@ -79,52 +79,75 @@ export const decisionsPublished = ({ gh, pr, state }) => {
   }
 };
 
-// Is the next round certainly a free one, the way admission would see it (#716, #1646, #1708)? -> 'catch-up' | 'test-only' | null. `predicted` (the same values) is what round-status.mjs#predictNextRound said: it models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
-// assumes, for a free test round only (admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. On a PR that targets the default branch the prediction stands only when all of those agree, with the same inputs admission uses.
-// On a PR that targets another branch (a stack) admission leaves nothing out of the range (classifyReview trusted: false) and admits the free test-only round only, so that range is measured here from git, whatever was predicted (a base-only or conflict prediction included). Anything unreadable is null (the ask then stays, worded as conditional).
-// With nothing predicted and the trusted default branch (risk.mjs#trustedDefaultBranch, as admission reads it) as the PR's base nothing is fetched or rated: only an unneeded prompt can follow from that shortcut, never an unneeded waiver.
-// A round admission would refuse as `empty-range` is not free. Last, a free round is promised only from the published history (admission's checkPublished): a mismatch THROWS that Fail (stale-history, unpublished-history, history-unreadable, each with its remedy), never a silent null that would send an ask from a stale checkout. Reads git and GitHub, writes nothing.
+// What admission would certainly answer for the next round, asked before the owner is (#716, #1646, #1708, #1750): -> 'catch-up' | 'test-only' (certainly free) | null (the ask stays). It THROWS admission's own Fail when admission would certainly refuse this head, so no click is asked for a round that cannot run:
+// `empty-range` (every PR kind, whatever was predicted), then, for a free round only, `stale-history` / `unpublished-history` (each with its remedy), never a silent null that would send an ask from a stale checkout.
+// `predicted` (the same free values) is what round-status.mjs#predictNextRound said: it models the PR as targeting the trusted default branch with no judge-to-Fable escalation and assumes, for a free test round only (admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions;
+// admission (admitRound) reads the PR's real base branch, the escalation and the published history. On a PR that targets the default branch a free prediction stands only when all of those agree, with the same inputs admission uses.
+// On a PR that targets another branch (a stack) admission leaves nothing out of the range (classifyReview trusted: false) and admits the free test-only round only, so that range is measured here from git, whatever was predicted (a base-only or conflict prediction included). Anything unreadable or uncertain (GitHub, git, an unanchored default branch) is null: the ask then stays, worded as conditional.
+// With nothing predicted, the trusted default branch (risk.mjs#trustedDefaultBranch, as admission reads it) as the PR's base and no sign of an empty range (reviewsNothing's cheap part) nothing is fetched or rated: only an unneeded prompt can follow from that shortcut, never an unneeded waiver. Reads git and GitHub, writes nothing.
 export async function certainFreeRound({ root, config, gh, pr, state, head, predicted }) {
   let free = predicted;
+  let empty = false;
   try {
     const view = gh.prView(pr, ['baseRefName']);
-    if (predicted === null && view.baseRefName === trustedDefaultBranch(root, config).branch) return null;
-    const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
-    const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
-    const stacked = prBase !== rated.defaultBranch;
-    const escalated = state.rounds.length > 0 && state.reviewer === 'judge' && rated.reviewer === 'fable';
-    const same = rated.untrusted === null && (!(stacked || predicted === 'test-only') || rated.baseConfig?.ok === true) && !escalated && decisionsArePublished({ gh, pr, state });
-    if (!same) return null;
     const wholePr = state.rounds.length > 0 && wholePrOwed(state);
-    const base = requiredBase(state, forkPoint);
-    let baseMergeOwed = []; // (on the default branch: a predicted free kind never has one)
-    if (stacked) {
+    // (the cheap part: the base is the last round's head unless a whole-PR round is owed, which is never empty; escalation, base-only and an owed confirmation can only make it not empty)
+    const mayBeEmpty = reviewsNothing({ root, config, state, base: requiredBase(state, null), head, baseOnly: false, wholePr, escalated: false, baseMergeOwed: [] });
+    if (predicted !== null || mayBeEmpty || view.baseRefName !== trustedDefaultBranch(root, config).branch) {
       const o = { cwd: root };
-      const range = classifyReview({ state, wholePr, base, forkPoint, trusted: false, head }, o);
-      const { review, conflict } = range;
-      baseMergeOwed = range.baseMergeOwed;
-      free = isFreeTestRound({ state, review, conflict, largeBinaries: reviewPatch(review.base, head, o).skipped, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o) ? 'test-only' : null;
-    }
-    // (neither free kind is a base-only round, and an escalated one has returned above)
-    if (free === null || reviewsNothing({ root, config, state, base, head, baseOnly: false, wholePr, escalated, baseMergeOwed })) return null;
+      const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
+      const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
+      const stacked = prBase !== rated.defaultBranch;
+      const escalated = state.rounds.length > 0 && state.reviewer === 'judge' && rated.reviewer === 'fable';
+      const base = requiredBase(state, forkPoint);
+      // (the proofs of a free resolution round are not run: they never make a range base-only)
+      const range = classifyReview({ state, wholePr, base, forkPoint, trusted: !stacked && rated.untrusted === null, escalated, head, tryResolution: () => ({ ineligible: 'not tried' }) }, o);
+      const { review, conflict, baseMergeOwed } = range;
+      if (rated.untrusted !== null) free = null;
+      else {
+        empty = mayBeEmpty && reviewsNothing({ root, config, state, base, head, baseOnly: isBaseOnly(range, reviewPatch(review.base, head, o)), wholePr, escalated, baseMergeOwed });
+        if (escalated || ((stacked || predicted === 'test-only') && rated.baseConfig?.ok !== true)) free = null;
+        else if (stacked) free = isFreeTestRound({ state, review, conflict, largeBinaries: reviewPatch(review.base, head, o).skipped, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o) ? 'test-only' : null;
+      }
+    } else free = null;
   } catch {
-    return null;
+    free = null;
+    empty = false;
   }
+  if (empty) throw emptyRangeFail(state); // (admission's order: an empty range is refused before the history is read)
+  if (free === null) return null;
   try {
+    if (!decisionsArePublished({ gh, pr, state })) return null;
     assertPublishedHistory({ gh, pr, state });
   } catch (err) {
-    if (err instanceof GhError) return null;
-    throw err;
+    if (err instanceof Fail) throw err;
+    return null;
   }
   return free;
 }
 
-// Would this round review nothing (admission's `empty-range`; the why is at its use in admitRound)? Shared with certainFreeRound, so a free round is never promised for a range admission refuses.
+// Would this round review nothing (admission's `empty-range`; the why is at its use in admitRound)? Shared with certainFreeRound, so no round is promised or asked for on a range admission refuses.
 function reviewsNothing({ root, config, state, base, head, baseOnly, wholePr, escalated, baseMergeOwed }) {
   if (!state || !allItems(state).some((i) => i.final?.decision === 'ACCEPT')) return false;
   if (baseOnly || wholePr || (escalated && roundOutcome(state).newAccepted.length === 0) || baseMergeOwed.length > 0) return false;
   return base === head || currentContentHash(root, config) === state.rounds.at(-1)?.contentHashAtToHead;
 }
+
+// Admission's `empty-range` refusal of the next round, shared with certainFreeRound so round-request answers in the very same words.
+function emptyRangeFail(state) {
+  const round = state.rounds.length + 1;
+  const waiting = roundOutcome(state).newAccepted;
+  const last = state.rounds.at(-1).n;
+  return new Fail(EXIT.USAGE, {
+    ok: false, error: 'empty-range',
+    message: waiting.length > 0
+      ? `round ${round} would review nothing: the branch content has not changed since round ${last}, and these accepted items still need a fix: commit the fix for ${waiting.join(', ')} first`
+      : `round ${round} would review nothing: nothing new to review: the content is what round ${last} reviewed; if that round was clean, review-complete uses it`,
+  });
+}
+
+// Only the base branch was merged in since the last round: there is nothing of the PR's own to review (classifyReview's answer and its reviewPatch).
+const isBaseOnly = ({ review, baseMergeOwed }, { patch, skipped }) => baseMergeOwed.length === 0 && review.kind === 'synthetic' && patch === '' && skipped.length === 0;
 
 export const headMoved = () => new Fail(EXIT.USAGE, { ok: false, error: 'head-moved', message: 'HEAD moved while Codex was reviewing; run the round again' });
 
@@ -482,9 +505,9 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   c.resolutionIneligible = resolutionIneligible;
   const resolutionOnly = resolution !== null;
   // Large binary documents would overflow the buffer; they are named at the end of the patch and in the prompt instead.
-  const { patch, skipped: largeBinaries } = reviewPatch(review.base, head, o);
-  // Only the base branch was merged in since the last round: there is nothing of the PR's own to review.
-  const baseOnly = baseMergeOwed.length === 0 && review.kind === 'synthetic' && patch === '' && largeBinaries.length === 0;
+  const shown = reviewPatch(review.base, head, o);
+  const { patch, skipped: largeBinaries } = shown;
+  const baseOnly = isBaseOnly({ review, baseMergeOwed }, shown);
   // A later round exists to review the fixes for what earlier rounds accepted. An empty range (or no change in the branch content
   // since the last round) reviews nothing, and would let an unfixed accepted item look resolved. It is judged HERE, once baseOnly
   // is known: a round that only merged the base branch in is never refused (it is recorded below, without Codex, and does not
@@ -493,16 +516,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   // checkCap and before anything is written. base == head is kind 'previous' with an empty patch, so never baseOnly.
   // An escalated round (judge to Fable) reviews the whole PR whatever changed since the last round, so with no accepted item waiting for its fix it is
   // never empty: review-complete needs that Fable round and nothing else can produce it (a config change merged in from main moves no content).
-  const waiting = state ? roundOutcome(state).newAccepted : [];
-  if (reviewsNothing({ root, config, state, base, head, baseOnly, wholePr, escalated, baseMergeOwed })) {
-    const last = state.rounds.at(-1).n;
-    throw new Fail(EXIT.USAGE, {
-      ok: false, error: 'empty-range',
-      message: waiting.length > 0
-        ? `round ${round} would review nothing: the branch content has not changed since round ${last}, and these accepted items still need a fix: commit the fix for ${waiting.join(', ')} first`
-        : `round ${round} would review nothing: nothing new to review: the content is what round ${last} reviewed; if that round was clean, review-complete uses it`,
-    });
-  }
+  if (reviewsNothing({ root, config, state, base, head, baseOnly, wholePr, escalated, baseMergeOwed })) throw emptyRangeFail(state); // (checkRound: `round` is rounds.length + 1)
   const catchUp = isCatchUp({ state, review, conflict, largeBinaries, head, baseMergeOwed }, o) && decisionsPublished({ gh, pr, state });
   // #728: the PR's one free small test-only round (never together with a catch-up, which has no own commit); measured here from git against the working-tree AND the fork-point config. Like the catch-up, it rests on the local item decisions, so they must be the published ones.
   const testOnly = !baseOnly && !resolutionOnly && !catchUp && isFreeTestRound({ state, review, conflict, largeBinaries, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o) && decisionsPublished({ gh, pr, state });

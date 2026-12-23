@@ -749,15 +749,40 @@ test('round-request nextRound: a main merge that brings source into a PR on anot
   }
 });
 
-// R1-B1 of #1708: failure caught = the merge leaves the PR's own content hash where the last round saw it, so with an ACCEPT in the state admission refuses `empty-range`, yet round-request promised the free round and named that command.
-test('round-request nextRound: the same merge after an implemented ACCEPT is no free-round promise: codex-review at that head answers empty-range', (t) => {
+// R1-B1 of #1708, #1750: failure caught = the merge leaves the PR's own content hash where the last round saw it, so with an ACCEPT in the state admission refuses `empty-range`, yet round-request asked the owner for that round.
+test('round-request nextRound: the same merge after an implemented ACCEPT is answered empty-range, as codex-review answers it at that head: no ask line', (t) => {
   const { w, h2, head } = mergedMainWorld(t, { accepted: true });
   const r = ask(w);
-  assertExit(r, 0, r.stderr + r.stdout);
-  assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
+  assertExit(r, 2, r.stderr + r.stdout);
   const refused = w.codex(3, findingsOf(), { from: h2, to: head });
   assertExit(refused, 2, refused.stdout);
   assert.equal(refused.json.error, 'empty-range');
+  assert.deepEqual(r.json, refused.json);
+});
+
+// #1750: failure caught = on a PR that targets the default branch nothing is predicted for unchanged content, so the certainty check took its shortcut and the owner was sent a click for a round admission refuses as empty-range.
+test('round-request: on a PR to the default branch an unchanged head is answered empty-range: no line, no ask, no record; a main merge admission records as base-only still asks', (t) => {
+  for (const emptyCommit of [false, true]) {
+    const w = roundWorld(t);
+    const { h2 } = w.atCap();
+    reviewedAt(w, h2);
+    if (emptyCommit) w.repo.git(['commit', '-q', '--allow-empty', '-m', 'nothing']);
+    const head = w.repo.git(['rev-parse', 'HEAD']).trim();
+    const before = w.stateText();
+    const r = w.cli(['triage', 'round-request', '--pr', '7', '--ask']);
+    assertExit(r, 2, r.stderr + r.stdout);
+    assert.deepEqual([r.json.error, r.json.line, r.json.ask], ['empty-range', undefined, undefined], `empty commit: ${emptyCommit}`);
+    assert.equal(w.stateText(), before);
+    const refused = w.codex(3, findingsOf(), { from: h2, to: head });
+    assert.deepEqual(r.json, refused.json);
+  }
+  const { w, h2, head } = mergedMainWorld(t, { base: 'main', accepted: true });
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
+  const recorded = w.codex(3, findingsOf(), { from: h2, to: head });
+  assertExit(recorded, 0, recorded.stderr + recorded.stdout);
+  assert.equal(recorded.json.baseOnly, true);
 });
 
 // R1-B2 of #1708: failure caught = a published round with no items (another checkout's free round) is invisible to the decision comparison, so a stale copy was told to run the round number the PR already holds.
@@ -1047,6 +1072,13 @@ test('round-request nextRound: after the hinted revert the confirming run gives 
   n.edit((s) => { for (const i of s.rounds[1].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
   assert.match(ask(n).json.summary, /No-round alternative: revert the 1 own commit/, 'before the revert the hint shows');
   n.repo.git(['revert', '--no-edit', 'HEAD']);
+  // #1750: with round 1's accept in the state admission refuses this content as empty-range, so the confirming run answers that and asks nothing
+  const none = ask(n);
+  assertExit(none, 2, none.stderr + none.stdout);
+  assert.deepEqual([none.json.error, none.json.line], ['empty-range', undefined]);
+  assert.deepEqual(none.json, n.codex(3, findingsOf(), { from: n.state().rounds[1].toHead, to: n.repo.git(['rev-parse', 'HEAD']).trim() }).json);
+  // with no accept anywhere the round is not empty: the ask stays, with no revert advice
+  n.edit((s) => { for (const i of s.rounds[0].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
   const back = ask(n);
   assertExit(back, 0, back.stderr + back.stdout);
   assert.equal(back.json.nextRound.sinceReviewed.ownCommits, 2);
@@ -1103,7 +1135,7 @@ test('round-request nextRound: the alternative summary line keeps its full endin
 test('round-request nextRound: a HEAD reset to behind the reviewed head is rewritten history even with nothing committed after it', (t) => {
   const w = roundWorld(t);
   const { h2 } = w.atCap();
-  w.edit((s) => { s.rounds[1].toHead = h2; for (const i of s.rounds[1].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
+  reviewedAt(w, h2); // (the recorded content hash is h2's too, or admission reads the reset branch as unchanged: `empty-range`)
   w.repo.git(['reset', '--hard', 'HEAD~1']);
   const r = ask(w);
   assertExit(r, 0, r.stderr + r.stdout);
