@@ -2866,11 +2866,20 @@ const jsToolWrites = (tool, args) => {
 // A git subcommand in a form that opens an editor or a prompt, or writes a named file: long options by any prefix, short letters read up to the first that takes a value
 const GIT_OPENS = ['template', 'edit', 'patch', 'interactive', 'reedit-message', 'output'];
 const GIT_OPENING_LETTERS = { add: ['epi', ''], commit: ['etpc', 'mFCSu'], checkout: ['p', 'bB'], restore: ['p', 's'], stash: ['p', 'm'], switch: ['p', 'cC'] }; // [refused, takes a value]
+// A commit word whose reading is certain: an operand, a cluster of flags (a letter with a value may end it), or a long option spelled in full. After any other word, the next one may be its value, so no later word is skipped.
+const COMMIT_CERTAIN = /^(?:[^-]|-[aqvsnioz]*(?:$|[mFCSu])|--(?:quiet|verbose|all|amend|no-edit|no-verify|signoff|allow-empty|no-gpg-sign)$|--(?:message|file|reuse-message|author|date|trailer|cleanup|fixup|squash)(?:$|=))/;
+// ... and one whose value is the next word (`-S` / `-u` take theirs attached only)
+const COMMIT_TAKES_NEXT = /^(?:-[aqvsnioz]*[mFC]|--(?:message|file|reuse-message|author|date|trailer|cleanup|fixup|squash))$/;
 const gitOpensOrWrites = (argv) => {
   const sub = gitSub(argv);
   const long = GIT_PLAIN.has(sub) ? GIT_OPENS : ['output'];
   const [refused, valued] = Object.hasOwn(GIT_OPENING_LETTERS, sub ?? '') ? GIT_OPENING_LETTERS[sub] : ['', ''];
+  let certain = sub === 'commit'; // (every word so far is read for certain)
+  let value = false; // (`-m '- let it be'`: this word is the message, not a cluster of options)
   return argv.slice(argv.indexOf(sub) + 1).some((w) => {
+    if (value) { value = false; return false; }
+    certain &&= COMMIT_CERTAIN.test(w);
+    value = certain && COMMIT_TAKES_NEXT.test(w);
     if (w.startsWith('--')) {
       const name = w.slice(2).split('=')[0];
       return name !== '' && long.some((o) => o.startsWith(name));
@@ -2925,7 +2934,8 @@ const noShellText = (c, ctx) => {
   const tool = baseOf(c.argv[0]);
   if (tool === 'xxd' || tool === 'openssl' || /^python3?$/.test(tool)) return false; // (isReadOnly counts no `-` operand, so `xxd - OUT` and `python3 -m json.tool - OUT` pass it while writing OUT)
   // (isReadOnly also passes a read-only `pwsh -c`, `sed` and `awk`: not on this list, since a shell, sed's `e` and awk's system() run text)
-  return !SHELL_NAMES.has(tool) && !PS_READ_ONLY.has(tool) && !PROGRAM_TOOLS.has(tool) && isReadOnly(c, ctx);
+  // (isReadOnly drops the folder: `./tools/cat` is the repository's own program, so only a bare or system bin spelling is trusted)
+  return bareName(c.argv[0]) === tool && !SHELL_NAMES.has(tool) && !PS_READ_ONLY.has(tool) && !PROGRAM_TOOLS.has(tool) && isReadOnly(c, ctx);
 };
 const dataTargets = (c) => writeTargetsOf(c).filter(fileTarget).every((t) => DATA_FILE.test(t.target) && !PACKAGE_JSON.test(t.target));
 // A zsh glob qualifier (`*(e:'…':)`, `*(+f)`) or `$~v` runs code from a word of a listed command: an unquoted `(` (not `$(`) or that flag in any command is doubt.
@@ -3020,15 +3030,18 @@ function maskData(raw, cmds, ctx) {
   const leaves = (c) => onward || writeTargetsOf(c).some(fileTarget);
   const edits = [];
   const readers = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<').map(() => c));
-  const okReader = (c) => (bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-')) || programArg(c) === 0 || (bareName(c.argv[0]) === 'git' && gitSub(c.argv) === 'commit' && !leaves(c)); // (git prints the subject back)
-  // With a program on the line, a body `cat` writes out is data only as that program's own source: a .md or .txt file can be handed to a shell by a name the text check does not see. A program's own output file is its business,
-  // unless `cat` names no file of its own (then the body goes down a pipe).
+  const commits = (c) => bareName(c.argv[0]) === 'git' && gitSub(c.argv) === 'commit';
+  const okReader = (c) => (bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-')) || programArg(c) === 0 || (commits(c) && !leaves(c)); // (git prints the subject back)
+  // With a program on the line, a body `cat` writes out is data only as that same `cat`'s own program source, sent down no pipe (zsh writes both): a .md or .txt file can be handed to a shell by a name the text check
+  // does not see, and a `cat` that names no file hands its body to whatever takes its output. A program's own output file is its business.
   const sourceOnly = (c) => writeTargetsOf(c).filter(fileTarget).every((t) => PROGRAM_SOURCE.test(t.target));
-  const allSource = !programs || cmds.every(sourceOnly);
-  const restSource = allSource || cmds.every((c) => runsProgram(c, ctx) || sourceOnly(c));
-  const bodySafe = (c) => allSource || bareName(c.argv[0]) !== 'cat' || (restSource && writeTargetsOf(c).some(fileTarget));
+  const restSource = cmds.every((c) => runsProgram(c, ctx) || sourceOnly(c));
+  const bodySafe = (c) => !programs || bareName(c.argv[0]) !== 'cat' || (restSource && !onward && writeTargetsOf(c).some(fileTarget));
+  // A reader in a substitution hands its output to the command around it, or to a variable a later one reads: then no command on the line may send output away.
+  const outputStays = (c) => (c.depth ?? 0) === 0 || !cmds.some(leaves);
   // (a body is hidden only when every body has its reader: a `<<` missing from the commands, or one other reader, hides no body)
-  if (readers.length === spans.length && readers.every((c) => okReader(c) && bodySafe(c))) for (const [a, b, quoted] of spans) if (quoted && !reachesSpawn(raw.slice(a, b))) edits.push([a, b]);
+  // (a commit message is never program text, so it may name a spawn word: its reader sends nothing away, and a program on the line already returned above)
+  if (readers.length === spans.length && readers.every((c) => okReader(c) && bodySafe(c) && outputStays(c))) spans.forEach(([a, b, quoted], i) => { if (quoted && (commits(readers[i]) || !reachesSpawn(raw.slice(a, b)))) edits.push([a, b]); });
   // Tile the depth-0 commands onto the line: each starts exactly where the one before ended, plus separators and heredoc bodies.
   const bodies = new Map(spans.map(([a, b]) => [a, b]));
   const tiles = new Map();

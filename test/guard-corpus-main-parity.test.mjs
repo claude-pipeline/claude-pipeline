@@ -203,6 +203,9 @@ const BOTH = [
   "cat ~/.claude/settings.json; python3 - <<'E'\nfrom os import execlp\nprint((1))\nE",
   "cat ~/.claude/settings.json; jq -rn '\"(( x ))\"' > /tmp/f.md",
   "cat ~/.claude/settings.json; cat > /tmp/f.md <<'E'\n(( x ))\nE\nnode -e 'require(\"child_\"+\"process\")[\"ex\"+\"ecSync\"](\"sh /tmp/f.md\")'",
+  "cat ~/.codex/sessions/2026/11/20/a.jsonl; cat <<'E' | node /tmp/x.mjs\n(( x ))\nE",
+  "cat ~/.claude/settings.json; ./tools/cat --version; git commit -q -m 'let the reader retry'",
+  "cat ~/.claude/settings.json; git commit -q -m \"$(cat <<'E'\nlet reviewers know\nE\n)\" > /tmp/summary.log",
 ];
 // denied by main from the home directory (a relative path there reaches the protected folders)
 const FROM_HOME = [

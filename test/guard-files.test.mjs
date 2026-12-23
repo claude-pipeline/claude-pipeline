@@ -2523,6 +2523,13 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
     `${R}${heredoc359('cat > /tmp/f.test.ts', 'import { test } from "vitest";\nimport { a } from "../a";\nlet b = ((1))')}\nnpx vitest run /tmp/f.test.ts`,
     `${R}git commit -q -m "fix: let the reader retry" 2>&1 | tail -3`,
     `${R}rg -n '((x))' notes.md | head -5`,
+    // a system bin spelling of a read-only command stays trusted
+    `${R}/usr/bin/git log -1; git commit -q -m "fix: let the reader retry"`,
+    // an option's value that starts with a dash is a message, not an option cluster
+    `${R}git commit -q -m '- let the exit code through'`, `${R}git commit -qm '- let the exit code through'`, `${R}git commit -q --message '- let the exit code through'`,
+    `${R}git commit --amend --no-verify -S -m one -m '- let the exit code through'`,
+    // a commit message body is never program text, so it may name one of the spawn words
+    ...['let the system retry', 'let it spawn once', 'let the constructor run'].map((body) => `${R}${heredoc359('git commit -q -F -', body)}`),
   ].filter((cmd) => bash(cmd) !== 'allow');
   assert.deepEqual(refused, []);
 });
@@ -2593,12 +2600,26 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     ...[`jq -rn '"(( x ))"' > /tmp/f.md`, `gh pr view 1 --json body -q '"((x))"' > /tmp/f.txt`, `rg -r '((x))' y notes.md > /tmp/f.txt`, `jq -rn '"(( x ))"' | node /tmp/x.mjs`, `(jq -rn '"(( x ))"') | node /tmp/x.mjs`,
       `jq -rn '"(( x ))"' | cat > /tmp/f.md; npm test`, `jq -rn '"(( x ))"' | { cat; node /tmp/x.mjs; }`, `git commit -q -m "let x" > /tmp/f.md; npm test`, `grep -o 'let x' n.md > /tmp/f.md; npm test`]
       .map((line) => `${R}${line}`),
+    // a command named like a read-only one in another folder is the repository's own program
+    ...['./tools/cat --version', './script/test', './bin/git status'].map((own) => `${R}${own}; git commit -q -m 'let the reader retry'`),
+    // a `cat` body that goes down a pipe or into a program's argument, with that program on the line
+    ...['node /tmp/x.mjs', 'python3 /tmp/tool.py', 'npm run build'].map((to) => `${R}${heredoc359('cat', '(( x ))').replace('\n', ` | ${to}\n`)}`),
+    `${R}node /tmp/x.mjs "$(cat <<'E'\n(( x ))\nE\n)"`, `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))').replace('\n', ' | node /tmp/x.mjs\n')}`,
+    // a substituted message whose command's output leaves the terminal, directly or through a variable
+    `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" > /tmp/summary.log`, `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" | npx vitest run x`,
+    `${R}x=$(cat <<'E'\nlet reviewers know\nE\n); git commit -q -m "$x" > /tmp/summary.log`,
+    // a real editor or prompt option, after or beside a message
+    ...['-m x -e', '-mx -e', '-em x', '-qm x -t /tmp/f.txt', '-m x -p', '-m x -c HEAD', '-m x --edit', '--author -m -e', '--auth -m -e', '-U -m -e'].map((args) => `${data()}\ngit commit ${args}`),
+    // a spawn word keeps a body visible wherever it can be program text or the message leaves the terminal
+    `${R}${heredoc359('git commit -q -F -', 'let the system retry')}\nnpm test`, `${R}${heredoc359('git commit -q -F -', 'let the system retry').replace('\n', ' > /tmp/summary.log\n')}`,
+    data('/tmp/f.txt', 'let the system retry'), `${R}git commit -q -m "$(cat <<'E'\nlet the system retry\nE\n)"`,
   ].filter((cmd) => !arithRefused(cmd));
   assert.deepEqual(allowed, []);
   // (refused by an earlier rule as well: pinned so that hiding never opens them)
   for (const cmd of [
     `${R}cat <<'E' | sh\n(( x ))\nE`, `${R}echo '(( x ))' | sh`, `${R}eval "$(cat <<'E'\n(( x ))\nE\n)"`, `${R}$(cat <<'E'\n(( x ))\nE\n)`, `${R}l=let; $l 'let x'`, `${R}echo '(( x ))'; $l y`, `${data()}\nfor x (1) . /tmp/f.txt`,
     `${data()}\n: \${EDITOR:=sh /tmp/f.txt}; git commit`, `${data()}\necho "\${EDITOR::=sh /tmp/f.txt}"; git commit`, `${data()}\ngit commit -m x > \${EDITOR:=/tmp/o.log}`,
+    `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" | node /tmp/x.mjs`, `${R}${heredoc359('git commit -q -F -', 'let the system retry')}\nnode /tmp/x.mjs`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
