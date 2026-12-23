@@ -18,7 +18,7 @@
 // ancestor process); commands that unset or override CLAUDECODE are denied here.
 import fs from 'node:fs';
 import { frontmatterHooksValue } from './frontmatter.mjs';
-import { SQL_UNKNOWN_VAR } from './sql-clients.mjs';
+import { SQL_UNKNOWN_VAR, SQL_CLIENT_NAMES, sqlFamilyOf } from './sql-clients.mjs';
 import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames } from './package-scripts.mjs';
 import os from 'node:os';
 import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, loopHeadWords, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
@@ -2041,9 +2041,25 @@ function loopHeadersLiteral({ m, heads, long }) {
 // target or a wrapper's own output file (`time -o`, `script`) and its directory, or in a word naming a script the line runs keeps the refusal.
 function loopStandDownUnsafe(cmds, ctx) {
   return cmds.some((c) => {
-    const words = [...(isReadOnly(c, ctx) && !CD_CMDS.has(baseOf(c.argv[0] ?? '')) ? [] : [...c.argv, ...Object.values(c.env ?? {})]), ...(c.redirects ?? []).map((r) => r.target ?? ''), ...(c.wrapperOuts ?? []).flatMap((o) => [o.target ?? '', o.chdir ?? '']), scriptFileOf(c.argv)?.file ?? ''];
+    const literal = literalSqlWord(c, ctx);
+    const words = [...(isReadOnly(c, ctx) && !CD_CMDS.has(baseOf(c.argv[0] ?? '')) ? [] : [...c.argv.filter((w) => !literal(w)), ...Object.values(c.env ?? {})]), ...(c.redirects ?? []).map((r) => r.target ?? ''), ...(c.wrapperOuts ?? []).flatMap((o) => [o.target ?? '', o.chdir ?? '']), scriptFileOf(c.argv)?.file ?? ''];
     return words.some((w) => runTime(String(w)));
   });
+}
+// #1686: an argument of a database client written as ONE single-quoted word is passed on as text (`$id` there is a SQL parameter). Says which argv words are such; every doubt answers no.
+function literalSqlWord(c, ctx) {
+  const no = () => false;
+  const cmd = c.argv[0] ?? '';
+  const client = cmd.startsWith('/') ? baseOf(cmd) : cmd;
+  if (!SQL_CLIENT_NAMES.has(client) || c.wrapped || c.spawn || c.viaRunner || ctx.shadowed?.has(c)) return no;
+  const raw = String(c.raw ?? '');
+  const spans = quoteSpans(raw);
+  // (a comment outside the quotes can hold a quoted twin of a word the shell expands)
+  if (!spans || /#/.test(spans.reduceRight((s, [a, b]) => s.slice(0, a) + ' ' + s.slice(b + 1), raw))) return no;
+  // (bounded by blanks: a whole word, which also rules out `$'…'`)
+  const whole = spans.filter(([a, b, q]) => q === "'" && /^[ \t\n]?$/.test(raw[a - 1] ?? '') && /^[ \t\n]?$/.test(raw[b + 1] ?? '')).map(([a, b]) => raw.slice(a + 1, b));
+  const count = (list, w) => list.filter((x) => x === w).length;
+  return (w) => count(whole, w) === count(c.argv, w) && sqlShellEscapes(w, { family: sqlFamilyOf(client) }).length === 0;
 }
 function loopNameRefused(cmds) {
   return cmds.some((c) => {
@@ -8132,15 +8148,41 @@ function evaluateBashForFilesFrame(command, opts) {
   const rsyncEmptiesHolder = (c, f) => {
     if (tooMany || opts._writesOnly === true) return false;
     if (rsyncDryRun(c)) return false; // (#1664: a preview deletes nothing)
-    if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, dirs, 'holder'));
+    const { ds, unknown } = dirsOf(c); // (#1667: the command's own folders, and the line's too when they are not known)
+    const from = unknown ? unique([...ds, ...dirs]) : ds;
+    if (f.rm || f.unknown) {
+      const sink = f.del || f.unknown ? null : rsyncReceiver(c, from);
+      return operandsOf(c).some((w) => w !== sink && m.pathHit(w, from, 'holder'));
+    }
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
       for (let i = r.pos.length - 1; i >= 1; i--) {
-        if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, dirs, 'holder'))) return true;
+        if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, from, 'holder'))) return true;
         if (!r.maybe.has(i)) break;
       }
       return false;
     });
+  };
+  // #1666: with --remove-source-files the destination only receives. That word, when it surely is no source too, nothing landing in it can replace the script, and every option is a known plain one
+  // (a backup, partial, temp or log option writes a second file elsewhere); else null (every word is then judged).
+  const rsyncReceiver = (c, from) => {
+    // (words the shell makes at run time: which one is last, or what a source is, cannot be told; a redefined rsync is not rsync)
+    if (c.fanWords || ctx.shadowed?.has(c) || unquotedGlob(c.raw) || /[{}]/.test(withoutQuotes(c.raw)) || c.argv.some((a) => /[{}]/.test(a) || RUNTIME_PART.test(a) || (a.startsWith('-') && a !== '--' && a !== '--remove-source-files' && !PLAIN_RSYNC.test(a)))) return null;
+    const words = wordsOf(c);
+    const r = rsyncOperands(words, ctx, c.quotedWords); // (with no run-time word, split and unsplit read the same)
+    const dest = r.pos[r.pos.length - 1];
+    if (r.pos.length < 2 || r.maybe.size || r.filesFrom || r.relative || words.filter((w) => w === dest).length !== 1) return null;
+    const replaces = r.pos.slice(0, -1).some((src) => {
+      const s = toPosix(src);
+      const b = posix.basename(trimSlashes(s));
+      // (#1696: a contents merge; `host:` and a bare `~+` stand for a folder the line does not name)
+      if (s.endsWith('/') || b === '.' || b === '..' || /^[^/]*:|^~[^/]*$/.test(s)) return true;
+      if (from.some((d) => posix.resolve(d, posix.dirname(s)) === posix.resolve(d, toPosix(dest)))) return true; // (a source taken from the destination: it does not only receive)
+      // (judged here: destsOf reads cp's options, so after `-t` or `--timeout 30` it misses where rsync lands)
+      const lands = `${trimSlashes(toPosix(dest))}/${b}`;
+      return m.pathHit(lands, from, 'holder');
+    });
+    return replaces ? null : dest;
   };
   // #1696: an rsync that deletes nothing still overwrites the script when it merges a folder's contents into a holder, as `cp -a SRC/. DEST/` does (#1607)
   const rsyncFillsHolder = (c) => {

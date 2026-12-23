@@ -3005,6 +3005,58 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   assert.equal(bash('cp -R /tmp/backup/ .setup/', fake), 'allow', 'Linux: trailing slash');
 });
 
+// #1667: failure caught = `cd /tmp/staging && rsync -a --delete /tmp/assets/ .`, an ordinary deploy into a staging folder, refused because the deleting rsync was judged in the folder the session started in; and, the
+// other way, reading the cd's folder where the cd is not sure (`;`, `||`, `cd -`, a folder only known at run time) would let a real deletion of the linked script's folder through.
+// #1666: failure caught = `rsync --remove-source-files /tmp/notes.txt .setup/` refused because the folder that only receives was judged as a source; and, the other way, leaving that word out where it may also be a
+// source, or where what lands there can replace the script, would let the script be removed or overwritten.
+test('#1667 #1666 a deleting rsync is judged in the folder it runs in, and a folder that only receives is no source', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  const verdicts = (cmds, opts = fake) => cmds.map((cmd) => [cmd, bash(cmd, opts)]);
+  const all = (cmds, verdict) => cmds.map((cmd) => [cmd, verdict]);
+  const open = ['cd /tmp/staging && rsync -a --delete /tmp/assets/ .', 'cd /tmp/staging && rsync -a --delete /tmp/assets/ ./'];
+  assert.deepEqual(verdicts(open), all(open, 'allow'));
+  const held = [
+    'cd /tmp/staging; rsync -a --delete /tmp/assets/ .', // the cd may have failed
+    'cd "$X" && rsync -a --delete /tmp/assets/ .',
+    'cd /tmp/staging || true; rsync -a --delete /tmp/assets/ .',
+    'cd /tmp/staging && cd - && rsync -a --delete /tmp/assets/ .',
+    `cd /tmp/staging && rsync -a --delete /tmp/assets/ ${M}/.setup/`,
+    'cd /tmp/staging && env -C "$D" rsync -a --delete /tmp/empty/ .setup/', // the folder is only known at run time: the session's folder counts too
+  ];
+  assert.deepEqual(verdicts(held), all(held, 'deny'));
+  const away = [`cd ${M} && rsync -a --delete /tmp/empty/ .setup/`, `cd ${M}/.setup && rsync -a --delete /tmp/empty/ .`]; // the cd leads INTO the repo
+  assert.deepEqual(verdicts(away, { ...fake, cwd: '/tmp' }), all(away, 'deny'));
+  // #1666
+  const rm = 'rsync -a --remove-source-files';
+  const received = [`${rm} /tmp/notes.txt .setup/`, `${rm} /tmp/notes.txt ${M}/.setup/`, `${rm} /tmp/a.txt /tmp/b.txt .setup/`, `${rm} -- /tmp/notes.txt .setup/`];
+  assert.deepEqual(verdicts(received), all(received, 'allow'));
+  const kept = [
+    `${rm} .setup/ /tmp/out/`, // the holder is the source
+    `${rm} /tmp/x/ .setup/`, `${rm} /tmp/x/. .setup/`, `${rm} '' .setup/`, `${rm} host: .setup/`, `${rm} ~+ .setup/`, // what lands cannot be told
+    `${rm} "$S" .setup/`, `${rm} /tmp/notes* .setup/`,
+    `${rm} /tmp/x/.setup .`, `${rm} /tmp/memory-sync.sh .setup/`, // lands as the holder, or as the script
+    `${rm} -t /tmp/memory-sync.sh .setup/`, `${rm} /tmp/memory-sync.sh .setup/ --timeout 30`, // (rsync's own words: -t takes no value, --timeout takes one)
+    'rsync -a --delete --remove-source-files /tmp/notes.txt .setup/', `rsync -a --delete /tmp/notes.txt --remove-source-files .setup/`,
+    `${rm} /tmp/notes.txt .setup/ /tmp/out/`, `${rm} /tmp/notes.txt .setup/ $X`, `${rm} /tmp/a {.setup/,/tmp/x/}`,
+    `${rm} --files-from=l /tmp .setup/`, `${rm} -R /tmp/notes.txt .setup/`, `${rm} /tmp/notes.txt /tmp/out --unknown-option .setup/`,
+    `${rm} "$D/notes.txt" .setup/`, `${rm} {/tmp/a,.setup/}`, `${rm} '/tmp/{a}' .setup/`, // a run-time word, or braces
+    `${rm} /tmp/x/.review .`, `${rm} -t /tmp/x/.review .`, // lands as a protected folder
+    `S=/tmp/notes.txt; ${rm} "$S" .setup/`,
+    `${rm} .setup/`, `${rm} .setup/ .setup/`, `${rm} .setup .setup`,
+    `${rm} .setup/notes.txt .setup/`, `${rm} .setup/notes.txt ${M}/.setup`, // the destination is where the source comes from
+    `echo /tmp/a | xargs ${rm} /tmp/notes.txt .setup/`, // xargs appends words: .setup/ is not the last
+    `rsync() { :; }; ${rm} /tmp/notes.txt .setup/`,
+    `${rm} --partial-dir=/tmp/p /tmp/notes.txt .setup/`, `${rm} -b /tmp/notes.txt .setup/`, // an option that is not a known plain one
+    `${rm} -- .setup/ /tmp/out/`, `${rm} -- /tmp/x/ .setup/`, `${rm} -- /tmp/notes.txt -b .setup/`, `${rm} -b -- /tmp/notes.txt .setup/`, // `--` changes nothing else
+  ];
+  // (a backup is a second file written: its folder is taken in the destination, not in the folder the command runs in, and its suffix can spell the script's name)
+  const backedUp = [`${rm} --backup-dir=.setup /tmp/staging/memory-sync.sh ${M}/`, `${rm} -b --backup-dir .setup /tmp/staging/memory-sync.sh ${M}/`, `${rm} -b --suffix=.sh /tmp/staging/memory-sync ${M}/.setup/`];
+  assert.deepEqual(verdicts(backedUp, { ...fake, cwd: '/tmp' }), all(backedUp, 'deny'));
+  assert.deepEqual(verdicts(kept), all(kept, 'deny'));
+});
+
 // #1605: failure caught = `git mv .setup .setup-old` moves the folder that holds a linked script (the scheduled link dangles) but movesHolder only judged commands named rm / rmdir / mv, and this one is named `git`.
 // The sources of a git mv (and the paths of git rm) are judged as for mv; git's own options and other git commands that merely name the folder stay open.
 test('#1605 git mv (and git rm) of the folder of a link target is refused; git add and unrelated git mv stay open', () => {
