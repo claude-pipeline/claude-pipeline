@@ -8081,9 +8081,9 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // #1694 #1724: `git mv` / `git rm` with -n / --dry-run only report. A SURE preview only: of -n, --dry-run and --no-dry-run (short clusters and git's abbreviations count; a shortened --no- is read as the last) the last one
   // wins; a path after `--` / `--end-of-options` and the value of --pathspec-from-file are no options; and no word before those may turn into --no-dry-run when it runs: a variable or substitution (but a literal `$HOME/`),
-  // a brace, an unquoted word that starts with a wildcard, a word xargs adds.
+  // a brace, an unquoted word that starts with a wildcard, a word xargs adds; nor is it sure where the line can make `git` run something else (a function, an alias).
   const gitDryRun = (c, words) => {
-    if (c.fanWords) return false;
+    if (c.fanWords || cmds.redef === true || cmds.fns?.has('git')) return false;
     const oddHome = homeNamed(raw);
     let dry = false;
     for (let k = 0; k < words.length; k++) {

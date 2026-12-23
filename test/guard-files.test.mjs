@@ -3130,6 +3130,7 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     // a word that may be --no-dry-run when it runs
     'git rm -n $X -r .setup', 'git rm -n "$X" -r .setup', 'git rm -n -r .setup "$@"', 'git rm -n $(cat f) -r .setup', 'git rm -n {--no-dry-run,-r} .setup', 'git rm -n -r * .setup',
     'git rm -n -r --pathspec-from-file $LIST', 'echo --no-dry-run | xargs git rm -n -r .setup', 'echo --no-dry-run | xargs git mv -n .setup x',
+    'git() { command git "$1" --no-dry-run "${@:2}"; }; git rm -n -r .setup', // a redefined git may drop the preview
     // the rest of the line, and the other checks, are judged on their own
     'git rm -n -r .setup && git rm -r .setup', 'git rm -n -r .setup; git mv .setup x', 'git rm -n .setup/memory-sync.sh',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
