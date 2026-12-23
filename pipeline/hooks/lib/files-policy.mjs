@@ -8022,18 +8022,23 @@ function evaluateBashForFilesFrame(command, opts) {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
     const { ds, unknown } = dirsOf(c);
     const args = wordsOf(c).slice(1);
-    const end = args.indexOf('--');
-    const isOption = (k) => k >= 0 && args[k].length > 1 && args[k][0] === '-' && (end < 0 || k < end);
-    const pos = args.flatMap((a, k) => (isOption(k) || k === end ? [] : [k]));
-    const filesOnly = (sources) => !unknown && !c.fanWords && args.every((a, k) => !isOption(k) || DITTO_FILE_OPT.test(a))
-      && cmds.every((x) => x === c || !x.argv.length || NOT_WRITERS.has(baseOf(x.argv[0])) || isReadOnly(x, ctx))
-      && sources.every((k) => { const e = expandRefs(args[k], ctx); return !RUNTIME_NAME.test(args[k]) && ds.every((d) => ctx.readText(isAbs(e) ? e : `${trimSlashes(d)}/${e}`) !== null); });
-    for (let j = pos.length - 1; j >= 1; j--) {
-      const dest = args[pos[j]];
-      if ((m.pathHit(dest, ds, 'holder') || homeWord(dest, ds, 'ditto', unknown)) && !filesOnly(pos.slice(0, j))) return true;
-      if (!isOption(pos[j] - 1) || args[pos[j] - 1].includes('=')) break;
-    }
-    return false;
+    const dash = args.indexOf('--');
+    // (#1766: after an option word `--` may be its value (`--bom --`), so the words are then read both ways, with that terminator and with none)
+    const before = args[dash - 1] ?? '';
+    const ends = dash >= 0 && /^-./.test(before) && !before.includes('=') && !DITTO_FILE_OPT.test(before) ? [dash, -1] : [dash];
+    return ends.some((end) => {
+      const isOption = (k) => k >= 0 && args[k].length > 1 && args[k][0] === '-' && (end < 0 || k < end);
+      const pos = args.flatMap((a, k) => (isOption(k) || k === end ? [] : [k]));
+      const filesOnly = (sources) => !unknown && !c.fanWords && args.every((a, k) => !isOption(k) || DITTO_FILE_OPT.test(a))
+        && cmds.every((x) => x === c || !x.argv.length || NOT_WRITERS.has(baseOf(x.argv[0])) || isReadOnly(x, ctx))
+        && sources.every((k) => { const e = expandRefs(args[k], ctx); return !RUNTIME_NAME.test(args[k]) && ds.every((d) => ctx.readText(isAbs(e) ? e : `${trimSlashes(d)}/${e}`) !== null); });
+      for (let j = pos.length - 1; j >= 1; j--) {
+        const dest = args[pos[j]];
+        if ((m.pathHit(dest, ds, 'holder') || homeWord(dest, ds, 'ditto', unknown)) && !filesOnly(pos.slice(0, j))) return true;
+        if (!isOption(pos[j] - 1) || args[pos[j] - 1].includes('=')) break;
+      }
+      return false;
+    });
   };
   // #1697: `git rm` also reads magic at the head of a pathspec, long (`:(top,icase)x`) or short (`:/x`, `:!x`): top = from the repository's top folder, exclude = selects nothing, icase = any case. A list read from a file is
   // not read: it may name anything in the repository, as `:/` does. -> { magic: Set | null (a plain path), rest }
