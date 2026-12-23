@@ -3055,6 +3055,35 @@ test('#1605 git mv (and git rm) of the folder of a link target is refused; git a
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
+// #1709: failure caught = `git mv staging/*.sh .setup/` is refused although git without -f never overwrites an existing file. Only a whole typed line that is one plain `git mv`, with the script on disk in DEST, is let through:
+// any way to force it, a word that may become an option, another command on the line or a missing script would let the move replace (or create) the script.
+test('#1709 a plain unforced git mv of a wildcard into the folder of an existing linked script is allowed; a move that could force or create it is refused', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const script = `${M}/.setup/memory-sync.sh`;
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? script : null), cwd: M, existsSync: (p) => p === script, typedLine: true };
+  for (const cmd of [
+    'git mv staging/*.sh .setup/', 'git mv -k staging/*.sh .setup', 'git mv staging/a.sh staging/*.sh .setup/', 'git mv -v -n --verbose --dry-run -- staging/memory-* .setup/',
+    'git mv staging/*.sh ~/claude-memory/.setup/', `git mv staging/?.sh ${M}/.setup/`,
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    'git mv -f staging/*.sh .setup/', 'git mv -kf staging/*.sh .setup/', 'git mv --force staging/*.sh .setup/', 'git mv --forc staging/*.sh .setup/', 'git mv staging/*.sh .setup/ -f',
+    'git mv $OPTS staging/*.sh .setup/', 'git mv *.sh .setup/', 'git mv ?f staging/*.sh .setup/', 'git mv "staging/$F" .setup/', // a word that may be -f
+    'git mv staging/memory-sync.sh .setup/', 'git mv staging/*.sh staging/memory-sync.sh .setup/', // a name written out stays refused
+    'git mv staging/*.sh .setup/ && true', './x.sh; git mv staging/*.sh .setup/', 'git mv staging/*.sh .setup/\ntrue', 'git -C . mv staging/*.sh .setup/', // not one plain git mv alone on the line
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  const plain = 'git mv staging/*.sh .setup/';
+  assert.equal(bash(plain, { ...MAC, ...fake }), 'allow', 'macOS');
+  const alias = { ...fake, existsSync: (p) => p === script || p === `${M}/alias`, realpath: (p) => (p === `${M}/alias` ? `${M}/.setup` : p) };
+  assert.equal(bash('git mv staging/*.sh alias/', alias), 'deny', 'DEST reached through a link');
+  assert.equal(bash(plain, { ...fake, existsSync: () => false }), 'deny', 'the script is missing: the move would create it');
+  assert.equal(bash(plain, { ...fake, typedLine: false }), 'deny', 'not the typed line: a script may do more around it');
+  const two = { ...fake, readDir: (d) => (d === S ? ['memory-sync.sh', 'other.sh'] : fake.readDir(d)), readlink: (p) => (p === `${S}/other.sh` ? `${M}/.setup/other.sh` : fake.readlink(p)) };
+  assert.equal(bash(plain, two), 'deny', 'a second linked script in DEST is missing');
+  const folder = { ...fake, readDir: (d) => (d === script ? [] : fake.readDir(d)) };
+  assert.equal(bash(plain, folder), 'deny', 'the link target is a folder, not a plain file');
+});
+
 // cp #1697: failure caught = `git rm -r :/.setup` (git's pathspec magic, or a pathspec list read from a file) deleted the folder of a link target, because every word was read as a plain path.
 test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks whether the folder of a link target is removed', () => {
   const S = '/home/u/.claude/scripts';

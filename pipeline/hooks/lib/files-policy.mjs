@@ -7870,7 +7870,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // as a written file (elsewhere `cp "$f" ~/` is everyday work), a run-time name being any name directly in DEST (DEST/*). A name written out, or a wildcard that starts with a dot (`.*`), can also land AS a dot-named holder, wherever DEST is.
   // R1-B1 (#1726): a merging copy (rsync, cp -r / -a) writes INTO an existing folder of the same name, so there (`merges`) a wildcard that can name a holder folder directly in DEST is judged as that folder, a visible one too.
   // A wildcard only: a run-time name (`cp -r "$F" ~/`, `"${files[@]}"`) is not read so.
-  const landsOnTarget = (dest, sources, ds, merges = false) => {
+  const landsOnTarget = (dest, sources, ds, merges = false, globs = m) => { // (globs: the matchers a wildcard landing is judged by, see gitMovesHolder)
     const intoHolder = m.pathHit(dest, ds, 'holder');
     return sources.some((src) => {
       const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
@@ -7878,7 +7878,8 @@ function evaluateBashForFilesFrame(command, opts) {
       if (!last || last === '.' || last === '..') return false; // (a folder's contents: copiesContentsIntoHolder / mergesContents)
       const name = RUN_TIME.test(last) || (RUN_TIME.test(s) && /`|\$[({]/.test(s)) ? '*' : last; // (a substitution or `${…}` may hold a `/`, which cuts the basename out of it)
       const land = `${trimSlashes(dest)}/${name}`;
-      if ((intoHolder && m.pathHit(land, ds)) || ((name.startsWith('.') || !/[*?[]/.test(name)) && m.pathHit(land, ds, 'holder'))) return true;
+      const by = /[*?[]/.test(name) ? globs : m;
+      if ((intoHolder && by.pathHit(land, ds)) || ((name.startsWith('.') || !/[*?[]/.test(name)) && by.pathHit(land, ds, 'holder'))) return true;
       if (!merges || !/[*?[]/.test(last.replace(/\$\{[^}]*\}|\$\w+\[[^\]]*\]|\$[*?]/g, ''))) return false; // (the `[` `*` `?` of a parameter are no wildcard)
       // (each holder's name the wildcard matches; one that starts with `*`, `?` or `[` matches no dot name, which pathHit's own glob reading does not tell)
       const re = globToRe(name, ctx.ci);
@@ -8064,6 +8065,17 @@ function evaluateBashForFilesFrame(command, opts) {
     return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
       || (!magic.has('glob') && wholeReaches(p, from));
   };
+  // #1709: git mv without -f never overwrites an existing file. The whole typed line is one plain `git mv` (no global option, quote, variable, separator or force flag, and no word that starts with a wildcard, which may
+  // expand to a file named -f): then a wildcard landing is judged without the linked scripts that are plain files directly in DEST now. Reading the disk is safe here: the file that must still exist is itself protected,
+  // the guard refuses its removal, and nothing else is on the line. A missing script, a folder and everything else protected stay in the roots.
+  const PLAIN_GIT_MV = /^[ \t]*git[ \t]+mv(?:[ \t]+(?:-[knv]+|--verbose|--dry-run|--|(?:[A-Za-z0-9_./]|~\/)[A-Za-z0-9_./*?+@%,-]*))+[ \t]*$/;
+  const unforcedMatchers = (c, dest) => {
+    const { ds, unknown } = dirsOf(c);
+    if (opts.typedLine !== true || ctx.shell === 'powershell' || unknown || ds.length !== 1 || !PLAIN_GIT_MV.test(raw)) return m;
+    const to = dest.startsWith('~/') ? pathsFor().join(ctx.homePosix, dest.slice(2)) : dest;
+    const dir = trimSlashes(isAbs(to) ? pathsFor().normalize(to) : pathsFor().join(ds[0], to));
+    return makeMatchers({ ...ctx, roots: ctx.roots.filter((r) => !(pathsFor().dirname(r) === dir && ctx.api.existsSync(r) && !Array.isArray(ctx.readDir(r)))) });
+  };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
   // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).
@@ -8098,8 +8110,10 @@ function evaluateBashForFilesFrame(command, opts) {
     if (dest === undefined) return false;
     const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..').map((b) => `${trimSlashes(dest)}/${b}`);
     // (a glob landing may expand to the script's name, so it is judged as written; not as a holder: `git mv notes/* .` would match the holder folder itself)
-    return [dest, ...lands].some((w) => m.rawHit(w, ds) || m.pathHit(w, ds)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
-      || (ctx.holders.length > 0 && landsOnTarget(dest, srcs, ds)); // (#1695: a run-time name, a dot wildcard)
+    const globs = lands.some((w) => /[*?[]/.test(w)) ? unforcedMatchers(c, dest) : m; // (#1709)
+    const hits = (w, by) => by.rawHit(w, ds) || by.pathHit(w, ds);
+    return hits(dest, m) || lands.some((w) => hits(w, /[*?[]/.test(w) ? globs : m)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
+      || (ctx.holders.length > 0 && landsOnTarget(dest, srcs, ds, false, globs)); // (#1695: a run-time name, a dot wildcard)
   };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
