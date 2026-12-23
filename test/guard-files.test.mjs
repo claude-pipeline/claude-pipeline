@@ -2526,11 +2526,12 @@ test('#1720 #1706 #1714 an rsync word bash may split makes no preview, an empty 
   for (const cmd of [
     X + run('""$X'), X + run('"a"$X'), X + run('""${X}'), X + run('$X""'), X + 'rsync -a --delete --exclude="a"$X -n /tmp/empty/ .setup/',
     run('""$X'), run('""$(cat f)'), // (X comes from the environment)
+    run('"a"$X'), run('a$X'), "X='a --excl'; " + run('"a"$X"ude"'), 'rsync -a --delete /tmp/a$X/ .setup/ --dry-run', // (R1-B1: the same behind a literal start, quoted or not)
     "X='a --excl'; " + run('""$X"ude"'), // (the quoted rest of the word is part of no name)
     X + run('""$X', '~/'),
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
-    'rsync -an --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -an --delete --exclude="$PATTERN" /tmp/empty/ .setup/', run('"$PATTERN"'), run('"a$PATTERN"'),
+    'rsync -an --delete /tmp/a$D/ .setup/', 'rsync -an --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -an --delete --exclude="$PATTERN" /tmp/empty/ .setup/', run('"$PATTERN"'), run('"a$PATTERN"'),
     run('"${PATTERN}"'), 'N=-n; rsync -a --delete $N --exclude "$PATTERN" /tmp/empty/ .setup/', 'N=-n; rsync -a --delete $N --exclude "$NAME" /tmp/empty/ .setup/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // #1706

@@ -3838,10 +3838,12 @@ const SUBST_TEXT = /[`]|\$\(/;
 function rsyncOperands(words, ctx, quoted, split = true) {
   const items = []; // [as written (or the piece), as expanded, the index of its word]
   const oneWord = (w) => quoted?.has(w) && !ctx.partQuoted?.has(w);
+  let loose = Infinity; // (#1720 R1-B1: the index of the first word bash may split into words nobody can tell (`a$X`, `"a"$X`, X from outside the line): one of them can be an option that takes a later `-n` as its value)
   for (const [n, w] of words.slice(1).entries()) {
     if (ctx.budget) checkDeadline(ctx.budget);
     if (!RUNTIME_PART.test(w)) { items.push([w, w, n]); continue; }
     const e = expandRefs(w, ctx);
+    if (loose === Infinity && !oneWord(w) && RUNTIME_PART.test(e)) loose = n;
     if (e === w || oneWord(w)) items.push([w, e, n]);
     else if (quoted?.has(w) && /^[ \t\n]*$/.test(e)) items.push([w, '', n]);
     else if (!split) { if (e !== '') items.push([w, e, n]); } // (zsh keeps the value whole, and drops an empty unquoted one)
@@ -3861,6 +3863,7 @@ function rsyncOperands(words, ctx, quoted, split = true) {
     const [w, e] = items[i];
     const takeNext = () => { if (++i < items.length) values.add(items[i][2]); };
     const unsure = after; // (this word follows an unknown or ambiguous long option: it is never read as a dry-run flag, and it may be an operand)
+    const sure = !unsure && items[i][2] < loose; // (only then can this word be the dry-run flag)
     after = false;
     if (!rest && e === '--') { rest = true; continue; }
     if (!rest && e.length > 1 && e[0] === '-') {
@@ -3870,7 +3873,7 @@ function rsyncOperands(words, ctx, quoted, split = true) {
         const o = eq < 0 ? e.slice(2) : e.slice(2, eq);
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
         if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) takeNext(); } // (its value is the next word)
-        else if (o === 'dry-run' && eq < 0 && !sub && !unsure) dry = true;
+        else if (o === 'dry-run' && eq < 0 && !sub && sure) dry = true;
         else if (eq < 0 && o.length >= 3 && 'relative'.startsWith(o)) relative = true; // (#464: `--rel` is only relative)
         else if (eq < 0 && !sub && (o === 'no-R' || (o.length >= 6 && 'no-relative'.startsWith(o)))) relative = false;
         else if (eq < 0) { // (#465: rsync takes any unambiguous abbreviation, `--timeo 30`, `--exclud x`)
@@ -3883,8 +3886,8 @@ function rsyncOperands(words, ctx, quoted, split = true) {
           const ch = e[j];
           if (RSYNC_VALUE_SHORT.has(ch)) { if (j === e.length - 1) takeNext(); break; }
           if (!/[A-Za-z0-9@ \t\n-]/.test(ch)) break; // (a word held whole by zsh may hold the shell's blanks, `-a -n`; any other character, a U+00A0 included, is no option letter: no dry run in it)
-          if (ch === ' ' || ch === '\t' || ch === '\n') { if (!sub && !unsure) dry = true; break; } // (#460: zsh passes `-a -n` as ONE word, and a cluster that reaches a blank before a value letter is a usage error: rsync writes nothing, as bash's real dry run does)
-          if (ch === 'n' && !sub && !unsure) dry = true;
+          if (ch === ' ' || ch === '\t' || ch === '\n') { if (!sub && sure) dry = true; break; } // (#460: zsh passes `-a -n` as ONE word, and a cluster that reaches a blank before a value letter is a usage error: rsync writes nothing, as bash's real dry run does)
+          if (ch === 'n' && !sub && sure) dry = true;
           else if (ch === 'R') relative = true;
         }
       }
