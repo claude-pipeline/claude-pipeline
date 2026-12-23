@@ -2720,17 +2720,30 @@ const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--prin
 // #1603: the English word `let` / `integer` inside a quoted argument (`agent-log publish --line '… let Claude close …'`) is prose, not the shell builtin. Only those alternatives, and only when ALL hold (else the line is read as written): the parse is complete;
 // the raw line has no `<<`, process substitution or unquoted `#`, no `$`, backtick or backslash anywhere but INSIDE a single-quoted span (#1637: single-quoted text is literal, so `rg 'let \w+' DIR` stays prose; an unquoted or double-quoted one can expand or escape), and its quotes pair up (quoteSpans, a simple scan, as for the node -e rewrite below); and EVERY command is known not to evaluate its argument text as shell code: the installed pipeline CLI (`node <…>/pipeline.mjs`, no `job`, `--` or
 // `--test-cmd`, which run their words), a read-only lister, a plain `cd DIR` / `cd -- DIR` (#1621) or a plain `sort` / `uniq` / `jq` (#1637), plain (no env prefix, wrapper, pager / preprocessor option, group or substitution). The word is rewritten in place (same length: `lXt`), so every other alternative of ARITH_CONTEXT is unchanged.
-// #1637: the whole-word set is let, integer, typeset, declare and local, so the second look (ARITH_SECOND_LOOK, which reads the line without its quotes) does not fire on prose like `rg 'local' -i DIR`. NOT accepted as no-evaluators: sed (its `e` command runs a shell) and awk (`system()`); sort refuses any word starting `--co` (`--compress-program` runs a program and GNU accepts abbreviations such as `--comp`) and a bare `--c` / `--c=…` (ambiguous, sort rejects it; kept refused to fail closed); R1-B2: `--check` runs nothing and stays accepted. R1-B1: the second look is also skipped when every command is such a no-evaluator (see the gate before the arithmetic deny).
+// #1637: the whole-word set is let, integer, typeset, declare and local, so the second look (ARITH_SECOND_LOOK, which reads the line without its quotes) does not fire on prose like `rg 'local' -i DIR`. #1704: sed and awk are no-evaluators ONLY in the narrow forms of printsOnly (below), as are `true` / `false` / `:` with no arguments; any other sed script (its `e` command runs a shell) or awk call (`system()`, a pipe, getline, a redirect, an indirect or `@include`d function, a `-f` program file) is not one; sort refuses any word starting `--co` (`--compress-program` runs a program and GNU accepts abbreviations such as `--comp`) and a bare `--c` / `--c=…` (ambiguous, sort rejects it; kept refused to fail closed); R1-B2: `--check` runs nothing and stays accepted. R1-B1: the second look is also skipped when every command is such a no-evaluator (see the gate before the arithmetic deny).
 // #1642: a literal `$HOME/` / `${HOME}/` is the home folder, as ~ is (the R19 home rule below): it does not count as a `$` that turns the mask off, unquoted or double-quoted, so `rg -F "… 'let x=1'" "$HOME/.claude/pipeline"`
 // is read like its ~ spelling. No command on such a line can set HOME (an env prefix or an assignment is no no-evaluator). Any other name, `${HOME…}` with an operator, `$HOME` with no `/` after it, and every other expansion keep the mask off.
 const HOME_PREFIX = /\$(?:HOME|\{HOME\})(?=\/)/g;
 const noHome = (s) => s.replace(HOME_PREFIX, '');
 const QUOTED_WORD = /(?<!\w)(let|integer|typeset|declare|local)(?!\w)/g;
 const MASKED_WORD = { let: 'lXt', integer: 'inXeger', typeset: 'tXpeset', declare: 'dXclare', local: 'lXcal' };
+// #1704 (failure caught: `rg 'let x' DIR || true`, `… | sed -n '1,40p'`, `… | awk '{print}'` refused as arithmetic): `sed -n` with one plain print, or awk with at most a field separator and exactly one program that can run and open nothing
+const PRINT_SCRIPT = /^(?:\d+(?:,(?:\d+|\$))?)?p$/;
+const AWK_RUNS = /system|getline|[|<>@\\]/;
+function printsOnly(c) {
+  const name = bareName(c.argv[0]);
+  const args = c.argv.slice(1);
+  if (name === 'true' || name === 'false' || name === ':') return args.length === 0;
+  if (name === 'sed' || name === 'gsed') return args.length === 2 && args[0] === '-n' && PRINT_SCRIPT.test(args[1]);
+  if (name !== 'awk' && name !== 'gawk' && name !== 'mawk') return false;
+  const rest = args[0] === '-F' ? args.slice(2) : args[0]?.startsWith('-F') ? args.slice(1) : args;
+  return rest.length === 1 && !rest[0].startsWith('-') && !AWK_RUNS.test(rest[0]);
+}
 const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
   (c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx) && c.argv[2] !== 'job' && !c.argv.slice(2).some((w) => w === '--' || w === '--test-cmd' || w.startsWith('--test-cmd=')))
   || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w)))
   || plainCd(c) // (R1-B1 #1621: a plain `cd DIR` evaluates nothing, so `cd DIR && rg 'let '` keeps its quoted word masked)
+  || printsOnly(c) // (#1704)
   || ['uniq', 'jq'].includes(bareName(c.argv[0])) || (bareName(c.argv[0]) === 'sort' && !c.argv.some((w) => /^--c(?:o|=|$)/.test(w)))); // (#1637; R1-B2: `--check` runs nothing)
 // The quoted spans of `s` as [open, close, quote] triples, or null when a quote is unpaired. #1672: escape-aware as the shell is: outside quotes and inside double quotes a backslash escapes (skips) the next character, inside single quotes nothing does
 // (`-e "<<\"EOF"` is ONE span). R1-B1: an ANSI-C body (`$'` outside quotes) is scanned with its backslash escapes, as the shell reads it (`-e $'\t<<'` is one span); an unterminated one, or a `$'` right after another `$` (`$$'`: is it
