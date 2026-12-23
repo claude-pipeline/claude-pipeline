@@ -114,7 +114,8 @@ const zshDotQualifier = (s) => String(s).split(/\s/).some((tok) => tok.split(')'
   const open = seg.indexOf('(');
   return open >= 0 && seg.indexOf('D', open + 1) > open;
 }));
-const DOT_GLOB = { test: (s) => /dotglob|glob_?dots|GLOBIGNORE/i.test(s) || zshDotQualifier(s) };
+const DOT_OPTION = /dotglob|glob_?dots|GLOBIGNORE/i; // (the option names, which switch it on for every wildcard of the line)
+const DOT_GLOB = { test: (s) => DOT_OPTION.test(s) || zshDotQualifier(s) };
 // The same names in command or program text, wherever they sit (a literal path, or one built from pieces: '.review', 'state.json').
 const reviewTextBody = (sep) => `(?<![\\w.\\-])\\.review${sep}(?:state\\.json|round-\\d+(?![\\w.\\-])|final-gate\\.json|substitute-attempts\\.json|[\\w.\\-]*-smoke\\.json|prod-before\\.json|published-baseline\\.json)`;
 
@@ -3840,7 +3841,8 @@ function splitOperands(argv, name, clusterTarget = false) {
   }
   let dests;
   let sources;
-  if (target) { dests = [target]; sources = pos; } else if (dirMode) { dests = pos; sources = []; } else if (pos.length >= 2) { dests = [pos[pos.length - 1]]; sources = pos.slice(0, -1); } else { dests = []; sources = []; }
+  // (R1-B2 of #1764: `ln SRC`, one operand, links it in the command's own directory, as ./basename(SRC))
+  if (target) { dests = [target]; sources = pos; } else if (dirMode) { dests = pos; sources = []; } else if (name === 'ln' && pos.length === 1) { dests = ['.']; sources = pos; } else if (pos.length >= 2) { dests = [pos[pos.length - 1]]; sources = pos.slice(0, -1); } else { dests = []; sources = []; }
   const written = [...dests];
   for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), name === 'rsync' ? remoteSource(toPosix(src)) : toPosix(src)])) {
     const b = posix.basename(trimSlashes(s));
@@ -6714,6 +6716,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const raw = typeof command === 'string' ? command : '';
   if (!raw.trim()) return allow();
   ctx.dotGlob = DOT_GLOB.test(raw) || DOT_GLOB.test(String(ctx.env.BASHOPTS ?? '')); // (makeMatchers: may a wildcard match the .review folder)
+  ctx.dotOption = DOT_OPTION.test(raw) || DOT_OPTION.test(String(ctx.env.BASHOPTS ?? '')); // (#1736: without a qualifier elsewhere on the line, for landsOnTarget)
   ctx.cdpath = opts._cdpath === true || Boolean(ctx.env.CDPATH) || mentionsCdpath(raw); // (R19: CDPATH in the hook's environment, in a parent's text, or on this line: a plain `cd NAME` may lead anywhere)
   opts = { ...opts, _cdpath: ctx.cdpath }; // (a script, a -c text or a file this frame runs inherits it)
   // the words a `${X:=w}` on the line (or the line this text came from) may have assigned: a later $X may be any of them
@@ -7849,9 +7852,15 @@ function evaluateBashForFilesFrame(command, opts) {
   // as a written file (elsewhere `cp "$f" ~/` is everyday work), a run-time name being any name directly in DEST (DEST/*). A name written out, or a wildcard that starts with a dot (`.*`), can also land AS a dot-named holder, wherever DEST is.
   // R1-B1 (#1726): a merging copy (rsync, cp -r / -a) writes INTO an existing folder of the same name, so there (`merges`) a wildcard that can name a holder folder directly in DEST is judged as that folder, a visible one too.
   // A wildcard only: a run-time name (`cp -r "$F" ~/`, `"${files[@]}"`) is not read so.
+  // #1736: a source is judged also without a trailing zsh glob qualifier (`*(N)`, `*(/)`; the `(…)` of `$(…)`, `<(…)` is none), whose D makes its wildcard match dot names, as a dot option does.
+  const qualified = (src) => {
+    const bare = src.replace(/(?<![$<>=])\([^()]*\)$/, '');
+    const dots = ctx.dotOption || src.slice(bare.length).includes('D');
+    return unique([src, bare]).map((w) => [w, dots]);
+  };
   const landsOnTarget = (dest, sources, ds, merges = false) => {
     const intoHolder = m.pathHit(dest, ds, 'holder');
-    return sources.some((src) => {
+    return sources.flatMap(qualified).some(([src, dots]) => {
       const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
       const last = posix.basename(trimSlashes(s));
       if (!last || last === '.' || last === '..') return false; // (a folder's contents: copiesContentsIntoHolder / mergesContents)
@@ -7859,17 +7868,36 @@ function evaluateBashForFilesFrame(command, opts) {
       const land = `${trimSlashes(dest)}/${name}`;
       if ((intoHolder && m.pathHit(land, ds)) || ((name.startsWith('.') || !/[*?[]/.test(name)) && m.pathHit(land, ds, 'holder'))) return true;
       if (!merges || !/[*?[]/.test(last.replace(/\$\{[^}]*\}|\$\w+\[[^\]]*\]|\$[*?]/g, ''))) return false; // (the `[` `*` `?` of a parameter are no wildcard)
-      // (each holder's name the wildcard matches; one that starts with `*`, `?` or `[` matches no dot name, which pathHit's own glob reading does not tell)
+      // (each holder's name the wildcard matches; without `dots`, one that starts with `*`, `?` or `[` matches no dot name, which pathHit's own glob reading does not tell)
       const re = globToRe(name, ctx.ci);
-      return ctx.holders.some((h) => { const b = posix.basename(h); return !(b.startsWith('.') && /^[*?[]/.test(name)) && re.test(b) && m.pathHit(`${trimSlashes(dest)}/${b}`, ds, 'holder'); });
+      return ctx.holders.some((h) => { const b = posix.basename(h); return !(!dots && b.startsWith('.') && /^[*?[]/.test(name)) && re.test(b) && m.pathHit(`${trimSlashes(dest)}/${b}`, ds, 'holder'); });
     });
   };
   // a recursive cp merges; plain cp and install skip folders, and mv's rename onto a filled folder fails. An option word only known at run time may be -r: one that starts with `-`, or an unquoted one (a quoted "$x" is
-  // one plain operand; "$@" and "${x[@]}" are several words).
+  // one plain operand; "$@" and "${x[@]}" are several words, as are an unquoted $*, ${*} and ${x[*]}). #1748: a path (`$SRC/*`) is none: a `/` outside its substitutions and `${…}`; a stray `)` leaves that unknown, and the first of several words ("${x[@]}"/*) may still be an option.
+  const pathLike = (w) => {
+    const open = [];
+    let tick = false;
+    let slash = false;
+    for (const ch of w) {
+      if (ch === '`') tick = !tick;
+      else if (tick) continue;
+      else if (ch === '(' || ch === '{') open.push(ch === '(' ? ')' : '}');
+      else if (ch === open[open.length - 1]) open.pop();
+      else if (ch === ')') return false;
+      else if (ch === '/' && !open.length) slash = true;
+    }
+    return slash;
+  };
+  // (R2-B1 of #1764: quotedWords lists a word with ANY quoting, so a `*` form is looked for in what is left once the quoted spans are removed. `"${a[*]}"` is written `"$*"` first: withoutQuotes cannot read a `${` inside quotes. A line it cannot read counts as unquoted.)
+  const starUnquoted = (c) => {
+    const t = withoutQuotes(c.raw?.replace(/\$\{(?:\*|[A-Za-z_]\w*\[\*\])\}/g, '$*'));
+    return t === null || /\$\{?\*|\[\*\]/.test(t);
+  };
   const cpRecurses = (c) => wordsOf(c).slice(1).some((w) => {
     const e = RUNTIME_PART.test(w) ? expandRefs(w, ctx) : w;
     if (e.split(/\s+/).some((p) => /^-[^-tS]*[rRa]/.test(p) || /^--(?:rec|ar)/.test(p))) return true;
-    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (!c.quotedWords?.has(w) || /\$\{?@|\[@\]/.test(w))));
+    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (/\$\{?\*|\[\*\]/.test(w) && starUnquoted(c)) || (!c.quotedWords?.has(w) && !pathLike(e)))));
   });
   const landsInHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
@@ -8140,7 +8168,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || (name === 'mv' && landsInHolder(c, name)) || (name === 'git' && gitMovesHolder(c));
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'git' && gitMovesHolder(c));
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
