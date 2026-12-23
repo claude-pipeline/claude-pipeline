@@ -1954,23 +1954,81 @@ function loopCheckText(text, cmds) {
   }
   return asWritten(out + text.slice(at));
 }
-function loopNameRefusedText(text, cmds) {
+// The headers the text pass refuses: the text it read (`m`, offsets are into it) and, for each bad header, [the keyword's start, the end of the first bad name]; `long` when a header is longer than its window
+// (its names cannot be read). Empty `heads` and no `long`: the text pass refuses nothing.
+function loopTextHeaders(text, cmds) {
   const m = loopCheckText(text, cmds);
+  const heads = [];
   for (const h of m.matchAll(LOOP_HEAD_TEXT)) {
-    LOOP_HEADER_WINDOW.lastIndex = h.index + h[0].length;
-    const head = LOOP_HEADER_WINDOW.exec(m)[0].trim();
+    const from = h.index + h[0].length;
+    LOOP_HEADER_WINDOW.lastIndex = from;
+    const window = LOOP_HEADER_WINDOW.exec(m)[0];
+    const head = window.trim();
     if (head.startsWith('((')) continue;
-    const words = head.split(/\s+/).filter(Boolean);
-    for (let i = 0; i < words.length; i++) {
-      if (i > 0 && words[i] === 'in') break;
-      const p = words[i].indexOf('(');
-      const name = p < 0 ? words[i] : words[i].slice(0, p);
-      if (name !== '' && badLoopName(name)) return true;
+    const words = /\S+/g; // (read one word at a time: the first bad name decides, a window of many words is not listed whole for each header)
+    let w = words.exec(window);
+    for (let i = 0; w !== null; i++) {
+      if (i > 0 && w[0] === 'in') break;
+      const p = w[0].indexOf('(');
+      const name = p < 0 ? w[0] : w[0].slice(0, p);
+      if (name !== '' && badLoopName(name)) { heads.push([from - h[0].match(/[a-z]+$/)[0].length, from + w.index + name.search(/['"]|$/)]); break; }
       if (p >= 0) break;
-      if (i === words.length - 1 && head.length >= 1990) return true; // (a header longer than the window: its names cannot be read)
+      const next = words.exec(window);
+      if (next === null && head.length >= 1990) { heads.push([from, from]); return { m, heads, long: true }; } // (a header longer than its window: nothing more to learn, the refusal is settled)
+      w = next;
     }
   }
-  return false;
+  return { m, heads, long: false };
+}
+// (#359, owner decision 2026-12-18, option (a) "literal quotes only") Is EVERY bad header the text pass found inside a provably literal quoted argument? One linear scan of `m` (the text the check read):
+// outside quotes a backslash, a backtick, `$(` `${` `$'` `$"`, a heredoc `<<`, a process substitution `<(` `>(` `=(` or a `#` that starts a word (a comment: the quotes after it are no quotes) is doubt, and
+// inside a double-quoted span a backslash, a backtick, `$(` or `${` is; the span holding the header is single-quoted (any content) or double-quoted with no `$`, backtick or backslash in it at all, and
+// closes before the end of the text; every quoted span up to it is a whole word (opens where a word starts, closes where one ends: `a'b'`, `'x''y'` (zsh RC_QUOTES) and `{a,'b'}` are doubt). Any doubt
+// before a header, or a header outside such a span, keeps the refusal. A header the shell reads as code in ANOTHER frame (`bash -c '…'`, `eval '…'`, a script the line writes and runs) is judged again there,
+// unquoted, and refused there.
+function loopHeadersLiteral({ m, heads, long }) {
+  if (long || heads.length === 0) return false;
+  const n = m.length;
+  const spans = []; // [open, close, whole word, double-quoted with a `$`, backtick or backslash]
+  let doubt = Infinity;
+  const wordStart = (k) => k === 0 || ' \t\n;|&()'.includes(m[k - 1]);
+  const wordEnd = (k) => k >= n || ' \t\n;|&()<>'.includes(m[k]);
+  const last = heads[heads.length - 1][1];
+  for (let i = 0; i < n && i < last + 1 && doubt === Infinity;) {
+    const ch = m[i];
+    if (ch === "'" || ch === '"') {
+      let close = -1;
+      let dirty = false;
+      for (let j = i + 1; j < n; j++) {
+        if (m[j] === ch) { close = j; break; }
+        if (ch === '"') {
+          if (m[j] === '\\' || m[j] === '`') { dirty = true; doubt = Math.min(doubt, j); }
+          else if (m[j] === '$') { dirty = true; if (m[j + 1] === '(' || m[j + 1] === '{') doubt = Math.min(doubt, j); }
+        }
+      }
+      spans.push([i, close, close >= 0 && wordStart(i) && wordEnd(close + 1), dirty]);
+      if (close < 0) break;
+      i = close + 1;
+      continue;
+    }
+    if (ch === '\\' || ch === '`' || (ch === '$' && m[i + 1] !== undefined && "({'\"".includes(m[i + 1])) || ((ch === '<' || ch === '>' || ch === '=') && (m[i + 1] === '(' || (ch === '<' && m[i + 1] === '<'))) || (ch === '#' && wordStart(i))) doubt = i;
+    i++;
+  }
+  return heads.every(([s, e]) => {
+    if (s >= doubt) return false;
+    const at = spans.findIndex(([open, close]) => open < s && close >= e);
+    if (at < 0 || (spans[at][3] && m[spans[at][0]] === '"')) return false;
+    return spans.slice(0, at + 1).every((sp) => sp[2]);
+  });
+}
+// (#359 rev 4 item 3) The stand-down above is no use when what the line runs is only known at run time: `for 1` / `for argv` bind `$1 $@ $* $argv`, which a later word can spell
+// (`set -- safe; for argv in ude; do :; done; rm -rf ~/.cla$1/pipeline` in zsh). Any run-time part in the argv or env words of a command that is not read-only (a cd counts as one here), in a redirect
+// target or a wrapper's own output file (`time -o`, `script`) and its directory, or in a word naming a script the line runs keeps the refusal.
+function loopStandDownUnsafe(cmds, ctx) {
+  return cmds.some((c) => {
+    const words = [...(isReadOnly(c, ctx) && !CD_CMDS.has(baseOf(c.argv[0] ?? '')) ? [] : [...c.argv, ...Object.values(c.env ?? {})]), ...(c.redirects ?? []).map((r) => r.target ?? ''), ...(c.wrapperOuts ?? []).flatMap((o) => [o.target ?? '', o.chdir ?? '']), scriptFileOf(c.argv)?.file ?? ''];
+    return words.some((w) => runTime(String(w)));
+  });
 }
 function loopNameRefused(cmds) {
   return cmds.some((c) => {
@@ -2678,13 +2736,26 @@ const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spa
   || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w)))
   || plainCd(c) // (R1-B1 #1621: a plain `cd DIR` evaluates nothing, so `cd DIR && rg 'let '` keeps its quoted word masked)
   || ['uniq', 'jq'].includes(bareName(c.argv[0])) || (bareName(c.argv[0]) === 'sort' && !c.argv.some((w) => /^--c(?:o|=|$)/.test(w)))); // (#1637; R1-B2: `--check` runs nothing)
-// The quoted spans of `s` as [open, close, quote] triples (each quote jumps to the next same character), or null when a quote is unpaired.
+// The quoted spans of `s` as [open, close, quote] triples, or null when a quote is unpaired. #1672: escape-aware as the shell is: outside quotes and inside double quotes a backslash escapes (skips) the next character, inside single quotes nothing does
+// (`-e "<<\"EOF"` is ONE span). R1-B1: an ANSI-C body (`$'` outside quotes) is scanned with its backslash escapes, as the shell reads it (`-e $'\t<<'` is one span); an unterminated one, or a `$'` right after another `$` (`$$'`: is it
+// the pid and a plain quote, or an ANSI-C quote?), returns null, so every caller fails closed. The `$` stays in the unquoted text, so maskQuotedLet and arithView still give the line up.
 function quoteSpans(s) {
   const spans = [];
   for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') { i++; continue; }
+    if (s[i] === '$' && s[i + 1] === "'") {
+      if (s[i - 1] === '$') return null;
+      let j = i + 2;
+      for (; j < s.length && s[j] !== "'"; j++) if (s[j] === '\\') j++;
+      if (j >= s.length) return null;
+      spans.push([i + 1, j, "'"]);
+      i = j;
+      continue;
+    }
     if (s[i] !== "'" && s[i] !== '"') continue;
-    const j = s.indexOf(s[i], i + 1);
-    if (j < 0) return null;
+    let j = s.indexOf(s[i], i + 1);
+    if (s[i] === '"') for (j = i + 1; j < s.length && s[j] !== '"'; j++) if (s[j] === '\\') j++;
+    if (j < 0 || j >= s.length) return null;
     spans.push([i, j, s[i]]);
     i = j;
   }
@@ -3764,15 +3835,15 @@ const SUBST_TEXT = /[`]|\$\(/;
 // R3-F1: zsh (the shell of the Bash tool here) does not split an unquoted name, so the caller reads the words BOTH ways (split = true / false) and calls the line a dry run only when both readings agree. The text of a
 // backtick or $( ) substitution is never cut up (what it prints is only known at run time: no dry run). R3-B1: the shell splits on space, tab and newline only (no \s: U+00A0 is no blank to it).
 function rsyncOperands(words, ctx, quoted, split = true) {
-  const items = []; // [as written (or the piece), as expanded]
-  for (const w of words.slice(1)) {
+  const items = []; // [as written (or the piece), as expanded, the index of its word]
+  for (const [n, w] of words.slice(1).entries()) {
     if (ctx.budget) checkDeadline(ctx.budget);
-    if (!RUNTIME_PART.test(w)) { items.push([w, w]); continue; }
+    if (!RUNTIME_PART.test(w)) { items.push([w, w, n]); continue; }
     const e = expandRefs(w, ctx);
-    if (e === w || quoted?.has(w)) items.push([w, e]);
-    else if (!split) { if (e !== '') items.push([w, e]); } // (zsh keeps the value whole, and drops an empty unquoted one)
-    else if (SUBST_TEXT.test(e)) items.push([w, e]);
-    else for (const piece of e.split(/[ \t\n]+/)) if (piece !== '') items.push([piece, piece]);
+    if (e === w || quoted?.has(w)) items.push([w, e, n]);
+    else if (!split) { if (e !== '') items.push([w, e, n]); } // (zsh keeps the value whole, and drops an empty unquoted one)
+    else if (SUBST_TEXT.test(e)) items.push([w, e, n]);
+    else for (const piece of e.split(/[ \t\n]+/)) if (piece !== '') items.push([piece, piece, n]);
   }
   const pos = [];
   const expanded = [];
@@ -3780,10 +3851,12 @@ function rsyncOperands(words, ctx, quoted, split = true) {
   let filesFrom = false;
   let relative = false; // (#464: the last of -R / --relative and --no-relative / --no-R wins; one that holds a substitution is only known at run time, so it sets and never clears)
   const maybe = new Set(); // (#465: the operands that follow an unknown or ambiguous long option: its value, or an operand, as far as can be told)
+  const values = new Set(); // (R1-B2 of #1693: the indexes of the words an option takes as its value)
   let after = false;
   let rest = false;
   for (let i = 0; i < items.length; i++) {
     const [w, e] = items[i];
+    const takeNext = () => { if (++i < items.length) values.add(items[i][2]); };
     const unsure = after; // (this word follows an unknown or ambiguous long option: it is never read as a dry-run flag, and it may be an operand)
     after = false;
     if (!rest && e === '--') { rest = true; continue; }
@@ -3793,19 +3866,19 @@ function rsyncOperands(words, ctx, quoted, split = true) {
         const eq = e.indexOf('=');
         const o = eq < 0 ? e.slice(2) : e.slice(2, eq);
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
-        if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) i++; } // (its value is the next word)
+        if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) takeNext(); } // (its value is the next word)
         else if (o === 'dry-run' && eq < 0 && !sub && !unsure) dry = true;
         else if (eq < 0 && o.length >= 3 && 'relative'.startsWith(o)) relative = true; // (#464: `--rel` is only relative)
         else if (eq < 0 && !sub && (o === 'no-R' || (o.length >= 6 && 'no-relative'.startsWith(o)))) relative = false;
         else if (eq < 0) { // (#465: rsync takes any unambiguous abbreviation, `--timeo 30`, `--exclud x`)
           const kind = rsyncLongKind(o);
-          if (kind === 'value') i++; // (the next word is its value, an option-looking one included)
+          if (kind === 'value') takeNext(); // (the next word is its value, an option-looking one included)
           else if (kind === null) after = true; // (unknown or ambiguous: the next word may be its value AND an operand, never a dry-run flag)
         }
       } else {
         for (let j = 1; j < e.length; j++) { // (linear: a cluster is read once, up to its first value letter)
           const ch = e[j];
-          if (RSYNC_VALUE_SHORT.has(ch)) { if (j === e.length - 1) i++; break; }
+          if (RSYNC_VALUE_SHORT.has(ch)) { if (j === e.length - 1) takeNext(); break; }
           if (!/[A-Za-z0-9@ \t\n-]/.test(ch)) break; // (a word held whole by zsh may hold the shell's blanks, `-a -n`; any other character, a U+00A0 included, is no option letter: no dry run in it)
           if (ch === ' ' || ch === '\t' || ch === '\n') { if (!sub && !unsure) dry = true; break; } // (#460: zsh passes `-a -n` as ONE word, and a cluster that reaches a blank before a value letter is a usage error: rsync writes nothing, as bash's real dry run does)
           if (ch === 'n' && !sub && !unsure) dry = true;
@@ -3818,7 +3891,9 @@ function rsyncOperands(words, ctx, quoted, split = true) {
     pos.push(w);
     expanded.push(e);
   }
-  return { pos, expanded, dry, filesFrom, relative, maybe };
+  // own: the words that may be an option of rsync: all but a quoted word that is an option's value, on its own (`--exclude "$P"`) or attached (`--exclude="$P"`): one argument whatever it holds
+  const own = words.slice(1).filter((w, n) => !(quoted?.has(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value')));
+  return { pos, expanded, dry, filesFrom, relative, maybe, own };
 }
 
 // R4-B1 / item 6 (#288): rsync's options as the shell passes them. A same-line name is replaced by its value (`D=--delete; rsync -a "$D" SRC ~/`) and a value that holds blanks is several words; a word that
@@ -4005,6 +4080,13 @@ const PROC_KEYWORDS = String.raw`(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*`;
 // (#1655: a `]]` / `}` is a closing word only when it is in command position itself (after a separator: `{ true; }`) or follows a blank or a `\<newline>` after ANY `[[` / `{` opened in command position (`[[ -f x ]]`, the zsh `{ echo a }`). The body between opener and closer is not read: quoting and nesting hide the real closer from a regex (`${a:- }`, `*" } "*`, `$(awk '{ print $1 } END …')`, a nested `{ [[ -f x ]] && true }`), and a miss is the unsafe side (a case unseen, a carried name missed) while an over-read only refuses an odd line.
 // A `]]` that is only an argument, with no opener before it (`printf '%s\n' ]] if case notes`), closes nothing, so the `if case` after it opens no case)
 const PROC_CLOSER = String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})|(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*(?:\[\[|\{)[^]*(?:[ \t]|\\\r?\n)))(?:\]\]|\})`;
+// (#1680: the loop reader's second look at a `case` that PROC_CLOSER let open, read on testShadow's text, where quoted text, `$(…)`, comments, here-document bodies, `${…}` and `\`-escaped characters are blanked.
+// There a `]]` closes a test only after a `[[` whose text up to it holds no `;` and no lone `&` before its first `(` or after its last `)` (one reading per text: a `(…)*` of groups backtracks exponentially): bash and zsh refuse both in a test, so in `[[ -n $s ]] || continue; printf '%s\n' ]] if case notes`
+// the printed `]]` closes nothing and `if case` opens no case. A `}` is read as PROC_CLOSER reads it (a brace group holds `;`). The `[[` may follow a chain of closing words and keywords, as loopCaseAfter reads one (`} then if [[ … ]]`).
+// (#1680 R1-B3: the body never holds a standalone `]]` that ends a test: a blank-preceded `]]` followed by blanks and `&&` / `||` / `|` or a newline (R2-B3: no `-X` operand exception: `[[ $stage == -d ]]` ends at its first `]]`). So `[[ -n $s ]] || continue<newline>printf '%s\n' ]] if case notes` pairs the printed `]]` with no finished test. Newlines inside a test are otherwise valid in zsh, so the body may cross them.)
+// Read only for a `case` that no closer-free reading admits (LOOP_FREE_CASE), so it can refuse only a case that PROC_CLOSER alone let open through a `]]` / `}`: a `case` in plain command position never meets the blanking, whatever `${…}`, `$[…]` or a bare `{` sits before it)
+const PROC_TEST_END = String.raw`(?!(?<=[ \t\n])\]\](?=(?:[ \t]|\\\r?\n)*(?:&&|\|\|?|\n)))`;
+const PROC_TEST_CLOSER = String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})(?:\]\]|\})|(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*(?:\[\[|\{)[^]*(?:[ \t]|\\\r?\n))\}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*\[\[(?:(?:${PROC_TEST_END}[^;&]|&&)*|(?:${PROC_TEST_END}[^;&(]|&&)*\([^]*\)(?:${PROC_TEST_END}[^;&)]|&&)*)(?:[ \t]|\\\r?\n))\]\])`;
 const PROC_AFTER_CLOSING = String.raw`(?:${PROC_CLOSER}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac))(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
 const PROC_CASE = new RegExp(String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS}|${PROC_AFTER_CLOSING}))case\s`, 'y');
 // (#1558: the same command position after the newline that ends a comment, which PROC_BREAK misses when a `\` ends the comment: `# note \<nl> if case …` opens a case as `; if case …` does; #1625: a chain of closing words may start there too: `# note \<nl> fi if case …`)
@@ -4190,13 +4272,54 @@ function quoteLevels(text, literal) {
   return level;
 }
 // (#1656: the loop reader reads its separators, gaps and keyword chains as the `$(…)` reader does: an escaped newline is no separator (PROC_BREAK) and a `\<newline>` is a blank (PROC_BLANKS), so after `rg -l \<nl> fi if case notes` the `fi` is an argument and in `; \<nl>done` the `done` is real. The newline that ends a comment ending in `\` is a boundary again: carriedLoopNames blanks that `\` before reading (R1-B2). #1655: a `]]` / `}` closing word is read as PROC_CLOSER reads it)
-const LOOP_TOKENS = new RegExp(String.raw`(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})(done)(?=$|[\s;&|)<>'\"\`])|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac)(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+))(case)\s|(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})(esac)(?=$|[\s;&|)<>'\"\`])`, 'g');
+const loopCaseAfter = (closer) => String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*|${closer}(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${closer}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac)(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+))`;
+const LOOP_TOKENS = new RegExp(String.raw`(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})(done)(?=$|[\s;&|)<>'\"\`])|${loopCaseAfter(PROC_CLOSER)}(case)\s|(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})(esac)(?=$|[\s;&|)<>'\"\`])`, 'g');
+const LOOP_FREE_CASE = new RegExp(String.raw`${loopCaseAfter('(?!)')}case\s`, 'y'); // (a `case` after a separator / keyword chain or a fi / done / esac chain, with no closing word to pair)
+const LOOP_TEST_CASE = new RegExp(String.raw`${loopCaseAfter(PROC_TEST_CLOSER)}case\s`, 'y');
+// (#1680: the loop text `loose` (from `off` in the full text) as LOOP_TEST_CASE reads it, same length: each character outside the loop's own quoting level `own`, each one that opens a frame (a quote, a `$(`, a comment's `#`),
+// each `\`-escaped character (not a `\<newline>`, which PROC_BLANKS reads), each `${…}` and each `$[…]` becomes `_`, so only the separators the shell itself sees at the loop's level are left)
+// (One pass each: `starts` is the set of frame starts of the whole text, built once per call; a `{` that is no `${` and a `}` that closes none are kept, an unclosed `${` or `$[` blanks nothing.
+// The `${…}` pass reads the characters before the frame starts are blanked, and the `{` after a `$` as written: quoteLevels gives that `{` a level of its own)
+function testShadow(loose, off, level, own, starts) {
+  const chars = loose.split('');
+  for (let k = 0; k < chars.length; k++) {
+    if (level[off + k] !== own) chars[k] = '_';
+    else if (chars[k] === '\\' && k + 1 < chars.length && !/^\r?\n/.test(loose.slice(k + 1, k + 3))) { chars[k] = '_'; chars[++k] = '_'; }
+  }
+  const open = []; // the open braces: the index of a `${`, -1 for any other `{`
+  let dollars = 0; // how many of them are `${`: an outermost `${…}` is blanked at its own `}`, the ones it holds with it
+  // (R3: the pairing is untrustworthy once a `}` is hidden from it (a `}` of another quoting level inside an open `${`: the ' #' of `${a%% #*}` reads as a comment) or a bare `{` is pushed inside an open `${` (`${a#{}`): a later `}` then
+  // closes the span too wide or never. `unclean` is the index of the first such `${` (or one still open at the end): the caller counts every case after it as the loop reader did before the second look, never refuses on a shadow it cannot trust)
+  let unclean = Infinity;
+  const firstDollar = () => open.find((o) => o >= 0);
+  for (let k = 0; k < chars.length; k++) {
+    if (chars[k] === '$' && loose[k + 1] === '{') { open.push(k); dollars++; k++; }
+    else if (chars[k] === '{') { if (dollars) unclean = Math.min(unclean, firstDollar()); open.push(-1); }
+    else if (chars[k] === '}' && open.length) {
+      const from = open.pop();
+      if (from >= 0 && --dollars === 0) chars.fill('_', from, k + 1);
+    } else if (loose[k] === '}' && dollars && level[off + k] !== own) unclean = Math.min(unclean, firstDollar());
+  }
+  if (dollars) unclean = Math.min(unclean, firstDollar());
+  // (`$[…]` is zsh's old arithmetic form: its `&` and `;` are no separators; nested `[` `]` are counted)
+  for (let k = 0; k < chars.length; k++) {
+    if (chars[k] !== '$' || loose[k + 1] !== '[') continue; // (read `[` as written: quoteLevels gives it a level of its own, as it does a `${`'s `{`)
+    let nest = 1;
+    for (let j = k + 2; j < chars.length; j++) {
+      if (chars[j] === '[') nest++;
+      else if (chars[j] === ']' && --nest === 0) { chars.fill('_', k, j + 1); k = j; break; }
+    }
+  }
+  for (let k = 0; k < chars.length; k++) if (starts.has(off + k)) chars[k] = '_';
+  return { text: chars.join(''), unclean };
+}
 export function carriedLoopNames(text) { // (exported for test/guard-files-order-76.test.mjs, which reads the loop and `$(…)` readers directly; #1673)
   const out = new Set();
   const found = [...text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)];
   if (found.length > MAX_CARRIED_LOOPS) return null;
   let tokens = 0;
   const literal = new Uint8Array(text.length);
+  let starts = null;
   const level = found.length ? quoteLevels(text, literal) : null;
   // (#1487 R3-B1/F1: a `for` written in here-document text is printed, not run: it opens no loop, so its quoted `for example in` and its printed `done` cannot make a later assignment look loop-carried.
   // Its keywords need no filter of their own: they sit at the body's level, never at a real loop's own level. Text inside a `$(` / backtick of an unquoted body has a level of its own and still counts)
@@ -4207,6 +4330,7 @@ export function carriedLoopNames(text) { // (exported for test/guard-files-order
     // (R1-B2: the `\` that ends a comment is comment text, so its newline ends the command: read it as a plain newline, same length)
     const loose = rest.replace(/\\(?=\r?\n)/g, (b, k) => (!literal[off + k] && text[level[off + k]] === '#' ? ' ' : b));
     const reads = new Set();
+    let shadow = null;
     let depth = 0;
     let cases = 0;
     // (#1386 R1-B4: a `done` closes the loop only at the loop's own quoting level, so the word in `echo "phase complete; done"` does not; inside a `case`, a `done` followed by `)` or `|`
@@ -4221,7 +4345,14 @@ export function carriedLoopNames(text) { // (exported for test/guard-files-order
       const own = !(t[3] || t[4] || t[5] || t[6]) || level[off + t.index] === level[m.index];
       if ((t[5] || t[6]) && inArrayLiteral(rest, t.index, level, off)) continue;
       if (t[3]) { if (own) depth++; }
-      else if (t[5]) { if (own && !caseIsPattern(rest, t.index + t[0].length - 1)) cases++; }
+      else if (t[5]) {
+        if (!own || caseIsPattern(rest, t.index + t[0].length - 1)) continue;
+        LOOP_FREE_CASE.lastIndex = t.index;
+        if (LOOP_FREE_CASE.test(loose)) { cases++; continue; }
+        shadow ??= testShadow(loose, off, level, level[m.index], (starts ??= new Set(level)));
+        LOOP_TEST_CASE.lastIndex = t.index;
+        if (t.index > shadow.unclean || LOOP_TEST_CASE.test(shadow.text)) cases++; // (R3: after a `${` the shadow could not pair, its blanking cannot be trusted: read the case as the loop reader did before the second look)
+      }
       else if (t[6]) { if (own && cases > 0) cases--; }
       else if (t[4]) {
         if (!own) continue;
@@ -6535,7 +6666,15 @@ function evaluateBashForFilesFrame(command, opts) {
   const LOOP_NAME_REASON = 'a loop variable that is a positional parameter, argv, or a subscripted name cannot be followed by the guard; use a plain name';
   if (loopNameRefused(cmds)) return deny(LOOP_NAME_REASON);
   // (#746 A': the text pass also reads quoted SQL whose line starts with `select`; the refusal stays, it says how to pass such text)
-  if (loopNameRefusedText(raw, cmds)) return deny(`${LOOP_NAME_REASON}. If this is SQL or other text inside quotes whose line starts with select / for / foreach, pass it from a file instead (e.g. -f query.sql).`);
+  // (#359, owner decision 2026-12-18: the same refusal stands down for a header inside a provably literal quoted argument when nothing on the line can reach a protected path; the last part of that
+  // judgement waits for insideRoot / protectedAnywhere below, which decide it: no verdict is given on this line before then)
+  let loopHeld = null;
+  const loopText = loopTextHeaders(raw, cmds);
+  if (loopText.heads.length > 0) {
+    const loopMsg = `${LOOP_NAME_REASON}. If this is SQL or other text inside quotes whose line starts with select / for / foreach, pass it from a file instead (e.g. -f query.sql).`;
+    if (opts._writesOnly === true || !loopHeadersLiteral(loopText) || loopStandDownUnsafe(cmds, ctx)) return deny(loopMsg);
+    loopHeld = loopMsg;
+  }
   // prose flags: what a commit message, PR body or test name says is not a reference (the values come out of every scan)
   const prose = new Map(cmds.map((c) => [c, proseWords(c.argv)]));
   const proseValues = [...prose.values()].flatMap((p) => p.values);
@@ -6941,6 +7080,8 @@ function evaluateBashForFilesFrame(command, opts) {
   // (post-push 3 of #288) protectedInRaw reads the line with prose values (a commit message, a PR body) masked out: right for the prose exemption itself (a literal mention in a message stays allowed: `unaccounted` below).
   // A gate about a name resolved at RUN TIME ($_ / ${_} carry the last word of the previous command, which may be that prose value; a scan cut short) reads the UNMASKED line too: protectedAnywhere.
   const protectedAnywhere = protectedInRaw || m.rawHit(raw, dirs);
+  // (#359) the held loop refusal: kept when the line can reach a protected path or names a file that can declare hooks (the stripped view spells `.cl""aude` and `e''cho` as written without quotes)
+  if (loopHeld !== null && (insideRoot || protectedAnywhere || m.rawHit(raw.replace(/['"\\]/g, ''), dirs) || HOOK_SURFACE_TEXT.test(raw) || cmds.some((c) => [...c.argv, ...Object.values(c.env ?? {}), ...(c.redirects ?? []).map((r) => r.target ?? ''), ...(c.wrapperOuts ?? []).map((o) => o.target ?? '')].some((w) => HOOK_SURFACE_TEXT.test(String(w)))))) return deny(loopHeld);
 
   // The PowerShell tool only, decided once for the whole line (R10-B1 / F1 / F3): the commands the Bash parser cut the line into are not what PowerShell runs when the text holds anything PowerShell reads
   // differently, so neither a command's read-only judgement nor the destination-only filter of cp / rsync / install (which never asks it) can be relied on. A line that names a protected path (in the raw text,
@@ -7597,6 +7738,11 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return false;
   };
+  // an rsync that surely only previews (see the home check below for the conditions; R1-B2 of #1693: a quoted option value only known at run time is no option word)
+  const rsyncDryRun = (c) => [true, false].every((split) => {
+    const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
+    return r.dry && !rsyncFlags([c.argv[0], ...r.own], ctx, c.raw).unknown;
+  }) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx);
   // The ordinary (short) path: a command that is not read-only and is given home or a parent of it as an operand (the command name itself is no operand: the parser reports the code of a glob
   // qualifier, `out(/)`, as a command named `/`). Read-only commands on home stay allowed (`ls ~`, `du -sh ~`, `find ~ -name x`), and a file directly in home is no ancestor. cp / install into home write
   // DIR/basename(SRC), which the scan below judges; rsync --delete into home or a parent of it also removes whatever the source lacks, the protected tree included.
@@ -7648,7 +7794,7 @@ function evaluateBashForFilesFrame(command, opts) {
         if (!f.del && !f.rm && !f.unknown) return false;
         // #460: a dry run (both readings of the words agree) deletes nothing at the destination and removes no source
         // (#478 R1-B2 / R1-F2: not when rsyncFlags cannot tell the words (a custom IFS, a run-time word before the -n); R1-F1: nor when a name that makes the flag may not hold it at run time)
-        if (!f.unknown && [true, false].every((split) => rsyncOperands(wordsOf(c), ctx, c.quotedWords, split).dry) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx)) return false;
+        if (rsyncDryRun(c)) return false;
         // R5-F2: --delete removes what the source lacks at the destination, --remove-source-files removes the sources; rsync permutes its options, so the last word can be the value of one
         // (`rsync -a --delete SRC ~/ --timeout 30`): with either flag, known or not, EVERY word (a positional or an option's value) is judged as a possible destination
         return operandsOf(c).some(hit);
@@ -7675,11 +7821,18 @@ function evaluateBashForFilesFrame(command, opts) {
   const arith = protectedAnywhere ? arithView(raw, cmds, ctx) : '';
   // R1-B1 (#1660): the second look (quotes stripped) is skipped when the parse is complete and EVERY command is a no-evaluator (the same test maskQuotedLet applies): `rg -w 'let' "$HOME/…"` gives the mask up on the `$`, but no command can run the word, so it is data. eval / bash -c / a quoted `let` command word are never no-evaluators, so they keep the look.
   // R2-B1: the `<<` / `<(` / `>(` test looks only OUTSIDE quoted spans (`rg -F -e 'let' -e '<<' DIR` searches for the literal text, quoteSpans); an unpaired quote (quoteSpans null) keeps the gate off, so it fails closed.
-  // R3-B1: a raw line with no such marker at all never runs the scan (quoteSpans ignores backslashes, so `rg -F -e 'let' -e \" DIR` reads as unpaired and would switch the gate off for a plain search).
+  // R3-B1: a raw line with no such marker at all never runs the scan (#1672: quoteSpans is escape-aware now, so `rg -F -e 'let' -e \" DIR` pairs up; the shortcut stays, it saves the scan and an ANSI-C `$'` null can never switch the gate off for a line with no marker).
   const quotedSpans = /<<|[<>]\(/.test(raw) ? quoteSpans(raw) : [];
   const outsideQuotes = quotedSpans && quotedSpans.reduceRight((s, [a, b]) => s.slice(0, a) + ' ' + s.slice(b + 1), raw);
-  const noEvaluators = outsideQuotes != null && !/<<|[<>]\(/.test(outsideQuotes) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => evaluatesNoText(c, ctx));
-  if (protectedAnywhere && ((listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arith) || (!noEvaluators && ARITH_SECOND_LOOK.test(arith.replace(/['"\\]/g, ''))))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
+  const fullyParsed = outsideQuotes != null && !/<<|[<>]\(/.test(outsideQuotes) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0;
+  const noEvaluators = fullyParsed && cmds.every((c) => evaluatesNoText(c, ctx));
+  // #1669: on a fully parsed line with no heredoc / process substitution outside quotes the second look reads each command that can evaluate its words on its OWN text (c.raw, with the node -e program rewrite of arithView), not the whole line: `rg -w 'let' DIR || true` and `… | awk -F: '{print $1}'` hold the prose word only in a no-evaluator's text.
+  // A command with no raw text, or any line that is not fully parsed, keeps the whole-line look (fail closed). A let hidden in an evaluating command (eval / sh -c / a quoted `let` word) or in a substitution inside a searcher's argument (its own command, depth > 0, so no no-evaluator) is still on its own look.
+  const evaluating = fullyParsed ? cmds.filter((c) => !evaluatesNoText(c, ctx)) : [];
+  const secondLook = !protectedAnywhere || noEvaluators ? false : fullyParsed && evaluating.every((c) => typeof c.raw === 'string' && c.raw !== '')
+    ? evaluating.some((c) => ARITH_SECOND_LOOK.test(arithView(c.raw, cmds, ctx).replace(/['"\\]/g, '')))
+    : ARITH_SECOND_LOOK.test(arith.replace(/['"\\]/g, ''));
+  if (protectedAnywhere && ((listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arith) || secondLook)) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
 
   const winAncestor = (c) => c.raw.includes('\\') && m.ancestorRaw(rawOfCmd(c));
   // Why: in a rerun that assumes the directory (after a cd only known at run time) every relative word resolves inside the assumed protected directory (`npm`, `test`), so a word counts only when it can name
@@ -7725,6 +7878,7 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   const rsyncEmptiesHolder = (c, f) => {
     if (tooMany || opts._writesOnly === true) return false;
+    if (rsyncDryRun(c)) return false; // (#1664: a preview deletes nothing)
     if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, dirs, 'holder'));
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);

@@ -2427,6 +2427,38 @@ test('#1637 prose let / local / typeset words in quoted read-only arguments, sor
   assert.match(r2.reason, /arithmetic context/);
 });
 
+// cp #1669: failure caught = a harmless search refused as "holds an arithmetic context" because the quote-stripped second look read the WHOLE line as soon as ONE command was no no-evaluator (`rg -w 'let' DIR || true`, `| awk -F: …`, `| sed -n …`, `| node -e …`):
+// the quoted prose word was judged as if the awk / sed / node stage could run it. The second look now reads each non-no-evaluator command on its own text, so only a command that can evaluate its words is looked at.
+// cp #1672: failure caught = `rg -F -e 'let' -e "<<\"EOF" DIR` refused: quoteSpans ignored backslashes, so the escaped `\"` closed the double-quoted span, the last `"` read as unpaired and the gate failed closed.
+test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped quote stays allowed; a let hidden in an evaluating command keeps the refusal', () => {
+  const P = '~/.claude/pipeline/lib';
+  for (const cmd of [
+    `rg -w 'let' ${P} || true`, `rg -w 'let' ${P} | awk -F: '{print $1}' | sort | uniq -c`, `grep 'local' -ri ${P} | sed -n '1,40p'`, `rg -w 'let' ${P} | node -e 'process.stdin.pipe(process.stdout)'`,
+    // (#1672: an escaped quote inside a double-quoted search word is part of the word; the `<<` stays inside the quoted span)
+    `rg -F -e 'let' -e "<<\\"EOF" ${P}`, `rg -F -e 'let' -e \\" ${P}`,
+    // (R1-B1: a closed ANSI-C search word holding `<<` is one quoted span, read with its backslash escapes)
+    `rg -F -e 'let' -e $'\\t<<' ${P}`, `rg -F -e 'let' -e $'a\\'<<' ${P}`,
+    // (the escaped quote does not end the ANSI-C body: ` <<EOF` is part of rg's search word, as the shell reads it)
+    `rg -e $'\\' <<EOF' -e 'let' ${P} | awk 1`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `eval 'let' x=1; cat ${P}`, `rg -w 'let' ${P}; eval 'let' x=1`, `rg -w 'let' ${P} | bash -c 'l''et x=1'`, `rg 'let' ${P} && sh -c "integer n=y"`, `rg -w 'let' ${P}; eval 'typeset' -i n=y`,
+    `rg 'let x' ${P} | awk '{print}'`,
+    // (a let hidden in a substitution inside a searcher's argument is still looked at)
+    `rg "$(eval 'let' x=1)" ${P}`,
+    // (an unquoted heredoc keeps the whole-line look)
+    `rg -w 'let' ${P} | awk 1 <<EOF`,
+    // (#1672: the escaped quote no longer swallows a following evaluator; the ANSI-C row is refused because its `<<EOF` sits outside every quoted span, which keeps the whole-line look)
+    `rg -F -e "<<\\"EOF" ${P}; eval 'let' x=1`, `rg $'\\'' -e 'let' ${P} | awk 1 <<EOF`,
+    // (R1-B1: an unterminated ANSI-C body or a `$$'` opener keeps the scan null, so the whole-line look stays)
+    `rg -F -e 'let' -e $'<< ${P}`, `rg -F -e 'let' -e $$'<<' ${P}`,
+  ]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /arithmetic context/, cmd);
+  }
+});
+
 // cp #1642: failure caught = a read-only search whose quoted pattern mentions a shell example (`rg -F "example: bash -c 'let x=1'" "$HOME/.claude/pipeline"`) refused as "holds an arithmetic context":
 // the `$` of `$HOME` turned the #1603 prose mask off for the whole line. A literal `$HOME/` / `${HOME}/` is the home folder, as ~ is (see the R19 home rule); any other expansion still keeps the refusal.
 // cp #1649: `bash -o 'pipefail' -c 'let x=1'` (a quoted option value before -c) must reach the same arithmetic rule as the unquoted spelling.
@@ -2537,6 +2569,18 @@ test('#1648 ruby -E / --encoding takes its value and the script after it is judg
   for (const cmd of ['ruby -cE UTF-8 bad.rb', 'ruby -c -E UTF-8 bad.rb', 'cat bad.rb | ruby -cE UTF-8', 'ruby -cEUTF-8 bad.rb', 'ruby -wcEUTF-8 bad.rb', 'ruby -wcE UTF-8 bad.rb', 'cat bad.rb | ruby -cEUTF-8', 'cat bad.rb | ruby -wcEUTF-8']) assert.equal(bash(cmd, opts), 'allow', cmd);
   // (the protected path in the inline rows above is refused by its own text; these pipe rows are what tell inline code from a stdin program: inline code reads no program from the pipe, so a clean one passes)
   for (const cmd of ['cat bad.rb | ruby -E UTF-8 -e "puts 1"', 'cat bad.rb | ruby -wE UTF-8 -e "puts 1"', 'cat bad.rb | perl -E "say 1"', 'cat bad.rb | perl -wE "say 1"']) assert.equal(bash(cmd, opts), 'allow', cmd);
+});
+
+// cp #1662: failure caught = ruby's other long options that take the next word (`--disable gems`) were read as plain flags, so their value was taken for the script and the real script was never judged.
+test('#1662 a ruby long option with a separate value is skipped with its value: the script after it is judged, and with no script the program is read from stdin', () => {
+  const files = { '/repo/ok.rb': 'puts 1', '/repo/bad.rb': "File.write('/home/u/.claude/settings.json', '{}')" };
+  const opts = { existsSync: (p) => p in files, readText: (p) => files[p] ?? null };
+  for (const o of ['--disable gems', '--enable gems', '--external-encoding UTF-8', '--internal-encoding UTF-8', '--source-encoding UTF-8', '--parser prism', '--backtrace-limit 3', '--crash-report x.log', '--disable-gems', '--disable=gems']) {
+    assert.equal(bash(`ruby ${o} ok.rb`, opts), 'allow', `ruby ${o} ok.rb`);
+    assert.equal(bash(`ruby ${o} bad.rb`, opts), 'deny', `ruby ${o} bad.rb`);
+    assert.equal(bash(`cat bad.rb | ruby ${o}`, opts), 'deny', `cat bad.rb | ruby ${o}`);
+    assert.equal(bash(`cat bad.rb | ruby ${o} -e "puts 1"`, opts), 'allow', `cat bad.rb | ruby ${o} -e`);
+  }
 });
 
 // cp #1620 (CodeQL on #1618), #1627: failure caught = the digit grammar split a run of `0`s every possible way, so `-000…0x` (30 zeros) took ~20 s per match, past the hook timeout, which lets the command through.
@@ -2750,6 +2794,11 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
     'rsync -a --delete .setup/ /tmp/backup/', // the holder is only read
     'rsync -a /tmp/src/ .setup/', // no deletion flag: copies in, removes nothing
     'rsync -a --delete /tmp/empty/ ~/work/',
+    // #1664: failure caught = a preview that deletes nothing was refused as the deletion it previews
+    'rsync -an --delete /tmp/empty/ .setup/', 'rsync -a --dry-run --delete /tmp/empty/ .setup/', 'rsync -a --delete /tmp/empty/ .setup/ -n', 'rsync -an --remove-source-files .setup/ /tmp/out/',
+    'N=-n; rsync -a --delete $N /tmp/empty/ .setup/',
+    // (R1-B2 of #1693: a quoted option value only known at run time cannot undo the preview)
+    'rsync -an --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -an --delete --exclude="$PATTERN" /tmp/empty/ .setup/', 'rsync -a --delete --exclude "$PATTERN" -n /tmp/empty/ .setup/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // cp #1668: a source with no trailing slash is synced into DEST/basename(SRC), and --delete clears only inside it, so `rsync -a --delete /tmp/assets .` leaves .setup/ alone
   for (const cmd of [
@@ -2770,6 +2819,14 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
     // (an option that makes rsync write outside DEST/basename(SRC), or one that is not known plain)
     ...['--backup-dir=.setup', '--backup-dir .setup', '--backup-d=.setup', '-b --suffix=x', '--partial-dir=.setup', '-P', '--temp-dir=.setup', '-T .setup', '-K', '-aK', '--write-batch=.setup/x', '--delete-missing-args']
       .map((o) => `rsync -a --delete ${o} /tmp/memory-sync.sh .`),
+    // (#1664: words that are no sure preview: an option's value, a name that may be empty, words only known at run time)
+    'rsync -a --delete --exclude -n /tmp/empty/ .setup/', '[ -n "$DRY" ] && N=-n; rsync -a --delete $N /tmp/empty/ .setup/', 'rsync -a --delete $(cat opts) -n /tmp/empty/ .setup/',
+    'rsync -an --delete /tmp/empty/ .setup/ && rsync -a --delete /tmp/empty/ .setup/', // the preview, then the real run
+    'rsync -a --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -a --delete --exclude $PATTERN -n /tmp/empty/ .setup/', // (no preview; an unquoted value may be no word, so --exclude takes the -n)
+    'rsync -a --delete --exclude --exclude "$X" -n /tmp/empty/ .setup/', // (the second --exclude is the value of the first, so "$X" is a word of its own)
+    // (R1-B1, R2-B1, R2-B2, R2-F1 of #1693: --delay-updates deletes nothing, but failure caught = without its --del… reading a source that holds a file (or a dangling link) named like the link target, one that an
+    // earlier command fills, or a folder synced into home, replaced the protected script. Allowing the harmless ones is #1665.)
+    'rsync -a --delay-updates /tmp/src/ .setup/', 'tar -xf b.tar -C /tmp/stage && rsync -a --delay-updates /tmp/stage/ .setup/', 'rsync -a --delay-updates /tmp/claude-memory ~/',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
@@ -3080,10 +3137,13 @@ const withFiles746 = (files) => ({ existsSync: (p) => p in files, readText: (p) 
 
 // A'. Failure caught: the refusal of a quoted SQL line that starts with `select` says nothing about how to pass it, so the user is left guessing (the refusal itself is the R14 rule and stays).
 test('#746 A\': a loop-name refusal read from text carries the -f hint; one read from the parser does not; both are still refused', () => {
-  const sql = verdictOf('supabase db query --read-only --remote=R "with x as (\nselect 1\n) select 1"');
+  // (#359, owner decision 2026-12-18: the same SQL in literal double quotes stands down; one with a `$X` in the quotes is not provably literal, so it keeps the refusal and its hint)
+  const sql = verdictOf('supabase db query --read-only --remote=R "with x as (\nselect 1, $X\n) select 1"');
   assert.equal(sql.decision, 'deny');
   assert.match(sql.reason, /a loop variable that is a positional parameter/);
   assert.match(sql.reason, /pass it from a file instead \(e\.g\. -f query\.sql\)/);
+  const literal = verdictOf('grep -c "with x as (\nselect 1\n) select 1" notes.sql');
+  assert.equal(literal.decision, 'allow', 'literal quotes: the loop rule stands down');
   const loop = verdictOf('for 1 in a; do echo x; done');
   assert.equal(loop.decision, 'deny');
   assert.match(loop.reason, /a loop variable that is a positional parameter/);
