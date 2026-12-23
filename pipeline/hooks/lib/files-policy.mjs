@@ -7691,20 +7691,25 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = name === 'mv' ? destsOf(wordsOf(c), name)[0] : undefined;
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, dirs, 'holder'));
   };
-  // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.`,
-  // and a destination folder is no holder to the check of what is written, so it is judged here: a source `.` / `…/.` (the folder's contents), a trailing slash on macOS (BSD cp copies the contents), or -T (the source IS the
-  // destination). A copy of named files lands as DEST/basename, which the destination check already reads. (rsync keeps its own reading: only a deleting one empties a holder, #1606.)
+  // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
+  // and a destination folder is no holder to the check of what is written, so it is judged here: a source `.` / `…/.` / `…/..` (the folder's contents), a trailing slash on macOS (BSD cp copies the contents), or -T (the source IS the
+  // destination). A named folder that lands AS the holder (`cp -r /tmp/x/.setup .`, DEST/basename) is refused too; one that lands inside it (`cp -r /tmp/backup .setup/`) is not. Paths are read from the command's own directory
+  // (`cd /tmp/staging && cp -a /tmp/template/. .` is no copy into the repo the session started in). (rsync keeps its own reading: only a deleting one empties a holder, #1606.)
   const copiesContentsIntoHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || name === 'rsync') return false;
     const r = splitOperands(wordsOf(c), name);
-    if (!r.dests.some((d) => m.pathHit(d, dirs, 'holder'))) return false;
+    const { ds } = dirsOf(c);
+    if (r.written.slice(r.dests.length).some((l) => m.pathHit(l, ds, 'holder'))) return true;
+    if (!r.dests.some((d) => m.pathHit(d, ds, 'holder'))) return false;
     return r.noTarget || r.sources.some((src) => {
       const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
-      return posix.basename(trimSlashes(s)) === '.' || (s.endsWith('/') && ctx.platform === 'darwin');
+      const b = posix.basename(trimSlashes(s));
+      return b === '.' || b === '..' || (s.endsWith('/') && ctx.platform === 'darwin');
     });
   };
-  // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay): the folder that holds a link target, as a source, is refused. git's own options
-  // (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives. Paths are read from the command's own directory (git -C).
+  // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
+  // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
+  // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).
   const gitMovesHolder = (c) => {
     if (tooMany || opts._writesOnly === true) return false;
     const args = wordsOf(c).slice(1);
@@ -7718,9 +7723,15 @@ function evaluateBashForFilesFrame(command, opts) {
       if (args[k] === '--') { pos.push(...args.slice(k + 1)); break; }
       if (args[k].startsWith('-') && args[k].length > 1) flags.push(args[k]); else pos.push(args[k]);
     }
-    if (sub === 'rm' && flags.includes('--cached')) return false;
+    if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
     const { ds } = dirsOf(c);
-    return (sub === 'mv' ? pos.slice(0, -1) : pos).some((w) => m.pathHit(w, ds, 'holder'));
+    if (sub === 'rm') return pos.some((w) => m.pathHit(w, ds, 'holder'));
+    const srcs = pos.slice(0, -1);
+    const dest = pos[pos.length - 1];
+    if (srcs.some((w) => m.pathHit(w, ds, 'holder'))) return true;
+    if (dest === undefined) return false;
+    const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..' && !/[*?[]/.test(b)).map((b) => `${trimSlashes(dest)}/${b}`);
+    return [dest, ...lands].some((w) => m.rawHit(w, ds) || m.pathHit(w, ds)) || lands.some((w) => m.pathHit(w, ds, 'holder'));
   };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes

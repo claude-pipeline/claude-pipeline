@@ -2676,6 +2676,9 @@ test('#1607 a contents copy (cp -a SRC/. DEST/) into the folder of a link target
     'cp -rT /tmp/backup .setup',
     'cp -a -t .setup/ /tmp/backup/.',
     'install -m 644 /tmp/backup/. .setup/',
+    'cp -a /tmp/backup/sub/.. .setup/', // a `..` source is the parent folder's contents
+    'cp -r /tmp/x/.setup .', // a folder named like the holder lands as the holder
+    `cp -r /tmp/x/.setup ${M}/`,
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'cp /tmp/notes.md .setup/', // one plain file that is not the protected name
@@ -2683,7 +2686,12 @@ test('#1607 a contents copy (cp -a SRC/. DEST/) into the folder of a link target
     `cp -a /tmp/backup/. ${M}/home/`,
     'cp -a .setup/. /tmp/backup/', // the holder is only read
     'cp -r /tmp/backup .setup/', // lands as .setup/backup
+    'cd /tmp/staging && cp -a /tmp/template/. .', // the copy runs in the folder the cd moved to, not in the repo the session started in
+    'cd /tmp/staging && cp -a /tmp/template/. ./',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // a trailing slash on the source is a contents copy on macOS only (BSD cp), as for the home check
+  assert.equal(bash('cp -R /tmp/backup/ .setup/', { ...MAC, ...fake }), 'deny', 'macOS: trailing slash');
+  assert.equal(bash('cp -R /tmp/backup/ .setup/', fake), 'allow', 'Linux: trailing slash');
 });
 
 // #1605: failure caught = `git mv .setup .setup-old` moves the folder that holds a linked script (the scheduled link dangles) but movesHolder only judged commands named rm / rmdir / mv, and this one is named `git`.
@@ -2698,10 +2706,13 @@ test('#1605 git mv (and git rm) of the folder of a link target is refused; git a
     'git mv -f .setup .setup-old', 'git mv -k -v .setup x', 'git mv -- .setup x', 'git mv x .setup2 .setup /tmp/dir/',
     'git -C . mv .setup .setup-old', `git -c core.x=y -C ${M} mv .setup x`, 'git --no-pager mv .setup x',
     'git rm -r .setup', 'git rm -rf .setup',
+    'git rm -r --cached --no-cached .setup', // the last of the two decides: this one deletes the files
+    'git mv -f staging/memory-sync.sh .setup/', // lands as .setup/memory-sync.sh, the protected script
+    'git mv staging/memory-sync.sh .setup', 'git mv a.sh staging/memory-sync.sh .setup/', 'git mv x/.setup .',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'git mv notes old-notes', 'git mv home/a.md home/b.md', 'git mv notes .setup/', // an unrelated folder; a file INTO the holder only lands there
-    'git add .', 'git add .setup', 'git status', 'git diff -- .setup', 'git rm notes.md', 'git rm -r --cached .setup', // --cached leaves the files on disk
+    'git add .', 'git add .setup', 'git status', 'git diff -- .setup', 'git rm notes.md', 'git rm -r --cached .setup', 'git rm -r --no-cached --cached .setup', // --cached leaves the files on disk
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
