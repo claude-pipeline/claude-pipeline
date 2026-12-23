@@ -95,7 +95,8 @@ export async function certainFreeRound({ root, config, gh, pr, state, head, pred
   try {
     const view = gh.prView(pr, ['baseRefName']);
     const wholePr = state.rounds.length > 0 && wholePrOwed(state);
-    // (the cheap part: the base is the last round's head unless a whole-PR round is owed, which is never empty; escalation, base-only and an owed confirmation can only make it not empty)
+    // (the cheap part: the base is the last round's head unless a whole-PR round is owed, which is never empty; escalation, base-only and an owed confirmation can only make it not empty. It only decides whether to fetch: a stale
+    // origin default branch can hide an empty range, so the full check below runs on every path that fetched)
     const mayBeEmpty = reviewsNothing({ root, config, state, base: requiredBase(state, null), head, baseOnly: false, wholePr, escalated: false, baseMergeOwed: [] });
     if (predicted !== null || mayBeEmpty || view.baseRefName !== trustedDefaultBranch(root, config).branch) {
       const o = { cwd: root };
@@ -109,7 +110,7 @@ export async function certainFreeRound({ root, config, gh, pr, state, head, pred
       const { review, conflict, baseMergeOwed } = range;
       if (rated.untrusted !== null) free = null;
       else {
-        empty = mayBeEmpty && reviewsNothing({ root, config, state, base, head, baseOnly: isBaseOnly(range, reviewPatch(review.base, head, o)), wholePr, escalated, baseMergeOwed });
+        empty = reviewsNothing({ root, config, state, base, head, baseOnly: isBaseOnly(range, reviewPatch(review.base, head, o)), wholePr, escalated, baseMergeOwed });
         if (escalated || ((stacked || predicted === 'test-only') && rated.baseConfig?.ok !== true)) free = null;
         else if (stacked) free = isFreeTestRound({ state, review, conflict, largeBinaries: reviewPatch(review.base, head, o).skipped, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o) ? 'test-only' : null;
       }

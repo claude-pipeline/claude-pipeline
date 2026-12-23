@@ -759,6 +759,15 @@ test('round-request nextRound: the same merge after an implemented ACCEPT is ans
   assertExit(refused, 2, refused.stdout);
   assert.equal(refused.json.error, 'empty-range');
   assert.deepEqual(r.json, refused.json);
+
+  // the local origin/main is behind the merged main: the first content hash counts main's source as the PR's own, and only the refreshed ref shows the range is empty
+  const late = mergedMainWorld(t, { source: true, accepted: true });
+  addOrigin(t, late.w.repo);
+  late.w.repo.git(['push', '-q', 'origin', 'release']);
+  late.w.repo.git(['update-ref', 'refs/remotes/origin/main', late.w.base]);
+  const asked = ask(late.w);
+  assertExit(asked, 2, asked.stderr + asked.stdout);
+  assert.equal(asked.json.error, 'empty-range');
 });
 
 // #1750: failure caught = on a PR that targets the default branch nothing is predicted for unchanged content, so the certainty check took its shortcut and the owner was sent a click for a round admission refuses as empty-range.
