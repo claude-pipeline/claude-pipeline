@@ -281,6 +281,11 @@ function getopt(args, shortVal = '', longVal = []) {
 }
 // `file` as read from inside `dir`; an absolute, `~`, drive or run-time-led name may be a place of its own and is left as it is
 const underDir = (dir, file) => (dir && !/^(?:[/\\~$`]|[A-Za-z]:)/.test(file) ? `${dir.replace(/\/+$/, '')}/${file}` : file);
+// `name` as read from each of `froms`: a run-time-led name may be relative to one or a place of its own, so both readings are kept (one more per name, never double)
+const readAt = (froms, name) => {
+  const runTime = /^[$`]/.test(name);
+  return [...new Set([...(runTime ? [name] : []), ...froms.map((d) => (d && runTime ? `${d.replace(/\/+$/, '')}/${name}` : underDir(d, name)))])];
+};
 // ruby's long options that take the next word when written without `=` (#1717)
 const RUBY_NEXT_WORD = ['disable', 'enable', 'encoding', 'external-encoding', 'internal-encoding', 'dump'];
 // The words of a perl / ruby line, read once: the operands, whether a program was given, the in-place suffixes, and the directories a relative operand may be in (ruby -C / -X, -xDIR).
@@ -289,10 +294,11 @@ function interpInPlaceArgs(args, ruby) {
   const pos = [];
   const sufs = [];
   let hasProgram = false;
-  let dir = '';
-  let dirAtOperand; // (a -C read after an operand may be a file name: the directory without it stays possible)
-  let xdir = '';
-  let literalOperand = false;
+  let plain = ['']; // the directories by -C / -X alone: a -x word may be the script's own argument
+  let dir = ['']; // with -xDIR too
+  let atOperand; // (a -C read after an operand may be a file name: the directory without it stays possible)
+  let operandFirst = false; // an operand came before any program: it may be the script
+  let scriptFirst = false; // a literal one did: it is
   const valued = ruby ? 'eEIrCX' : 'eEI'; // the value is attached, else the next word
   const attached = ruby ? 'Fx' : 'FMmxCD'; // the value is attached only
   for (let i = 0; i < args.length; i++) {
@@ -303,7 +309,7 @@ function interpInPlaceArgs(args, ruby) {
       const nm = eq > 0 ? t.slice(2, eq) : t.slice(2);
       if (nm === 'expression' || nm === 'file') hasProgram = true;
       if (nm === 'in-place' && eq > 0) sufs.push(t.slice(eq + 1));
-      if (eq < 0 && ['expression', 'file', 'line-length'].includes(nm)) i++;
+      if (eq < 0 && ['expression', 'file', 'line-length'].includes(nm) && ++i < args.length && pos.length) pos.push(args[i]);
       // Why: `gems` in `--disable gems` is no file the line edits. A run-time word, or one led by `-`, may be nothing or options, so it is left to be read (#1717)
       if (ruby && eq < 0 && RUBY_NEXT_WORD.includes(nm) && i + 1 < args.length && !/^-|[$`]/.test(args[i + 1])) {
         i++;
@@ -315,35 +321,35 @@ function interpInPlaceArgs(args, ruby) {
         // Why: the rest of an in-place word after its `i` is the backup suffix, not more switches (`-0777i.save`: the `e` of `.save` is no -e)
         if (c === 'i') { sufs.push(t.slice(k + 1)); break; }
         if (valued.includes(c)) {
-          // Why: after a script (`perl script.pl -e n.sh`) the -e is the script's own argument and the word after it a file it may edit (#1719)
-          const afterScript = !hasProgram && literalOperand;
           if (c === 'e' || (c === 'E' && !ruby)) hasProgram = true; // (ruby's -E is an encoding)
           let value = t.slice(k + 1);
           if (value === '' && ++i < args.length) {
             value = args[i];
-            if (pos.length && (c !== 'e' || afterScript)) pos.push(value); // (read on after an operand, the word may be a file, not a value)
+            // Why: after a script (`perl script.pl -e n.sh`) every -e is the script's own argument and the word after it a file it may edit; after a `$VAR` that may be the script,
+            // only a word that looks like a plain file name is one (a program such as `s/$x/y/` is no target) (#1719)
+            if (pos.length && (c !== 'e' || scriptFirst || (operandFirst && /^[\w./+@%-]+$/.test(value)))) pos.push(value); // (read on after an operand, the word may be a file, not a value)
           }
-          if (c === 'C' || c === 'X') dir = underDir(dir, value); // (relative ones compound)
+          if (c === 'C' || c === 'X') { plain = readAt(plain, value); dir = readAt(dir, value); } // (relative ones compound)
           break;
         }
         if (attached.includes(c) || c === ':') {
-          if (c === 'x' && k + 1 < t.length) xdir = t.slice(k + 1); // (-xDIR changes into DIR; a bare -x does not)
+          // (-xDIR changes into DIR, a bare -x does not. ruby does so as the word is read, in line with -C / -X; perl takes the last one)
+          if (c === 'x' && k + 1 < t.length) dir = readAt(ruby ? dir : [''], t.slice(k + 1));
           break;
         }
         if (c === 'K' && ruby) k++; // (one character of encoding)
       }
     } else {
-      dirAtOperand ??= dir;
-      literalOperand ||= !/[$`]/.test(t);
+      atOperand ??= [plain, dir];
+      if (!hasProgram) { operandFirst = true; scriptFirst ||= !/[$`]/.test(t); }
       // Why: perl and ruby stop reading options at the first file word. This word may not be it, and reading goes on: before a program (the script, `--disable gems`),
       // a `$VAR` (it may be options, or nothing; not `dynamic`, which takes `$p` for a sed address) or the word after a long option (it may be its value)
       if (hasProgram && !/[$`]/.test(t) && !/^--[^=]+$/.test(args[i - 1] ?? '')) { pos.push(...args.slice(i)); break; }
       pos.push(t);
     }
   }
-  // (-xDIR takes effect after every -C. The reading without it stays: the word may be the script's own argument)
-  const dirs = [dirAtOperand ?? dir, dir];
-  return { pos, hasProgram, sufs, dirs: [...new Set(xdir ? [...dirs, ...dirs.map((d) => underDir(d, xdir))] : dirs)] };
+  const [plain0, dir0] = atOperand ?? [plain, dir];
+  return { pos, hasProgram, sufs, dirs: [...new Set([...plain0, ...plain, ...dir0, ...dir])] };
 }
 // Strict getopt for a command whose options we know completely (GNU getopt_long): a long option may be written as any unique prefix of a known one (--target-d); `longVal` take a value
 // (next word or =), `longOpt` only with =, `longSwitch` none. `negate`: --no-X negates a known X (git). `bad`: an option we cannot place (unknown, ambiguous, a short option not listed): the
@@ -709,8 +715,7 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
     }
     const { pos, hasProgram, sufs: found, dirs } = interpInPlaceArgs(args, name === 'ruby');
     // Why: a run-time-led name under a directory may be relative to it (`F=input.txt; ruby -C test … "$F"`) or absolute: both are recorded (#1718)
-    const readFrom = (d, file) => (d && /^[$`]/.test(file) ? [file, `${d.replace(/\/+$/, '')}/${file}`] : [underDir(d, file)]);
-    const targets = (hasProgram ? pos : pos.slice(1)).flatMap((file) => [...new Set(dirs.flatMap((d) => readFrom(d, file)))]);
+    const targets = (hasProgram ? pos : pos.slice(1)).flatMap((file) => readAt(dirs, file));
     // Why: perl / ruby -i[SUF] / --in-place=SUF first copies the file's ORIGINAL text to FILE+SUF, as sed does (`perl -0777pi.bak -e 's/a/b/' n.sh; bash n.sh.bak`): a record that holds the pre-edit text.
     // A suffix with a * or / (or only known at run time) puts the copy where we cannot tell: it may be anywhere
     const sufs = new Set();

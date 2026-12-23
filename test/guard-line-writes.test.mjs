@@ -414,8 +414,16 @@ test('#1619: an inline program given through a cluster with digits (perl -0777ne
   assert.deepEqual(editOf("perl $OPTS -pi -e 's/$x/y/' f"), ['$OPTS', 'f']);
   // #1719: an attached -xDIR changes into DIR (failure: sub/n.sh edited, only n.sh recorded); it composes with ruby -C, and a bare -x names no directory
   for (const l of ['perl -xsub -pi.bak show.pl n.sh', 'ruby -xsub -pi.bak show.rb n.sh', "ruby -xsub -pi.bak -e 'x' n.sh"]) { assert.deepEqual(editOf(l), ['n.sh', 'sub/n.sh'], l); assert.deepEqual(bakOf(l), ['n.sh.bak', 'sub/n.sh.bak'], l); }
-  for (const l of ['ruby -C a -xb -pi -e x n.sh', 'ruby -xb -C a -pi -e x n.sh']) assert.deepEqual(editOf(l), ['a/n.sh', 'a/b/n.sh'], l);
+  // ruby changes directory for -C / -X / -xDIR as each is written (failure: the wrong order, or only the last -xDIR, is recorded); the reading without -x stays beside it
+  for (const [sw, ...want] of [['-C b -xa', 'b', 'b/a'], ['-xa -C b', 'b', 'a/b'], ['-xa -xb', '', 'a/b'], ['-xa -Xb', 'b', 'a/b']]) assert.deepEqual(editOf(`ruby ${sw} -pi -e x n.sh`), want.map((d) => (d ? `${d}/n.sh` : 'n.sh')), sw);
+  assert.deepEqual(editOf('perl -xa -xb -pi -e x n.sh'), ['n.sh', 'b/n.sh']); // (perl: the last one, not compounded)
+  // (failure: a run-time directory after another one is read as absolute only, so a/$D/n.sh is edited with no record, or as relative only)
+  assert.deepEqual(editOf('ruby -C a -C "$D" -pi -e x n.sh'), ['$D/n.sh', 'a/$D/n.sh']);
+  assert.deepEqual(editOf('ruby -C a -x$D -pi -e x n.sh'), ['a/n.sh', '$D/n.sh', 'a/$D/n.sh']);
   assert.deepEqual(editOf('perl -x -pi -e x n.sh'), ['n.sh']);
+  // #1719: EVERY detached -e after a script is the script's own argument (failure: the second file is edited and backed up with no record); --expression / --file too
+  for (const [l, ...files] of [['perl -pi.bak script.pl -e first.txt -e second.txt', 'first.txt', 'second.txt'], ['perl -pi.bak "$SCRIPT" -e input.txt', 'input.txt'], ['perl -pi.bak "$SCRIPT" -e first.txt -E second.txt', 'first.txt', 'second.txt'],
+    ['perl -pi.bak script.pl --expression n.sh', 'n.sh'], ['perl -pi.bak script.pl --file n.sh', 'n.sh']]) for (const f of files) { assert.ok(editOf(l).includes(f), `${l}: ${f}`); assert.ok(bakOf(l).includes(`${f}.bak`), `${l}: ${f}.bak`); }
   // a -C after the script may be the script's own argument
   assert.ok(editOf('ruby -i script.rb -C x data').includes('data'));
 });
