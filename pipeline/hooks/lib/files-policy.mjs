@@ -8056,8 +8056,10 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1722: the word as git reads it, not as written: `\x` in a pattern is x (`*\.sh`), a variable expanded (`$PWD`: a folder of the shell, not only git's -C one) and the path normalised; without glob magic `*`, `?` and `[…]`
   // match `/` as any character does, so there `/` is made an ordinary one on both sides. In any case (`anyCase`) a holder is named by a plain word too. Asked BESIDE the checks on the written word: it only adds a refusal.
   const PWD_HEAD = /^\$(?:PWD|\{PWD\})(?=\/|$)/;
+  // (#1766: inside a bracket `\]` is a member and a first `]` is literal, so each complete bracket is read as `?` (broader) before the escapes go; group 1 is its closing `]`, optional so the scan never goes back)
+  const GIT_BRACKET = /\\[^]|\[[!^]?\]?(?:\[:[a-z]*:\]|\\[^]|[^\\\]])*(\])?/g;
   const readReaches = (word, from, anyCase, glob) => {
-    const plain = word.replace(/\\(.)/g, '$1');
+    const plain = word.replace(GIT_BRACKET, (x, close) => (close ? '?' : x)).replace(/\\(.)/g, '$1');
     const flat = (x) => (glob ? x : x.replace(/\//g, '\x01'));
     const targets = (anyCase ? [...ctx.roots, ...ctx.holders] : ctx.roots).map(flat);
     return from.some((d) => (PWD_HEAD.test(plain) ? unique([d, ...dirs]) : [d]).some((pwd) => {
