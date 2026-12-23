@@ -461,6 +461,26 @@ test('carriedLoopNames counts a case after `]] then` whatever `${…}` text sits
   assert.ok(carriedLoopNames('f() { for line in a b; do key=${line%% #*}\nif [[ -n $key ]] then case $key in\ndone) :;; esac; fi; echo "$prev"; prev=$line; done; }').has('prev'));
   assert.ok(carriedLoopNames('for stage in build test; do { name=${stage#{}; if [[ -n $name ]] then case $name in\ndone) :;; esac; fi; }; echo "$previous"; previous=$stage; done').has('previous'));
 });
+// Failure caught (#1680 R3-B1, R3-F1, R2-F1): testShadow paired a `${` wrongly once its `}` was hidden (the ` #` of `${line%% #*}` reads as a comment) or mis-nested (the bare `{` of `${stage#{}`): a later `}` closed the span too wide and
+// blanked the brace group's own `; }` (the real closer), or the span never closed and a later `${…;…}` stayed visible: the second look refused a real `case`, `done)` ended the loop scan and `prev` / `previous` was missed (the merge base read it).
+test('carriedLoopNames counts a case that follows a `${…}` whose closing brace the shadow could not pair', () => {
+  const tail = (v) => `\ndone) :;; esac; fi; echo "$${v}"; ${v}=$stage; done`;
+  const rows = [
+    ['for line in a b; do if { key=${line%% #*}\n[[ -n $key ]]; } then case $key in\ndone) :;; esac; fi; echo "$prev"; prev=$line; done', 'prev'],
+    ['for stage in build test; do name=${stage#{}; if [[ ${name//;/,} == x ]] then case $stage in' + tail('previous'), 'previous'],
+    ['for stage in a b; do key=${stage%% #*}\nif [[ ${key//;/,} == x ]] then case $stage in' + tail('previous'), 'previous'],
+    ['for stage in a b; do q=${stage%% #*}\nif [[ ${q%%&*} == x ]] then case $stage in' + tail('previous'), 'previous'],
+    ['for stage in build test; do if { name=${stage#{}; true; } then case $name in' + tail('previous'), 'previous'],
+  ];
+  for (const [line, name] of rows) assert.ok(carriedLoopNames(line).has(name), line);
+});
+// ... while a clean `${…}` before the test (a `;` inside it, a nested one, a `$[…]`) leaves the second look in force: a printed `]]` after a finished test still opens no case.
+test('carriedLoopNames still reads no case after a printed `]]` when only clean `${…}` text precedes it', () => {
+  for (const pre of ['k=${stage//;/,};', 'k=${a:-${b}};', 'k=$[1 & 1];']) {
+    const line = `dest=report; for stage in build test; do ${pre} [[ -n $stage ]] || continue\nprintf '%s\\n' ]] if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"`;
+    assert.ok(!carriedLoopNames(line).has('dest'), line);
+  }
+});
 // ... while a real test whose `;` / `&` the shell never sees as a separator (quoted, in `$(…)` / `<(…)` / `${…}`, escaped, in a regex group, in a comment, after a `&&` line break) still closes, so `then case` opens a case
 // and the carried `previous` is seen.
 test('carriedLoopNames still reads the real closing word of a test that holds a quoted, nested or escaped `;` / `&`', () => {

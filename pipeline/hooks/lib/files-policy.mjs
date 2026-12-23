@@ -4196,14 +4196,19 @@ function testShadow(loose, off, level, own, starts) {
   }
   const open = []; // the open braces: the index of a `${`, -1 for any other `{`
   let dollars = 0; // how many of them are `${`: an outermost `${…}` is blanked at its own `}`, the ones it holds with it
+  // (R3: the pairing is untrustworthy once a `}` is hidden from it (a `}` of another quoting level inside an open `${`: the ' #' of `${a%% #*}` reads as a comment) or a bare `{` is pushed inside an open `${` (`${a#{}`): a later `}` then
+  // closes the span too wide or never. `unclean` is the index of the first such `${` (or one still open at the end): the caller counts every case after it as the loop reader did before the second look, never refuses on a shadow it cannot trust)
+  let unclean = Infinity;
+  const firstDollar = () => open.find((o) => o >= 0);
   for (let k = 0; k < chars.length; k++) {
     if (chars[k] === '$' && loose[k + 1] === '{') { open.push(k); dollars++; k++; }
-    else if (chars[k] === '{') open.push(-1);
+    else if (chars[k] === '{') { if (dollars) unclean = Math.min(unclean, firstDollar()); open.push(-1); }
     else if (chars[k] === '}' && open.length) {
       const from = open.pop();
       if (from >= 0 && --dollars === 0) chars.fill('_', from, k + 1);
-    }
+    } else if (loose[k] === '}' && dollars && level[off + k] !== own) unclean = Math.min(unclean, firstDollar());
   }
+  if (dollars) unclean = Math.min(unclean, firstDollar());
   // (`$[…]` is zsh's old arithmetic form: its `&` and `;` are no separators; nested `[` `]` are counted)
   for (let k = 0; k < chars.length; k++) {
     if (chars[k] !== '$' || loose[k + 1] !== '[') continue; // (read `[` as written: quoteLevels gives it a level of its own, as it does a `${`'s `{`)
@@ -4214,7 +4219,7 @@ function testShadow(loose, off, level, own, starts) {
     }
   }
   for (let k = 0; k < chars.length; k++) if (starts.has(off + k)) chars[k] = '_';
-  return chars.join('');
+  return { text: chars.join(''), unclean };
 }
 export function carriedLoopNames(text) { // (exported for test/guard-files-order-76.test.mjs, which reads the loop and `$(…)` readers directly; #1673)
   const out = new Set();
@@ -4254,7 +4259,7 @@ export function carriedLoopNames(text) { // (exported for test/guard-files-order
         if (LOOP_FREE_CASE.test(loose)) { cases++; continue; }
         shadow ??= testShadow(loose, off, level, level[m.index], (starts ??= new Set(level)));
         LOOP_TEST_CASE.lastIndex = t.index;
-        if (LOOP_TEST_CASE.test(shadow) || shadow[t.index] === '_') cases++; // (R2-F1: an own-level `case` the shadow blanked sits under a `${` span that a later `}` closed too wide: read it as the base did, never refuse on a shadow it cannot trust)
+        if (t.index > shadow.unclean || LOOP_TEST_CASE.test(shadow.text)) cases++; // (R3: after a `${` the shadow could not pair, its blanking cannot be trusted: read the case as the loop reader did before the second look)
       }
       else if (t[6]) { if (own && cases > 0) cases--; }
       else if (t[4]) {
