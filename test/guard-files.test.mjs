@@ -2511,6 +2511,12 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
     `${R}rg -n '((x))' notes.md`,
     `${R}gh pr view 1 --json body -q '.body | ((length))'`,
     `${R}${heredoc359('cat > /tmp/a.md', 'if x -eq 1 then let')}\ngit add /tmp/a.md`,
+    // the plain forms of the judged commands: a path assignment, a loop, a single `uniq` operand, a type check, a program's own log file
+    `W=/tmp/x; ${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}`,
+    `${R}${heredoc359('cat > /tmp/a.md', 'let x')}\nfor f in a b; do git add /tmp/a.md; done`,
+    `${R}${heredoc359('cat > /tmp/a.md', 'let x')}\nuniq /tmp/a.md`,
+    `${R}${heredoc359('cat > /tmp/f.ts', 'let a = ((1))')}\nnpx tsc --noEmit -p tsconfig.json`,
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\nnode /tmp/f.mjs > /tmp/out.log`,
   ].filter((cmd) => bash(cmd) !== 'allow');
   assert.deepEqual(refused, []);
 });
@@ -2546,6 +2552,23 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     // no proof: an env prefix, a glob qualifier, a trap, find -exec, a run-time command word, PowerShell, a bare redirect, a tool variable
     `x='let y' cat ~/.codex/sessions/2026/11/20/a.jsonl`, `${R}ls 'a' *(e:'(( x ))':)`, `${R}ls *(e:'(( x ))':)`, `${R}trap 'let x=1' EXIT`, `${R}find /tmp -name a -exec sh -c 'let x' \\;`,
     `${R}pwsh -c 'gc a'; echo '(( x ))' | cat`, `${R}< /tmp/f.txt; python3 -c "print((1))"`, `${R}NODE_OPTIONS=--require=/tmp/x python3 -c "print((1))"`,
+    // an environment that names a program: a prefix on any command with words, or a name set for a later command
+    `${data('/tmp/f.md')}\nEDITOR='sh /tmp/f.md' git commit`, `${data('/tmp/f.md')}\nVISUAL='sh /tmp/f.md' git commit`, `${data('/tmp/f.md')}\nEDITOR=vi git commit`, `${data('/tmp/f.md')}\nBASH_ENV=/tmp/f.md npm test`,
+    `${data('/tmp/f.md')}\nPYTHONSTARTUP=/tmp/f.md python3 -c 'print(1)'`, `${data('/tmp/f.md')}\nEDITOR='sh /tmp/f.md'; git commit`, `${data('/tmp/f.md')}\nBASH_ENV=/tmp/f.md; npm test`, `${data('/tmp/f.md')}\npath=/tmp; git commit -m x`,
+    `${data('/tmp/f.md')}\nfor EDITOR in 'sh /tmp/f.md'; do git commit; done`, `${data('/tmp/f.md')}\nprintf -v EDITOR 'sh /tmp/f.md'; git commit`,
+    `${data('/tmp/f.md')}\ngit -c core.editor='sh /tmp/f.md' commit`, `${data('/tmp/f.md')}\n${CLI_359.slice(5)} job start x -- sh /tmp/f.md`,
+    // a program that reaches a spawn API through a computed name
+    `${data('/tmp/f.md')}\nnode -e 'require("child_"+"process")["ex"+"ecSync"]("sh /tmp/f.md")'`, `${data()}\npython3 -c 'import os; getattr(os,"sys"+"tem")("sh /tmp/f.txt")'`,
+    ...['__import__("o"+"s")', 'import importlib', 'eval("1")', 'exec("1")', 'new Function("return 1")()', 'Function("return 1")()', 'require(name)', 'require("a" + b)', 'await import(name)', 'process.binding("x")', 'process["x"]', 'globalThis["x"]']
+      .map((code) => `${R}${heredoc359('cat > /tmp/f.mjs', `let a = ((1))\n${code}`)}\nnode /tmp/f.mjs`),
+    // a program runs on the line: a body written to anything but a program source is not hidden
+    `${data('/tmp/f.md')}\nnode /tmp/x.mjs`, `${data('/tmp/f.sql')}\nnpm test`, `${data('/tmp/f.json')}\nnpx vitest run x`, `${R}cat <<'E' | tr a b > /tmp/f.md\n(( x ))\nE\nnode /tmp/x.mjs`,
+    // a listed command that writes a file it is given, or opens an editor
+    `${data('/tmp/f.txt')}\nuniq /tmp/f.txt /tmp/f.sh`, `${data()}\nuniq - /tmp/f.sh`, `${data()}\nuniq -- /tmp/f.txt /tmp/f.sh`,
+    `${data('/tmp/f.ts')}\nnpx tsc --outFile /tmp/f.sh /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx tsc /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx tsc --noEmit false /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx tsc --noEmit @/tmp/o.txt`,
+    `${data('/tmp/f.ts')}\nnpx eslint -f json -o /tmp/f.sh /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx eslint --output-file=/tmp/f.sh /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx vitest run --outputFile=/tmp/f.sh`, `${data('/tmp/f.ts')}\nnpx vitest list --json=/tmp/f.sh`,
+    `${data()}\ngit add -e`, `${data()}\ngit add -p`, `${data()}\ngit commit -t /tmp/f.txt`, `${data()}\ngit commit -qe -m x`, `${data()}\ngit commit --templ=/tmp/f.txt`, `${data()}\ngit stash show -p --output=/tmp/f.sh`,
+    `${data()}\nrg --hostname-bin /tmp/f.txt x`, `${data()}\nfile -C -m /tmp/f.txt`,
   ].filter((cmd) => !arithRefused(cmd));
   assert.deepEqual(allowed, []);
   // (refused by an earlier rule as well: pinned so that hiding never opens them)

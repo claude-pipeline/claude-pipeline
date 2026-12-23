@@ -2790,10 +2790,55 @@ function arithView(line, cmds, ctx) {
 const DATA_FILE = /\.(?:[cm]?[jt]sx?|py|md|txt|sql|css|html|jsonl?|csv|patch|diff|log)$/i; // (no extensionless name, no .sh: nothing a shell runs)
 const PACKAGE_JSON = /(?:^|[/\\])package\.json$/i; // (npm runs its scripts in a shell)
 const SPAWNS = /child_process|execSync|execFile|spawn|subprocess|popen|\bos\.exec|\bpty\b|\bsystem\b/i;
+// ... or reaches one through a computed name: attribute or module lookup, evaluated text, `require` / `import` of anything but one plain literal. A name built from pieces in other ways (an alias of require, Reflect.get) is the accepted risk
+// (#373), not covered. Every branch is linear: no nested quantifier, and a literal's scan ends at its next quote.
+const COMPUTED = /getattr|__import__|importlib|\beval\s*\(|(?<![\w$.])exec\s*\(|\bnew\s+Function\b|\bFunction\s*\(|\b(?:require|import)\s*\((?!\s*(?:'[^'\\\n]*'|"[^"\\\n]*"|`[^`\\$\n]*`)\s*\))|process\.binding|\bprocess\s*\[|\bglobalThis\s*\[/;
+const reachesSpawn = (text) => SPAWNS.test(text) || COMPUTED.test(text);
+const PROGRAM_SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
+// Names whose value makes a program run or load something, or steers the shell itself (with PROGRAM_ENV and EDITOR_ENV)
+const LOADER_ENV = /^(?:BASH_ENV|ENV|ZDOTDIR|SHELL|SHELLOPTS|BASHOPTS|IFS|PATH|path|FPATH|fpath|CDPATH|cdpath|MODULE_PATH|module_path|HOME|XDG_\w*|PROMPT_COMMAND|PS4|NULLCMD|READNULLCMD|TMPPREFIX|BROWSER|LESSOPEN|LESSCLOSE|PERL5\w*|RUBY\w*|JAVA_TOOL_OPTIONS|RIPGREP_\w*|(?:npm_|NPM_|PYTHON|NODE_|GIT_|GH_|LD_|DYLD_)\w*|\w*(?:PAGER|EDITOR|VISUAL))$/;
+// a name the line may set without changing what a later program runs: not exported to begin with, and none of the names above
+const quietName = (word, ctx) => {
+  const name = word.replace(/\+$/, '');
+  return /^[A-Za-z_]\w*$/.test(name) && !Object.hasOwn(ctx.env ?? {}, name) && !PROGRAM_ENV.test(name) && !EDITOR_ENV.test(name) && !LOADER_ENV.test(name);
+};
 const GIT_PLAIN = new Set(['add', 'commit', 'status', 'rm', 'checkout', 'switch', 'restore', 'stash', 'rev-parse']); // (no `mv`: it renames this line's data into a script or package.json)
 const PLAIN_TOOLS = new Set(['mkdir', 'rm', 'touch', 'sleep', 'true', 'false', ':', 'tr', 'uniq', 'date', 'jq', 'basename', 'dirname', 'for', 'ps', 'lsof', 'nl', 'seq', 'comm', 'column', 'pwd', 'break', 'continue', 'exit']);
 const JS_TOOLS = new Set(['vitest', 'tsc', 'eslint']);
 const NPX_TOOL = /^\s*(?:(?:do|then|else)\s+)?npx\s+(?:--no-install\s+)?(?:vitest|tsc|eslint)(?=\s|$)/;
+// A listed command in a form that writes a file it is given, or (printf -v) sets a variable
+const writesOperand = (name, args) => {
+  // (`uniq IN OUT` writes OUT: at most one operand, `-` and an option's value included; a glob, brace or expansion can be two)
+  if (name === 'uniq') return args.some((w) => /[*?[{$`]/.test(w)) || args.includes('--') || args.filter((w) => w === '-' || !w.startsWith('-')).length > 1;
+  if (name === 'file') return args.some((w) => /^-[A-Za-z0-9]*C|^--comp/.test(w)); // (-C compiles a magic file)
+  if (name === 'lsof') return args.some((w) => /^-(?![ie])[A-Za-z]*D/.test(w)); // (-D writes a device cache file)
+  return name === 'printf' && /^(?:-v|[$`{])/.test(args[0] ?? '');
+};
+// The same for a JS tool. tsc writes unless told not to, so it has a positive list (and `@file` reads more options).
+const TSC_FLAG = /^(?:-p|--(?:noEmit|project|pretty|skipLibCheck|strict))$/;
+const jsToolWrites = (tool, args) => {
+  if (args.some((w) => /[$`{]/.test(w))) return true;
+  if (tool === 'tsc') return !args.includes('--noEmit') || args.includes('false') || args.some((w) => w.startsWith('@') || (w.startsWith('-') && !TSC_FLAG.test(w)));
+  const output = tool === 'eslint' ? /^-[A-Za-z]*o|^--(?:[Oo]utput|cache-?(?:[Ff]ile|[Ll]ocation))/ : /^--?(?:output|coverage|json|attachments)/i;
+  return args.some((w) => output.test(w));
+};
+// A git subcommand in a form that opens an editor or a prompt, or writes a named file: long options by any prefix, short letters read up to the first that takes a value
+const GIT_OPENS = ['template', 'edit', 'patch', 'interactive', 'reedit-message', 'output'];
+const GIT_OPENING_LETTERS = { add: ['epi', ''], commit: ['etpc', 'mFCSu'], checkout: ['p', 'bB'], restore: ['p', 's'], stash: ['p', 'm'], switch: ['p', 'cC'] }; // [refused, takes a value]
+const gitOpensOrWrites = (argv) => {
+  const sub = gitSub(argv);
+  const long = GIT_PLAIN.has(sub) ? GIT_OPENS : ['output'];
+  const [refused, valued] = Object.hasOwn(GIT_OPENING_LETTERS, sub ?? '') ? GIT_OPENING_LETTERS[sub] : ['', ''];
+  return argv.slice(argv.indexOf(sub) + 1).some((w) => {
+    if (w.startsWith('--')) {
+      const name = w.slice(2).split('=')[0];
+      return name !== '' && long.some((o) => o.startsWith(name));
+    }
+    if (!w.startsWith('-')) return false;
+    for (let i = 1; i < w.length && !valued.includes(w[i]); i++) if (refused.includes(w[i])) return true;
+    return false;
+  });
+};
 const programArg = (c) => { // 2: the inline program is argv[2]; 0: the program comes on stdin; -1: a program file; null: none of these
   const name = bareName(c.argv[0]);
   const a = c.argv.slice(1);
@@ -2807,9 +2852,11 @@ const pipelineCall = (c, ctx) => c.argv[0] === 'node' && baseOf(c.argv[1] ?? '')
 const runsProgram = (c, ctx) => (pipelineCall(c, ctx) ? c.argv.includes('--') : /^(?:node|npm|npx|python3?|vitest|tsc|eslint)$/.test(bareName(c.argv[0] ?? '')));
 // A positive list: an unknown program, a shell, eval, source, `.`, trap, xargs, env, sudo, cp, mv, ln, chmod, tee or a run-time command word is not on it. Wider than evaluatesNoText (any depth; node, git, npm), which masks unquoted words too.
 const noShellText = (c, ctx) => {
-  if (c.argv.length === 0) return (c.redirects ?? []).length === 0; // (a bare `< file` runs zsh's READNULLCMD)
+  const prefixed = Object.keys(c.env ?? {});
+  if (c.argv.length === 0) return (c.redirects ?? []).length === 0 && prefixed.every((k) => quietName(k, ctx)); // (a bare `< file` runs zsh's READNULLCMD)
+  if (prefixed.length) return false; // (`EDITOR='sh f' git commit`, `BASH_ENV=f npm test`: a prefix can name a program, whatever its name)
   if (toolEnvTouched(c, ctx, GIT_TOOL_ENV) || toolEnvTouched(c, ctx, NODE_TOOL_ENV)) return false;
-  if (JS_TOOLS.has(c.argv[0]) && NPX_TOOL.test(c.raw) && Object.keys(c.env ?? {}).length === 0) return true; // (`npx vitest`: the parser marks it as run by a package runner)
+  if (JS_TOOLS.has(c.argv[0]) && NPX_TOOL.test(c.raw)) return !jsToolWrites(c.argv[0], c.argv.slice(1)); // (`npx vitest`: the parser marks it as run by a package runner)
   if (c.wrapped || c.spawn || c.fanWords || c.viaRunner || (c.wrapperOuts ?? []).length) return false;
   const name = bareName(c.argv[0]);
   if (pipelineCall(c, ctx)) {
@@ -2821,13 +2868,21 @@ const noShellText = (c, ctx) => {
     return words[0] === 'job' && words[1] === 'start' && argv.length > 0 && noShellText({ ...c, argv, raw: argv.map(shellQuote).join(' '), redirects: [] }, ctx);
   }
   if (baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && c.argv.includes('--')) return false; // (a copy the guard does not trust runs its words too)
-  if (PLAIN_TOOLS.has(name) || LISTERS.has(name) || ['printf', '[', 'test'].includes(name)) return !['less', 'more', 'bat'].includes(name) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w));
+  if (baseOf(c.argv[0]) === 'pipeline.mjs' && c.argv.some((w) => w === '--' || w.startsWith('--test-cmd'))) return false; // (the CLI run by its own path runs them as well)
+  if (writesOperand(name, c.argv.slice(1))) return false;
+  if (name === 'for') { // (the loop assigns its names, an exported one included)
+    const k = c.argv.indexOf('in');
+    return c.argv.slice(1, k < 0 ? undefined : k).every((w) => quietName(w, ctx));
+  }
+  if (PLAIN_TOOLS.has(name) || LISTERS.has(name) || ['printf', '[', 'test'].includes(name)) return !['less', 'more', 'bat'].includes(name) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor|hostname-bin)(?:=|$)/.test(w));
   if (programArg(c) !== null) return true;
-  if (name === 'npx' && JS_TOOLS.has(c.argv[1])) return true;
+  if (name === 'npx' && JS_TOOLS.has(c.argv[1])) return !jsToolWrites(c.argv[1], c.argv.slice(2));
   if (name === 'npm' && ((c.argv[1] === 'run' && c.argv.length === 3 && /^[\w:-]+$/.test(c.argv[2])) || (c.argv.length === 2 && ['test', 'ci'].includes(c.argv[1])))) return true;
   if (name === 'node' && ['--check', '--test'].includes(c.argv[1]) && c.argv.slice(2).every((w) => !w.startsWith('-') || /^--test-(?:name-pattern|reporter)=/.test(w))) return true;
+  if (name === 'git' && gitOpensOrWrites(c.argv)) return false;
   if (name === 'git' && GIT_PLAIN.has(gitSub(c.argv))) return true;
   const tool = baseOf(c.argv[0]);
+  if (tool === 'xxd' || tool === 'openssl' || /^python3?$/.test(tool)) return false; // (isReadOnly counts no `-` operand, so `xxd - OUT` and `python3 -m json.tool - OUT` pass it while writing OUT)
   // (isReadOnly also passes a read-only `pwsh -c`, `sed` and `awk`: not on this list, since a shell, sed's `e` and awk's system() run text)
   return !SHELL_NAMES.has(tool) && !PS_READ_ONLY.has(tool) && !PROGRAM_TOOLS.has(tool) && isReadOnly(c, ctx);
 };
@@ -2875,14 +2930,21 @@ function maskData(raw, cmds, ctx) {
   if (cmds.truncated || cmds.undecidable || cmds.dynamic || cmds.ctlBroken || !cmds.length || ctx.shell === 'powershell' || raw.includes('\r') || ctx.shadowed?.size) return null;
   if (indirectExpansionOnLine(raw, cmds) || cmds.some((c) => zshRunsInWord(c.raw ?? '('))) return null; // (`${(e)v}` and friends)
   if (!cmds.every((c) => noShellText(c, ctx) && dataTargets(c))) return null; // (every command's files: a pipe hands the data to the next one)
-  if (SPAWNS.test(raw) && cmds.some((c) => runsProgram(c, ctx))) return null; // (a program on the line could run any text of the line)
+  const programs = cmds.some((c) => runsProgram(c, ctx));
+  if (programs && reachesSpawn(raw)) return null; // (a program on the line could run any text of the line)
   const spans = /<</.test(raw) ? cmds.heredocSpans : [];
   if (!Array.isArray(spans)) return null;
   const edits = [];
   const readers = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<').map(() => c));
   const okReader = (c) => (bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-')) || programArg(c) === 0 || (bareName(c.argv[0]) === 'git' && gitSub(c.argv) === 'commit');
+  // With a program on the line, a body `cat` writes out is data only as that program's own source: a .md or .txt file can be handed to a shell by a name the text check does not see. A program's own output file is its business,
+  // unless `cat` names no file of its own (then the body goes down a pipe).
+  const sourceOnly = (c) => writeTargetsOf(c).filter(fileTarget).every((t) => PROGRAM_SOURCE.test(t.target));
+  const allSource = !programs || cmds.every(sourceOnly);
+  const restSource = allSource || cmds.every((c) => runsProgram(c, ctx) || sourceOnly(c));
+  const bodySafe = (c) => allSource || bareName(c.argv[0]) !== 'cat' || (restSource && writeTargetsOf(c).some(fileTarget));
   // (a body is hidden only when every body has its reader: a `<<` missing from the commands, or one other reader, hides no body)
-  if (readers.length === spans.length && readers.every(okReader)) for (const [a, b, quoted] of spans) if (quoted && !SPAWNS.test(raw.slice(a, b))) edits.push([a, b]);
+  if (readers.length === spans.length && readers.every((c) => okReader(c) && bodySafe(c))) for (const [a, b, quoted] of spans) if (quoted && !reachesSpawn(raw.slice(a, b))) edits.push([a, b]);
   // Tile the depth-0 commands onto the line: each starts exactly where the one before ended, plus separators and heredoc bodies.
   const bodies = new Map(spans.map(([a, b]) => [a, b]));
   const tiles = new Map();
@@ -2906,7 +2968,6 @@ function maskData(raw, cmds, ctx) {
   skip();
   // (quoted words only on a line tiled to its end: a comment or any text no command owns is doubt)
   for (const [c, [a]] of at === raw.length ? tiles : []) {
-    if (Object.keys(c.env ?? {}).length > 0) continue; // (`x='let y' cat FILE`: no consumer)
     const program = programArg(c) === 2;
     const name = bareName(c.argv[0]);
     // (the words after a `--` are a command, not a message; echo's words are its output, which the line may hand on: not hidden)
