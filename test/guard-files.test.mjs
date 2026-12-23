@@ -3069,6 +3069,7 @@ test('#1722 git rm reads a variable or un-normalised path before a wildcard, `?`
     'git rm "$HOME/claude-memory/*.sh"', 'git rm "${HOME}/claude-memory/*sync.sh"', `git rm '/home/u/./claude-memory/*.sh'`, `git rm '/home/u//claude-memory/*.sh'`, `git rm '/home/u/x/../claude-memory/*.sh'`,
     "git rm '.setup?memory-sync.sh'", "git rm '.setup[/]memory-sync.sh'", "git rm ':(top).setup?memory-sync.sh'", "git rm ':/.setup[/]memory-sync.sh'",
     "git rm '*\\.sh'", "git rm '*sync\\.sh'", "git rm ':/*\\.sh'", "git rm '.setup\\?memory-sync.sh'",
+    "git rm '*syn[c\\]].sh'", "git rm ':(glob).setup/memory-syn[c\\]].sh'", "git rm '*syn[!\\]].sh'", // git reads `\]` inside a bracket as a member, not its end
     'git --icase-pathspecs rm -r .SETUP', 'git --icase-pathspecs rm .SETUP/MEMORY-SYNC.SH', "git --icase-pathspecs rm '*SYNC.SH'", "git --icase-pathspecs rm ':(glob).SETUP/*'",
     'git --icase-pathspecs rm -r "$HOME/claude-memory/.SETUP"', 'git rm -r ":(icase)$HOME/claude-memory/.SETUP"', 'git --glob-pathspecs --icase-pathspecs rm -r .SETUP', 'git --noglob-pathspecs --icase-pathspecs rm -r .SETUP',
     'GIT_ICASE_PATHSPECS=1 git rm -r .SETUP', 'export GIT_ICASE_PATHSPECS=1 && git rm -r .SETUP', 'env GIT_ICASE_PATHSPECS=1 git rm -r .SETUP', 'GIT_ICASE_PATHSPECS=1; export GIT_ICASE_PATHSPECS; git rm -r .SETUP',
@@ -3081,8 +3082,10 @@ test('#1722 git rm reads a variable or un-normalised path before a wildcard, `?`
     "git rm 'notes?.md'", "git rm 'notes/[ab]?.sh'", "git rm 'notes\\.md'", 'git rm "$HOME/claude-memory/notes/*.sh"', // cannot reach the script
     'git rm -r .SETUP', 'git --icase-pathspecs rm -r readme', 'git --icase-pathspecs rm NOTES.md', // without the switch another name; with it, only the name it spells in another case
     "git rm -r '\\.setup'", 'git rm "$PWD/notes/*.sh"', // an escape makes a pattern, which names files, never a folder
-    "git rm --cached '.setup?memory-sync.sh'",
+    "git rm --cached '.setup?memory-sync.sh'", "git rm 'notes/[a\\]].md'",
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // PR #1766 R1-B1: the variable already exported before the line runs counts as the switch does
+  assert.equal(bash('git rm -r .SETUP', { ...fake, env: { GIT_ICASE_PATHSPECS: '1' } }), 'deny');
 });
 
 // #1703: failure caught = `ditto /tmp/backup .setup` merges the CONTENTS of the backup into the folder of a linked script and replaces memory-sync.sh (macOS ditto never lands a source folder as a subfolder).
@@ -3103,11 +3106,12 @@ test('#1703 a ditto into the folder of a link target, or a folder above it, is r
     'ditto missing.md .setup/', 'ditto "$F" .setup/', 'ditto *.md .setup/', 'cd /tmp/staging && ditto notes.md /home/u/claude-memory/.setup',
     'rm notes.md && mv /tmp/backup notes.md && ditto notes.md .setup/', 'echo x | xargs -I notes.md ditto notes.md .setup/',
     'D=.setup; ditto /tmp/backup "$D"', 'cd "$X" && ditto /tmp/backup .',
+    'ditto /tmp/backup --bom -- .setup --arch arm64', 'ditto /tmp/backup --bom -- .setup', // `--` is the value of --bom, not the end of the options
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'ditto /tmp/backup /tmp/other', 'ditto /tmp/backup notes', 'ditto /tmp/backup .setup/backup', 'ditto -x -k /tmp/a.zip /tmp/out', 'cd /tmp/staging && ditto /tmp/template .',
     'ditto .setup /tmp/backup', 'ditto .setup /tmp/backup --arch arm64', 'ditto -c -k .setup /tmp/a.zip', // the holder is only read
-    'ditto notes.md .setup/', 'ditto -V --norsrc notes.md two.md .setup', 'ditto /tmp/notes.md .setup', 'cd .setup && ditto ../notes.md .', 'ls && ditto notes.md .setup/',
+    'ditto notes.md .setup/', 'ditto -V --norsrc notes.md two.md .setup', 'ditto /tmp/notes.md .setup', 'cd .setup && ditto ../notes.md .', 'ls && ditto notes.md .setup/', 'ditto -V -- notes.md .setup/',
   ]) assert.equal(bash(cmd, { ...fake, readText: (p) => fake.readText(p) ?? (p === `${M}/.setup/../notes.md` ? 'x' : null) }), 'allow', cmd);
 });
 
@@ -3121,6 +3125,8 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'git mv -n .setup .setup-old', 'git mv --dry-run .setup .setup-old', 'git mv .setup .setup-old -n', 'git mv --dry .setup x', 'git -C . mv -kn .setup x', 'git mv -n staging/memory-sync.sh .setup/',
     'git rm --dry-run -r .setup', 'git rm -rn .setup', 'git rm -n -r .setup', 'git rm -fnr .setup', 'git rm .setup -r --d', 'git rm --no-dry-run -n -r .setup',
     'git rm -n -r --pathspec-from-file=list.txt', 'git rm -r --pathspec-from-file list.txt -n', 'git rm -n -r :/.setup', "git rm -n '*.sh'", 'git rm -n -r "$HOME/claude-memory/.setup"',
+    'git rm -n -r --pathspec-from-file "$HOME/list.txt"',
+    'git rm -n -r .setup | head', 'git rm -n -r .setup | grep x', 'git rm -n -r .setup && echo ok', 'git rm -n -r .setup; git status', 'git rm -n -r .setup 2>&1 | head', 'git rm -n -r .setup > /dev/null',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   for (const cmd of [
     // the last of the three decides
@@ -3133,6 +3139,12 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'git() { command git "$1" --no-dry-run "${@:2}"; }; git rm -n -r .setup', // a redefined git may drop the preview
     // the rest of the line, and the other checks, are judged on their own
     'git rm -n -r .setup && git rm -r .setup', 'git rm -n -r .setup; git mv .setup x', 'git rm -n .setup/memory-sync.sh',
+    // PR #1766 R1-F1: a preview prints runnable `rm '...'` lines, so nothing on the line may run them or keep them in a file
+    'git rm -n -r .setup | sh', 'eval "$(git rm -n -r .setup)"', 'git rm -n -r .setup > /tmp/p.sh; sh /tmp/p.sh', 'git rm -n -r .setup > /tmp/p.sh; . /tmp/p.sh',
+    'git rm -n -r .setup | source /dev/stdin', 'source <(git rm -n -r .setup)', 'bash -c "git rm -n -r .setup" | sh', 'eval "git rm -n -r .setup" | sh', '(git rm -n -r .setup) | sh',
+    'git rm -n -r .setup > /tmp/p.sh', 'git rm -n -r .setup >> /tmp/p.sh', 'git rm -n -r .setup | cat > /tmp/p.sh', '{ git rm -n -r .setup; } > /tmp/p.sh',
+    // the list-file value may be several words when it runs, quoted or not
+    'git rm -n -r --pathspec-from-file "$@"', 'git rm -n -r --pathspec-from-file "${a[@]}"', 'git rm -n -r --pathspec-from-file ""$X', 'git rm -n -r --pathspec-from-file ""*',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
