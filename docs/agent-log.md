@@ -662,3 +662,4 @@ full record.
 - 2026-12-23 · #1692 · Guard: a folder-contents copy or a git mv can no longer replace or move a protected script's folder (#1607, #1605) · risk high · rounds 4 · arbiter 4 · merged · Codex 7d: 311 runs (114 high)
 - 2026-12-23 · #1721 · Guard: git rm with special path forms is checked, a redefined lister gets the stricter look, a quoted closing brace is no longer refused (#1697 #1689 #1698) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 334 runs (128 high)
 - 2026-12-23 · #1741 · Guard: an rsync that only looks like a preview, or has an empty destination, is refused; a lone double dash is accepted (#1720 #1706 #1714) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 347 runs (131 high)
+- 2026-12-23 · #1726 · Guard: a wildcard copy or move, or a plain rsync, can no longer overwrite a protected script (#1695 #1696) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 348 runs (131 high)
