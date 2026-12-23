@@ -5084,6 +5084,8 @@ const gitOutputAfterSetup = (cmds, c, raw) => {
     && !braceText(cmds, raw);
 };
 const OUTPUT_DISCARD_OPS = new Set(['>', '>|', '>>', '&>', '&>>']);
+// does this redirect send stdout into a file a later command can read? (R3-B1: one to exactly /dev/null discards it; `/dev/stdout`, `/dev/fd/N`, `$…` count; #1361: `1<&3` copies a descriptor opened elsewhere onto stdout)
+const stdoutToFile = (r) => (WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1') && !(OUTPUT_DISCARD_OPS.has(r.op) && r.target === '/dev/null')) || (r.op === '<&' && String(r.fd) === '1');
 // #1350: true when every wrapper the parser stripped in front of this command is `timeout` or `nice` (no other wrapper anywhere in the chain, no assignment carried by one, no wrapper output file). The chain is re-read from the typed words, one wrapper at a time
 // through the parser's own table, and must end exactly on the parsed argv; anything the walk cannot read exactly (an unknown wrapper, an alternative reading, a changed directory, a typed word list that does not end on argv) is false, so the quoted-word check stays.
 const FOREGROUND_WRAPPERS = new Set(['timeout', 'nice']);
@@ -5189,7 +5191,7 @@ const outputRead = (cmds, c, raw) => {
   if (gitInner ? !gitWritesOutput(g) : !inner) return false;
   if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
   const stdoutFile = (gitInner && (gitSub(g) !== 'grep' || g.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])))) // (`-o` is only-matching for grep, a file option for any other subcommand)
-    || (c.redirects ?? []).some((r) => (WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1') && !(OUTPUT_DISCARD_OPS.has(r.op) && r.target === '/dev/null')) || (r.op === '<&' && String(r.fd) === '1')); // (R3-B1: a stdout redirect to exactly /dev/null discards the output, so it is no file a later command reads; any other target, `/dev/stdout`, `/dev/fd/N`, `$…`, keeps counting; #1361: `1<&3` copies a descriptor opened elsewhere onto stdout)
+    || (c.redirects ?? []).some(stdoutToFile);
   const terminal = gitStaysOnTerminal(cmds, c, raw, stdoutFile, !stdoutFile && onlyTerminalConsumers(cmds, c));
   return !terminal;
 };
@@ -8091,14 +8093,17 @@ function evaluateBashForFilesFrame(command, opts) {
   // a brace, an unquoted word that starts with a wildcard, a word xargs adds; nor is it sure where the line can make `git` run something else (a function, an alias).
   const gitDryRun = (c, words) => {
     if (c.fanWords || cmds.redef === true || cmds.fns?.has('git')) return false;
+    // #1766 R1-F1: a preview prints runnable `rm '…'` lines: not sure unless every other command is a non-writer or read-only (`source` / `.` run what they read) and no stdout on the line goes to a file, as on main
+    if (!cmds.every((x) => !(x.redirects ?? []).some(stdoutToFile) && (x === c || !x.argv.length || isReadOnly(x, ctx) || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0])))))) return false;
     const oddHome = homeNamed(raw);
+    const bare = (w) => (oddHome ? w : noHome(w));
     let dry = false;
     for (let k = 0; k < words.length; k++) {
       const a = words[k];
       if (a === '--' || a === '--end-of-options') break;
       const value = /^--pathspec-fr[a-z-]*$/.test(a);
       for (const w of value ? words.slice(k, k + 2) : [a]) if (!c.quotedWords?.has(w) && /^[*?[]/.test(w)) return false;
-      if (/[$`{]/.test(oddHome ? a : noHome(a))) return false;
+      if (/[$`{]/.test(bare(a))) return false;
       if (value) { if (!c.quotedWords?.has(words[k + 1]) && /[$`{]/.test(words[k + 1] ?? '')) return false; k++; }
       else if (a.startsWith('--')) { if ('--no-dry-run'.startsWith(a)) dry = false; else if (a.length > 2 && '--dry-run'.startsWith(a)) dry = true; }
       else if (/^-[A-Za-z]+$/.test(a) && a.includes('n')) dry = true;
