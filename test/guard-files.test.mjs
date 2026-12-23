@@ -2485,6 +2485,53 @@ test('#1642 #1649 a quoted let word in a search under $HOME/ is prose; another e
   }
 });
 
+// cp #1678: failure caught = `cd "$HOME/.claude/pipeline" && rg -F "let x=1" .` refused as arithmetic while the `~` spelling was allowed: the `$` made the cd no plain directory change.
+test('#1678 a cd into a $HOME/ folder is a plain cd; another expansion, an extra operand or an evaluating command keeps the refusal', () => {
+  const D = '.claude/pipeline';
+  const S = 'rg -F "let x=1" .';
+  for (const cmd of [
+    `cd "$HOME/${D}" && ${S}`, `cd $HOME/${D} && ${S}`, `cd "\${HOME}/${D}" && ${S}`, `cd -- "$HOME/${D}" && ${S}`, `cd -- \${HOME}/${D} && ${S}`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `cd "$X/${D}" && ${S}`, `cd "\${HOME:-x}/${D}" && ${S}`, `cd "$HOME/$(id)/${D}" && ${S}`, `cd "$HOME/$HOME/${D}" && ${S}`,
+    `cd "$HOME/${D}" extra && ${S}`, `cd -- "$HOME/${D}" extra && ${S}`, `cd "$HOME/${D}" && eval "let x=1"`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1685: failure caught = `ls -lt "$HOME/.codex/sessions"` refused as arithmetic while the `~` spelling was allowed: the `$` of $HOME kept the `-lt` alternative.
+test('#1685 ls -lt on a $HOME/ path is read like its ~ spelling; a test, another expansion or a line that may set HOME keeps the refusal', () => {
+  const S = '.codex/sessions';
+  const H = `"$HOME/${S}"`;
+  for (const cmd of [
+    `ls -lt ${H}`, `ls -lt $HOME/${S}`, `ls -lt "\${HOME}/${S}" | head -5`, `ls ${H} -lt`, `cd ${H} && ls -lt`, `cd -- ${H} && ls -lt | head -5`,
+    `ls -lt ${H} | grep HOMEBREW`, // (a longer name is not HOME)
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `[ 1 -lt 2 ] && ls ${H}`, `test 1 -lt 2; ls -lt ${H}`, `printf %d 1 -lt; ls ${H}`, `eval ls -lt ${H}`, `ls -lt ${H} $c`, `ls -lt ${H} && echo $((1))`,
+    `ls -lt "$X/a" ~/${S}`, `ls -lt "\${HOME:-x}/${S}"`, `ls -lt "\\$HOME/${S}"`, `ls -lt "$HOME" ~/${S}`, `$HOME/bin/x 1 -lt 2; ls ~/${S}`,
+    // (HOME is mentioned outside a literal $HOME/: the line is read as written)
+    `HOME=x; ls -lt ${H}`, `HOME=x ls -lt ${H}`, `read HOME; ls ${H} -lt`, `for HOME in a; do ls ${H} -lt; done`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1691: failure caught = `rg -F "foo $HOME/a" ~/.claude/pipeline` refused as "not a read-only command": the expanded word holds a blank, so it was read as one the shell may split, though the blank was quoted.
+test('#1691 a quoted word holding a blank and $HOME/ stays a read-only search; a split value, a set HOME, a glob or a home with a blank stays refused', () => {
+  const P = '~/.claude/pipeline';
+  for (const cmd of [
+    `rg -F "let x=$HOME/a" ${P}`, `rg -F "foo $HOME/a" ${P}`, `rg -F "foo \${HOME}/a $HOME/b" ${P}`,
+    `rg -F "JAVA_HOME $HOME/a" ${P}`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `eval "let x=$HOME/a"; cat ${P}/x`, `D="x -delete"; find $D ${P}`, `find ${P} "$HOME/a b" -delete`,
+    `HOME='a b'; rg -F "foo $HOME/a" ${P}`, `HOME='a -delete'; find ${P} "x "$HOME/`, `read HOME; find ${P} "x "$HOME/`, `for HOME in 'a -delete'; do find ${P} "x "$HOME/; done`,
+    `printf -vHOME 'a b'; rg -F "foo $HOME/a" ${P}`, // (an option value written onto its letter is still HOME)
+    `X='a b'; rg "foo $X/a" ${P}`, `rg -F "foo $HOME/a $X" ${P}`, `rg -F "foo $HOME/a*" ${P}`,
+    // (a program that writes is still read as one)
+    `sed -n "1 w $HOME/.claude/settings.json" ${P}/a`, `awk "BEGIN { print > \\"$HOME/.claude/settings.json\\" }"`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  assert.equal(bash(`rg -F "foo $HOME/a" ${P}`, { home: '/home/a b' }), 'deny');
+});
+
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
 // Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
@@ -2753,7 +2800,25 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
     // (R1-B2 of #1693: a quoted option value only known at run time cannot undo the preview)
     'rsync -an --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -an --delete --exclude="$PATTERN" /tmp/empty/ .setup/', 'rsync -a --delete --exclude "$PATTERN" -n /tmp/empty/ .setup/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // cp #1668: a source with no trailing slash is synced into DEST/basename(SRC), and --delete clears only inside it, so `rsync -a --delete /tmp/assets .` leaves .setup/ alone
   for (const cmd of [
+    'rsync -a --delete /tmp/assets .', `rsync -a --delete /tmp/assets ${M}`, `rsync -a --delete /tmp/assets ${M}/`, 'rsync -a --delete /tmp/assets /tmp/more .',
+    'rsync -a --delete-after /tmp/assets .', 'rsync -a --delete /tmp/assets .setup/', 'rsync -a --delete "$HOME/assets" .', "rsync -a --delete --exclude '*.log' /tmp/assets .",
+    'rsync -a --delete "${HOME}/assets" .', 'rsync -avz --progress --delete /tmp/assets .',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // ... and every source or destination that cannot be told keeps the destination itself judged
+  for (const cmd of [
+    'rsync -a --delete /tmp/assets/ .', 'rsync -a --delete /tmp/assets/. .', 'rsync -a --delete /tmp/x/.. .', 'rsync -a --delete /tmp/.setup .', 'rsync -a --delete /tmp/a /tmp/b/ .',
+    'rsync -aR --delete /tmp/assets .', 'rsync -a --delete --files-from=/tmp/list /tmp/assets .', 'rsync -a --delete --read-batch=/tmp/batch /tmp/assets .',
+    'rsync -a --delete "$S" .', 'S=/tmp/assets; read S; rsync -a --delete "$S" .', "HOME='/tmp/empty/ x'; rsync -a --delete $HOME .", 'read HOME; rsync -a --delete "$HOME/assets" .',
+    'rsync -a --delete /tmp/a* .', 'rsync -a --delete /tmp/{assets,empty/} .', 'rsync -a --delete ~+ .', 'rsync -a --delete host:dir .', 'rsync -a --delete host::mod .',
+    'rsync -a --remove-source-files .setup /tmp/out', 'rsync -a --delete --frobnicate /tmp/assets .', 'echo x | xargs rsync -a --delete assets .',
+    "rsync -a --delete --exclude x$(printf ' /tmp/empty/') assets .", 'rsync -a --delete assets .set*',
+    'rsync -a --delete /tmp/memory-sync.sh .setup/', // overwrites the link target itself
+    'rsync -a --delete "${HOME:-x}/assets" .',
+    // (an option that makes rsync write outside DEST/basename(SRC), or one that is not known plain)
+    ...['--backup-dir=.setup', '--backup-dir .setup', '--backup-d=.setup', '-b --suffix=x', '--partial-dir=.setup', '-P', '--temp-dir=.setup', '-T .setup', '-K', '-aK', '--write-batch=.setup/x', '--delete-missing-args']
+      .map((o) => `rsync -a --delete ${o} /tmp/memory-sync.sh .`),
     // (#1664: words that are no sure preview: an option's value, a name that may be empty, words only known at run time)
     'rsync -a --delete --exclude -n /tmp/empty/ .setup/', '[ -n "$DRY" ] && N=-n; rsync -a --delete $N /tmp/empty/ .setup/', 'rsync -a --delete $(cat opts) -n /tmp/empty/ .setup/',
     'rsync -an --delete /tmp/empty/ .setup/ && rsync -a --delete /tmp/empty/ .setup/', // the preview, then the real run
