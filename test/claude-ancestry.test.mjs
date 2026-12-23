@@ -2,7 +2,7 @@
 // as an ancestor). The lookup is injected, so these tests never read the real process table.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn as spawnChild } from 'node:child_process';
+import { spawn as spawnChild, spawnSync } from 'node:child_process';
 import { claudeCodeAncestorPid, hasClaudeCodeAncestor, isClaudeCodeProcess, processTable, realLookup } from '../pipeline/lib/claude-ancestry.mjs';
 
 const table = (rows) => (pid) => rows[pid] ?? null;
@@ -347,9 +347,16 @@ test('win32: an injected lookup wins over table (the table is never queried); no
   assert.deepEqual(seen, [900, 800, 700], 'own pid, then one lookup per hop');
 });
 
+// #348 / #1670: on a busy shared runner the one PowerShell query can outrun production's 12 s timeout twice in a row (read as null,
+// which production answers with the per-hop fallback; PR #1640's run failed after 24.3 s). These tests check what the REAL query
+// returns, not how fast it is, so they run it through processTable's spawn seam with the same options and a 60 s budget, keeping one
+// retry (realLookup's one-process query gets the same budget). Production's timeouts are unchanged.
+const SLOW_RUNNER_QUERY_MS = 60_000;
+const slowRunnerSpawn = (cmd, args, opts) => spawnSync(cmd, args, { ...opts, timeout: SLOW_RUNNER_QUERY_MS });
+const realTable = () => processTable('win32', slowRunnerSpawn) ?? processTable('win32', slowRunnerSpawn);
+
 test('processTable on a real Windows host lists this process with its parent and creation time', { skip: process.platform !== 'win32' }, () => {
-  // #348: on a busy shared runner the one PowerShell query can hit its 12 s timeout (read as null, which production answers with the per-hop fallback). Retry once; a table that IS read is asserted in full.
-  const t = processTable() ?? processTable();
+  const t = realTable();
   assert.ok(t instanceof Map, 'the table could be read');
   const me = t.get(process.pid);
   assert.ok(me, 'this process is in the table');
@@ -361,14 +368,15 @@ test('processTable on a real Windows host lists this process with its parent and
 // Windows PowerShell 5.1's redirected stdout on a non-CJK OEM code page; only a live child and the real query can.
 test('processTable and realLookup on a real Windows host return a CJK command-line argument intact (UTF-8 stdout)', { skip: process.platform !== 'win32' }, (t) => {
   const cjk = '测试中文引数';
-  const child = spawnChild(process.execPath, ['-e', 'setTimeout(()=>{},30000)', cjk], { windowsHide: true, stdio: 'ignore' });
+  // R1-B1: the child outlives all three queries below (two table tries, then realLookup), each up to SLOW_RUNNER_QUERY_MS, plus a margin (t.after kills it).
+  const childLifeMs = 3 * SLOW_RUNNER_QUERY_MS + 30_000;
+  const child = spawnChild(process.execPath, ['-e', `setTimeout(()=>{},${childLifeMs})`, cjk], { windowsHide: true, stdio: 'ignore' });
   t.after(() => { child.kill(); });
   assert.ok(Number.isInteger(child.pid), 'the child started');
-  // #348: same one retry as the test above (a busy runner can time the one PowerShell query out).
-  const row = (processTable() ?? processTable())?.get(child.pid);
+  const row = realTable()?.get(child.pid);
   assert.ok(row, 'the child is in the process table');
   assert.ok(row.args.includes(cjk), `processTable args=${JSON.stringify(row.args)}`);
-  const one = realLookup(child.pid);
+  const one = realLookup(child.pid, 'win32', slowRunnerSpawn);
   assert.ok(one, 'realLookup found the child');
   assert.ok(one.args.includes(cjk), `realLookup args=${JSON.stringify(one.args)}`);
 });
