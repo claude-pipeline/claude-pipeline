@@ -8088,24 +8088,32 @@ function evaluateBashForFilesFrame(command, opts) {
       || (!magic.has('glob') && wholeReaches(p, from))
       || ((anyCase || magic.has('icase') || !magic.has('glob') || mayHoldBackslash(rest, ctx)) && readReaches(rest || '.', from, anyCase || magic.has('icase'), magic.has('glob')));
   };
-  // #1694 #1724: `git mv` / `git rm` with -n / --dry-run only report. A SURE preview only: of -n, --dry-run and --no-dry-run (short clusters and git's abbreviations count; a shortened --no- is read as the last) the last one
-  // wins; a path after `--` / `--end-of-options` and the value of --pathspec-from-file are no options; and no word before those may turn into --no-dry-run when it runs: a variable or substitution (but a literal `$HOME/`),
-  // a brace, an unquoted word that starts with a wildcard, a word xargs adds; nor is it sure where the line can make `git` run something else (a function, an alias).
-  const gitDryRun = (c, words) => {
+  // #1694 #1724: `git mv` / `git rm` with -n / --dry-run only report. A SURE preview only, by an allowlist (PR #1766): the words before the subcommand (`args[0..sub)`) are --no-pager and `-C <literal>` and no other (-p or
+  // -c core.pager= runs a program on what is printed); git is named as git, with no prefix assignment or wrapper, and the line sets nothing its tools or its configuration lookup read; every word up to `--` /
+  // `--end-of-options` is literal to the shell (a wildcard, variable, substitution or brace may become --no-dry-run; a literal `$HOME/` or `~/` is no such part). Of -n, --dry-run and --no-dry-run (short clusters and
+  // git's abbreviations count; a shortened --no- is read as the last) the last one wins; the value of --pathspec-from-file is no option. A pager already exported is no concern: without -p these do not page.
+  const gitDryRun = (c, args, sub) => {
     // (_depth: inside a script or a held command line, the line that receives the output is not seen here)
-    if (opts._depth || c.fanWords || cmds.redef === true || cmds.fns?.has('git')) return false;
+    // (ctx.shadowed: an earlier alias or PATH move; `$"…"` is translated as it runs)
+    if (opts._depth || c.fanWords || c.wrapped || c.spawn || c.viaRunner || Object.keys(c.env ?? {}).length || ctx.shadowed.has(c) || cmds.redef === true || cmds.fns?.has('git') || c.raw.includes('$"')) return false;
+    if (!/^(?:\/(?:usr\/|usr\/local\/|opt\/homebrew\/)?bin\/)?git(?:\.exe)?$/.test(c.argv[0])) return false;
     // #1766 R1-F1: a preview prints runnable `rm '…'` lines: not sure unless every other command is a non-writer or read-only (`source` / `.` run what they read) and no stdout on the line goes to a file, as on main
     if (!cmds.every((x) => !(x.redirects ?? []).some(stdoutToFile) && (x === c || !x.argv.length || isReadOnly(x, ctx) || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0])))))) return false;
+    if (lineTouches(GIT_MOVERS.filter((n) => n !== 'PATH'), cmds, ctx) || toolEnvTouched(c, { ...ctx, env: {} }, GIT_TOOL_ENV)) return false; // (the line's own settings only; a moved PATH is ctx.shadowed's)
     const oddHome = homeNamed(raw);
     const bare = (w) => (oddHome ? w : noHome(w));
+    // no `$`, backtick or brace at all; a glob character (or the `(` of `<(…)`) only in a word the parser saw wholly quoted and unexpanded (`'*.sh'` passes, `""*` does not)
+    const literal = (w) => { const t = bare(w).replace(/^~(?=\/|$)/, ''); return !/[$`{]/.test(t) && (!/[*?[(^#~]/.test(t) || (c.quotedWords?.has(w) === true && c.litWords?.has(w) === true)); };
+    for (let k = 0; k < sub; k++) {
+      if (args[k] === '-C' && literal(args[k + 1] ?? '')) k++;
+      else if (args[k] !== '--no-pager') return false;
+    }
     let dry = false;
-    for (let k = 0; k < words.length; k++) {
-      const a = words[k];
+    for (let k = sub + 1; k < args.length; k++) {
+      const a = args[k];
       if (a === '--' || a === '--end-of-options') break;
-      if (!c.quotedWords?.has(a) && /^[*?[]/.test(a)) return false;
-      if (/[$`{]/.test(bare(a))) return false;
-      // (the list file's name may be several words when it runs, `"$@"` or `""$X` among them: quoting is not trusted there)
-      if (/^--pathspec-fr[a-z-]*$/.test(a)) { if (/^[*?[]|[$`{]/.test(bare(words[++k] ?? ''))) return false; }
+      if (!literal(a)) return false;
+      if (/^--pathspec-fr[a-z-]*$/.test(a)) { if (!literal(args[++k] ?? '')) return false; }
       else if (a.startsWith('--')) { if ('--no-dry-run'.startsWith(a)) dry = false; else if (a.length > 2 && '--dry-run'.startsWith(a)) dry = true; }
       else if (/^-[A-Za-z]+$/.test(a) && a.includes('n')) dry = true;
     }
@@ -8120,7 +8128,7 @@ function evaluateBashForFilesFrame(command, opts) {
     let i = 0;
     while (i < args.length && args[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(args[i]) ? 2 : 1;
     const sub = args[i];
-    if ((sub !== 'mv' && sub !== 'rm') || gitDryRun(c, args.slice(i + 1))) return false;
+    if ((sub !== 'mv' && sub !== 'rm') || gitDryRun(c, args, i)) return false;
     const flags = [];
     const pos = [];
     for (let k = i + 1; k < args.length; k++) {
