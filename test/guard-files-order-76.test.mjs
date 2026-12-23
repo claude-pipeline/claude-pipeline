@@ -427,6 +427,15 @@ test('carriedLoopNames counts a case in plain command position whatever `${…}`
   assert.ok(carriedLoopNames('for stage in build test; do { name=${stage#{}; case $name in\ndone) :;; esac; }; echo "$previous"; previous=$stage; done').has('previous'));
   assert.ok(carriedLoopNames('f() { for line in a b; do key=${line%% #*}\ncase $key in\ndone) :;; esac; echo "$prev"; prev=$line; done; }').has('prev'));
 });
+// Failure caught (#1680 R1-B3): after a finished test ended by a LINE BREAK (not `;`), the body of PROC_TEST_CLOSER crossed the real `]]` and the newline and paired a printed `]]` with that `[[`: `if case notes` opened a fictitious case, `done |` read as its pattern label and `dest` counted as carried.
+// ... while zsh's `[[ -n ]] && x ]]` (the first `]]` is the operand of `-n`) is one test, so its real `]]` still closes and `then case` opens a case.
+test('carriedLoopNames reads no case after a printed `]]` that follows a test ended by a line break', () => {
+  for (const end of ['||', '&&', '|']) {
+    const line = `dest=report; for stage in build test; do [[ -n $stage ]] ${end} continue\nprintf '%s\\n' ]] if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"`;
+    assert.ok(!carriedLoopNames(line).has('dest'), line);
+  }
+  assert.ok(carriedLoopNames('for stage in build test; do if [[ -n ]] && x ]] then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done').has('previous'));
+});
 // Failure caught (#1680 R1-B2): the `&` of zsh's `$[mask & 1]` stayed visible in the shadow, so the real `]]` was no test closer and `then case` opened no case: `done)` ended the loop scan and `previous` was missed.
 test('carriedLoopNames closes a test whose zsh `$[…]` arithmetic holds a `&`', () => {
   assert.ok(carriedLoopNames('for stage in build test; do if [[ $[mask & 1] -eq 1 ]] then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done').has('previous'));
