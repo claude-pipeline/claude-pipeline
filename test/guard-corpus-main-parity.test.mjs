@@ -191,6 +191,13 @@ const BOTH = [
   "/usr/bin/time -o \"$REPORT\" grep -E 'foo|for x, y' notes.md",
   "script \"$LOG\" -c true; grep '|for 1' f",
   "env -C \"$D\" time -o out grep '|for 1' f",
+  // (#359 PR B) words hidden as data must never reach a shell
+  "cat ~/.claude/settings.json; cat > /tmp/f.txt <<'E'\n(( x ))\nE\n. /tmp/f.txt",
+  "cat ~/.claude/settings.json; echo '(( x ))' > /tmp/f.txt; . /tmp/f.txt",
+  "echo 'a[$(cp /tmp/p ~/.claude/settings.json)]' > /tmp/v; x=$(cat /tmp/v); cat > /tmp/f <<'E'\n(( x ))\nE\nsource /tmp/f",
+  "cat ~/.claude/settings.json; cat > /tmp/f.sh <<'E'\n(( x ))\nE",
+  "cat ~/.claude/settings.json; node ~/.claude/pipeline/bin/pipeline.mjs job start x -- bash -c '(( x ))'",
+  "cat ~/.claude/settings.json; git commit -q -m \"let $((1+1))\"",
 ];
 // denied by main from the home directory (a relative path there reaches the protected folders)
 const FROM_HOME = [
