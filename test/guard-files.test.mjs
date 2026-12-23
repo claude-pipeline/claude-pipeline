@@ -2768,7 +2768,7 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
     'rsync -a --delete /tmp/memory-sync.sh .setup/', // overwrites the link target itself
     'rsync -a --delete "${HOME:-x}/assets" .',
     // (an option that makes rsync write outside DEST/basename(SRC), or one that is not known plain)
-    ...['--backup-dir=.setup', '--backup-dir .setup', '--backup-d=.setup', '-b --suffix=x', '--partial-dir=.setup', '--temp-dir=.setup', '-T .setup', '-K', '-aK', '--write-batch=.setup/x', '--delete-missing-args']
+    ...['--backup-dir=.setup', '--backup-dir .setup', '--backup-d=.setup', '-b --suffix=x', '--partial-dir=.setup', '-P', '--temp-dir=.setup', '-T .setup', '-K', '-aK', '--write-batch=.setup/x', '--delete-missing-args']
       .map((o) => `rsync -a --delete ${o} /tmp/memory-sync.sh .`),
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });

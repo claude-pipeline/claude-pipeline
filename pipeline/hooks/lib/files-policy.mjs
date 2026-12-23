@@ -7709,7 +7709,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1668: a source written with no trailing slash is synced to DEST/basename(SRC), and --delete clears only inside it: those paths are judged instead of DEST. null (judge DEST) unless every word can be told:
   // every option is a known plain one (a backup, partial, temp or batch option writes outside DEST/basename, so anything not listed keeps DEST), no run-time part but an untouched `$HOME/`, no unquoted glob or brace,
   // no words xargs may add, and every source a plain local name.
-  const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHPSWX]+|-(?:archive|recursive|verbose|quiet|progress|stats|human-readable|itemize-changes|compress|checksum|dry-run|times|perms|links|update|del|delete(?:-before|-during|-delay|-after|-excluded)?|(?:ex|in)clude(?:-from)?(?:=.*)?))$/s;
+  const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHSWX]+|-(?:archive|recursive|verbose|quiet|progress|stats|human-readable|itemize-changes|compress|checksum|dry-run|times|perms|links|update|del|delete(?:-before|-during|-delay|-after|-excluded)?|(?:ex|in)clude(?:-from)?(?:=.*)?))$/s;
   const syncedInto = (c, r, i) => {
     const dest = r.pos[i];
     const oddHome = homeNamed(raw);
