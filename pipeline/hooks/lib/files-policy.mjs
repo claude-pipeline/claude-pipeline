@@ -2725,6 +2725,10 @@ const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--prin
 // is read like its ~ spelling. No command on such a line can set HOME (an env prefix or an assignment is no no-evaluator). Any other name, `${HOME…}` with an operator, `$HOME` with no `/` after it, and every other expansion keep the mask off.
 const HOME_PREFIX = /\$(?:HOME|\{HOME\})(?=\/)/g;
 const noHome = (s) => s.replace(HOME_PREFIX, '');
+// HOME named anywhere but in a literal `$HOME/`, as written or with the quotes removed (`HOME=…`, `read H''OME`, `for HOME in`): the line may set it.
+// A longer name (JAVA_HOME, HOMEBREW) is not HOME. Any other letter before it still counts: bash takes an option value written onto its letter (`printf -vHOME`, `read -aHOME`).
+const homeNamed = (line) => [line, line.replace(/['"\\]/g, '')].some((l) => /(?<!_)HOME(?!\w)/.test(noHome(l)));
+const homeAsTilde = (raw) => (homeNamed(raw) ? raw : noHome(raw)); // (#1685)
 const QUOTED_WORD = /(?<!\w)(let|integer|typeset|declare|local)(?!\w)/g;
 const MASKED_WORD = { let: 'lXt', integer: 'inXeger', typeset: 'tXpeset', declare: 'dXclare', local: 'lXcal' };
 const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
@@ -2799,14 +2803,15 @@ const ARITH_CONTEXT_SPACE_ONLY = new RegExp(ARITH_CONTEXT.source.replace('(?=[\\
 const OPERATOR_WORD = /^-(?:eq|ne|lt|gt|le|ge)$/;
 const OPERATOR_IN_WORD = /(?:^|\s)-(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)/; // (an operator inside a longer word: a trap string, an eval operand)
 // R1-B1 / R1-F1: a list of evaluating commands is never complete (exit, return, break, continue, logout, bye, print -f, repeat and a trap string all evaluate `-lt`), so the rule is positive: the space-only pattern is used only when every operator word on the line belongs to a lister (`ls DIR -lt`) and no other word carries one.
-const mayEvaluateOperator = (cmds, raw) => /[$`\\]/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || cmds.some((c) => (c.argv[0] === 'cd' && !plainCd(c)) || c.argv.some((w) => (OPERATOR_WORD.test(w) ? !LISTERS.has(bareName(c.argv[0])) : OPERATOR_IN_WORD.test(w)))); // (a `cd` with extra or odd operands is no plain directory change: kept refused as before)
+const mayEvaluateOperator = (cmds, raw) => /[$`\\]/.test(homeAsTilde(raw)) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || cmds.some((c) => (c.argv[0] === 'cd' && !plainCd(c)) || c.argv.some((w) => (OPERATOR_WORD.test(w) ? !LISTERS.has(bareName(c.argv[0])) : OPERATOR_IN_WORD.test(w)))); // (a `cd` with extra or odd operands is no plain directory change: kept refused as before)
 const LISTERS = new Set([...READ_ONLY].filter((w) => !['test', '[', 'printf'].includes(w)));
 // R2-B1: `/bin/ls` is `ls`: an absolute path straight inside a system bin folder reads as its bare name; a relative path or any other folder stays no lister
 const SYSTEM_BIN_CMD = /^(?:\/bin|\/usr\/bin|\/usr\/local\/bin|\/opt\/homebrew\/bin)\/([^/]+)$/;
 const bareName = (w) => SYSTEM_BIN_CMD.exec(w ?? '')?.[1] ?? (w ?? '');
 const PLAIN_DIR = /^[\w./~ -]+$/; // (#1517: a space too: argv is de-quoted, so a space inside one operand was quoted (`cd -- "/tmp/review notes"`); an unquoted one makes more operands, which the word counts below refuse)
-const plainCd = (c) => c.argv[0] === 'cd' && ((c.argv.length === 2 && PLAIN_DIR.test(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && PLAIN_DIR.test(c.argv[2])));
-const listersOnly = (cmds, raw) => !/[$`\\[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(bareName(c.argv[0]))
+const plainDir = (w) => PLAIN_DIR.test(w.replace(/^\$(?:HOME|\{HOME\})\//, '~/')); // (#1678: one leading literal `$HOME/` is the home folder, as `~/` is)
+const plainCd = (c) => c.argv[0] === 'cd' && ((c.argv.length === 2 && plainDir(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && plainDir(c.argv[2])));
+const listersOnly = (cmds, raw) => !/[$`\\[\](){}#=]|<</.test(homeAsTilde(raw)) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(bareName(c.argv[0]))
   || (c.argv[0] === 'find' && !c.argv.slice(1).some((a) => FIND_UNSAFE.test(a)))
   || plainCd(c)); // (a plain `cd DIR` evaluates nothing)
 const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors)
@@ -3450,6 +3455,9 @@ function judgedWords(name, args, ctx) {
   // (R1-B1: the module word is read as expanded: `M=json.tool; python3 -m "$M" $(…)` is the same call as the literal one; #463: so is the flag: `F=-m; python3 $F json.tool $(…)`)
   const optionLike = OPTION_TOOLS.has(name) || (/^python3?$/.test(name) && args.length > 1 && (RUNTIME_PART.test(args[0]) ? expandRefs(args[0], ctx) : args[0]) === '-m' && (RUNTIME_PART.test(args[1]) ? expandRefs(args[1], ctx) : args[1]) === 'json.tool');
   const tool = optionLike || PROGRAM_TOOLS.has(name);
+  // #1691: only literal `$HOME/` was replaced and the home folder is one plain token: a blank was written in the word, so it was quoted and nothing new splits (singleToken's other reasons stay).
+  // (homeNamed too: `touched` does not see `HOME=…`, `for HOME in` or `set -A HOME`)
+  const quotedBlank = (a, e) => !RUNTIME_PART.test(noHome(a)) && e === a.replace(HOME_PREFIX, () => ctx.homePosix) && singleToken(e.replace(/\s/g, ''), ctx) && singleToken(ctx.homePosix, ctx) && !touched('HOME') && !homeNamed(String(ctx.ghLine ?? ''));
   let unknown = false;
   const words = [];
   for (const a of args) {
@@ -3460,7 +3468,7 @@ function judgedWords(name, args, ctx) {
       if (PROGRAM_TOOLS.has(name)) { if (/`|\$[({@*]/.test(e) || [...e.matchAll(/\$(\w+)/g)].some((m) => touched(m[1]))) unknown = true; }
       else if (optionLike && RUN_TIME.test(e)) unknown = true;
     }
-    if (e !== a && tool && !singleToken(e, ctx)) unknown = true;
+    if (e !== a && tool && !singleToken(e, ctx) && !quotedBlank(a, e)) unknown = true;
     words.push(e);
   }
   return { args: words, unknown };
@@ -4280,8 +4288,9 @@ function testShadow(loose, off, level, own, starts) {
   }
   const open = []; // the open braces: the index of a `${`, -1 for any other `{`
   let dollars = 0; // how many of them are `${`: an outermost `${…}` is blanked at its own `}`, the ones it holds with it
-  // (R3: the pairing is untrustworthy once a `}` is hidden from it (a `}` of another quoting level inside an open `${`: the ' #' of `${a%% #*}` reads as a comment) or a bare `{` is pushed inside an open `${` (`${a#{}`): a later `}` then
-  // closes the span too wide or never. `unclean` is the index of the first such `${` (or one still open at the end): the caller counts every case after it as the loop reader did before the second look, never refuses on a shadow it cannot trust)
+  // (R3: the pairing is untrustworthy once a `}` is hidden from it inside an open `${` by a comment (the ' #' of `${a%% #*}` reads as one; so does any frame begun before `off`) or a bare `{` is pushed inside an open `${` (`${a#{}`): a later `}` then
+  // closes the span too wide or never. `unclean` is the index of the first such `${` (or one still open at the end): the caller counts every case after it as the loop reader did before the second look, never refuses on a shadow it cannot trust.
+  // #1698: a `}` hidden in quotes (`${a%'}'}`) is pattern text, the real `}` still pairs)
   let unclean = Infinity;
   const firstDollar = () => open.find((o) => o >= 0);
   for (let k = 0; k < chars.length; k++) {
@@ -4290,7 +4299,7 @@ function testShadow(loose, off, level, own, starts) {
     else if (chars[k] === '}' && open.length) {
       const from = open.pop();
       if (from >= 0 && --dollars === 0) chars.fill('_', from, k + 1);
-    } else if (loose[k] === '}' && dollars && level[off + k] !== own) unclean = Math.min(unclean, firstDollar());
+    } else if (loose[k] === '}' && dollars && level[off + k] !== own && (level[off + k] < off || loose[level[off + k] - off] === '#')) unclean = Math.min(unclean, firstDollar());
   }
   if (dollars) unclean = Math.min(unclean, firstDollar());
   // (`$[…]` is zsh's old arithmetic form: its `&` and `;` are no separators; nested `[` `]` are counted)
@@ -7849,7 +7858,8 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1669: on a fully parsed line with no heredoc / process substitution outside quotes the second look reads each command that can evaluate its words on its OWN text (c.raw, with the node -e program rewrite of arithView), not the whole line: `rg -w 'let' DIR || true` and `… | awk -F: '{print $1}'` hold the prose word only in a no-evaluator's text.
   // A command with no raw text, or any line that is not fully parsed, keeps the whole-line look (fail closed). A let hidden in an evaluating command (eval / sh -c / a quoted `let` word) or in a substitution inside a searcher's argument (its own command, depth > 0, so no no-evaluator) is still on its own look.
   const evaluating = fullyParsed ? cmds.filter((c) => !evaluatesNoText(c, ctx)) : [];
-  const secondLook = !protectedAnywhere || noEvaluators ? false : fullyParsed && evaluating.every((c) => typeof c.raw === 'string' && c.raw !== '')
+  // (#1689: a line that redefines a name can make a lister run its words (`functions[cat]='eval "$@"'`), so it keeps the whole-line look, as in isFlatLine)
+  const secondLook = !protectedAnywhere || noEvaluators ? false : fullyParsed && cmds.redef !== true && !(cmds.fns?.size > 0) && evaluating.every((c) => typeof c.raw === 'string' && c.raw !== '')
     ? evaluating.some((c) => ARITH_SECOND_LOOK.test(arithView(c.raw, cmds, ctx).replace(/['"\\]/g, '')))
     : ARITH_SECOND_LOOK.test(arith.replace(/['"\\]/g, ''));
   if (protectedAnywhere && ((listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arith) || secondLook)) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
@@ -7892,6 +7902,35 @@ function evaluateBashForFilesFrame(command, opts) {
       return b === '.' || b === '..' || (s.endsWith('/') && ctx.platform === 'darwin');
     });
   };
+  // #1697: `git rm` also reads magic at the head of a pathspec, long (`:(top,icase)x`) or short (`:/x`, `:!x`): top = from the repository's top folder, exclude = selects nothing, icase = any case. A list read from a file is
+  // not read: it may name anything in the repository, as `:/` does. -> { magic: Set | null (a plain path), rest }
+  const gitPathspec = (w) => {
+    const long = /^:\(([^)]*)\)(.*)$/s.exec(w);
+    const short = long ? null : /^:([/!^]*):?(.*)$/s.exec(w);
+    if (long) return { magic: new Set(long[1].split(',')), rest: long[2] };
+    return short ? { magic: new Set([...short[1]].map((ch) => (ch === '/' ? 'top' : 'exclude'))), rest: short[2] } : { magic: null, rest: w };
+  };
+  // the folders that may be the repository's top, seen from `d`: the one a `.git` walk finds; where that cannot be told, d and every folder above it
+  const gitTopsOf = (d) => {
+    const root = gitRootFrom(d, ctx);
+    if (typeof root === 'string') return [root];
+    const out = [d];
+    for (let up = pathsFor().dirname(d); up !== out.at(-1); up = pathsFor().dirname(up)) out.push(up);
+    return out;
+  };
+  // (a `*` that crosses `/` is matched as one pattern against the whole root: pathHit reads a root segment by segment)
+  const wholeReaches = (p, from) => p.includes('*') && from.some((d) => { const re = globToRe(isAbs(p) ? p : pathsFor().join(d, p), ctx.ci); return ctx.roots.some((r) => re.test(r)); });
+  const pathspecReaches = ({ magic, rest }, ds) => {
+    if (!magic) return m.pathHit(rest, ds, 'holder') || wholeReaches(rest.replace(/\*+/g, '**'), ds); // (git's `*` crosses `/`)
+    if (magic.has('exclude')) return false;
+    let p = rest || '.';
+    if (!magic.has('glob')) p = p.replace(/\*+/g, '**'); // (without glob magic git's `*` crosses `/`)
+    if (magic.has('icase')) p = p.replace(/\[[^\]]*\]|\p{L}/gu, (x) => (x.length > 1 || x.toLowerCase() === x.toUpperCase() ? x : `[${x.toLowerCase()}${x.toUpperCase()}]`));
+    const from = magic.has('top') ? unique(ds.flatMap(gitTopsOf)) : ds;
+    // (the later looks: a glob that reaches the linked script itself, `:(glob).setup/**`, names no holder)
+    return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
+      || (!magic.has('glob') && wholeReaches(p, from));
+  };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
   // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).
@@ -7906,11 +7945,20 @@ function evaluateBashForFilesFrame(command, opts) {
     const pos = [];
     for (let k = i + 1; k < args.length; k++) {
       if (args[k] === '--') { pos.push(...args.slice(k + 1)); break; }
-      if (args[k].startsWith('-') && args[k].length > 1) flags.push(args[k]); else pos.push(args[k]);
+      if (args[k].startsWith('-') && args[k].length > 1) {
+        flags.push(args[k]);
+        if (sub === 'rm' && /^--pathspec-fr[a-z-]*$/.test(args[k])) k++; // (its value, the list file, is no pathspec)
+      } else pos.push(args[k]);
     }
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
     const { ds } = dirsOf(c);
-    if (sub === 'rm') return pos.some((w) => m.pathHit(w, ds, 'holder'));
+    if (sub === 'rm') {
+      const specs = pos.map(gitPathspec);
+      if (specs.length && specs.every((s) => s.magic?.has('exclude'))) specs.push(gitPathspec('.')); // (exclusions alone: git takes everything else under `.`)
+      if (flags.some((f) => /^--pathspec-fr/.test(f))) specs.push(gitPathspec(':/'));
+      // (--literal-pathspecs turns magic off, so `:archive` is a file name: each word is read literally too)
+      return pos.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds));
+    }
     const srcs = pos.slice(0, -1);
     const dest = pos[pos.length - 1];
     if (srcs.some((w) => m.pathHit(w, ds, 'holder'))) return true;
@@ -7922,6 +7970,23 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
   // its options, so the last operand that is no option's value, as for a contents merge below): a holder that is only READ as the source (a backup of it) stays open.
+  // #1668: a source written with no trailing slash is synced to DEST/basename(SRC), and --delete clears only inside it: those paths are judged instead of DEST. null (judge DEST) unless every word can be told:
+  // every option is a known plain one (a backup, partial, temp or batch option writes outside DEST/basename, so anything not listed keeps DEST), no run-time part but an untouched `$HOME/`, no unquoted glob or brace,
+  // no words xargs may add, and every source a plain local name.
+  const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHSWX]+|-(?:archive|recursive|verbose|quiet|progress|stats|human-readable|itemize-changes|compress|checksum|dry-run|times|perms|links|update|del|delete(?:-before|-during|-delay|-after|-excluded)?|(?:ex|in)clude(?:-from)?(?:=.*)?))$/s;
+  const syncedInto = (c, r, i) => {
+    const dest = r.pos[i];
+    const oddHome = homeNamed(raw);
+    const bare = (a) => (oddHome ? a : noHome(a)); // (`${HOME}/` is no brace expansion, and no `${` that unquotedGlob cannot follow)
+    if (!dest || r.relative || r.filesFrom || r.maybe.size || c.fanWords || unquotedGlob(bare(c.raw)) || c.argv.some((a) => RUNTIME_PART.test(bare(a)) || bare(a).includes('{') || (a.startsWith('-') && !PLAIN_RSYNC.test(a)))) return null;
+    const paths = [];
+    for (const src of r.expanded.slice(0, i)) {
+      const b = posix.basename(src);
+      if (!src || src.endsWith('/') || b === '.' || b === '..' || /^[~=]/.test(b) || GLOB_CHARS.test(src) || /[$`\]{}:\\]/.test(src)) return null;
+      paths.push(`${trimSlashes(dest)}/${b}`);
+    }
+    return paths;
+  };
   const rsyncEmptiesHolder = (c, f) => {
     if (tooMany || opts._writesOnly === true) return false;
     if (rsyncDryRun(c)) return false; // (#1664: a preview deletes nothing)
@@ -7929,7 +7994,7 @@ function evaluateBashForFilesFrame(command, opts) {
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
       for (let i = r.pos.length - 1; i >= 1; i--) {
-        if (m.pathHit(r.pos[i], dirs, 'holder')) return true;
+        if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, dirs, 'holder'))) return true;
         if (!r.maybe.has(i)) break;
       }
       return false;

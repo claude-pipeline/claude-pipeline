@@ -475,8 +475,9 @@ test('carriedLoopNames counts a case that follows a `${…}` whose closing brace
   for (const [line, name] of rows) assert.ok(carriedLoopNames(line).has(name), line);
 });
 // ... while a clean `${…}` before the test (a `;` inside it, a nested one, a `$[…]`) leaves the second look in force: a printed `]]` after a finished test still opens no case.
+// Failure caught (#1698): a plain quoted `}` pattern (`${stage%'}'}`, its real `}` pairs right after) marked the shadow untrustworthy, so the printed `]]` opened a case and a harmless copy after the loop was refused.
 test('carriedLoopNames still reads no case after a printed `]]` when only clean `${…}` text precedes it', () => {
-  for (const pre of ['k=${stage//;/,};', 'k=${a:-${b}};', 'k=$[1 & 1];']) {
+  for (const pre of ['k=${stage//;/,};', 'k=${a:-${b}};', 'k=$[1 & 1];', "k=${stage%'}'};", 'k=${stage%"}"};']) {
     const line = `dest=report; for stage in build test; do ${pre} [[ -n $stage ]] || continue\nprintf '%s\\n' ]] if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"`;
     assert.ok(!carriedLoopNames(line).has('dest'), line);
   }
