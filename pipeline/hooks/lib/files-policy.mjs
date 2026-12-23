@@ -2665,13 +2665,17 @@ const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spa
   || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w)))
   || plainCd(c) // (R1-B1 #1621: a plain `cd DIR` evaluates nothing, so `cd DIR && rg 'let '` keeps its quoted word masked)
   || ['uniq', 'jq'].includes(bareName(c.argv[0])) || (bareName(c.argv[0]) === 'sort' && !c.argv.some((w) => /^--c(?:o|=|$)/.test(w)))); // (#1637; R1-B2: `--check` runs nothing)
-// The quoted spans of `s` as [open, close, quote] triples (each quote jumps to the next same character), or null when a quote is unpaired.
+// The quoted spans of `s` as [open, close, quote] triples, or null when a quote is unpaired. #1672: escape-aware as the shell is: outside quotes and inside double quotes a backslash escapes (skips) the next character, inside single quotes nothing does
+// (`-e "<<\"EOF"` is ONE span). An ANSI-C opener (`$'` outside quotes: its body has backslash escapes this scan does not model) returns null, so every caller fails closed.
 function quoteSpans(s) {
   const spans = [];
   for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') { i++; continue; }
+    if (s[i] === '$' && s[i + 1] === "'") return null;
     if (s[i] !== "'" && s[i] !== '"') continue;
-    const j = s.indexOf(s[i], i + 1);
-    if (j < 0) return null;
+    let j = s.indexOf(s[i], i + 1);
+    if (s[i] === '"') for (j = i + 1; j < s.length && s[j] !== '"'; j++) if (s[j] === '\\') j++;
+    if (j < 0 || j >= s.length) return null;
     spans.push([i, j, s[i]]);
     i = j;
   }
@@ -7651,11 +7655,18 @@ function evaluateBashForFilesFrame(command, opts) {
   const arith = protectedAnywhere ? arithView(raw, cmds, ctx) : '';
   // R1-B1 (#1660): the second look (quotes stripped) is skipped when the parse is complete and EVERY command is a no-evaluator (the same test maskQuotedLet applies): `rg -w 'let' "$HOME/…"` gives the mask up on the `$`, but no command can run the word, so it is data. eval / bash -c / a quoted `let` command word are never no-evaluators, so they keep the look.
   // R2-B1: the `<<` / `<(` / `>(` test looks only OUTSIDE quoted spans (`rg -F -e 'let' -e '<<' DIR` searches for the literal text, quoteSpans); an unpaired quote (quoteSpans null) keeps the gate off, so it fails closed.
-  // R3-B1: a raw line with no such marker at all never runs the scan (quoteSpans ignores backslashes, so `rg -F -e 'let' -e \" DIR` reads as unpaired and would switch the gate off for a plain search).
+  // R3-B1: a raw line with no such marker at all never runs the scan (#1672: quoteSpans is escape-aware now, so `rg -F -e 'let' -e \" DIR` pairs up; the shortcut stays, it saves the scan and an ANSI-C `$'` null can never switch the gate off for a line with no marker).
   const quotedSpans = /<<|[<>]\(/.test(raw) ? quoteSpans(raw) : [];
   const outsideQuotes = quotedSpans && quotedSpans.reduceRight((s, [a, b]) => s.slice(0, a) + ' ' + s.slice(b + 1), raw);
-  const noEvaluators = outsideQuotes != null && !/<<|[<>]\(/.test(outsideQuotes) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => evaluatesNoText(c, ctx));
-  if (protectedAnywhere && ((listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arith) || (!noEvaluators && ARITH_SECOND_LOOK.test(arith.replace(/['"\\]/g, ''))))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
+  const fullyParsed = outsideQuotes != null && !/<<|[<>]\(/.test(outsideQuotes) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0;
+  const noEvaluators = fullyParsed && cmds.every((c) => evaluatesNoText(c, ctx));
+  // #1669: on a fully parsed line with no heredoc / process substitution outside quotes the second look reads each command that can evaluate its words on its OWN text (c.raw, with the node -e program rewrite of arithView), not the whole line: `rg -w 'let' DIR || true` and `… | awk -F: '{print $1}'` hold the prose word only in a no-evaluator's text.
+  // A command with no raw text, or any line that is not fully parsed, keeps the whole-line look (fail closed). A let hidden in an evaluating command (eval / sh -c / a quoted `let` word) or in a substitution inside a searcher's argument (its own command, depth > 0, so no no-evaluator) is still on its own look.
+  const evaluating = fullyParsed ? cmds.filter((c) => !evaluatesNoText(c, ctx)) : [];
+  const secondLook = noEvaluators ? false : fullyParsed && evaluating.every((c) => typeof c.raw === 'string' && c.raw !== '')
+    ? evaluating.some((c) => ARITH_SECOND_LOOK.test(arithView(c.raw, cmds, ctx).replace(/['"\\]/g, '')))
+    : ARITH_SECOND_LOOK.test(arith.replace(/['"\\]/g, ''));
+  if (protectedAnywhere && ((listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arith) || secondLook)) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
 
   const winAncestor = (c) => c.raw.includes('\\') && m.ancestorRaw(rawOfCmd(c));
   // Why: in a rerun that assumes the directory (after a cd only known at run time) every relative word resolves inside the assumed protected directory (`npm`, `test`), so a word counts only when it can name

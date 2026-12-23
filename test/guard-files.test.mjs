@@ -2427,6 +2427,32 @@ test('#1637 prose let / local / typeset words in quoted read-only arguments, sor
   assert.match(r2.reason, /arithmetic context/);
 });
 
+// cp #1669: failure caught = a harmless search refused as "holds an arithmetic context" because the quote-stripped second look read the WHOLE line as soon as ONE command was no no-evaluator (`rg -w 'let' DIR || true`, `| awk -F: …`, `| sed -n …`, `| node -e …`):
+// the quoted prose word was judged as if the awk / sed / node stage could run it. The second look now reads each non-no-evaluator command on its own text, so only a command that can evaluate its words is looked at.
+// cp #1672: failure caught = `rg -F -e 'let' -e "<<\"EOF" DIR` refused: quoteSpans ignored backslashes, so the escaped `\"` closed the double-quoted span, the last `"` read as unpaired and the gate failed closed.
+test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped quote stays allowed; a let hidden in an evaluating command keeps the refusal', () => {
+  const P = '~/.claude/pipeline/lib';
+  for (const cmd of [
+    `rg -w 'let' ${P} || true`, `rg -w 'let' ${P} | awk -F: '{print $1}' | sort | uniq -c`, `grep 'local' -ri ${P} | sed -n '1,40p'`, `rg -w 'let' ${P} | node -e 'process.stdin.pipe(process.stdout)'`,
+    // (#1672: an escaped quote inside a double-quoted search word is part of the word; the `<<` stays inside the quoted span)
+    `rg -F -e 'let' -e "<<\\"EOF" ${P}`, `rg -F -e 'let' -e \\" ${P}`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `eval 'let' x=1; cat ${P}`, `rg -w 'let' ${P}; eval 'let' x=1`, `rg -w 'let' ${P} | bash -c 'l''et x=1'`, `rg 'let' ${P} && sh -c "integer n=y"`, `rg -w 'let' ${P}; eval 'typeset' -i n=y`,
+    `rg 'let x' ${P} | awk '{print}'`,
+    // (a let hidden in a substitution inside a searcher's argument is still looked at)
+    `rg "$(eval 'let' x=1)" ${P}`,
+    // (an unquoted heredoc keeps the whole-line look)
+    `rg -w 'let' ${P} | awk 1 <<EOF`,
+    // (#1672: the escaped quote no longer swallows a following evaluator; an ANSI-C quote cannot be scanned, so it fails closed)
+    `rg -F -e "<<\\"EOF" ${P}; eval 'let' x=1`, `rg $'\\'' -e 'let' ${P} | awk 1 <<EOF`,
+  ]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /arithmetic context/, cmd);
+  }
+});
+
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
 // Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
