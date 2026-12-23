@@ -7696,7 +7696,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // destination). A named folder that lands AS the holder (`cp -r /tmp/x/.setup .`, DEST/basename) is refused too; one that lands inside it (`cp -r /tmp/backup .setup/`) is not. Paths are read from the command's own directory
   // (`cd /tmp/staging && cp -a /tmp/template/. .` is no copy into the repo the session started in). (rsync keeps its own reading: only a deleting one empties a holder, #1606.)
   const copiesContentsIntoHolder = (c, name) => {
-    if (tooMany || opts._writesOnly === true || name === 'rsync') return false;
+    if (tooMany || opts._writesOnly === true || name === 'rsync' || !ctx.holders.length) return false; // (#951: with no link target there is no holder, and reading each path would still spend the expansion budget)
     const r = splitOperands(wordsOf(c), name);
     const { ds } = dirsOf(c);
     if (r.written.slice(r.dests.length).some((l) => m.pathHit(l, ds, 'holder'))) return true;
