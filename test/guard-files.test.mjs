@@ -2472,6 +2472,7 @@ test('#1685 ls -lt on a $HOME/ path is read like its ~ spelling; a test, another
   const H = `"$HOME/${S}"`;
   for (const cmd of [
     `ls -lt ${H}`, `ls -lt $HOME/${S}`, `ls -lt "\${HOME}/${S}" | head -5`, `ls ${H} -lt`, `cd ${H} && ls -lt`, `cd -- ${H} && ls -lt | head -5`,
+    `ls -lt ${H} | grep HOMEBREW`, // (a longer name is not HOME)
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `[ 1 -lt 2 ] && ls ${H}`, `test 1 -lt 2; ls -lt ${H}`, `printf %d 1 -lt; ls ${H}`, `eval ls -lt ${H}`, `ls -lt ${H} $c`, `ls -lt ${H} && echo $((1))`,
@@ -2486,10 +2487,12 @@ test('#1691 a quoted word holding a blank and $HOME/ stays a read-only search; a
   const P = '~/.claude/pipeline';
   for (const cmd of [
     `rg -F "let x=$HOME/a" ${P}`, `rg -F "foo $HOME/a" ${P}`, `rg -F "foo \${HOME}/a $HOME/b" ${P}`,
+    `rg -F "JAVA_HOME $HOME/a" ${P}`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `eval "let x=$HOME/a"; cat ${P}/x`, `D="x -delete"; find $D ${P}`, `find ${P} "$HOME/a b" -delete`,
     `HOME='a b'; rg -F "foo $HOME/a" ${P}`, `HOME='a -delete'; find ${P} "x "$HOME/`, `read HOME; find ${P} "x "$HOME/`, `for HOME in 'a -delete'; do find ${P} "x "$HOME/; done`,
+    `printf -vHOME 'a b'; rg -F "foo $HOME/a" ${P}`, // (an option value written onto its letter is still HOME)
     `X='a b'; rg "foo $X/a" ${P}`, `rg -F "foo $HOME/a $X" ${P}`, `rg -F "foo $HOME/a*" ${P}`,
     // (a program that writes is still read as one)
     `sed -n "1 w $HOME/.claude/settings.json" ${P}/a`, `awk "BEGIN { print > \\"$HOME/.claude/settings.json\\" }"`,
@@ -2752,6 +2755,7 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
   for (const cmd of [
     'rsync -a --delete /tmp/assets .', `rsync -a --delete /tmp/assets ${M}`, `rsync -a --delete /tmp/assets ${M}/`, 'rsync -a --delete /tmp/assets /tmp/more .',
     'rsync -a --delete-after /tmp/assets .', 'rsync -a --delete /tmp/assets .setup/', 'rsync -a --delete "$HOME/assets" .', "rsync -a --delete --exclude '*.log' /tmp/assets .",
+    'rsync -a --delete "${HOME}/assets" .', 'rsync -avz --progress --delete /tmp/assets .',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // ... and every source or destination that cannot be told keeps the destination itself judged
   for (const cmd of [
@@ -2762,6 +2766,10 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
     'rsync -a --remove-source-files .setup /tmp/out', 'rsync -a --delete --frobnicate /tmp/assets .', 'echo x | xargs rsync -a --delete assets .',
     "rsync -a --delete --exclude x$(printf ' /tmp/empty/') assets .", 'rsync -a --delete assets .set*',
     'rsync -a --delete /tmp/memory-sync.sh .setup/', // overwrites the link target itself
+    'rsync -a --delete "${HOME:-x}/assets" .',
+    // (an option that makes rsync write outside DEST/basename(SRC), or one that is not known plain)
+    ...['--backup-dir=.setup', '--backup-dir .setup', '--backup-d=.setup', '-b --suffix=x', '--partial-dir=.setup', '--temp-dir=.setup', '-T .setup', '-K', '-aK', '--write-batch=.setup/x', '--delete-missing-args']
+      .map((o) => `rsync -a --delete ${o} /tmp/memory-sync.sh .`),
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 

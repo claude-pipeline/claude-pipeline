@@ -2667,8 +2667,9 @@ const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--prin
 // is read like its ~ spelling. No command on such a line can set HOME (an env prefix or an assignment is no no-evaluator). Any other name, `${HOME…}` with an operator, `$HOME` with no `/` after it, and every other expansion keep the mask off.
 const HOME_PREFIX = /\$(?:HOME|\{HOME\})(?=\/)/g;
 const noHome = (s) => s.replace(HOME_PREFIX, '');
-// HOME named anywhere but in a literal `$HOME/`, as written or with the quotes removed (`HOME=…`, `read H''OME`, `for HOME in`): the line may set it
-const homeNamed = (line) => [line, line.replace(/['"\\]/g, '')].some((l) => noHome(l).includes('HOME'));
+// HOME named anywhere but in a literal `$HOME/`, as written or with the quotes removed (`HOME=…`, `read H''OME`, `for HOME in`): the line may set it.
+// A longer name (JAVA_HOME, HOMEBREW) is not HOME. Any other letter before it still counts: bash takes an option value written onto its letter (`printf -vHOME`, `read -aHOME`).
+const homeNamed = (line) => [line, line.replace(/['"\\]/g, '')].some((l) => /(?<!_)HOME(?!\w)/.test(noHome(l)));
 const homeAsTilde = (raw) => (homeNamed(raw) ? raw : noHome(raw)); // (#1685)
 const QUOTED_WORD = /(?<!\w)(let|integer|typeset|declare|local)(?!\w)/g;
 const MASKED_WORD = { let: 'lXt', integer: 'inXeger', typeset: 'tXpeset', declare: 'dXclare', local: 'lXcal' };
@@ -7706,11 +7707,14 @@ function evaluateBashForFilesFrame(command, opts) {
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
   // its options, so the last operand that is no option's value, as for a contents merge below): a holder that is only READ as the source (a backup of it) stays open.
   // #1668: a source written with no trailing slash is synced to DEST/basename(SRC), and --delete clears only inside it: those paths are judged instead of DEST. null (judge DEST) unless every word can be told:
-  // no run-time part but an untouched `$HOME/`, no unquoted glob or brace, no --read-batch (`--rea…`), no words xargs may add, and every source a plain local name.
+  // every option is a known plain one (a backup, partial, temp or batch option writes outside DEST/basename, so anything not listed keeps DEST), no run-time part but an untouched `$HOME/`, no unquoted glob or brace,
+  // no words xargs may add, and every source a plain local name.
+  const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHPSWX]+|-(?:archive|recursive|verbose|quiet|progress|stats|human-readable|itemize-changes|compress|checksum|dry-run|times|perms|links|update|del|delete(?:-before|-during|-delay|-after|-excluded)?|(?:ex|in)clude(?:-from)?(?:=.*)?))$/s;
   const syncedInto = (c, r, i) => {
     const dest = r.pos[i];
     const oddHome = homeNamed(raw);
-    if (!dest || r.relative || r.filesFrom || r.maybe.size || c.fanWords || unquotedGlob(c.raw) || c.argv.some((a) => RUNTIME_PART.test(oddHome ? a : noHome(a)) || a.includes('{') || a.startsWith('--rea'))) return null;
+    const bare = (a) => (oddHome ? a : noHome(a)); // (`${HOME}/` is no brace expansion, and no `${` that unquotedGlob cannot follow)
+    if (!dest || r.relative || r.filesFrom || r.maybe.size || c.fanWords || unquotedGlob(bare(c.raw)) || c.argv.some((a) => RUNTIME_PART.test(bare(a)) || bare(a).includes('{') || (a.startsWith('-') && !PLAIN_RSYNC.test(a)))) return null;
     const paths = [];
     for (const src of r.expanded.slice(0, i)) {
       const b = posix.basename(src);
