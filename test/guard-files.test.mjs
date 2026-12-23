@@ -3083,6 +3083,32 @@ test('#1722 git rm reads a variable or un-normalised path before a wildcard, `?`
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
+// #1703: failure caught = `ditto /tmp/backup .setup` merges the CONTENTS of the backup into the folder of a linked script and replaces memory-sync.sh (macOS ditto never lands a source folder as a subfolder).
+test('#1703 a ditto into the folder of a link target, or a folder above it, is refused; a proven plain file, a subfolder and the folder as a source stay open', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M,
+    readText: (p) => ([`${M}/notes.md`, `${M}/two.md`, '/tmp/notes.md'].includes(p) ? 'x' : null) };
+  for (const cmd of [
+    'ditto /tmp/backup .setup', 'ditto /tmp/backup .setup/', `ditto /tmp/backup ${M}/.setup`, // the issue's command
+    `ditto /tmp/backup ${M}`, 'ditto /tmp/backup .', 'ditto /tmp/backup ..', 'ditto /tmp/backup ~', // folders above it
+    'ditto /tmp/a /tmp/b .setup', 'ditto notes.md /tmp/backup .setup',
+    'ditto -V --norsrc /tmp/backup .setup', 'ditto --arch arm64 /tmp/backup .setup', 'ditto -- /tmp/backup .setup',
+    // options may follow the operands, and their values are not the destination
+    'ditto /tmp/backup .setup --arch arm64', 'ditto /tmp/backup .setup -arch arm64', 'ditto /tmp/backup .setup --zlib 5', 'ditto /tmp/backup .setup --bom /tmp/x.bom -V',
+    'ditto -x -k /tmp/a.zip .setup', 'ditto -xk notes.md .setup', // extraction: a source file is an archive
+    // no proof that every source is a plain file
+    'ditto missing.md .setup/', 'ditto "$F" .setup/', 'ditto *.md .setup/', 'cd /tmp/staging && ditto notes.md /home/u/claude-memory/.setup',
+    'rm notes.md && mv /tmp/backup notes.md && ditto notes.md .setup/', 'echo x | xargs -I notes.md ditto notes.md .setup/',
+    'D=.setup; ditto /tmp/backup "$D"', 'cd "$X" && ditto /tmp/backup .',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'ditto /tmp/backup /tmp/other', 'ditto /tmp/backup notes', 'ditto /tmp/backup .setup/backup', 'ditto -x -k /tmp/a.zip /tmp/out', 'cd /tmp/staging && ditto /tmp/template .',
+    'ditto .setup /tmp/backup', 'ditto .setup /tmp/backup --arch arm64', 'ditto -c -k .setup /tmp/a.zip', // the holder is only read
+    'ditto notes.md .setup/', 'ditto -V --norsrc notes.md two.md .setup', 'ditto /tmp/notes.md .setup', 'cd .setup && ditto ../notes.md .', 'ls && ditto notes.md .setup/',
+  ]) assert.equal(bash(cmd, { ...fake, readText: (p) => fake.readText(p) ?? (p === `${M}/.setup/../notes.md` ? 'x' : null) }), 'allow', cmd);
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';

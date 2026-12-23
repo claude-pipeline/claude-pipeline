@@ -8014,6 +8014,27 @@ function evaluateBashForFilesFrame(command, opts) {
       });
     });
   };
+  // #1703: macOS ditto always merges the CONTENTS of a source folder into DEST (`ditto /tmp/backup .setup` replaces the script; `-x` unpacks into it), so a DEST that is a holder, or a folder above one (home and up included),
+  // is refused. It reads options anywhere, long ones abbreviated or with one dash, so none is known to take no value: a last operand that follows an option word may be its value, and then the operand before it is judged too.
+  // Open there: a plain copy of files only, each PROVEN one by reading it (the source as written, so a `..` is read as the kernel does), with no option but the harmless ones and nothing else on the line that could change it.
+  const DITTO_FILE_OPT = /^(?:-[vVX]+|--(?:no)?(?:rsrc|extattr|qtn|acl))?$/;
+  const dittoFillsHolder = (c) => {
+    if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
+    const { ds, unknown } = dirsOf(c);
+    const args = wordsOf(c).slice(1);
+    const end = args.indexOf('--');
+    const isOption = (k) => k >= 0 && args[k].length > 1 && args[k][0] === '-' && (end < 0 || k < end);
+    const pos = args.flatMap((a, k) => (isOption(k) || k === end ? [] : [k]));
+    const filesOnly = (sources) => !unknown && !c.fanWords && args.every((a, k) => !isOption(k) || DITTO_FILE_OPT.test(a))
+      && cmds.every((x) => x === c || !x.argv.length || NOT_WRITERS.has(baseOf(x.argv[0])) || isReadOnly(x, ctx))
+      && sources.every((k) => { const e = expandRefs(args[k], ctx); return !RUNTIME_NAME.test(args[k]) && ds.every((d) => ctx.readText(isAbs(e) ? e : `${trimSlashes(d)}/${e}`) !== null); });
+    for (let j = pos.length - 1; j >= 1; j--) {
+      const dest = args[pos[j]];
+      if ((m.pathHit(dest, ds, 'holder') || homeWord(dest, ds, 'ditto', unknown)) && !filesOnly(pos.slice(0, j))) return true;
+      if (!isOption(pos[j] - 1) || args[pos[j] - 1].includes('=')) break;
+    }
+    return false;
+  };
   // #1697: `git rm` also reads magic at the head of a pathspec, long (`:(top,icase)x`) or short (`:/x`, `:!x`): top = from the repository's top folder, exclude = selects nothing, icase = any case. A list read from a file is
   // not read: it may name anything in the repository, as `:/` does. -> { magic: Set | null (a plain path), rest }
   const gitPathspec = (w) => {
@@ -8154,7 +8175,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || (name === 'mv' && landsInHolder(c, name)) || (name === 'git' && gitMovesHolder(c));
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || (name === 'mv' && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c));
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
