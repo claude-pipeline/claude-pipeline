@@ -8088,7 +8088,7 @@ function evaluateBashForFilesFrame(command, opts) {
       || (!magic.has('glob') && wholeReaches(p, from))
       || ((anyCase || magic.has('icase') || !magic.has('glob') || mayHoldBackslash(rest, ctx)) && readReaches(rest || '.', from, anyCase || magic.has('icase'), magic.has('glob')));
   };
-  // #1694 #1724: `git mv` / `git rm` with -n / --dry-run only report. A SURE preview only, by an allowlist (PR #1766): the words before the subcommand (`args[0..sub)`) are --no-pager and `-C <literal>` and no other (-p or
+  // #1694 #1724: `git mv` / `git rm` with -n / --dry-run only report. A SURE preview only, by an allowlist (PR #1766): the words before the subcommand (`args[0..sub)`) are --no-pager, a pathspec-mode switch and `-C <literal>` and no other (-p or
   // -c core.pager= runs a program on what is printed); git is named as git, with no prefix assignment or wrapper, and the line sets nothing its tools or its configuration lookup read; every word up to `--` /
   // `--end-of-options` is literal to the shell (a wildcard, variable, substitution or brace may become --no-dry-run; a literal `$HOME/` or `~/` is no such part). Of -n, --dry-run and --no-dry-run (short clusters and
   // git's abbreviations count; a shortened --no- is read as the last) the last one wins; the value of --pathspec-from-file is no option. A pager already exported is no concern: without -p these do not page.
@@ -8104,15 +8104,17 @@ function evaluateBashForFilesFrame(command, opts) {
     const bare = (w) => (oddHome ? w : noHome(w));
     // no `$`, backtick or brace at all; a glob character (or the `(` of `<(…)`) only in a word the parser saw wholly quoted and unexpanded (`'*.sh'` passes, `""*` does not)
     const literal = (w) => { const t = bare(w).replace(/^~(?=\/|$)/, ''); return !/[$`{]/.test(t) && (!/[*?[(^#~]/.test(t) || (c.quotedWords?.has(w) === true && c.litWords?.has(w) === true)); };
+    // (R3-B1: every match of an unquoted glob behind a folder, `docs/*.md`, holds that `/`, so it is no option; no qualifier, extended glob or quoting)
+    const underDir = (w) => /^[^-*?[][^*?[]*(?=[*?[])/.exec(w)?.[0].includes('/') === true && !/[$`{}(^#]/.test(w) && c.quotedWords?.has(w) !== true;
     for (let k = 0; k < sub; k++) {
       if (args[k] === '-C' && literal(args[k + 1] ?? '')) k++;
-      else if (args[k] !== '--no-pager') return false;
+      else if (!/^--(?:no-pager|(?:literal|glob|noglob|icase)-pathspecs)$/.test(args[k])) return false; // (R3-B2: these only change how git reads names)
     }
     let dry = false;
     for (let k = sub + 1; k < args.length; k++) {
       const a = args[k];
       if (a === '--' || a === '--end-of-options') break;
-      if (!literal(a)) return false;
+      if (!literal(a) && !underDir(a)) return false;
       if (/^--pathspec-fr[a-z-]*$/.test(a)) { if (!literal(args[++k] ?? '')) return false; }
       else if (a.startsWith('--')) { if ('--no-dry-run'.startsWith(a)) dry = false; else if (a.length > 2 && '--dry-run'.startsWith(a)) dry = true; }
       else if (/^-[A-Za-z]+$/.test(a) && a.includes('n')) dry = true;
