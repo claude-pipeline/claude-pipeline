@@ -27,6 +27,7 @@ import { assertPublishedHistory, decisionsArePublished } from './review-publish.
 import { isRateLimited } from './gh-retry.mjs';
 import { GhError } from './proc.mjs';
 import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase } from './risk.mjs';
+import { matchAny } from './glob.mjs';
 import { DEFAULTS, EFFORTS, EFFORT_LANES, baseConfigAt } from './config.mjs';
 import { addRound, emptyState, higherRisk, loadState, lowerCapTo, maxRiskOf, saveState } from './state.mjs';
 import { baseEffort, codexSpend, decideRoute, protectedKindsFor, wholePrOwed } from './review-route.mjs';
@@ -79,15 +80,15 @@ export const decisionsPublished = ({ gh, pr, state }) => {
 };
 
 // Is the next round's catch-up prediction the one admission would make (#716)? The prediction (round-status.mjs#predictNextRound) models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
-// reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
+// assumes, for a free test round only (`testOnly`: admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
 // unreadable is false (the ask then stays, worded as conditional). Reads git and GitHub, writes nothing.
-export async function catchUpIsCertain({ root, config, gh, pr, state, head }) {
+export async function catchUpIsCertain({ root, config, gh, pr, state, head, testOnly = false }) {
   try {
     const view = gh.prView(pr, ['baseRefName']);
     const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
     const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
     const escalated = state.rounds.length > 0 && state.reviewer === 'judge' && rated.reviewer === 'fable';
-    return prBase === rated.defaultBranch && rated.untrusted === null && !escalated && decisionsArePublished({ gh, pr, state });
+    return prBase === rated.defaultBranch && rated.untrusted === null && (!testOnly || rated.baseConfig?.ok === true) && !escalated && decisionsArePublished({ gh, pr, state });
   } catch {
     return false;
   }
@@ -157,7 +158,7 @@ const ownerRecords = (c, k) => {
   if (c.ghRepo.host !== 'github.com') return [];
   return ownerGrantedRounds({ repo: c.ghRepo.slug, pr: c.pr, k, anyHead: true }).map((r) => ({ grantId: grantIdOf(r), head: r.head, quote: r.prompt }));
 };
-const reviewedAdmission = ({ baseOnly, resolutionOnly, catchUp }) => (baseOnly || resolutionOnly || catchUp ? 'uncounted' : 'normal');
+const reviewedAdmission = ({ baseOnly, resolutionOnly, catchUp, testOnly }) => (baseOnly || resolutionOnly || catchUp || testOnly ? 'uncounted' : 'normal');
 const admit = (c, st, flags) => (st
   ? roundAdmission(lowerCapTo(st, c.config.review.max_rounds), c.round, { ...flags, head: c.head, grants: (k) => ownerRecords(c, k) })
   : { admission: reviewedAdmission(flags), problem: null });
@@ -333,6 +334,43 @@ export function catchUpLines(from, to, spans, o) {
   }
   return lines;
 }
+// #728: the PR's ONE free small test-only round. Its OWN changes since the last reviewed head (review.base..head: the previous head, or the previous head with the default branch merged in cleanly,
+// so what that merge brought is out) touch only files every given config calls a test (integrity.test_globs; both paths of a deletion), at most the smallest review.effort.small_fix_lines changed lines,
+// no binary. A 'conflict' range qualifies only when every conflict is plain text (its lines are counted as a catch-up's are: added lines plus removals outside the conflict blocks). Not for a resolution / whole-PR range, a large binary, a base-merge confirmation or when an earlier round of the state already was the free one (a second counts normally, so it cannot
+// loop). Reviewed in full like any round; only the cap does not count it. A range git cannot measure, or no config to judge by, is no free round.
+export const roundConfigs = (config, rated, root) => {
+  if (rated?.baseConfig?.ok !== true || typeof rated.trustedFork !== 'string') return [];
+  const trusted = baseConfigAt(rated.trustedFork, root);
+  return trusted.ok ? [config, trusted.config] : [];
+};
+export function isFreeTestRound({ state, review, conflict, largeBinaries = [], baseMergeOwed = [], head, configs }, o) {
+  if (!state || !['previous', 'synthetic', 'conflict'].includes(review.kind) || (review.kind === 'conflict') !== Boolean(conflict) || largeBinaries.length > 0 || baseMergeOwed.length > 0) return false;
+  // A 'conflict' round (the default branch merged in WITH conflicts): its range is the PR's own changes plus the resolution of each conflict. The lines are counted as a catch-up's are (added lines, and removals outside
+  // the conflict blocks), which is an UPPER bound of the own changes (a resolution line copied from a side is charged too), and a conflict that is not plain text, or blocks the parse could not locate, charge everything: unsure = counted.
+  if (state.rounds.some((r) => r.testOnly === true) || !Array.isArray(configs) || configs.length === 0) return false;
+  // An earlier accept that is not fixed yet (or a ruling still owed) would be hidden by this round, which ends the walk back to the accepts a round reviewed the fix of (triage.mjs#reviewedOwnChanges): its later fix would find no automatic extra round.
+  // An implemented test fix waiting for its review is this round's use case, so newAccepted is not read.
+  const outcome = roundOutcome(state);
+  // A round still owing its Fable pass can gain accepts after this round, which would be hidden the same way.
+  if (outcome.pending.length > 0 || outcome.needsHuman.length > 0 || outcome.unimplemented.length > 0 || outcome.fablePending.length > 0) return false;
+  const limit = Math.min(...configs.map((c) => (Number.isInteger(c.review?.effort?.small_fix_lines) ? c.review.effort.small_fix_lines : DEFAULTS.review.effort.small_fix_lines)));
+  try {
+    const recs = git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '-z', `${review.base}..${head}`], o).split('\0').filter(Boolean);
+    let lines = 0;
+    if (conflict && conflict.records.length !== 0) return false;
+    for (const rec of recs) {
+      const [added, removed, ...rest] = rec.split('\t');
+      if (added === '-' || removed === '-') return false;
+      const file = rest.join('\t');
+      if (!configs.every((c) => matchAny(file, c.integrity?.test_globs ?? DEFAULTS.integrity.test_globs))) return false;
+      lines += Number(added) + (conflict ? removedOutsideBlocks(review.base, head, file, Number(removed), (conflict.spans ?? new Map()).get(file), o) : Number(removed));
+    }
+    return recs.length > 0 && lines <= limit;
+  } catch (err) {
+    if (err instanceof GitError) return false;
+    throw err;
+  }
+}
 export function isCatchUp({ state, review, conflict, largeBinaries = [], head, baseMergeOwed = [] }, o) {
   if (!state || review.kind !== 'conflict' || conflict?.ownCommits !== 0 || conflict.records.length !== 0 || largeBinaries.length !== 0 || baseMergeOwed.length > 0) return false;
   const outcome = roundOutcome(state);
@@ -435,8 +473,10 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
     });
   }
   const catchUp = isCatchUp({ state, review, conflict, largeBinaries, head, baseMergeOwed }, o) && decisionsPublished({ gh, pr, state });
-  const preAdmission = checkCap(c, state, { baseOnly, resolutionOnly, catchUp });
-  checkPublished({ gh, pr, state, flags: { baseOnly, resolutionOnly, catchUp } });
+  // #728: the PR's one free small test-only round (never together with a catch-up, which has no own commit); measured here from git against the working-tree AND the fork-point config. Like the catch-up, it rests on the local item decisions, so they must be the published ones.
+  const testOnly = !baseOnly && !resolutionOnly && !catchUp && isFreeTestRound({ state, review, conflict, largeBinaries, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o) && decisionsPublished({ gh, pr, state });
+  const preAdmission = checkCap(c, state, { baseOnly, resolutionOnly, catchUp, testOnly });
+  checkPublished({ gh, pr, state, flags: { baseOnly, resolutionOnly, catchUp, testOnly } });
   const resolutionView = resolutionOnly ? resolutionSummary(resolution) : null;
   ensureRoundDir(root, round);
   const note = largeBinaryNote(largeBinaries);
@@ -477,7 +517,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
 
   return {
     ...c, state, view, slug, host, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
-    baseOnly, catchUp, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
+    baseOnly, catchUp, testOnly, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
   };
 }
 
@@ -645,7 +685,7 @@ export const baseOnlyFindings = () => ({
 export async function recordRound({ adm, findings, roundFields = {}, gate, afterSave, locked = false, routeLock = false }) {
   const { root, ctx, pr, round, base, head, config, dir } = adm;
   const o = { cwd: root };
-  const flags = { baseOnly: adm.baseOnly, resolutionOnly: adm.resolutionOnly, catchUp: adm.catchUp };
+  const flags = { baseOnly: adm.baseOnly, resolutionOnly: adm.resolutionOnly, catchUp: adm.catchUp, testOnly: adm.testOnly };
 
   const fileCache = new Map();
   const excerptFor = (file, line) => {
@@ -690,6 +730,11 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
         throw new Fail(EXIT.USAGE, { ok: false, error: 'catch-up-changed', message: 'the round no longer qualifies as a catch-up round (a ruling or the base branch changed while Codex was reviewing); run the round again' });
       }
     }
+    // The free test-only waiver rests on git (the round's own changes) and on the fresh state (at most one per PR): both are measured again here, on the very range it was shown.
+    if (adm.testOnly && !(isFreeTestRound({ state: fresh, review: adm.review, conflict: adm.conflict, largeBinaries: adm.largeBinaries, head, configs: roundConfigs(config, adm.rated, root) }, o)
+      && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh }))) {
+      throw new Fail(EXIT.USAGE, { ok: false, error: 'test-only-changed', message: 'the round no longer qualifies as the free test-only round (the state or the range changed while Codex was reviewing); run the round again' });
+    }
     if (!fresh && adm.slug === undefined) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'state-changed', message: '.review/state.json disappeared while Codex was reviewing; run the round again' });
     }
@@ -730,6 +775,7 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
       ...(adm.escalated ? { escalated: true } : {}),
       ...(adm.resolutionOnly ? { resolutionOnly: true, ...adm.resolutionView } : {}),
       ...(adm.catchUp ? { catchUp: true } : {}),
+      ...(adm.testOnly ? { testOnly: true } : {}),
       ...(adm.conflict ? { conflicted: adm.conflict.conflicted, conflictedCount: adm.conflict.conflictedCount, records: adm.conflict.records } : {}),
       ...(reviewer === 'fable' && !adm.baseOnly ? { fableRequired: true, fableReasons: reasons, sensitivePaths: adm.lane.sensitivePaths.slice(0, 50) } : {}),
     });

@@ -2381,6 +2381,52 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
   }
 });
 
+// cp #1636: failure caught = a quote in front of, inside or right after the integer-declaration / let word hid it from the arithmetic rule (`eval 'typeset -i n=y'; cat <protected>` evaluated `y` as arithmetic and read the file);
+// assert it is THIS rule that refuses. The second look strips every quote and backslash from the line and tests the let / integer / integer-declaration alternatives only.
+test('#1636 a quote or backslash in front of, inside or right after the let / integer-declaration word does not hide it from the arithmetic rule', () => {
+  const P = '~/.codex/sessions/2026/11/20/a.jsonl';
+  for (const cmd of [
+    `eval 'typeset -i n=y'; cat ${P}`, `bash -c 'declare -i n=y' ${P}`, `eval 'let' x=1; cat ${P}`, `eval let\\ x=1; cat ${P}`, `eval l''et x=1; cat ${P}`,
+    `eval 'typeset' -i n=y; cat ${P}`, `eval "local" -i n=y; cat ${P}`, `eval typeset\\ -i n=y; cat ${P}`, `eval 'integer' n=1; cat ${P}`,
+  ]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /arithmetic context/, cmd);
+  }
+});
+
+// cp #1637: failure caught = harmless reads refused as "holds an arithmetic context" where the two masks of #1621 gave up: a search word with a backslash in single quotes, a `| sort` / `| uniq` stage, a quote before a `node -e` stage, and prose `local` / `typeset -i` in a quoted search word.
+// Deny side: the single-quote exemption is only for `$` / backtick / backslash INSIDE single quotes; a double-quoted backslash, an evaluating stage (sort's --compress-program and its abbreviations, sed, awk) and an unpaired quote keep the refusal.
+test('#1637 prose let / local / typeset words in quoted read-only arguments, sort / uniq / jq stages and a paired quote before node -e stay allowed; evaluating stages keep the refusal', () => {
+  const P = '~/.codex/sessions/2026/11/20/a.jsonl';
+  const LIB = '~/.claude/pipeline/lib';
+  for (const cmd of [
+    `grep 'x' ${P} | node -e 'let n=0; process.stdin.on("data", d => n += d.length)'`,
+    `rg 'let \\w+' ${LIB}`, `rg -n 'let x' ${LIB} | sort`, `rg -n 'let x' ${LIB} | sort | uniq -c`, `rg 'local' -i ${LIB}`, `rg -n 'typeset -i' ${LIB}`,
+    `grep "it's" ${P} | node -e '((1))'`, `rg -n 'let x' ${LIB} | jq .`, `rg -n 'let x' ${LIB} | sort -u`,
+    // (R1-B1: a `$HOME` path word gives the mask up, but every command is a no-evaluator, so the quote-stripped second look has nothing to find; R1-B2: sort --check runs no program)
+    'rg -w \'let\' "$HOME/.claude/pipeline/lib"', `rg 'let' ${LIB} | sort --check`,
+    // (R2-B1: a `<<` / `<(` that sits inside a quoted search word is data, not a heredoc, so it does not switch the no-evaluator gate off)
+    `rg -F -e 'let' -e '<<' ${LIB}`, `rg -F -e 'let' -e '<(' ${LIB}`,
+    // (R3-B1: a backslash-escaped quote is an unpaired quote to the scan, but a raw line with no `<<` / `<(` marker never needs the scan)
+    `rg -F -e 'let' -e \\" ${LIB}`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    ...[`rg 'let x' ${P} | sort --compress-program=sh`, `rg 'let x' ${P} | sort --comp=sh`, `rg "let \\w" ${P}`, `rg 'let x' ${P} | awk '{print}'`, `rg 'let x' ${P} | sed -n p`, `grep 'a" | node -e '((1))' ${P}`],
+    // (an unquoted, evaluating or expanded word next to the exempt spans keeps the refusal)
+    `rg 'let \\w+' ${P} $HOME`, `rg 'let x' ${P} | sort -o 'a'; let y=1`, `rg 'let x' ${P} | sort --compress-program sh`, `rg 'let x' ${P} | sort -S1 -T x --c=sh`,
+    `grep 'x' ${P} | node -e "let n=\${y}"`, `echo "a" ${P} | node -e '((1))' | sh -c 'let x=1'`,
+    // (R2-B1: an UNQUOTED heredoc / process substitution keeps the second look; an unpaired quote keeps it too)
+    `rg 'let x' ${P} <<EOF`, `rg 'let x' ${P} <(echo y)`, `rg -e 'let x' -e '<<' ${P} <<EOF`, `rg -e 'let x' -e '<< ${P}`,
+    // (R3-S1: the quoted `'let'` has no space after it, so only the quote-stripped second look refuses these: it must still see the UNQUOTED heredoc / process substitution)
+    `rg -e 'let' -e '<<' ${P} <<EOF`, `rg -e 'let' -e '<(' ${P} <(echo y)`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  const r = evaluateBashForFiles(`rg 'let x' ${P} | sort --comp=sh`, { ...LINUX, cwd: '/repo' });
+  assert.match(r.reason, /arithmetic context/);
+  const r2 = evaluateBashForFiles(`rg -e 'let' -e '<<' ${P} <<EOF`, { ...LINUX, cwd: '/repo' });
+  assert.match(r2.reason, /arithmetic context/);
+});
+
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
 // Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
@@ -2420,15 +2466,18 @@ test('#1648 ruby -E / --encoding takes its value and the script after it is judg
   for (const cmd of ['cat bad.rb | ruby -E UTF-8 -e "puts 1"', 'cat bad.rb | ruby -wE UTF-8 -e "puts 1"', 'cat bad.rb | perl -E "say 1"', 'cat bad.rb | perl -wE "say 1"']) assert.equal(bash(cmd, opts), 'allow', cmd);
 });
 
-// cp #1620 (CodeQL on #1618): failure caught = the digit grammar split a run of `0`s every possible way, so `-000…0x` (30 zeros) took ~20 s per match, past the hook timeout, which lets the command through.
-test('#1620 a long run of zeros in a perl switch word is judged as fast as a short one (the digit grammar is linear)', () => {
-  const cmd = (n) => `perl -${'0'.repeat(n)}x ~/.claude/pipeline/hooks/x.pl`;
-  const timed = (n) => { const t0 = performance.now(); assert.equal(bash(cmd(n)), 'deny', cmd(n)); return performance.now() - t0; };
-  timed(2); // (warm-up: the first evaluation in a file loads and compiles the guard)
-  const short = timed(2);
-  const long = timed(30);
-  assert.ok(long - short < 1500, `30 zeros took ${Math.round(long)} ms vs ${Math.round(short)} ms for 2`);
-});
+// cp #1620 (CodeQL on #1618), #1627: failure caught = the digit grammar split a run of `0`s every possible way, so `-000…0x` (30 zeros) took ~20 s per match, past the hook timeout, which lets the command through.
+// perl and ruby have separate switch regexes (live-db-guard.mjs isScriptText), so each is timed: reverting only the ruby lookahead must fail here too.
+for (const [interp, script] of [['perl', 'x.pl'], ['ruby', 'x.rb']]) {
+  test(`#1620 a long run of zeros in a ${interp} switch word is judged as fast as a short one (the digit grammar is linear)`, () => {
+    const cmd = (n) => `${interp} -${'0'.repeat(n)}x ~/.claude/pipeline/hooks/${script}`;
+    const timed = (n) => { const t0 = performance.now(); assert.equal(bash(cmd(n)), 'deny', cmd(n)); return performance.now() - t0; };
+    timed(2); // (warm-up: the first evaluation in a file loads and compiles the guard)
+    const short = timed(2);
+    const long = timed(30);
+    assert.ok(long - short < 1500, `30 zeros took ${Math.round(long)} ms vs ${Math.round(short)} ms for 2`);
+  });
+}
 
 // cp #648: failure caught = an agent that keeps hitting outbound-scan-blocked deletes or repoints the scan config, and every later write goes out unscanned.
 test('#648 the outbound-scan config folder (~/.claude/pipeline-local) is protected from every write, move and delete, in every account config dir; reading it stays open', () => {

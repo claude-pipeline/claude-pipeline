@@ -10,7 +10,7 @@ const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
 import { currentContentHash, refreshBaseRef, reviewBaseRef } from './review-context.mjs';
 import { readSummaryComment } from './summary-comment.mjs';
 import { asciiLine, roundOutcome } from './triage.mjs';
-import { classifyReview, isCatchUp, requiredBase } from './review-round.mjs';
+import { classifyReview, isCatchUp, isFreeTestRound, requiredBase, roundConfigs } from './review-round.mjs';
 import { wholePrOwed } from './review-route.mjs';
 
 // The config committed at the default branch's fork point (the trusted one rateBranch also reads: risk.mjs#trustedBase, anchored on the remote's default branch, not the
@@ -173,6 +173,9 @@ export function predictNextRound({ root, config, state, head }) {
   const nextRound = { prediction: true, previousClean, sinceReviewed: rewritten ? { rewritten: true, commits: chain.length } : { merges, ownCommits }, kind };
   if (resolutionIneligible !== undefined) nextRound.resolutionIneligible = asciiLine(resolutionIneligible, 160);
   if (catchUp) nextRound.catchUp = true;
+  // #728: the same predicate admitRound applies (the trusted config is the default branch's fork point here, as `trusted: true` above models it).
+  const testOnly = !baseOnly && !catchUp && isFreeTestRound({ state, review, conflict, baseMergeOwed, head: headFull, configs: roundConfigs(config, { baseConfig: { ok: true }, trustedFork: forkPoint }, root) }, o);
+  if (testOnly) nextRound.testOnly = true;
   // The free kinds are conditional: a judge-to-Fable escalation and a PR that does not target the default branch are not modelled above, and either makes the real round counted (whole-PR for the escalation, the range since the last reviewed head for another base branch).
   const unlessCounted = ' (unless the reviewer escalates from judge to Fable, or the PR does not target the default branch: then it is a counted round, whole-PR when the reviewer escalates)';
   // Nothing to revert once the range is already free (base-only), or, with no merge in it, once the content is back to what the last round reviewed (a revert was already made).
@@ -209,6 +212,7 @@ export function predictNextRound({ root, config, state, head }) {
   // The catch-up wording also names the third reason the ask stays (triage.mjs round-request: review-round.mjs#catchUpIsCertain is false).
   const catchUpUnless = `${unlessCounted.slice(0, -1)}; the ask also stays when this copy's decisions are not the published ones or GitHub or git could not be read)`;
   const words = {
+    'test-only': `test-only: the PR's one free small test-only round (its own changes touch test files only, within review.effort.small_fix_lines), a real review, not counted, no owner grant${unlessCounted}`,
     'base-only': `base-only: only the default branch was merged in, free, no Codex, not counted${unlessCounted}`,
     resolution: `resolution-only: a real review of the conflict resolution, not counted, no owner grant${unlessCounted}`,
     previous: 'a counted round on the commits since the last reviewed head',
@@ -217,7 +221,7 @@ export function predictNextRound({ root, config, state, head }) {
     conflict: "a counted round on the PR's own changes since the last reviewed head and its conflict resolutions (the default branch's commits left out)",
     'merge-base': 'a counted whole-PR round',
     'whole-pr': 'a counted whole-PR round',
-  }[catchUp ? 'catch-up' : kind] ?? `a ${kind} round`;
+  }[catchUp ? 'catch-up' : testOnly ? 'test-only' : kind] ?? `a ${kind} round`;
   const lines = [
     `Prediction: the previous round was ${previousClean ? '' : 'not '}clean.`,
     rewritten

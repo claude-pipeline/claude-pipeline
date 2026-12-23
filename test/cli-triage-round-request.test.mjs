@@ -631,6 +631,18 @@ test('round-request nextRound: a typed main merge with no own commit is a catch-
   assert.equal(r.json.line, undefined, 'no extra-round line to approve');
 });
 
+// Failure caught (#728 R2-B1): catch-up admission never reads the base config, but the certainty check required it for every free kind, so a working-tree default_branch that disagrees with the fork point's config (the PR changed it)
+// turned a catch-up codex-review admits uncounted into an extra-round ask to the owner.
+test('round-request nextRound: a catch-up round stays "no extra round to ask for" when the working-tree default_branch disagrees with the fork-point config', (t) => {
+  const w = typedMergeWorld(t);
+  addOrigin(t, w.repo); // the trusted anchor: origin/HEAD names main
+  w.edit((s) => { s.reviewer = 'fable'; }); // already reviewed by Fable: the mismatch's own Fable escalation is not in play
+  w.config({ yml: 'default_branch: develop\n' }); // working tree only: the fork point's config still names main
+  const r = ask(w);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.match(r.json.reason, /round 3 is a catch-up round: reviewed in full, not counted, no owner grant: run codex-review --round 3/);
+});
+
 // Failure caught (#716 R2-B3): the prediction models the default branch as the target, so for a PR on another base branch (where admission reviews the plain slice and COUNTS the round) round-request refused the ask and codex-review refused round-cap: no way to the owner's grant.
 test('round-request nextRound: a catch-up prediction for a PR that targets another base branch keeps the ask line, worded as conditional', (t) => {
   const w = typedMergeWorld(t);

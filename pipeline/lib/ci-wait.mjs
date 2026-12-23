@@ -56,7 +56,7 @@
 // A `passed` result on EVERY PR (no label needed; `options.e2eLabel` / config ci.e2e_label is no longer read) also reports
 // `others: [{name, status, url}]`, the head's NON-required check runs / statuses that are still running or not green (path-triggered
 // suites such as EW's SQL arms / Playwright), so a green required set never hides a pending one (#743); an unfinished workflow run of the
-// head (`readers.headRuns`) counts as a running entry too (a `needs:`-gated job has no check run yet). A running entry keeps the wait open
+// head (`readers.headRuns`) counts as a running entry too (a `needs:`-gated job has no check run yet). An active run whose visible check runs are all advisory is dropped only when its workflow file provably cannot differ from the head's copy in the merge the run executed AND the head's copy shows every `needs:`-gated job advisory (`readers.workflowDefinition(path, sha)` and `readers.workflowForkPoint(path, head, base)`); unreadable or uncertain keeps it waiting (#1594). A running entry keeps the wait open
 // until --timeout (then `passed` with the entry in `others`: start ci-wait again within the restart cap, see the hand-off guide). `options.waitOthers` (--wait-others) is no longer read: waiting is the default.
 // A CURRENT failed one never reaches `others` (see the next paragraph), so a red entry there is a failure that is not current (it predates
 // the ready event and was never re-run, or a newer run that is still running superseded it): it does not change the verdict and is named to the owner in the hand-off.
@@ -94,6 +94,7 @@
 import { EXIT } from './cli.mjs';
 import { requiredFromRules } from './protection.mjs';
 import { REVIEW_CONTEXT, parseReviewRecord } from './review-marker.mjs';
+import { parseYaml } from './yaml.mjs';
 
 // The bot a status of an app's check comes from. Statuses carry no app id, only creator.login, so a pinned identity accepts a
 // status only from its app's known bot (15368 = GitHub Actions; 8329 = Vercel, seen as `vercel[bot]` on EW heads). An app
@@ -110,6 +111,33 @@ const isBad = (s) => s === 'fail' || s === 'cancelled';
 // A workflow run / check run that has not finished (GitHub's statuses: queued, in_progress, waiting, pending, requested).
 const ACTIVE_WORKFLOW_RUN = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
 const isWaiting = (s) => s === 'pending' || s === 'missing' || s === 'stale-skip' || s === 'stale-fail' || s === 'superseded';
+
+// The check-run names a workflow definition's `needs:`-gated jobs will get, or null when the definition cannot be read with confidence (#1594).
+// A gated job has no check run until its predecessor finishes, so the visible runs of a workflow's suite cannot prove the whole workflow advisory;
+// the definition can, but only for a name known literally: `name:` (else the job id) without an expression, no matrix, no reusable-workflow call
+// (its runs are named `caller / called`). Anything else (bad YAML, no `jobs` map, a YAML merge key, a job that is not a map) is null: unknown, never advisory.
+export function gatedJobNames(text) {
+  let doc;
+  try {
+    doc = parseYaml(text);
+  } catch {
+    return null;
+  }
+  const isMap = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!isMap(doc) || !isMap(doc.jobs) || Object.keys(doc.jobs).length === 0) return null;
+  const names = [];
+  for (const [id, job] of Object.entries(doc.jobs)) {
+    if (id === '<<' || !isMap(job) || '<<' in job) return null;
+    if (job.uses !== undefined) return null; // a reusable-workflow call, gated or not: the called workflow can hold `needs:`-gated jobs whose `caller / job` runs do not exist yet (R1-B2)
+    if (job.needs === undefined || job.needs === null || (Array.isArray(job.needs) && job.needs.length === 0)) continue; // no needs: its check run is already visible
+    if (job.strategy !== undefined) return null;
+    const name = job.name === undefined ? id : job.name;
+    if (typeof name !== 'string' || name === '' || name.includes('${{')) return null;
+    names.push(name);
+  }
+  return names;
+}
+const WORKFLOW_FILE = /^\.github\/workflows\/[^@]+\.ya?ml$/;
 
 const keyOf = (i) => `${i.name}\u0000${i.appId ?? ''}`;
 const byIdDesc = (a, b) => Number(b.id) - Number(a.id);
@@ -175,6 +203,8 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   let runStartMemo = new Map(); // Actions run id -> ms the run started (number) | null (no readable start time, no reader, or not an Actions run) | undefined (the read threw: never normalise it to null); per poll, like markerAtMemo
   let lastOthersSignature = null; // the running non-required checks last reported as progress
   let headRunsMemo = null; // the head's workflow runs read for a failed status's supersession check (#1158) and the running-others check (#743): an array, or undefined when unreadable; null until read; per poll
+  const definitionMemo = new Map(); // `${sha}\0${path}` -> the text of a workflow file at an immutable commit (#1594), or null when absent there; a read that could not be made is never stored, so it is retried
+  let forkMemo = new Map(); // `${path}` -> readers.workflowForkPoint's answer for this poll (it depends on the base branch's tip, so it is never kept across polls); a failed read is not stored
   let held = null; // the run that last kept an absent required check waiting past --appear-timeout
   let heldSignature = null;
   let mergeRetried = false; // the one extra read of a mergeability GitHub had not computed yet
@@ -531,6 +561,39 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     return advisoryMemo;
   };
 
+  // Is every job of this workflow run known to be advisory (#1594)? Its visible check runs are advisory already (the caller checked); what the suite cannot show is a `needs:`-gated job with no check run yet.
+  // GitHub lists a pull_request run under the PR head sha but runs the three-way MERGE of the workflow file (pull_request_target: the base branch's), which neither the head's nor the base's copy alone shows, and the base moves.
+  // So the run is dropped only when the merged file provably equals the head's: (1) the head's file text equals the file at the merge-base of head and base, (2) no commit on the base branch after the merge-base touched the path
+  // (readers.workflowForkPoint: { mergeBase, baseUntouched }), and (3) the head's gated jobs are all advisory. A `push` run needs only (3); a pull_request / pull_request_target run also only when every PR it lists targets this PR's base; any other event, or none, is never known advisory. No reader, a read error, an absent file or any doubt is false: the run stays in the wait.
+  // File reads are keyed by an immutable sha and memoized for the wait (a null = absent there); a read that threw is not stored, so it is retried.
+  const fileTextAt = async (path, sha) => {
+    const key = `${sha}\u0000${path}`;
+    if (definitionMemo.has(key)) return definitionMemo.get(key);
+    const text = await readers.workflowDefinition(path, sha);
+    const value = typeof text === 'string' ? text : null;
+    definitionMemo.set(key, value);
+    return value;
+  };
+  const workflowKnownAdvisory = async (w, advisoryNames) => {
+    if (typeof readers.workflowDefinition !== 'function' || typeof readers.workflowForkPoint !== 'function' || typeof w.path !== 'string' || !WORKFLOW_FILE.test(w.path) || typeof base !== 'string' || base === '') return false;
+    try {
+      const headText = await fileTextAt(w.path, head);
+      const names = headText === null ? null : gatedJobNames(headText);
+      if (names === null || !names.every((n) => advisoryNames.has(n))) return false;
+      // An allowlist of events (R4-B1): any other event, or none, executes a file this proof does not cover.
+      if (w.event === 'push') return true; // a push run executes the file at the pushed sha, which is the head: its own gated jobs are all there is (R3-B3)
+      if (w.event !== 'pull_request' && w.event !== 'pull_request_target') return false;
+      // readers.headRuns lists the runs of EVERY PR with this head sha, and the fork-point proof is made against THIS PR's base only: a pull_request run counts only when every PR it lists targets this base; none listed = cannot be shown (R3-B1)
+      if (!Array.isArray(w.pull_requests) || w.pull_requests.length === 0 || !w.pull_requests.every((x) => x?.base?.ref === base)) return false;
+      if (!forkMemo.has(w.path)) forkMemo.set(w.path, await readers.workflowForkPoint(w.path, head, base));
+      const fork = forkMemo.get(w.path);
+      if (fork?.baseUntouched !== true || typeof fork.mergeBase !== 'string' || !/^[0-9a-f]{40}$/.test(fork.mergeBase)) return false;
+      return (await fileTextAt(w.path, fork.mergeBase)) === headText;
+    } catch {
+      return false;
+    }
+  };
+
   // The head's checks that nobody requires (not an identity) and that are still running or not green, on every PR (#743). A check run is judged by its latest NON-skipped
   // run per app (every other `labeled` event on the head starts a no-op run whose jobs skip, with a higher id than the real suite's;
   // a name whose only runs are skipped is not listed); a status by its latest per context. Check runs and commit statuses are
@@ -661,6 +724,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     markerAtMemo = undefined;
     runStartMemo = new Map();
     headRunsMemo = null;
+    forkMemo = new Map();
     const pr = await readers.pr();
     last = { ...last, pr };
     if (head === null) {
@@ -852,7 +916,8 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
           const suiteRuns = w.check_suite_id === undefined || w.check_suite_id === null ? [] : obs.checkRuns.filter((r) => r?.check_suite?.id === w.check_suite_id);
           if (suiteRuns.length > 0) {
             const advisoryNames = await advisorySet();
-            if (suiteRuns.every((r) => advisoryNames.has(r?.name))) continue;
+            // ...but only when the whole workflow is: a `needs:`-gated job of it has no check run yet and must not be passed over (#1594)
+            if (suiteRuns.every((r) => advisoryNames.has(r?.name)) && (await workflowKnownAdvisory(w, advisoryNames))) continue;
           }
           anyActiveRun = true;
           others.push({ name: w.name ?? `workflow run ${w.id ?? '?'}`, status: w.status, url: w.html_url ?? null });

@@ -6,6 +6,9 @@
 import { randomBytes } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 
+// The file names that mean "read standard input" (the shell parser reads its own operands through this one set; it imports it from here, as this file cannot import the parser)
+export const STDIN_FILES = new Set(['-', '/dev/stdin', '/dev/fd/0', '/proc/self/fd/0']);
+
 const FAMILY = { psql: 'psql', pgcli: 'psql', usql: 'psql', mysql: 'mysql', mariadb: 'mysql', mycli: 'mysql', sqlite3: 'sqlite' };
 const PROG = { psql: 'psql', mysql: 'mysql', sqlite: 'sqlite3' };
 export const SQL_CLIENT_NAMES = new Set(Object.keys(FAMILY));
@@ -255,10 +258,10 @@ function longMatch(table, name) {
 
 /**
  * The words after a client's name (options, values, SQL text): what it reads and writes, or `modelled: false` when anything is outside the allowlist.
- * @returns {{modelled: boolean, texts: string[], files: string[], writes: string[], pipes: string[], noRc: boolean, init: boolean, positional: string[]}}
+ * @returns {{modelled: boolean, texts: string[], files: string[], writes: string[], pipes: string[], noRc: boolean, init: boolean, positional: string[], sql: string[]}}
  */
 export function sqlClientArgv(family, words, env = {}) {
-  const r = { modelled: true, texts: [], files: [], writes: [], pipes: [], noRc: false, init: false, positional: [] };
+  const r = { modelled: true, texts: [], files: [], writes: [], pipes: [], noRc: false, init: false, positional: [], sql: [] };
   const bad = () => { r.modelled = false; };
   if (Object.keys(env).some((k) => ROLE_ENV.test(k))) bad();
   const apply = (role, v, name) => {
@@ -309,7 +312,8 @@ export function sqlClientArgv(family, words, env = {}) {
   r.positional.push(...words.slice(i));
   // sqlite3: the first positional is the database, the rest is SQL text (dot commands too)
   if (family === 'sqlite') {
-    r.texts.push(...r.positional.slice(1));
+    r.sql = r.positional.slice(1);
+    r.texts.push(...r.sql);
     r.positional = r.positional.slice(0, 1);
     if (r.positional[0] && r.positional[0] !== ':memory:' && !/[$`]/.test(r.positional[0])) r.writes.push(r.positional[0]); // (opening a database creates / writes the file)
   }
@@ -343,7 +347,7 @@ export function sqlClientPlan(family, words, env = {}, resolve = null) {
   const ws = words.map((w) => { const e = resolve && w.includes('$') ? resolve(w) : null; return typeof e === 'string' && e !== '' && !/[$`\s]/.test(e) ? e : w; });
   const a = sqlClientArgv(family, ws, env);
   const lines = [];
-  const files = [...a.files].filter((f) => f !== '-');
+  const files = [...a.files];
   if (a.modelled) {
     // (a text that starts with an expansion is only known at run time: it may be any meta-command)
     for (const t of a.texts) lines.push(...(/^\s*["']?[$`]/.test(t) ? [sqlUnknownLine(t)] : sqlShellEscapes(t, { family })));
@@ -354,8 +358,9 @@ export function sqlClientPlan(family, words, env = {}, resolve = null) {
   }
   lines.push(...a.pipes);
   for (const w of a.writes) lines.push(`: > ${targetOf(w)}`);
-  // stdinScript: the client reads its script from stdin (outside the allowlist, `-f -`, or no SQL text and no input file: `psql`, `mysql`, `sqlite3 db`); with `-c` / `-e` / sqlite3's SQL words, stdin only carries data (COPY rows)
-  // (sqlite3's files are only `-init`: it still reads stdin)
-  const stdinScript = !a.modelled || a.files.includes('-') || (a.texts.length === 0 && (family === 'sqlite' || a.files.length === 0));
-  return { modelled: a.modelled, lines, files, rc: sqlRcFiles(family, a), stdinScript };
+  // stdinScript: the client reads its script from stdin (outside the allowlist, an input file that names stdin (`-f -`, `-f /dev/stdin`, sqlite3's `-init`), or no SQL text and no input file: `psql`, `mysql`, `sqlite3 db`); with `-c` / `-e` / sqlite3's SQL words, stdin only carries data (COPY rows)
+  // (sqlite3: only its positional SQL words stop it reading stdin; `-cmd` and `-init` run first and it still reads stdin, and its other files are only `-init`)
+  const stdinScript = !a.modelled || a.files.some((f) => STDIN_FILES.has(f)) || (family === 'sqlite' ? a.sql.length === 0 : a.texts.length === 0 && a.files.length === 0);
+  // (a name for stdin is the stream itself, never a second file: filtered after both paths have collected their candidates)
+  return { modelled: a.modelled, lines, files: files.filter((f) => !STDIN_FILES.has(f)), rc: sqlRcFiles(family, a), stdinScript };
 }

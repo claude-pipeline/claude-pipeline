@@ -207,6 +207,24 @@ test('resolutionReviewBase: CRLF files are eligible when the resolution keeps th
   isNo(mk(T('top', 'o', 'bottom')), 'outside-edit');
 });
 
+// #728 (#513 R4). Failure caught: an editor that trims trailing spaces (or turns a selected line's CRLF into LF) while picking a side made the round "not a selection" and cost a counted round; the same
+// leniency must not reach indentation (YAML, Python, Makefiles) or a changed line, which nobody reviewed.
+test('#728 resolutionReviewBase: a selected line that differs only by trailing spaces / tabs or CRLF against LF is eligible; indentation, an inner or leading change, a lost final newline are not', () => {
+  const mk = (ours, resolved, base = 'x') => {
+    const s = conflictRepo({ base: { 'f.txt': T('top', base, 'bottom') }, ours: { 'f.txt': T('top', ...ours, 'bottom') }, theirs: { 'f.txt': T('top', 't', 'bottom') } });
+    return decide(s, resolveMerge(s.repo, { 'f.txt': resolved }));
+  };
+  isOk(mk(['o  '], 'top\no\nbottom\n'));
+  isOk(mk(['o'], 'top\no \t\nbottom\n'));
+  isOk(mk(['o'], 'top\no\r\nbottom\n'));
+  isOk(mk(['o \r'], 'top\no\nbottom\n'));
+  isNo(mk(['  o'], 'top\n    o\nbottom\n'), 'not-selection');
+  isNo(mk(['  o'], 'top\no\nbottom\n'), 'not-selection');
+  isNo(mk(['o p'], 'top\no  p\nbottom\n'), 'not-selection');
+  isNo(mk(['o'], 'top\no\nbottom'), 'outside-edit');
+  isNo(mk(['o'], 'top \no\nbottom\n'), 'outside-edit'); // trailing space on a line outside the block stays an edit there
+});
+
 test('resolutionReviewBase: a side whose file has no final newline (either side) is handled', () => {
   const noEol = (ours, theirs, resolved) => {
     const s = conflictRepo({ base: { 'f.txt': 'x' }, ours: { 'f.txt': ours }, theirs: { 'f.txt': theirs } });

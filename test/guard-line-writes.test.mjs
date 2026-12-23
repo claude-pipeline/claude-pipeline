@@ -357,6 +357,35 @@ test('h: an inline program writes the script only if it names it (literally, in 
   denyBoth((_, mid) => `node -e "fs.writeFileSync('other.txt', 'x')"; ${mid}; bash n.sh`); // (n.sh is MISSING: an unmodelled program may have made it)
 });
 
+// #1619: a digit in a perl / ruby switch cluster (`-0777ne`, `-W2pe`, `-l0pe`) is no break in it. Failure caught: `perl -0777ne 'open(F,">ok.sh"); print F "<bad>"' in.txt; bash ok.sh`
+// made no inline-program write record, so `bash ok.sh` was judged on the file's OLD (harmless) text and the guarded command it now holds ran.
+test('#1619: an inline program given through a cluster with digits (perl -0777ne, ruby -W2e) is an inline-program write like -e, and -0pi is in place', () => {
+  // (the decision of the whole line is also reached through the parser's own unwrapping of the program, so the write record itself is what is asserted:
+  // without it `bash ok.sh` is judged on the file's OLD text instead of on the text the program put there)
+  const inlineOf = (l) => writesOf(simpleCommands(l)).recs.filter((r) => r.inline !== undefined);
+  for (const sw of ['-e', '-0777ne', '-W2pe', '-l0pe', '-0777pe']) assert.equal(inlineOf(`perl ${sw} 'open(F,">ok.sh")' in.txt; bash ok.sh`).length, 1, `perl ${sw}`);
+  for (const sw of ['-e', '-0777ne', '-W2e', '-l0e']) assert.equal(inlineOf(`ruby ${sw} 'File.write("ok.sh", "x")' in.txt; bash ok.sh`).length, 1, `ruby ${sw}`);
+  assert.equal(inlineOf(`perl -0777n ok.sh`).length, 0); // (a cluster that carries no program is none)
+  // a cluster that ends in -i is an in place edit (an unknown piece), digits or not
+  for (const sw of ['-pi', '-0pi', '-0777pi', '-l0pi']) assert.equal(writesOf(simpleCommands(`perl ${sw} -e 's/a/b/' ok.sh`)).recs.some((r) => r.edit), true, sw);
+  // R1-B3: perl's -E is -e with features, so `-0777nE` / `-E` carry a program too (ruby's -E takes an encoding value, so it does not)
+  for (const sw of ['-E', '-0777nE']) assert.equal(inlineOf(`perl ${sw} 'open(F,">ok.sh")' in.txt; bash ok.sh`).length, 1, `perl ${sw}`);
+  assert.equal(inlineOf(`ruby -E 'File.write("ok.sh", "x")' in.txt`).length, 0);
+  // R1-B1: an in-place word with a suffix (`-0777pi.bak`, `-pi.bak`, ruby too) also copies the old text to FILE+SUF, as sed -i.SUF does: a backup record; a suffix that is a pattern may land anywhere
+  const bakOf = (l) => writesOf(simpleCommands(l)).recs.filter((r) => r.backup).map((r) => r.dest);
+  for (const l of ["perl -0777pi.bak -e 's/a/b/' n.sh", "perl -pi.bak -e 's/a/b/' n.sh", "ruby -pi.bak -e 'x' n.sh", "perl --in-place=.bak -pe 's/a/b/' n.sh"]) assert.deepEqual(bakOf(l), ['n.sh.bak'], l);
+  assert.equal(writesOf(simpleCommands("perl -0777pi'*.bak' -e 's/a/b/' n.sh")).unmodelled.has(0), true);
+  assert.deepEqual(bakOf("perl -0777pi -e 's/a/b/' n.sh"), []); // (no suffix: no copy)
+  // R2-B1: a suffix that ends in `e` (`.save`) is no `-e` option taking the file name: the edit and the backup are still recorded (failure: targets empty, command "modelled" with no record)
+  const editOf = (l) => writesOf(simpleCommands(l)).recs.filter((r) => r.edit).map((r) => r.dest);
+  for (const l of ["perl -0777i.save -pe 's/a/b/' n.sh", "perl -pe 's/a/b/' -0777i.save n.sh", "ruby -pi.save -e 'x' n.sh"]) { assert.deepEqual(editOf(l), ['n.sh'], l); assert.deepEqual(bakOf(l), ['n.sh.save'], l); }
+  // R3-B1: after `--` a word is a file name, not an option: `-input.txt` is no `-i` word (failure: the edit named `-i`, the backup `-input.txt.bak` untracked)
+  assert.deepEqual(editOf("perl -pi.bak -e 's/a/b/' -- -input.txt"), ['-input.txt']);
+  assert.deepEqual(bakOf("perl -pi.bak -e 's/a/b/' -- -input.txt"), ['-input.txt.bak']);
+  // lock (passes without a change): perl's -E program word is not taken as a target (`-E` is no value option here, so the program is the first operand that is dropped)
+  assert.deepEqual(editOf("perl -i -E 'say 1' n.sh m.sh"), ['n.sh', 'm.sh']);
+});
+
 test('h: a write that only MAY be the script never makes it "built from pieces": its content is the unknown-content signal', () => {
   const calm = 'printf a > n.sh; curl -so "$D/n.sh" https://x; printf b >> n.sh; bash n.sh';
   allowBoth(calm);

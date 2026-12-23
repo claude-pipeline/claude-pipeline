@@ -584,6 +584,9 @@ test('fix-verify lib: expectations, accepted efforts and the state-only conditio
   assert.deepEqual(previousAccepts(state, 4)?.round, 1, 'uncounted rounds in between are skipped');
   assert.equal(previousAccepts(state, 4)?.accepted.length, 1);
   assert.equal(previousAccepts(state, 1), null);
+  // Failure caught (#728): the free test-only round reviews the PR's own commits and can accept items; the round after it was briefed with the earlier counted round's accepts instead of the free round's.
+  const free = { rounds: [{ n: 1, items: [acc] }, { n: 2, testOnly: true, items: [{ ...acc, id: 'B' }] }, { n: 3, items: [] }] };
+  assert.deepEqual([previousAccepts(free, 3)?.round, previousAccepts(free, 3)?.accepted[0]?.id], [2, 'B']);
   assert.equal(previousAccepts({ rounds: [{ n: 1, items: [{ final: { decision: 'ACCEPT', needsHuman: true } }] }] }, 2)?.accepted.length, 0, 'an ACCEPT still waiting for a human is not a fix');
   const next = { n: 4 };
   assert.equal(fixRoundCandidate(state, next, { scope: 'round' }).ok, true);
@@ -886,6 +889,25 @@ test('Opus later round: a sensitive file outside what Fable read sends the round
   const c = covered.needed(2);
   assertExit(c, 0, c.stdout + c.stderr);
   assert.equal(c.json.reviewer, 'opus');
+});
+
+// #1023. Failure caught: chooseBrief calls a round with a counted hard-stop hit "not ordinary" (full brief) but the reviewer rule only read the two sensitive-path lists, so a round that adds
+// new database / auth / pipeline code on a file outside risk.high_risk_paths and review.arbiter_always_paths went to Opus. A hit the config ignores (risk.ignore_hard_stop_rules) is not counted.
+test('#1023 Opus later round: a counted hard-stop hit in the round range sends it to Fable (not at apply either); the same hit listed in risk.ignore_hard_stop_rules stays Opus', (t) => {
+  const files = { 'src/b.js': bFile(true), 'src/hard.js': 'export const h = 1;\n' };
+  const w = fixWorld(t, { yml: YML_OPUS('hard_stops:\n  paths: [src/hard.js]\n'), files });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual([r.json.reviewer, r.json.agent], ['fable', 'arbiter']);
+  assert.match(r.json.reviewerReason, /hard-stop hit in the round range/);
+  w.edit((s) => { Object.assign(s.rounds[1].arbiter, { reviewer: 'opus', agent: 'arbiter-opus' }); });
+  const forged = w.apply(2, r.json, { ...OPUS, agentType: 'arbiter-opus', effort: 'high' });
+  assertExit(forged, 1, forged.stdout);
+  assert.equal(forged.json.error, 'opus-not-eligible', 'apply re-checks from git: a state edited to say Opus cannot prove the round');
+  const ignoring = fixWorld(t, { yml: YML_OPUS('hard_stops:\n  paths: [src/hard.js]\nrisk:\n  ignore_hard_stop_rules: [P-path]\n'), files });
+  const i = ignoring.needed(2);
+  assertExit(i, 0, i.stdout + i.stderr);
+  assert.equal(i.json.reviewer, 'opus', i.json.reviewerReason);
 });
 
 // Failure caught: a restored earlier round whose stored range was moved to cover a LATER round's files (to) or a wider start (from) is credited with the Fable pass nobody ran,

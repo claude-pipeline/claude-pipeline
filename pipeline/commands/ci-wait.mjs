@@ -8,7 +8,7 @@ import { EXIT, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { Fail, guarded, resolveRepo } from '../lib/cmd-common.mjs';
 import { loadConfig, requiredChecks, validateConfig } from '../lib/config.mjs';
 import { parseYaml } from '../lib/yaml.mjs';
-import { createGitHub } from '../lib/github.mjs';
+import { createGitHub, encodePath } from '../lib/github.mjs';
 import { waitForCi } from '../lib/ci-wait.mjs';
 import { readClassicRequired } from '../lib/protection.mjs';
 
@@ -81,6 +81,16 @@ export const run = guarded(async (argv, ctx) => {
     reviewMarkers: async () => gh.listComments(pr), // the PR's issue comments (paginated); only read to date a `Cross-model review` failure
     workflowRun: async (id) => gh.workflowRunOf(id), // one Actions run (run_started_at); read to date a `Cross-model review` failure and a passing status posted at/after ready (an unreadable run reports predatesReady: null)
     suiteRuns: async (suiteId) => gh.workflowRunsOfSuite(suiteId),
+    workflowDefinition: async (path, sha) => { const f = gh.fileAt(path, sha); return f?.found === true ? f.text : null; }, // a workflow file at a commit sha (#1594); absent = null, a read that could not look throws (the wait then keeps the run)
+    // Where the head forked from the base branch, and whether the base branch changed the workflow file since (#1594): the newest base commit touching the path must be the merge-base or one of its ancestors. A read that fails throws.
+    workflowForkPoint: async (path, head, base) => {
+      const slug = gh.repo().slug;
+      const mergeBase = String(gh.apiText(`repos/${slug}/compare/${encodePath(base)}...${encodeURIComponent(head)}?per_page=1`, '.merge_base_commit.sha')).trim();
+      if (!/^[0-9a-f]{40}$/.test(mergeBase)) throw new Error('compare reply has no merge base');
+      const newest = JSON.parse(gh.apiText(`repos/${slug}/commits?sha=${encodeURIComponent(base)}&path=${encodeURIComponent(path)}&per_page=1`, '[.[].sha]'));
+      if (!Array.isArray(newest) || !newest.every((x) => typeof x === 'string' && /^[0-9a-f]{40}$/.test(x))) throw new Error('commits reply is not a sha list');
+      return { mergeBase, baseUntouched: newest.length === 0 || gh.compare(newest[0], mergeBase).behindBy === 0 };
+    },
     headRuns: async (head) => gh.workflowRunsOfHead(head), // no fallback: a gh without it must fail the read, not silently end the late-aggregate hold
   };
   const result = await waitForCi({

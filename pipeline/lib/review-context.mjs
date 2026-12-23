@@ -318,14 +318,14 @@ export function decidedItemsKey(round) {
 }
 
 // True when `local` strictly extends `published`: every published round is present locally with the same n, toHead,
-// contentHashAtToHead and decided items. Extra local rounds (an unpublished, maybe incomplete, trailing one) are fine.
+// contentHashAtToHead, testOnly flag and decided items. Extra local rounds (an unpublished, maybe incomplete, trailing one) are fine.
 // A round the PR holds REDACTED is compared with the local one redacted the same way (viewOfPublishedRound): the text differs, never the decisions.
 export function stateExtends(local, published) {
   const mine = new Map((local.rounds ?? []).map((r) => [r.n, r]));
   return (published.rounds ?? []).every((p) => {
     const r0 = mine.get(p.n);
     const r = r0 === undefined ? undefined : viewOfPublishedRound(published, p)(r0);
-    return r !== undefined && r.toHead === p.toHead && r.contentHashAtToHead === p.contentHashAtToHead && decidedItemsKey(r) === decidedItemsKey(p);
+    return r !== undefined && r.toHead === p.toHead && r.contentHashAtToHead === p.contentHashAtToHead && (r.testOnly === true) === (p.testOnly === true) && decidedItemsKey(r) === decidedItemsKey(p);
   });
 }
 
@@ -333,7 +333,8 @@ export function stateExtends(local, published) {
 
 // A round's identity: what makes it THE round n of this review (the decisions on its items may still change). Grant metadata on it
 // (`ownerGrant`) is add-only history: a grant the PR already holds is never dropped or altered.
-const sameRound = (a, b) => a.toHead === b.toHead && a.contentHashAtToHead === b.contentHashAtToHead;
+// (testOnly is part of it: a copy that counts the round and one that marks it free disagree on how many free rounds the PR has used, #728.)
+const sameRound = (a, b) => a.toHead === b.toHead && a.contentHashAtToHead === b.contentHashAtToHead && (a.testOnly === true) === (b.testOnly === true);
 const sameGrant = (a, b) => canonicalJson(a.ownerGrant ?? null) === canonicalJson(b.ownerGrant ?? null);
 
 /**
