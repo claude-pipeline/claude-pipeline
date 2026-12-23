@@ -2667,6 +2667,9 @@ const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--prin
 // is read like its ~ spelling. No command on such a line can set HOME (an env prefix or an assignment is no no-evaluator). Any other name, `${HOME…}` with an operator, `$HOME` with no `/` after it, and every other expansion keep the mask off.
 const HOME_PREFIX = /\$(?:HOME|\{HOME\})(?=\/)/g;
 const noHome = (s) => s.replace(HOME_PREFIX, '');
+// HOME named anywhere but in a literal `$HOME/`, as written or with the quotes removed (`HOME=…`, `read H''OME`, `for HOME in`): the line may set it
+const homeNamed = (line) => [line, line.replace(/['"\\]/g, '')].some((l) => noHome(l).includes('HOME'));
+const homeAsTilde = (raw) => (homeNamed(raw) ? raw : noHome(raw)); // (#1685)
 const QUOTED_WORD = /(?<!\w)(let|integer|typeset|declare|local)(?!\w)/g;
 const MASKED_WORD = { let: 'lXt', integer: 'inXeger', typeset: 'tXpeset', declare: 'dXclare', local: 'lXcal' };
 const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
@@ -2728,14 +2731,15 @@ const ARITH_CONTEXT_SPACE_ONLY = new RegExp(ARITH_CONTEXT.source.replace('(?=[\\
 const OPERATOR_WORD = /^-(?:eq|ne|lt|gt|le|ge)$/;
 const OPERATOR_IN_WORD = /(?:^|\s)-(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)/; // (an operator inside a longer word: a trap string, an eval operand)
 // R1-B1 / R1-F1: a list of evaluating commands is never complete (exit, return, break, continue, logout, bye, print -f, repeat and a trap string all evaluate `-lt`), so the rule is positive: the space-only pattern is used only when every operator word on the line belongs to a lister (`ls DIR -lt`) and no other word carries one.
-const mayEvaluateOperator = (cmds, raw) => /[$`\\]/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || cmds.some((c) => (c.argv[0] === 'cd' && !plainCd(c)) || c.argv.some((w) => (OPERATOR_WORD.test(w) ? !LISTERS.has(bareName(c.argv[0])) : OPERATOR_IN_WORD.test(w)))); // (a `cd` with extra or odd operands is no plain directory change: kept refused as before)
+const mayEvaluateOperator = (cmds, raw) => /[$`\\]/.test(homeAsTilde(raw)) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || cmds.some((c) => (c.argv[0] === 'cd' && !plainCd(c)) || c.argv.some((w) => (OPERATOR_WORD.test(w) ? !LISTERS.has(bareName(c.argv[0])) : OPERATOR_IN_WORD.test(w)))); // (a `cd` with extra or odd operands is no plain directory change: kept refused as before)
 const LISTERS = new Set([...READ_ONLY].filter((w) => !['test', '[', 'printf'].includes(w)));
 // R2-B1: `/bin/ls` is `ls`: an absolute path straight inside a system bin folder reads as its bare name; a relative path or any other folder stays no lister
 const SYSTEM_BIN_CMD = /^(?:\/bin|\/usr\/bin|\/usr\/local\/bin|\/opt\/homebrew\/bin)\/([^/]+)$/;
 const bareName = (w) => SYSTEM_BIN_CMD.exec(w ?? '')?.[1] ?? (w ?? '');
 const PLAIN_DIR = /^[\w./~ -]+$/; // (#1517: a space too: argv is de-quoted, so a space inside one operand was quoted (`cd -- "/tmp/review notes"`); an unquoted one makes more operands, which the word counts below refuse)
-const plainCd = (c) => c.argv[0] === 'cd' && ((c.argv.length === 2 && PLAIN_DIR.test(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && PLAIN_DIR.test(c.argv[2])));
-const listersOnly = (cmds, raw) => !/[$`\\[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(bareName(c.argv[0]))
+const plainDir = (w) => PLAIN_DIR.test(w.replace(/^\$(?:HOME|\{HOME\})\//, '~/')); // (#1678: one leading literal `$HOME/` is the home folder, as `~/` is)
+const plainCd = (c) => c.argv[0] === 'cd' && ((c.argv.length === 2 && plainDir(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && plainDir(c.argv[2])));
+const listersOnly = (cmds, raw) => !/[$`\\[\](){}#=]|<</.test(homeAsTilde(raw)) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(bareName(c.argv[0]))
   || (c.argv[0] === 'find' && !c.argv.slice(1).some((a) => FIND_UNSAFE.test(a)))
   || plainCd(c)); // (a plain `cd DIR` evaluates nothing)
 const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors)
@@ -3379,6 +3383,9 @@ function judgedWords(name, args, ctx) {
   // (R1-B1: the module word is read as expanded: `M=json.tool; python3 -m "$M" $(…)` is the same call as the literal one; #463: so is the flag: `F=-m; python3 $F json.tool $(…)`)
   const optionLike = OPTION_TOOLS.has(name) || (/^python3?$/.test(name) && args.length > 1 && (RUNTIME_PART.test(args[0]) ? expandRefs(args[0], ctx) : args[0]) === '-m' && (RUNTIME_PART.test(args[1]) ? expandRefs(args[1], ctx) : args[1]) === 'json.tool');
   const tool = optionLike || PROGRAM_TOOLS.has(name);
+  // #1691: only literal `$HOME/` was replaced and the home folder is one plain token: a blank was written in the word, so it was quoted and nothing new splits (singleToken's other reasons stay).
+  // (homeNamed too: `touched` does not see `HOME=…`, `for HOME in` or `set -A HOME`)
+  const quotedBlank = (a, e) => !RUNTIME_PART.test(noHome(a)) && e === a.replace(HOME_PREFIX, () => ctx.homePosix) && singleToken(e.replace(/\s/g, ''), ctx) && singleToken(ctx.homePosix, ctx) && !touched('HOME') && !homeNamed(String(ctx.ghLine ?? ''));
   let unknown = false;
   const words = [];
   for (const a of args) {
@@ -3389,7 +3396,7 @@ function judgedWords(name, args, ctx) {
       if (PROGRAM_TOOLS.has(name)) { if (/`|\$[({@*]/.test(e) || [...e.matchAll(/\$(\w+)/g)].some((m) => touched(m[1]))) unknown = true; }
       else if (optionLike && RUN_TIME.test(e)) unknown = true;
     }
-    if (e !== a && tool && !singleToken(e, ctx)) unknown = true;
+    if (e !== a && tool && !singleToken(e, ctx) && !quotedBlank(a, e)) unknown = true;
     words.push(e);
   }
   return { args: words, unknown };

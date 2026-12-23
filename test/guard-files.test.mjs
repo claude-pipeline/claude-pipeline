@@ -2453,6 +2453,50 @@ test('#1642 #1649 a quoted let word in a search under $HOME/ is prose; another e
   }
 });
 
+// cp #1678: failure caught = `cd "$HOME/.claude/pipeline" && rg -F "let x=1" .` refused as arithmetic while the `~` spelling was allowed: the `$` made the cd no plain directory change.
+test('#1678 a cd into a $HOME/ folder is a plain cd; another expansion, an extra operand or an evaluating command keeps the refusal', () => {
+  const D = '.claude/pipeline';
+  const S = 'rg -F "let x=1" .';
+  for (const cmd of [
+    `cd "$HOME/${D}" && ${S}`, `cd $HOME/${D} && ${S}`, `cd "\${HOME}/${D}" && ${S}`, `cd -- "$HOME/${D}" && ${S}`, `cd -- \${HOME}/${D} && ${S}`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `cd "$X/${D}" && ${S}`, `cd "\${HOME:-x}/${D}" && ${S}`, `cd "$HOME/$(id)/${D}" && ${S}`, `cd "$HOME/$HOME/${D}" && ${S}`,
+    `cd "$HOME/${D}" extra && ${S}`, `cd -- "$HOME/${D}" extra && ${S}`, `cd "$HOME/${D}" && eval "let x=1"`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1685: failure caught = `ls -lt "$HOME/.codex/sessions"` refused as arithmetic while the `~` spelling was allowed: the `$` of $HOME kept the `-lt` alternative.
+test('#1685 ls -lt on a $HOME/ path is read like its ~ spelling; a test, another expansion or a line that may set HOME keeps the refusal', () => {
+  const S = '.codex/sessions';
+  const H = `"$HOME/${S}"`;
+  for (const cmd of [
+    `ls -lt ${H}`, `ls -lt $HOME/${S}`, `ls -lt "\${HOME}/${S}" | head -5`, `ls ${H} -lt`, `cd ${H} && ls -lt`, `cd -- ${H} && ls -lt | head -5`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `[ 1 -lt 2 ] && ls ${H}`, `test 1 -lt 2; ls -lt ${H}`, `printf %d 1 -lt; ls ${H}`, `eval ls -lt ${H}`, `ls -lt ${H} $c`, `ls -lt ${H} && echo $((1))`,
+    `ls -lt "$X/a" ~/${S}`, `ls -lt "\${HOME:-x}/${S}"`, `ls -lt "\\$HOME/${S}"`, `ls -lt "$HOME" ~/${S}`, `$HOME/bin/x 1 -lt 2; ls ~/${S}`,
+    // (HOME is mentioned outside a literal $HOME/: the line is read as written)
+    `HOME=x; ls -lt ${H}`, `HOME=x ls -lt ${H}`, `read HOME; ls ${H} -lt`, `for HOME in a; do ls ${H} -lt; done`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1691: failure caught = `rg -F "foo $HOME/a" ~/.claude/pipeline` refused as "not a read-only command": the expanded word holds a blank, so it was read as one the shell may split, though the blank was quoted.
+test('#1691 a quoted word holding a blank and $HOME/ stays a read-only search; a split value, a set HOME, a glob or a home with a blank stays refused', () => {
+  const P = '~/.claude/pipeline';
+  for (const cmd of [
+    `rg -F "let x=$HOME/a" ${P}`, `rg -F "foo $HOME/a" ${P}`, `rg -F "foo \${HOME}/a $HOME/b" ${P}`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `eval "let x=$HOME/a"; cat ${P}/x`, `D="x -delete"; find $D ${P}`, `find ${P} "$HOME/a b" -delete`,
+    `HOME='a b'; rg -F "foo $HOME/a" ${P}`, `HOME='a -delete'; find ${P} "x "$HOME/`, `read HOME; find ${P} "x "$HOME/`, `for HOME in 'a -delete'; do find ${P} "x "$HOME/; done`,
+    `X='a b'; rg "foo $X/a" ${P}`, `rg -F "foo $HOME/a $X" ${P}`, `rg -F "foo $HOME/a*" ${P}`,
+    // (a program that writes is still read as one)
+    `sed -n "1 w $HOME/.claude/settings.json" ${P}/a`, `awk "BEGIN { print > \\"$HOME/.claude/settings.json\\" }"`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  assert.equal(bash(`rg -F "foo $HOME/a" ${P}`, { home: '/home/a b' }), 'deny');
+});
+
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
 // Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
