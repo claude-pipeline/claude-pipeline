@@ -8133,13 +8133,9 @@ function evaluateBashForFilesFrame(command, opts) {
     const named = [bound('GIT_WORK_TREE')];
     let gitDir = bound('GIT_DIR') !== undefined;
     for (const [k, a] of globals.entries()) {
-      const [, opt, glued] = /^(-c|--work-tree|--git-dir|--config-env)(?:=(.*))?$/s.exec(a) ?? [];
-      const v = glued ?? globals[k + 1] ?? '';
-      const set = /^core\.worktree=(.*)$/is.exec(v)?.[1];
+      const [, opt, glued] = /^(--work-tree|--git-dir)(?:=(.*))?$/s.exec(a) ?? []; // (git reads core.worktree from the repository's own config file only: `-c core.worktree=DIR` moves nothing)
       if (opt === '--git-dir') gitDir = true;
-      else if (opt === '--work-tree') named.push(v);
-      else if (opt === '-c' && set !== undefined) named.push(set);
-      else if (opt === '--config-env' && set !== undefined) named.push(bound(set) ?? `$${set}`);
+      else if (opt === '--work-tree') named.push(glued ?? globals[k + 1] ?? '');
     }
     const trees = [];
     let unknown = false;

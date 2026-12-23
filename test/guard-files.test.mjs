@@ -3213,14 +3213,14 @@ test('#1762 git rm and git mv read their paths in the work tree git is pointed a
   const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: '/home/u/other',
     existsSync: (p) => repos.some((r) => p === `${r}/.git`), readText: (p) => (repos.some((r) => p === `${r}/.git/config`) ? '' : null) };
   for (const cmd of [
-    `git --work-tree=${M} --git-dir=${M}/.git rm -r .setup`, `git --work-tree ${M} rm -r :/.setup`, `git -c core.worktree=${M} mv .setup x`, `WT=${M} git --config-env=core.worktree=WT rm -r .setup`,
+    `git --work-tree=${M} --git-dir=${M}/.git rm -r .setup`, `git --work-tree ${M} rm -r :/.setup`, `git --work-tree=${M} mv .setup x`,
     `GIT_WORK_TREE=${M} GIT_DIR=${M}/.git git rm -r .setup`, `export GIT_WORK_TREE=${M}; git rm -r .setup`, `env GIT_WORK_TREE=${M} git rm -r :/.setup`, 'git --work-tree=../claude-memory rm -r .setup', 'git -C /home/u --work-tree=claude-memory rm -r .setup',
-    'git --work-tree="$X" rm -r .setup', 'git --config-env=core.worktree=UNSET mv .setup x',
+    'git --work-tree="$X" rm -r .setup', 'git --work-tree="$X" mv .setup x',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // (a git directory alone: the command's folder is the top, not the repository a .git walk finds)
   assert.equal(bash('git --git-dir=/home/u/other/.git rm -r :/.setup', { ...fake, cwd: `${M}/home`, existsSync: (p) => p === `${M}/.git` }), 'deny');
   for (const cmd of [
-    'git --work-tree="$X" status', 'git --work-tree=/home/u/other --git-dir=/home/u/other/.git rm -r .setup', 'git -c core.worktree=/home/u/other mv .setup x', 'GIT_WORK_TREE=/home/u/other git rm -r :/.setup',
+    'git --work-tree="$X" status', 'git --work-tree=/home/u/other --git-dir=/home/u/other/.git rm -r .setup', `git -c core.worktree=${M} mv .setup x`, 'GIT_WORK_TREE=/home/u/other git rm -r :/.setup', // (git ignores core.worktree given on the command line)
     `git --work-tree=${M} rm -r notes`, `git --work-tree=${M} rm -r --cached .setup`,
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
