@@ -3959,8 +3959,15 @@ function rsyncOperands(words, ctx, quoted, split = true) {
     expanded.push(e || '.');
   }
   // own: the words that may be an option of rsync: all but a quoted word that is an option's value, on its own (`--exclude "$P"`) or attached (`--exclude="$P"`): one argument whatever it holds
-  const own = words.slice(1).filter((w, n) => !(oneWord(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value')));
+  // (#1757: a dropped word leaves a placeholder, so a `--` after it is not read as the value of the option before it)
+  const own = words.slice(1).map((w, n) => (oneWord(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value') ? 'x' : w));
   return { pos, expanded, dry, filesFrom, relative, maybe, own };
+}
+
+// #1757: may this word take the next one as its value (a `--` included)? An unknown or ambiguous long option may, as far as can be told
+function rsyncMayTakeNext(o) {
+  if (o.startsWith('--')) return o.length > 2 && !o.includes('=') && rsyncLongKind(o.slice(2)) !== 'flag';
+  return o[0] === '-' && [...o.slice(1)].findIndex((ch) => RSYNC_VALUE_SHORT.has(ch)) === o.length - 2;
 }
 
 // R4-B1 / item 6 (#288): rsync's options as the shell passes them. A same-line name is replaced by its value (`D=--delete; rsync -a "$D" SRC ~/`) and a value that holds blanks is several words; a word that
@@ -3969,14 +3976,16 @@ function rsyncOperands(words, ctx, quoted, split = true) {
 function rsyncFlags(argv, ctx, raw) {
   const out = { del: false, rm: false, unknown: false };
   const ifs = ifsMayBeSet(ctx);
+  let prev = ''; // the word before, as rsync gets it
   const globs = unquotedGlob(raw); // (R5-B3: a word with an unquoted glob character is matched against the files of the directory: `--[d]elete`, `*delete`)
   for (const a of argv.slice(1)) {
     if (ctx.budget) checkDeadline(ctx.budget);
-    if (a === '--') break;
+    if (a === '--' && !rsyncMayTakeNext(prev)) break;
     if (globs && globWordMeets(a, RSYNC_DELETE_PATTERNS)) out.unknown = true;
     const e = RUNTIME_PART.test(a) ? expandRefs(a, ctx) : a;
     if (e !== a && ifs) out.unknown = true;
     if (RUN_TIME.test(e) && /^[-$`]/.test(e)) out.unknown = true;
+    prev = e.split(/\s+/).filter(Boolean).at(-1) ?? prev; // (an empty expansion is no word)
     for (const piece of e.split(/\s+/)) {
       if (e !== a && globWordMeets(piece, RSYNC_DELETE_PATTERNS)) out.unknown = true; // (R6-B1: a glob a variable holds is matched after the expansion, whatever the raw text says)
       if (/^--del/.test(piece)) out.del = true;

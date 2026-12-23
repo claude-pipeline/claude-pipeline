@@ -2877,8 +2877,13 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a /tmp/x/.setup .', 'rsync -a /tmp/x/claude-memory ~/', // lands as the holder
     'rsync -a /tmp/backup/ .setup/ --timeout 30',
     '[ -n "$DRY" ] && N=-n; rsync -a $N /tmp/src/ .setup/', // no sure preview
+    // #1757: rsync reads a `--` after a value-taking option as that option's value (failure: the deletion flag after it was never read)
+    'rsync -a --exclude -- --remove-source-files .setup/ /tmp/out/', 'rsync -a --exclude -- --delete /tmp/empty/ .setup/',
+    'rsync -a -e -- --delete /tmp/empty/ .setup/', 'rsync -ae -- --delete /tmp/empty/ .setup/', 'rsync -a --no-such-option -- --delete /tmp/empty/ .setup/',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
+    // (#1757: a real end of options, and a preview whose dropped quoted value stands before it)
+    'rsync -a -- .setup/ /tmp/out/', 'rsync -a --exclude=x -- ./--delete-notes /tmp/x/', 'rsync -an --exclude "$P" -- "$SRC" .setup/',
     'rsync -a --delete /tmp/empty/ /tmp/other/', // a deleting rsync elsewhere
     `rsync -a --delete /tmp/empty/ ${M}/home/`,
     'rsync -a --delete .setup/ /tmp/backup/', // the holder is only read
