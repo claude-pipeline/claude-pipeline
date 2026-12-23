@@ -2825,6 +2825,29 @@ test('#1605 git mv (and git rm) of the folder of a link target is refused; git a
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
+// cp #1697: failure caught = `git rm -r :/.setup` (git's pathspec magic, or a pathspec list read from a file) deleted the folder of a link target, because every word was read as a plain path.
+test('#1697 git rm reads pathspec magic and --pathspec-from-file when it asks whether the folder of a link target is removed', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const repos = [M, `${M}/vendor`, '/home/u/other'];
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M,
+    existsSync: (p) => repos.some((r) => p === `${r}/.git`), readText: (p) => (repos.some((r) => p === `${r}/.git/config`) ? '' : null) };
+  for (const [cmd, cwd = M] of [
+    ['git rm -r :/.setup'], ["git rm -r ':(top).setup'"], ["git rm -r ':(glob).setup/**'"], ["git rm -r ':(top,icase).SETUP'"],
+    ["git rm -r ':!notes'"], ['git rm -r :'], // (exclusions alone, and a lone `:`, select everything here)
+    ['git rm -r :/.setup/memory-sync.sh'], ["git rm ':(top)*sync.sh'"], // (without glob magic git's `*` crosses `/`)
+    ['git rm -r --pathspec-from-file=list.txt'], ['git rm -r --pathspec-from-file list.txt'], ['git rm -r --pathspec-from=list.txt'],
+    ['git rm -r :/.setup', `${M}/home`], ['git rm -r --pathspec-from-file=list.txt', `${M}/home`], // (top is the repository's, not the cwd)
+  ]) assert.equal(bash(cmd, { ...fake, cwd }), 'deny', `${cwd}: ${cmd}`);
+  for (const [cmd, cwd = M] of [
+    ['git rm :/notes.md'], ["git rm -r ':(top)notes'"], ["git rm -r notes ':!.setup'"], ["git rm -r ':(glob)notes/*'"],
+    ["git rm -r --cached ':/.setup'"], ['git rm -r --cached --pathspec-from-file=list.txt'],
+    ['git rm -r :/.setup', '/home/u/other'], ['git rm --pathspec-from-file=list.txt', '/home/u/other'], ['git rm -r :/.setup', `${M}/vendor`],
+  ]) assert.equal(bash(cmd, { ...fake, cwd }), 'allow', `${cwd}: ${cmd}`);
+  // no repository found (or its root may be moved): every folder above the cwd may be the top
+  assert.equal(bash('git rm -r :/.setup', { ...fake, cwd: `${M}/home`, existsSync: () => false }), 'deny');
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';

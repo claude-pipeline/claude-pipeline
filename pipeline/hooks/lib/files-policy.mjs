@@ -7866,6 +7866,33 @@ function evaluateBashForFilesFrame(command, opts) {
       return b === '.' || b === '..' || (s.endsWith('/') && ctx.platform === 'darwin');
     });
   };
+  // #1697: `git rm` also reads magic at the head of a pathspec, long (`:(top,icase)x`) or short (`:/x`, `:!x`): top = from the repository's top folder, exclude = selects nothing, icase = any case. A list read from a file is
+  // not read: it may name anything in the repository, as `:/` does. -> { magic: Set | null (a plain path), rest }
+  const gitPathspec = (w) => {
+    const long = /^:\(([^)]*)\)(.*)$/s.exec(w);
+    const short = long ? null : /^:([/!^]*):?(.*)$/s.exec(w);
+    if (long) return { magic: new Set(long[1].split(',')), rest: long[2] };
+    return short ? { magic: new Set([...short[1]].map((ch) => (ch === '/' ? 'top' : 'exclude'))), rest: short[2] } : { magic: null, rest: w };
+  };
+  // the folders that may be the repository's top, seen from `d`: the one a `.git` walk finds; where that cannot be told, d and every folder above it
+  const gitTopsOf = (d) => {
+    const root = gitRootFrom(d, ctx);
+    if (typeof root === 'string') return [root];
+    const out = [d];
+    for (let up = pathsFor().dirname(d); up !== out.at(-1); up = pathsFor().dirname(up)) out.push(up);
+    return out;
+  };
+  const pathspecReaches = ({ magic, rest }, ds) => {
+    if (!magic) return m.pathHit(rest, ds, 'holder');
+    if (magic.has('exclude')) return false;
+    let p = rest || '.';
+    if (!magic.has('glob')) p = p.replace(/\*+/g, '**'); // (without glob magic git's `*` crosses `/`)
+    if (magic.has('icase')) p = p.replace(/\[[^\]]*\]|\p{L}/gu, (x) => (x.length > 1 || x.toLowerCase() === x.toUpperCase() ? x : `[${x.toLowerCase()}${x.toUpperCase()}]`));
+    const from = magic.has('top') ? unique(ds.flatMap(gitTopsOf)) : ds;
+    // (the later looks: a glob that reaches the linked script itself, `:(glob).setup/**`, names no holder; and pathHit reads a root segment by segment, so a `*` that crosses `/` is matched against the whole root)
+    return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
+      || (!magic.has('glob') && p.includes('*') && from.some((d) => { const re = globToRe(isAbs(p) ? p : pathsFor().join(d, p), ctx.ci); return ctx.roots.some((r) => re.test(r)); }));
+  };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
   // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).
@@ -7880,11 +7907,19 @@ function evaluateBashForFilesFrame(command, opts) {
     const pos = [];
     for (let k = i + 1; k < args.length; k++) {
       if (args[k] === '--') { pos.push(...args.slice(k + 1)); break; }
-      if (args[k].startsWith('-') && args[k].length > 1) flags.push(args[k]); else pos.push(args[k]);
+      if (args[k].startsWith('-') && args[k].length > 1) {
+        flags.push(args[k]);
+        if (sub === 'rm' && /^--pathspec-fr[a-z-]*$/.test(args[k])) k++; // (its value, the list file, is no pathspec)
+      } else pos.push(args[k]);
     }
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
     const { ds } = dirsOf(c);
-    if (sub === 'rm') return pos.some((w) => m.pathHit(w, ds, 'holder'));
+    if (sub === 'rm') {
+      const specs = pos.map(gitPathspec);
+      if (specs.length && specs.every((s) => s.magic?.has('exclude'))) specs.push(gitPathspec('.')); // (exclusions alone: git takes everything else under `.`)
+      if (flags.some((f) => /^--pathspec-fr/.test(f))) specs.push(gitPathspec(':/'));
+      return specs.some((s) => pathspecReaches(s, ds));
+    }
     const srcs = pos.slice(0, -1);
     const dest = pos[pos.length - 1];
     if (srcs.some((w) => m.pathHit(w, ds, 'holder'))) return true;
