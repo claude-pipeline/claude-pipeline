@@ -3156,6 +3156,9 @@ test('#1753 a cd inside a subshell or substitution is not joined to the commands
     'for i in 1; do (cd ~/.claude); cd pipeline; rm -rf bin; done', 'f() (cd ~/.claude); cd pipeline; rm -rf bin',
     '(cd ~/.claude); (rm -rf pipeline)', // (the directory stays listed for every check)
   ]) assert.equal(bash(l, { cwd: '/home/u' }), 'deny', l);
+  // PowerShell and cmd.exe have no subshell: a cd in parentheses lasts (failure: the folders below it were not listed)
+  for (const sh of ['pwsh -c', 'pwsh.exe -c', 'powershell -Command', 'iex', 'env pwsh -c']) assert.equal(bash(`${sh} '(cd ~); cd .claude; cd pipeline; rm -r bin'`), 'deny', sh);
+  assert.equal(bash('cmd /c "(cd C:/Users/u) & cd .claude & cd pipeline & rmdir /s /q bin"', { ...WIN, cwd: 'C:/repo' }), 'deny');
 });
 
 // #1760: failure caught = six `env -C x pwd` filled the list and a redirect in the repository was refused; a wrapper's directory must still be joined to what its own script runs
@@ -3223,6 +3226,16 @@ test('#1762 git rm and git mv read their paths in the work tree git is pointed a
     'git --work-tree="$X" status', 'git --work-tree=/home/u/other --git-dir=/home/u/other/.git rm -r .setup', `git -c core.worktree=${M} mv .setup x`, 'GIT_WORK_TREE=/home/u/other git rm -r :/.setup', // (git ignores core.worktree given on the command line)
     `git --work-tree=${M} rm -r notes`, `git --work-tree=${M} rm -r --cached .setup`,
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // a work tree the session already has in its environment (failure: only what the line sets was read)
+  const inherited = { ...fake, env: { GIT_WORK_TREE: M, GIT_DIR: `${M}/.git` } };
+  for (const [cmd, want] of [['git rm -r .setup', 'deny'], ['git status', 'allow'], ['git rm notes.md', 'allow']]) assert.equal(bash(cmd, inherited), want, cmd);
+  // a git directory whose own config names the tree (failure: its config was not read)
+  const meta = (text) => ({ ...fake, readText: (p) => (p === '/repos/meta.git/config' ? text : fake.readText(p)) });
+  const named = 'git --git-dir=/repos/meta.git rm -r .setup';
+  for (const text of [`[core]\n\tworktree = ${M}\n`, '[include]\n\tpath = x\n', null]) assert.equal(bash(named, meta(text)), 'deny', String(text));
+  assert.equal(bash('git --git-dir="$X" rm -r .setup', fake), 'deny');
+  assert.equal(bash(named, meta('[core]\n\tbare = false\n')), 'allow');
+  assert.equal(bash('git --git-dir="$X" status', fake), 'allow');
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
