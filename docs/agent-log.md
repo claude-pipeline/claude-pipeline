@@ -648,3 +648,4 @@ full record.
 - 2026-12-23 · #1675 · Live-db: the after-deploy reminder survives a Windows line-ending file with a look-alike marker and an accented letter (#1633) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 252 runs (93 high)
 - 2026-12-23 · #1659 · Guard: ruby -E UTF-8 script.rb is judged by its script, not refused as inline code (#1648) · risk high · rounds 4 · arbiter 4 (opus 2) · awaiting-owner-merge · Codex 7d: 253 runs (94 high)
 - 2026-12-23 · #1683 · Windows CI: the real process-list tests no longer time out on a slow runner (#1670) · risk low · rounds 2 · arbiter 0 · awaiting-owner-merge · Codex 7d: 255 runs (94 high)
+- 2026-12-23 · #1676 · Guard: a quoted let word in a search under $HOME/ is prose, not arithmetic (#1642 #1649) · risk high · rounds 4 · arbiter 4 (fix-verify 2, opus 2) · awaiting-owner-merge · Codex 7d: 258 runs (96 high)
