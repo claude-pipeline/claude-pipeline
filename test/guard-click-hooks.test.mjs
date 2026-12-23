@@ -879,6 +879,9 @@ test('#359: a loop header inside a provably literal quoted argument stands down;
     // (the text is fed to a shell on a pipe: the carrier is read-only, so only the parser's own reading of the fed text refuses)
     "echo 'for 1 in ude; do cp /tmp/p ~/.cla$1/settings.json; done' | zsh",
     "printf '%s\\n' 'for 1 in ude; do :; done' | sh",
+    // (the same with `:; ` first: the outer scan SEES the header inside a literal quote, so the stand-down engages and only the fed-text judgement refuses)
+    "echo ':; for 1 in ude; do cp /tmp/p ~/.cla$1/settings.json; done' | zsh",
+    "printf '%s\\n' ':; for 1 in ude; do :; done' | sh",
     // (a wrapper's own output file is a run-time word like the target of a `>`)
     "/usr/bin/time -o \"$REPORT\" grep -E 'foo|for x, y' notes.md",
     "script \"$LOG\" -c true; grep '|for 1' f",
