@@ -435,6 +435,14 @@ function sudoChdir(argv, end, shortVal, longVal) {
   return dir === '' || /[*?[{]|^~/.test(dir) ? null : dir;
 }
 
+// Why: two wrapper folders apply one after the other: an absolute one replaces the first, a plain relative literal goes below it, anything else is unknown (#1760)
+function nestedChdir(outer, inner) {
+  if (typeof inner !== 'string') return null;
+  if (outer === undefined || inner.startsWith('/')) return inner;
+  if (typeof outer !== 'string' || !inner || inner.startsWith('~') || /[$`*?[\]{}]/.test(inner) || inner.split('/').includes('..')) return null;
+  return `${outer.replace(/\/+$/, '')}/${inner}`;
+}
+
 function unwrapSudo(shortVal, longVal) {
   return (argv) => {
     const seen = new Set();
@@ -4457,7 +4465,7 @@ class Parser {
       }
       if (!fan && (base(a[0]) === 'xargs' || base(a[0]) === 'parallel')) fan = a;
       if (!SHELL_OWN_WRAPPERS.has(base(a[0]))) spawn = true;
-      if (un.chdir !== undefined) chdir = chdir === undefined && typeof un.chdir === 'string' ? un.chdir : null;
+      if (un.chdir !== undefined) chdir = nestedChdir(chdir, un.chdir);
       // the other readings of an `env` option not understood (unwrapEnv `alts`), judged too; their environment is unsure (no GH_REPO / GH_HOST
       // is read from it). More than ALT_CAP on one line gives up: truncated, which the guards deny.
       for (const alt of un.alts ?? []) {

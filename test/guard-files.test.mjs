@@ -3156,6 +3156,8 @@ test('#1760 a wrapper directory is not joined to the other commands\' directorie
   for (const l of [
     "env -C ~/.claude sh -c 'cd pipeline; rm -rf bin'", "env -C ~/.claude sh -c 'env -C pipeline rm -rf bin'", 'env -C ~/.claude env -C pipeline rm -rf bin',
     "env -C ~/.claude sh -c 'git -C pipeline clean -fdx'", "env -C .claude sh -c 'git -C pipeline clean -fdx'",
+    // (two wrapper folders apply one after the other, under sudo and in a wrapper's own script too)
+    'sudo -D /home/u/.claude env -C pipeline rm -rf bin', "env -C /tmp sh -c 'env -C /home/u/.claude env -C pipeline rm -rf bin'",
   ]) assert.equal(bash(l, { cwd: '/home/u' }), 'deny', l);
 });
 
