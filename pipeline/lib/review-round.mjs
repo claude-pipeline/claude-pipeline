@@ -79,16 +79,24 @@ export const decisionsPublished = ({ gh, pr, state }) => {
   }
 };
 
-// Is the next round's catch-up prediction the one admission would make (#716)? The prediction (round-status.mjs#predictNextRound) models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
+// Is the next round's catch-up or free test-only prediction the one admission would make (#716, #1646)? The prediction (round-status.mjs#predictNextRound) models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
 // assumes, for a free test round only (`testOnly`: admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
-// unreadable is false (the ask then stays, worded as conditional). Reads git and GitHub, writes nothing.
+// unreadable is false (the ask then stays, worded as conditional). A catch-up needs the default branch as the PR's base. A free test-only round is also admitted on a PR that targets another branch (a stack), where admission leaves nothing out of the range (classifyReview
+// trusted: false): that range is measured here from git, as admission does, rather than taken from the prediction. Reads git and GitHub, writes nothing.
 export async function catchUpIsCertain({ root, config, gh, pr, state, head, testOnly = false }) {
   try {
     const view = gh.prView(pr, ['baseRefName']);
     const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
     const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
     const escalated = state.rounds.length > 0 && state.reviewer === 'judge' && rated.reviewer === 'fable';
-    return prBase === rated.defaultBranch && rated.untrusted === null && (!testOnly || rated.baseConfig?.ok === true) && !escalated && decisionsArePublished({ gh, pr, state });
+    const same = rated.untrusted === null && (!testOnly || rated.baseConfig?.ok === true) && !escalated && decisionsArePublished({ gh, pr, state });
+    if (prBase === rated.defaultBranch) return same;
+    if (!testOnly || !same) return false;
+    const o = { cwd: root };
+    const { review, conflict, baseMergeOwed } = classifyReview({
+      state, wholePr: state.rounds.length > 0 && wholePrOwed(state), base: requiredBase(state, forkPoint), forkPoint, trusted: false, head,
+    }, o);
+    return isFreeTestRound({ state, review, conflict, largeBinaries: reviewPatch(review.base, head, o).skipped, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o);
   } catch {
     return false;
   }
