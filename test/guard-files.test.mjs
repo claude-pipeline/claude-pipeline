@@ -2466,6 +2466,18 @@ test('#1648 ruby -E / --encoding takes its value and the script after it is judg
   for (const cmd of ['cat bad.rb | ruby -E UTF-8 -e "puts 1"', 'cat bad.rb | ruby -wE UTF-8 -e "puts 1"', 'cat bad.rb | perl -E "say 1"', 'cat bad.rb | perl -wE "say 1"']) assert.equal(bash(cmd, opts), 'allow', cmd);
 });
 
+// cp #1662: failure caught = ruby's other long options that take the next word (`--disable gems`) were read as plain flags, so their value was taken for the script and the real script was never judged.
+test('#1662 a ruby long option with a separate value is skipped with its value: the script after it is judged, and with no script the program is read from stdin', () => {
+  const files = { '/repo/ok.rb': 'puts 1', '/repo/bad.rb': "File.write('/home/u/.claude/settings.json', '{}')" };
+  const opts = { existsSync: (p) => p in files, readText: (p) => files[p] ?? null };
+  for (const o of ['--disable gems', '--enable gems', '--external-encoding UTF-8', '--internal-encoding UTF-8', '--source-encoding UTF-8', '--parser prism', '--backtrace-limit 3', '--crash-report x.log', '--disable-gems', '--disable=gems']) {
+    assert.equal(bash(`ruby ${o} ok.rb`, opts), 'allow', `ruby ${o} ok.rb`);
+    assert.equal(bash(`ruby ${o} bad.rb`, opts), 'deny', `ruby ${o} bad.rb`);
+    assert.equal(bash(`cat bad.rb | ruby ${o}`, opts), 'deny', `cat bad.rb | ruby ${o}`);
+    assert.equal(bash(`cat bad.rb | ruby ${o} -e "puts 1"`, opts), 'allow', `cat bad.rb | ruby ${o} -e`);
+  }
+});
+
 // cp #1620 (CodeQL on #1618), #1627: failure caught = the digit grammar split a run of `0`s every possible way, so `-000…0x` (30 zeros) took ~20 s per match, past the hook timeout, which lets the command through.
 // perl and ruby have separate switch regexes (live-db-guard.mjs isScriptText), so each is timed: reverting only the ruby lookahead must fail here too.
 for (const [interp, script] of [['perl', 'x.pl'], ['ruby', 'x.rb']]) {
@@ -2677,7 +2689,19 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
     'rsync -a --delete .setup/ /tmp/backup/', // the holder is only read
     'rsync -a /tmp/src/ .setup/', // no deletion flag: copies in, removes nothing
     'rsync -a --delete /tmp/empty/ ~/work/',
+    // #1664: failure caught = a preview that deletes nothing was refused as the deletion it previews
+    'rsync -an --delete /tmp/empty/ .setup/', 'rsync -a --dry-run --delete /tmp/empty/ .setup/', 'rsync -a --delete /tmp/empty/ .setup/ -n', 'rsync -an --remove-source-files .setup/ /tmp/out/',
+    'N=-n; rsync -a --delete $N /tmp/empty/ .setup/',
+    // #1665: failure caught = --delay-updates (it deletes nothing) was read as a --del… option
+    'rsync -a --delay-updates /tmp/empty/ .setup/', 'rsync -a --delay /tmp/empty/ .setup/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    // (#1664: words that are no sure preview: an option's value, a name that may be empty, words only known at run time)
+    'rsync -a --delete --exclude -n /tmp/empty/ .setup/', '[ -n "$DRY" ] && N=-n; rsync -a --delete $N /tmp/empty/ .setup/', 'rsync -a --delete $(cat opts) -n /tmp/empty/ .setup/',
+    'rsync -an --delete /tmp/empty/ .setup/ && rsync -a --delete /tmp/empty/ .setup/', // the preview, then the real run
+    // (#1665: a real deletion beside or built like the delayed update)
+    'rsync -a --delay-updates --delete /tmp/empty/ .setup/', 'rsync -a --del{ete,ay-updates} /tmp/empty/ .setup/', 'D=--del; rsync -a ${D}ete /tmp/empty/ .setup/',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.

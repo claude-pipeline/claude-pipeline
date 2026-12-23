@@ -3825,7 +3825,7 @@ function rsyncFlags(argv, ctx, raw) {
     if (RUN_TIME.test(e) && /^[-$`]/.test(e)) out.unknown = true;
     for (const piece of e.split(/\s+/)) {
       if (e !== a && globWordMeets(piece, RSYNC_DELETE_PATTERNS)) out.unknown = true; // (R6-B1: a glob a variable holds is matched after the expansion, whatever the raw text says)
-      if (/^--del/.test(piece)) out.del = true;
+      if (/^--del(?!a)/.test(piece)) out.del = true; // (#1665: `--dela…` is only --delay-updates, which deletes nothing)
       else if (/^--remove-/.test(piece)) out.rm = true;
     }
   }
@@ -7585,6 +7585,8 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return false;
   };
+  // an rsync that surely only previews (see the home check below for the conditions); f: its rsyncFlags
+  const rsyncDryRun = (c, f) => !f.unknown && [true, false].every((split) => rsyncOperands(wordsOf(c), ctx, c.quotedWords, split).dry) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx);
   // The ordinary (short) path: a command that is not read-only and is given home or a parent of it as an operand (the command name itself is no operand: the parser reports the code of a glob
   // qualifier, `out(/)`, as a command named `/`). Read-only commands on home stay allowed (`ls ~`, `du -sh ~`, `find ~ -name x`), and a file directly in home is no ancestor. cp / install into home write
   // DIR/basename(SRC), which the scan below judges; rsync --delete into home or a parent of it also removes whatever the source lacks, the protected tree included.
@@ -7636,7 +7638,7 @@ function evaluateBashForFilesFrame(command, opts) {
         if (!f.del && !f.rm && !f.unknown) return false;
         // #460: a dry run (both readings of the words agree) deletes nothing at the destination and removes no source
         // (#478 R1-B2 / R1-F2: not when rsyncFlags cannot tell the words (a custom IFS, a run-time word before the -n); R1-F1: nor when a name that makes the flag may not hold it at run time)
-        if (!f.unknown && [true, false].every((split) => rsyncOperands(wordsOf(c), ctx, c.quotedWords, split).dry) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx)) return false;
+        if (rsyncDryRun(c, f)) return false;
         // R5-F2: --delete removes what the source lacks at the destination, --remove-source-files removes the sources; rsync permutes its options, so the last word can be the value of one
         // (`rsync -a --delete SRC ~/ --timeout 30`): with either flag, known or not, EVERY word (a positional or an option's value) is judged as a possible destination
         return operandsOf(c).some(hit);
@@ -7696,6 +7698,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // its options, so the last operand that is no option's value, as for a contents merge below): a holder that is only READ as the source (a backup of it) stays open.
   const rsyncEmptiesHolder = (c, f) => {
     if (tooMany || opts._writesOnly === true) return false;
+    if (rsyncDryRun(c, f)) return false; // (#1664: a preview deletes nothing)
     if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, dirs, 'holder'));
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
