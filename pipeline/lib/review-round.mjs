@@ -79,16 +79,24 @@ export const decisionsPublished = ({ gh, pr, state }) => {
   }
 };
 
-// Is the next round's catch-up prediction the one admission would make (#716)? The prediction (round-status.mjs#predictNextRound) models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
+// Is the next round's catch-up or free test-only prediction the one admission would make (#716, #1646)? The prediction (round-status.mjs#predictNextRound) models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
 // assumes, for a free test round only (`testOnly`: admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
-// unreadable is false (the ask then stays, worded as conditional). Reads git and GitHub, writes nothing.
+// unreadable is false (the ask then stays, worded as conditional). A catch-up needs the default branch as the PR's base. A free test-only round is also admitted on a PR that targets another branch (a stack), where admission leaves nothing out of the range (classifyReview
+// trusted: false): that range is measured here from git, as admission does, rather than taken from the prediction. Reads git and GitHub, writes nothing.
 export async function catchUpIsCertain({ root, config, gh, pr, state, head, testOnly = false }) {
   try {
     const view = gh.prView(pr, ['baseRefName']);
     const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
     const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
     const escalated = state.rounds.length > 0 && state.reviewer === 'judge' && rated.reviewer === 'fable';
-    return prBase === rated.defaultBranch && rated.untrusted === null && (!testOnly || rated.baseConfig?.ok === true) && !escalated && decisionsArePublished({ gh, pr, state });
+    const same = rated.untrusted === null && (!testOnly || rated.baseConfig?.ok === true) && !escalated && decisionsArePublished({ gh, pr, state });
+    if (prBase === rated.defaultBranch) return same;
+    if (!testOnly || !same) return false;
+    const o = { cwd: root };
+    const { review, conflict, baseMergeOwed } = classifyReview({
+      state, wholePr: state.rounds.length > 0 && wholePrOwed(state), base: requiredBase(state, forkPoint), forkPoint, trusted: false, head,
+    }, o);
+    return isFreeTestRound({ state, review, conflict, largeBinaries: reviewPatch(review.base, head, o).skipped, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o);
   } catch {
     return false;
   }
@@ -311,7 +319,7 @@ export const CATCH_UP_MAX_LINES = 20;
 function removedOutsideBlocks(from, to, file, removed, spans, o) {
   if (spans === undefined || spans.length === 0) return removed;
   let outside = 0;
-  const diff = git(['diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `${from}..${to}`, '--', `:(literal)${file}`], o);
+  const diff = git(['diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', `${from}..${to}`, '--', `:(literal)${file}`], o);
   for (const rec of diff.split('\n')) {
     const m = /^@@ -(\d+)(?:,(\d+))? \+/.exec(rec);
     if (m === null) continue;
@@ -326,7 +334,7 @@ function removedOutsideBlocks(from, to, file, removed, spans, o) {
 // `spans`: path -> its conflict block spans (a conflicted file with none charges all its removals).
 export function catchUpLines(from, to, spans, o) {
   let lines = 0;
-  for (const rec of git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`], o).split('\0').filter(Boolean)) {
+  for (const rec of git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '-z', `${from}..${to}`], o).split('\0').filter(Boolean)) {
     const [added, removed, ...rest] = rec.split('\t');
     if (added === '-' || removed === '-') return Number.POSITIVE_INFINITY;
     const file = rest.join('\t');
@@ -537,7 +545,7 @@ export const roundPrompt = (adm) => buildReviewPrompt({
 // config cannot answer for is "not small" (fail toward the normal effort and Codex). Renames count as delete + add.
 export function rangeFacts(from, to, config, o) {
   const configs = Array.isArray(config) ? config : [config];
-  const flags = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`];
+  const flags = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '-z', `${from}..${to}`];
   try {
     const stat = git(['diff', '--numstat', ...flags], o).split('\0').filter(Boolean);
     const status = git(['diff', '--name-status', ...flags], o).split('\0').filter(Boolean);
@@ -717,21 +725,23 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
     if (headSha(o) !== head) throw headMoved();
     // The cap waiver rests on the proof above. from (checkBase), head and forkPoint are pinned, but origin/<default> may have moved
     // while the reviewer ran, and it is one of the proof's inputs: prove it again, and only accept the very range it was shown.
-    if (adm.resolutionOnly && adm.tryResolution().base !== adm.review.base) {
+    // An item marked fixed by a base merge while the reviewer ran is a confirmation the fresh state owes (classifyReview refuses the free proof for it): the free rounds below are re-judged with it.
+    const baseMergeOwed = baseMergeConfirmItems(fresh, head, o);
+    if (adm.resolutionOnly && (adm.tryResolution().base !== adm.review.base || baseMergeOwed.length > 0)) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'resolution-changed', message: 'the conflict resolution can no longer be proven while Codex was reviewing; run the round again' });
     }
     // The catch-up waiver rests on facts of the local state (no accepted item waits for its fix) and on the conflict proof: both are read again on the fresh state and the fresh base branch, and the very range it was shown must still qualify.
     if (adm.catchUp) {
       const proven = adm.tryConflict();
       const again = proven.unavailable === undefined && proven.base === adm.review.base
-        && isCatchUp({ state: fresh, review: adm.review, conflict: proven, largeBinaries: adm.largeBinaries, head }, o)
+        && isCatchUp({ state: fresh, review: adm.review, conflict: proven, largeBinaries: adm.largeBinaries, head, baseMergeOwed }, o)
         && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh });
       if (!again) {
         throw new Fail(EXIT.USAGE, { ok: false, error: 'catch-up-changed', message: 'the round no longer qualifies as a catch-up round (a ruling or the base branch changed while Codex was reviewing); run the round again' });
       }
     }
     // The free test-only waiver rests on git (the round's own changes) and on the fresh state (at most one per PR): both are measured again here, on the very range it was shown.
-    if (adm.testOnly && !(isFreeTestRound({ state: fresh, review: adm.review, conflict: adm.conflict, largeBinaries: adm.largeBinaries, head, configs: roundConfigs(config, adm.rated, root) }, o)
+    if (adm.testOnly && !(isFreeTestRound({ state: fresh, review: adm.review, conflict: adm.conflict, largeBinaries: adm.largeBinaries, baseMergeOwed, head, configs: roundConfigs(config, adm.rated, root) }, o)
       && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh }))) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'test-only-changed', message: 'the round no longer qualifies as the free test-only round (the state or the range changed while Codex was reviewing); run the round again' });
     }

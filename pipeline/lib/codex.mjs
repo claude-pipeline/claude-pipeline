@@ -186,7 +186,7 @@ export function resolutionSection(resolution, { base, head }) {
       'The resolution dropped lines of the BASE branch\'s side of these conflict blocks (a count per block; it can over-report when both sides share a line). Reverting a fix the base branch made is the real risk of a resolution that only chooses lines: justify EVERY dropped base-branch line, and report as BLOCKING any that removes a fix, a check or a feature the base branch added without a reason in the code:',
       ...fenced('dropped base-branch lines', [
         ...listed.map((b) => `${oneLine(b.path)} block ${b.block}: ${b.droppedTheirs} line(s) dropped`),
-        ...(unlisted > 0 ? [`(+${unlisted} more block(s) with dropped lines, not listed; run \`git diff ${base}..${head}\` to find them)`] : []),
+        ...(unlisted > 0 ? [`(+${unlisted} more block(s) with dropped lines, not listed; run \`git diff --ignore-submodules=none --submodule=short ${base}..${head}\` to find them)`] : []),
       ].join('\n')),
     );
   } else if (!hasTotals && blocks.length < blockCount) {
@@ -260,7 +260,7 @@ export function buildReviewPrompt({ pr, title, body, base, head, risk, round, li
   const lines = [
     'You are an independent reviewer of a pull request. You did not write this change and have no stake in it.',
     '',
-    `Review ONLY the changes in \`git diff ${base}..${head}\` of this repository. Read surrounding code as needed to judge them, but do not report problems in code the diff does not touch.`,
+    `Review ONLY the changes in \`git diff --ignore-submodules=none --submodule=short ${base}..${head}\` of this repository. Read surrounding code as needed to judge them, but do not report problems in code the diff does not touch.`,
     ...(baseKind === 'synthetic' ? ['Commits merged in from the base branch are excluded from this range because they were reviewed in their own pull requests.'] : []),
     ...(resolving ? resolutionBaseNote(resolution) : []),
     ...(conflicting ? conflictBaseNote(conflict) : []),

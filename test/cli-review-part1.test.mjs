@@ -112,7 +112,7 @@ test('codex-review: a valid findings file becomes round 1 with ids, state, codex
   assert.equal(call.argv.at(-1), '-');
   assert.match(call.stdin, /PR: #7/);
   assert.match(call.stdin, /Title: Add compute/);
-  assert.match(call.stdin, new RegExp(`git diff ${w.base}\\.\\.${w.head}`));
+  assert.match(call.stdin, new RegExp(`git diff --ignore-submodules=none --submodule=short ${w.base}\\.\\.${w.head}`));
   assert.match(call.stdin, /Review round: 1/);
   assert.match(call.stdin, /Risk level: low/);
   assert.doesNotMatch(call.stdin, /Prior rulings/);
@@ -476,7 +476,7 @@ test('codex-review: rulings from earlier rounds go into the next prompt and pre-
   assert.match(prompt, /## Prior rulings/);
   assert.match(prompt, /- R1-B1: Missing null check — REJECT: test disproved: src\/a\.test\.js \(exit 0\): compute\(undefined\) returns 0/);
   assert.match(prompt, /Review round: 2/);
-  assert.match(prompt, new RegExp(`git diff ${w.head}\\.\\.${head2}`));
+  assert.match(prompt, new RegExp(`git diff --ignore-submodules=none --submodule=short ${w.head}\\.\\.${head2}`));
 
   const same = w.item('R2-B1');
   assert.equal(same.final.by, 'cache');
@@ -518,7 +518,7 @@ test('codex-review: commits merged in from the base branch are not in the next r
   assert.equal(round.toHead, head2);
   assert.match(round.reviewBase, /^[0-9a-f]{40,64}$/);
   const prompt = w.captured()[1].stdin;
-  assert.match(prompt, new RegExp(`git diff ${round.reviewBase}\\.\\.${head2}`));
+  assert.match(prompt, new RegExp(`git diff --ignore-submodules=none --submodule=short ${round.reviewBase}\\.\\.${head2}`));
   assert.match(prompt, /merged in from the base branch are excluded/);
 });
 

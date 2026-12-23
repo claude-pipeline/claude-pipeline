@@ -657,6 +657,47 @@ test('round-request nextRound: a catch-up prediction for a PR that targets anoth
   assert.match(r.json.summary, /catch-up: .*this copy's decisions are not the published ones or GitHub or git could not be read/, 'R3-F1: the third reason the ask stays is named');
 });
 
+// Failure caught (#1646): certainty required the PR to target the default branch even for the free test-only round, which admission also admits on a PR that targets another branch (a stack, nothing left out of the
+// range), so the owner was sent a click for an extra round codex-review would not count. The deny case: a merge in the range brings non-test changes of the other branch, which admission counts.
+const stackedWorld = (t, { merge = false } = {}) => {
+  const w = roundWorld(t);
+  const { h2 } = w.atCap();
+  w.edit((s) => { s.rounds[1].toHead = h2; for (const i of s.rounds[1].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
+  w.repo.git(['branch', 'release', w.base]);
+  if (merge) {
+    w.repo.checkout('release');
+    w.repo.write('src/from-release.js', 'export const other = 1;\n');
+    w.repo.commit('release moves on');
+    w.repo.checkout('feat/x');
+    w.repo.git(['merge', '--no-ff', '-q', '-m', 'Merge release into feat/x', 'release']);
+  }
+  w.repo.write('src/x.test.js', "test('a', () => {});\ntest('b', () => {});\n");
+  const head = w.repo.commit('add tests');
+  w.fake.setScript([
+    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: 'release', headRefOid: head } },
+    { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: w.slug, url: `https://github.com/${w.slug}` } },
+  ]);
+  return { w, h2, head };
+};
+test('round-request nextRound: a small test-only commit on a PR that targets another branch is the free test-only round: no extra round is asked for, and codex-review admits it as testOnly', (t) => {
+  const { w, h2, head } = stackedWorld(t);
+  const r = ask(w);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.match(r.json.reason, /round 3 is a free test-only round: reviewed in full, not counted, no owner grant: run codex-review --round 3/);
+  const admitted = w.codex(3, findingsOf(), { from: h2, to: head });
+  assertExit(admitted, 0, admitted.stderr + admitted.stdout);
+  assert.equal(w.state().rounds[2].testOnly, true);
+});
+test('round-request nextRound: a PR on another branch whose range holds a merge bringing non-test changes still gets the ask (admission counts that round)', (t) => {
+  const { w, h2, head } = stackedWorld(t, { merge: true });
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
+  const capped = w.codex(3, findingsOf(), { from: h2, to: head });
+  assertExit(capped, 2, capped.stdout);
+  assert.equal(capped.json.error, 'round-cap');
+});
+
 // #423: "changed since the last review" counts the PR's own changes (the default branch's merges left out), not main's commits and files (EW #1901 round 16 reported 11 commits,
 // 232 files, 13405 lines for one function and three tests). Failure caught: the owner is told a tiny PR is huge because main moved.
 const changedLine = (r) => r.json.notClean.find((l) => l.startsWith('changed since the last review'));

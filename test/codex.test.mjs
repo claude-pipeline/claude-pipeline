@@ -602,7 +602,8 @@ const promptArgs = (over = {}) => ({
 test('buildReviewPrompt states the review scope, range and rules files', () => {
   const p = buildReviewPrompt(promptArgs());
   assert.match(p, /independent reviewer/i);
-  assert.ok(p.includes('git diff origin/main..task/1.8'));
+  // #1645: a plain `git diff` hides a submodule pointer bump under diff.ignoreSubmodules=all or `ignore = all`, so the reviewer never saw it.
+  assert.ok(p.includes('git diff --ignore-submodules=none --submodule=short origin/main..task/1.8'));
   assert.match(p, /ONLY/);
   assert.ok(p.includes('AGENTS.md') && p.includes('CLAUDE.md'));
   for (const cmd of ['git show', 'rg']) assert.ok(p.includes(cmd), cmd);
@@ -612,7 +613,7 @@ test('buildReviewPrompt states the review scope, range and rules files', () => {
 test('buildReviewPrompt: a synthetic base (a tree id) is accepted and the prompt says merged-in base commits are excluded', () => {
   const tree = 'c'.repeat(40);
   const p = buildReviewPrompt(promptArgs({ base: tree, baseKind: 'synthetic' }));
-  assert.ok(p.includes(`git diff ${tree}..task/1.8`));
+  assert.ok(p.includes(`git diff --ignore-submodules=none --submodule=short ${tree}..task/1.8`));
   assert.match(p, /Commits merged in from the base branch are excluded/);
   assert.doesNotMatch(buildReviewPrompt(promptArgs()), /merged in from the base branch/);
   assert.doesNotMatch(buildReviewPrompt(promptArgs({ baseKind: 'whole-pr' })), /merged in from the base branch/);
@@ -749,7 +750,7 @@ test('buildReviewPrompt requires base and head', () => {
 test('buildReviewPrompt accepts SHAs and safe refs for base and head', () => {
   for (const ref of ['abc1234', 'ABCDEF1234567890abcdef1234567890ABCDEF12', 'origin/main', 'refs/heads/feat-x_1.2', 'task/1.8', 'v1.2.3']) {
     const p = buildReviewPrompt(promptArgs({ base: ref, head: ref }));
-    assert.ok(p.includes(`git diff ${ref}..${ref}`), ref);
+    assert.ok(p.includes(`git diff --ignore-submodules=none --submodule=short ${ref}..${ref}`), ref);
   }
 });
 
@@ -885,7 +886,7 @@ test("buildReviewPrompt baseKind 'resolution': names the base as a marker tree, 
   });
   assert.doesNotMatch(cut, /kept every line/);
   assert.match(cut, /dropped 4 line\(s\) of the base branch's side, in 1 of 60 conflict block/);
-  assert.match(cut, /\(\+1 more block\(s\) with dropped lines, not listed/);
+  assert.match(cut, /\(\+1 more block\(s\) with dropped lines, not listed; run `git diff --ignore-submodules=none --submodule=short a{40}\.\.b{40}`/);
   const unchecked = buildReviewPrompt({
     pr: 5, title: 't', body: 'b', base: sha('a'), head: sha('b'), baseKind: 'resolution', resolution: { ...resolution, blocks: [], blockCount: 60 },
   });

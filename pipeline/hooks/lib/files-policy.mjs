@@ -2726,6 +2726,10 @@ const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--prin
 // is read like its ~ spelling. No command on such a line can set HOME (an env prefix or an assignment is no no-evaluator). Any other name, `${HOME…}` with an operator, `$HOME` with no `/` after it, and every other expansion keep the mask off.
 const HOME_PREFIX = /\$(?:HOME|\{HOME\})(?=\/)/g;
 const noHome = (s) => s.replace(HOME_PREFIX, '');
+// HOME named anywhere but in a literal `$HOME/`, as written or with the quotes removed (`HOME=…`, `read H''OME`, `for HOME in`): the line may set it.
+// A longer name (JAVA_HOME, HOMEBREW) is not HOME. Any other letter before it still counts: bash takes an option value written onto its letter (`printf -vHOME`, `read -aHOME`).
+const homeNamed = (line) => [line, line.replace(/['"\\]/g, '')].some((l) => /(?<!_)HOME(?!\w)/.test(noHome(l)));
+const homeAsTilde = (raw) => (homeNamed(raw) ? raw : noHome(raw)); // (#1685)
 const QUOTED_WORD = /(?<!\w)(let|integer|typeset|declare|local)(?!\w)/g;
 const MASKED_WORD = { let: 'lXt', integer: 'inXeger', typeset: 'tXpeset', declare: 'dXclare', local: 'lXcal' };
 // #1704 (failure caught: `rg 'let x' DIR || true`, `… | sed -n '1,40p'`, `… | awk '{print}'` refused as arithmetic): `sed -n` with one plain print, or awk with at most a field separator and exactly one program that can run and open nothing
@@ -2813,14 +2817,15 @@ const ARITH_CONTEXT_SPACE_ONLY = new RegExp(ARITH_CONTEXT.source.replace('(?=[\\
 const OPERATOR_WORD = /^-(?:eq|ne|lt|gt|le|ge)$/;
 const OPERATOR_IN_WORD = /(?:^|\s)-(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)/; // (an operator inside a longer word: a trap string, an eval operand)
 // R1-B1 / R1-F1: a list of evaluating commands is never complete (exit, return, break, continue, logout, bye, print -f, repeat and a trap string all evaluate `-lt`), so the rule is positive: the space-only pattern is used only when every operator word on the line belongs to a lister (`ls DIR -lt`) and no other word carries one.
-const mayEvaluateOperator = (cmds, raw) => /[$`\\]/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || cmds.some((c) => (c.argv[0] === 'cd' && !plainCd(c)) || c.argv.some((w) => (OPERATOR_WORD.test(w) ? !LISTERS.has(bareName(c.argv[0])) : OPERATOR_IN_WORD.test(w)))); // (a `cd` with extra or odd operands is no plain directory change: kept refused as before)
+const mayEvaluateOperator = (cmds, raw) => /[$`\\]/.test(homeAsTilde(raw)) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || cmds.some((c) => (c.argv[0] === 'cd' && !plainCd(c)) || c.argv.some((w) => (OPERATOR_WORD.test(w) ? !LISTERS.has(bareName(c.argv[0])) : OPERATOR_IN_WORD.test(w)))); // (a `cd` with extra or odd operands is no plain directory change: kept refused as before)
 const LISTERS = new Set([...READ_ONLY].filter((w) => !['test', '[', 'printf'].includes(w)));
 // R2-B1: `/bin/ls` is `ls`: an absolute path straight inside a system bin folder reads as its bare name; a relative path or any other folder stays no lister
 const SYSTEM_BIN_CMD = /^(?:\/bin|\/usr\/bin|\/usr\/local\/bin|\/opt\/homebrew\/bin)\/([^/]+)$/;
 const bareName = (w) => SYSTEM_BIN_CMD.exec(w ?? '')?.[1] ?? (w ?? '');
 const PLAIN_DIR = /^[\w./~ -]+$/; // (#1517: a space too: argv is de-quoted, so a space inside one operand was quoted (`cd -- "/tmp/review notes"`); an unquoted one makes more operands, which the word counts below refuse)
-const plainCd = (c) => c.argv[0] === 'cd' && ((c.argv.length === 2 && PLAIN_DIR.test(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && PLAIN_DIR.test(c.argv[2])));
-const listersOnly = (cmds, raw) => !/[$`\\[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(bareName(c.argv[0]))
+const plainDir = (w) => PLAIN_DIR.test(w.replace(/^\$(?:HOME|\{HOME\})\//, '~/')); // (#1678: one leading literal `$HOME/` is the home folder, as `~/` is)
+const plainCd = (c) => c.argv[0] === 'cd' && ((c.argv.length === 2 && plainDir(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && plainDir(c.argv[2])));
+const listersOnly = (cmds, raw) => !/[$`\\[\](){}#=]|<</.test(homeAsTilde(raw)) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(bareName(c.argv[0]))
   || (c.argv[0] === 'find' && !c.argv.slice(1).some((a) => FIND_UNSAFE.test(a)))
   || plainCd(c)); // (a plain `cd DIR` evaluates nothing)
 const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors)
@@ -3464,6 +3469,9 @@ function judgedWords(name, args, ctx) {
   // (R1-B1: the module word is read as expanded: `M=json.tool; python3 -m "$M" $(…)` is the same call as the literal one; #463: so is the flag: `F=-m; python3 $F json.tool $(…)`)
   const optionLike = OPTION_TOOLS.has(name) || (/^python3?$/.test(name) && args.length > 1 && (RUNTIME_PART.test(args[0]) ? expandRefs(args[0], ctx) : args[0]) === '-m' && (RUNTIME_PART.test(args[1]) ? expandRefs(args[1], ctx) : args[1]) === 'json.tool');
   const tool = optionLike || PROGRAM_TOOLS.has(name);
+  // #1691: only literal `$HOME/` was replaced and the home folder is one plain token: a blank was written in the word, so it was quoted and nothing new splits (singleToken's other reasons stay).
+  // (homeNamed too: `touched` does not see `HOME=…`, `for HOME in` or `set -A HOME`)
+  const quotedBlank = (a, e) => !RUNTIME_PART.test(noHome(a)) && e === a.replace(HOME_PREFIX, () => ctx.homePosix) && singleToken(e.replace(/\s/g, ''), ctx) && singleToken(ctx.homePosix, ctx) && !touched('HOME') && !homeNamed(String(ctx.ghLine ?? ''));
   let unknown = false;
   const words = [];
   for (const a of args) {
@@ -3474,7 +3482,7 @@ function judgedWords(name, args, ctx) {
       if (PROGRAM_TOOLS.has(name)) { if (/`|\$[({@*]/.test(e) || [...e.matchAll(/\$(\w+)/g)].some((m) => touched(m[1]))) unknown = true; }
       else if (optionLike && RUN_TIME.test(e)) unknown = true;
     }
-    if (e !== a && tool && !singleToken(e, ctx)) unknown = true;
+    if (e !== a && tool && !singleToken(e, ctx) && !quotedBlank(a, e)) unknown = true;
     words.push(e);
   }
   return { args: words, unknown };
@@ -7918,9 +7926,69 @@ function evaluateBashForFilesFrame(command, opts) {
       return below(ctx.linked).length > 0 && !below(ctx.roots).some((n) => held.has(n));
     });
   };
+  // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
+  // and a destination folder is no holder to the check of what is written, so it is judged here: a source `.` / `…/.` / `…/..` (the folder's contents), a trailing slash on macOS (BSD cp copies the contents), or -T (the source IS the
+  // destination). A named folder that lands AS the holder (`cp -r /tmp/x/.setup .`, DEST/basename) is refused too; one that lands inside it (`cp -r /tmp/backup .setup/`) is not. Paths are read from the command's own directory
+  // (`cd /tmp/staging && cp -a /tmp/template/. .` is no copy into the repo the session started in). (rsync keeps its own reading: only a deleting one empties a holder, #1606.)
+  const copiesContentsIntoHolder = (c, name) => {
+    if (tooMany || opts._writesOnly === true || name === 'rsync' || !ctx.holders.length) return false; // (#951: with no link target there is no holder, and reading each path would still spend the expansion budget)
+    const r = splitOperands(wordsOf(c), name);
+    const { ds } = dirsOf(c);
+    if (r.written.slice(r.dests.length).some((l) => m.pathHit(l, ds, 'holder'))) return true;
+    if (!r.dests.some((d) => m.pathHit(d, ds, 'holder'))) return false;
+    return r.noTarget || r.sources.some((src) => {
+      const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
+      const b = posix.basename(trimSlashes(s));
+      return b === '.' || b === '..' || (s.endsWith('/') && ctx.platform === 'darwin');
+    });
+  };
+  // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
+  // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
+  // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).
+  const gitMovesHolder = (c) => {
+    if (tooMany || opts._writesOnly === true) return false;
+    const args = wordsOf(c).slice(1);
+    let i = 0;
+    while (i < args.length && args[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(args[i]) ? 2 : 1;
+    const sub = args[i];
+    if (sub !== 'mv' && sub !== 'rm') return false;
+    const flags = [];
+    const pos = [];
+    for (let k = i + 1; k < args.length; k++) {
+      if (args[k] === '--') { pos.push(...args.slice(k + 1)); break; }
+      if (args[k].startsWith('-') && args[k].length > 1) flags.push(args[k]); else pos.push(args[k]);
+    }
+    if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
+    const { ds } = dirsOf(c);
+    if (sub === 'rm') return pos.some((w) => m.pathHit(w, ds, 'holder'));
+    const srcs = pos.slice(0, -1);
+    const dest = pos[pos.length - 1];
+    if (srcs.some((w) => m.pathHit(w, ds, 'holder'))) return true;
+    if (dest === undefined) return false;
+    const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..').map((b) => `${trimSlashes(dest)}/${b}`);
+    // (a glob landing may expand to the script's name, so it is judged as written; not as a holder: `git mv notes/* .` would match the holder folder itself)
+    return [dest, ...lands].some((w) => m.rawHit(w, ds) || m.pathHit(w, ds)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'));
+  };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
   // its options, so the last operand that is no option's value, as for a contents merge below): a holder that is only READ as the source (a backup of it) stays open.
+  // #1668: a source written with no trailing slash is synced to DEST/basename(SRC), and --delete clears only inside it: those paths are judged instead of DEST. null (judge DEST) unless every word can be told:
+  // every option is a known plain one (a backup, partial, temp or batch option writes outside DEST/basename, so anything not listed keeps DEST), no run-time part but an untouched `$HOME/`, no unquoted glob or brace,
+  // no words xargs may add, and every source a plain local name.
+  const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHSWX]+|-(?:archive|recursive|verbose|quiet|progress|stats|human-readable|itemize-changes|compress|checksum|dry-run|times|perms|links|update|del|delete(?:-before|-during|-delay|-after|-excluded)?|(?:ex|in)clude(?:-from)?(?:=.*)?))$/s;
+  const syncedInto = (c, r, i) => {
+    const dest = r.pos[i];
+    const oddHome = homeNamed(raw);
+    const bare = (a) => (oddHome ? a : noHome(a)); // (`${HOME}/` is no brace expansion, and no `${` that unquotedGlob cannot follow)
+    if (!dest || r.relative || r.filesFrom || r.maybe.size || c.fanWords || unquotedGlob(bare(c.raw)) || c.argv.some((a) => RUNTIME_PART.test(bare(a)) || bare(a).includes('{') || (a.startsWith('-') && !PLAIN_RSYNC.test(a)))) return null;
+    const paths = [];
+    for (const src of r.expanded.slice(0, i)) {
+      const b = posix.basename(src);
+      if (!src || src.endsWith('/') || b === '.' || b === '..' || /^[~=]/.test(b) || GLOB_CHARS.test(src) || /[$`\]{}:\\]/.test(src)) return null;
+      paths.push(`${trimSlashes(dest)}/${b}`);
+    }
+    return paths;
+  };
   const rsyncEmptiesHolder = (c, f) => {
     if (tooMany || opts._writesOnly === true) return false;
     if (rsyncDryRun(c)) return false; // (#1664: a preview deletes nothing)
@@ -7929,7 +7997,7 @@ function evaluateBashForFilesFrame(command, opts) {
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
       for (let i = r.pos.length - 1; i >= 1; i--) {
-        if (m.pathHit(r.pos[i], dirs, 'holder')) return true;
+        if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, dirs, 'holder'))) return true;
         if (!r.maybe.has(i)) break;
       }
       return false;
@@ -7944,6 +8012,7 @@ function evaluateBashForFilesFrame(command, opts) {
     // (a destination word is never filtered: a writer may create a protected name that does not exist yet)
     if (DEST_ONLY.has(name)) {
       if (usesLast(c)) return true; // (T1.7 b)
+      if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
       if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
@@ -7953,7 +8022,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name);
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || (name === 'git' && gitMovesHolder(c));
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:

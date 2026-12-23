@@ -2495,6 +2495,53 @@ test('#1642 #1649 a quoted let word in a search under $HOME/ is prose; another e
   }
 });
 
+// cp #1678: failure caught = `cd "$HOME/.claude/pipeline" && rg -F "let x=1" .` refused as arithmetic while the `~` spelling was allowed: the `$` made the cd no plain directory change.
+test('#1678 a cd into a $HOME/ folder is a plain cd; another expansion, an extra operand or an evaluating command keeps the refusal', () => {
+  const D = '.claude/pipeline';
+  const S = 'rg -F "let x=1" .';
+  for (const cmd of [
+    `cd "$HOME/${D}" && ${S}`, `cd $HOME/${D} && ${S}`, `cd "\${HOME}/${D}" && ${S}`, `cd -- "$HOME/${D}" && ${S}`, `cd -- \${HOME}/${D} && ${S}`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `cd "$X/${D}" && ${S}`, `cd "\${HOME:-x}/${D}" && ${S}`, `cd "$HOME/$(id)/${D}" && ${S}`, `cd "$HOME/$HOME/${D}" && ${S}`,
+    `cd "$HOME/${D}" extra && ${S}`, `cd -- "$HOME/${D}" extra && ${S}`, `cd "$HOME/${D}" && eval "let x=1"`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1685: failure caught = `ls -lt "$HOME/.codex/sessions"` refused as arithmetic while the `~` spelling was allowed: the `$` of $HOME kept the `-lt` alternative.
+test('#1685 ls -lt on a $HOME/ path is read like its ~ spelling; a test, another expansion or a line that may set HOME keeps the refusal', () => {
+  const S = '.codex/sessions';
+  const H = `"$HOME/${S}"`;
+  for (const cmd of [
+    `ls -lt ${H}`, `ls -lt $HOME/${S}`, `ls -lt "\${HOME}/${S}" | head -5`, `ls ${H} -lt`, `cd ${H} && ls -lt`, `cd -- ${H} && ls -lt | head -5`,
+    `ls -lt ${H} | grep HOMEBREW`, // (a longer name is not HOME)
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `[ 1 -lt 2 ] && ls ${H}`, `test 1 -lt 2; ls -lt ${H}`, `printf %d 1 -lt; ls ${H}`, `eval ls -lt ${H}`, `ls -lt ${H} $c`, `ls -lt ${H} && echo $((1))`,
+    `ls -lt "$X/a" ~/${S}`, `ls -lt "\${HOME:-x}/${S}"`, `ls -lt "\\$HOME/${S}"`, `ls -lt "$HOME" ~/${S}`, `$HOME/bin/x 1 -lt 2; ls ~/${S}`,
+    // (HOME is mentioned outside a literal $HOME/: the line is read as written)
+    `HOME=x; ls -lt ${H}`, `HOME=x ls -lt ${H}`, `read HOME; ls ${H} -lt`, `for HOME in a; do ls ${H} -lt; done`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1691: failure caught = `rg -F "foo $HOME/a" ~/.claude/pipeline` refused as "not a read-only command": the expanded word holds a blank, so it was read as one the shell may split, though the blank was quoted.
+test('#1691 a quoted word holding a blank and $HOME/ stays a read-only search; a split value, a set HOME, a glob or a home with a blank stays refused', () => {
+  const P = '~/.claude/pipeline';
+  for (const cmd of [
+    `rg -F "let x=$HOME/a" ${P}`, `rg -F "foo $HOME/a" ${P}`, `rg -F "foo \${HOME}/a $HOME/b" ${P}`,
+    `rg -F "JAVA_HOME $HOME/a" ${P}`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `eval "let x=$HOME/a"; cat ${P}/x`, `D="x -delete"; find $D ${P}`, `find ${P} "$HOME/a b" -delete`,
+    `HOME='a b'; rg -F "foo $HOME/a" ${P}`, `HOME='a -delete'; find ${P} "x "$HOME/`, `read HOME; find ${P} "x "$HOME/`, `for HOME in 'a -delete'; do find ${P} "x "$HOME/; done`,
+    `printf -vHOME 'a b'; rg -F "foo $HOME/a" ${P}`, // (an option value written onto its letter is still HOME)
+    `X='a b'; rg "foo $X/a" ${P}`, `rg -F "foo $HOME/a $X" ${P}`, `rg -F "foo $HOME/a*" ${P}`,
+    // (a program that writes is still read as one)
+    `sed -n "1 w $HOME/.claude/settings.json" ${P}/a`, `awk "BEGIN { print > \\"$HOME/.claude/settings.json\\" }"`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  assert.equal(bash(`rg -F "foo $HOME/a" ${P}`, { home: '/home/a b' }), 'deny');
+});
+
 // cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
 // Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
@@ -2763,7 +2810,25 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
     // (R1-B2 of #1693: a quoted option value only known at run time cannot undo the preview)
     'rsync -an --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -an --delete --exclude="$PATTERN" /tmp/empty/ .setup/', 'rsync -a --delete --exclude "$PATTERN" -n /tmp/empty/ .setup/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // cp #1668: a source with no trailing slash is synced into DEST/basename(SRC), and --delete clears only inside it, so `rsync -a --delete /tmp/assets .` leaves .setup/ alone
   for (const cmd of [
+    'rsync -a --delete /tmp/assets .', `rsync -a --delete /tmp/assets ${M}`, `rsync -a --delete /tmp/assets ${M}/`, 'rsync -a --delete /tmp/assets /tmp/more .',
+    'rsync -a --delete-after /tmp/assets .', 'rsync -a --delete /tmp/assets .setup/', 'rsync -a --delete "$HOME/assets" .', "rsync -a --delete --exclude '*.log' /tmp/assets .",
+    'rsync -a --delete "${HOME}/assets" .', 'rsync -avz --progress --delete /tmp/assets .',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // ... and every source or destination that cannot be told keeps the destination itself judged
+  for (const cmd of [
+    'rsync -a --delete /tmp/assets/ .', 'rsync -a --delete /tmp/assets/. .', 'rsync -a --delete /tmp/x/.. .', 'rsync -a --delete /tmp/.setup .', 'rsync -a --delete /tmp/a /tmp/b/ .',
+    'rsync -aR --delete /tmp/assets .', 'rsync -a --delete --files-from=/tmp/list /tmp/assets .', 'rsync -a --delete --read-batch=/tmp/batch /tmp/assets .',
+    'rsync -a --delete "$S" .', 'S=/tmp/assets; read S; rsync -a --delete "$S" .', "HOME='/tmp/empty/ x'; rsync -a --delete $HOME .", 'read HOME; rsync -a --delete "$HOME/assets" .',
+    'rsync -a --delete /tmp/a* .', 'rsync -a --delete /tmp/{assets,empty/} .', 'rsync -a --delete ~+ .', 'rsync -a --delete host:dir .', 'rsync -a --delete host::mod .',
+    'rsync -a --remove-source-files .setup /tmp/out', 'rsync -a --delete --frobnicate /tmp/assets .', 'echo x | xargs rsync -a --delete assets .',
+    "rsync -a --delete --exclude x$(printf ' /tmp/empty/') assets .", 'rsync -a --delete assets .set*',
+    'rsync -a --delete /tmp/memory-sync.sh .setup/', // overwrites the link target itself
+    'rsync -a --delete "${HOME:-x}/assets" .',
+    // (an option that makes rsync write outside DEST/basename(SRC), or one that is not known plain)
+    ...['--backup-dir=.setup', '--backup-dir .setup', '--backup-d=.setup', '-b --suffix=x', '--partial-dir=.setup', '-P', '--temp-dir=.setup', '-T .setup', '-K', '-aK', '--write-batch=.setup/x', '--delete-missing-args']
+      .map((o) => `rsync -a --delete ${o} /tmp/memory-sync.sh .`),
     // (#1664: words that are no sure preview: an option's value, a name that may be empty, words only known at run time)
     'rsync -a --delete --exclude -n /tmp/empty/ .setup/', '[ -n "$DRY" ] && N=-n; rsync -a --delete $N /tmp/empty/ .setup/', 'rsync -a --delete $(cat opts) -n /tmp/empty/ .setup/',
     'rsync -an --delete /tmp/empty/ .setup/ && rsync -a --delete /tmp/empty/ .setup/', // the preview, then the real run
@@ -2773,6 +2838,64 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
     // earlier command fills, or a folder synced into home, replaced the protected script. Allowing the harmless ones is #1665.)
     'rsync -a --delay-updates /tmp/src/ .setup/', 'tar -xf b.tar -C /tmp/stage && rsync -a --delay-updates /tmp/stage/ .setup/', 'rsync -a --delay-updates /tmp/claude-memory ~/',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+});
+
+// #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
+// destination it reports is `.setup/`, which (R3-B3) is no longer judged as a holder. A contents copy (source `/.`, or a trailing slash on macOS, or -T) into a holder, or a folder that holds one, is refused; a copy of one
+// plain file into it, a folder copy that lands as a named subfolder, and a contents copy elsewhere stay open.
+test('#1607 a contents copy (cp -a SRC/. DEST/) into the folder of a link target is refused; a single-file copy into it and unrelated copies stay open', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'cp -a /tmp/backup/. .setup/', // the issue's command, from the repo
+    'cp -a /tmp/backup/. .setup',
+    `cp -a /tmp/backup/. ${M}/.setup/`,
+    `cp -R /tmp/backup/. ${M}`, // a destination that holds the holder
+    'cp -r /tmp/backup/. .setup/',
+    'cp -rT /tmp/backup .setup',
+    'cp -a -t .setup/ /tmp/backup/.',
+    'install -m 644 /tmp/backup/. .setup/',
+    'cp -a /tmp/backup/sub/.. .setup/', // a `..` source is the parent folder's contents
+    'cp -r /tmp/x/.setup .', // a folder named like the holder lands as the holder
+    `cp -r /tmp/x/.setup ${M}/`,
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'cp /tmp/notes.md .setup/', // one plain file that is not the protected name
+    'cp -a /tmp/backup/. /tmp/other/', // a contents copy elsewhere
+    `cp -a /tmp/backup/. ${M}/home/`,
+    'cp -a .setup/. /tmp/backup/', // the holder is only read
+    'cp -r /tmp/backup .setup/', // lands as .setup/backup
+    'cd /tmp/staging && cp -a /tmp/template/. .', // the copy runs in the folder the cd moved to, not in the repo the session started in
+    'cd /tmp/staging && cp -a /tmp/template/. ./',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // a trailing slash on the source is a contents copy on macOS only (BSD cp), as for the home check
+  assert.equal(bash('cp -R /tmp/backup/ .setup/', { ...MAC, ...fake }), 'deny', 'macOS: trailing slash');
+  assert.equal(bash('cp -R /tmp/backup/ .setup/', fake), 'allow', 'Linux: trailing slash');
+});
+
+// #1605: failure caught = `git mv .setup .setup-old` moves the folder that holds a linked script (the scheduled link dangles) but movesHolder only judged commands named rm / rmdir / mv, and this one is named `git`.
+// The sources of a git mv (and the paths of git rm) are judged as for mv; git's own options and other git commands that merely name the folder stay open.
+test('#1605 git mv (and git rm) of the folder of a link target is refused; git add and unrelated git mv stay open', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'git mv .setup .setup-old', // the issue's command, from the repo
+    `git mv ${M}/.setup ${M}/.setup-old`,
+    'git mv -f .setup .setup-old', 'git mv -k -v .setup x', 'git mv -- .setup x', 'git mv x .setup2 .setup /tmp/dir/',
+    'git -C . mv .setup .setup-old', `git -c core.x=y -C ${M} mv .setup x`, 'git --no-pager mv .setup x',
+    'git rm -r .setup', 'git rm -rf .setup',
+    'git rm -r --cached --no-cached .setup', // the last of the two decides: this one deletes the files
+    'git mv -f staging/memory-sync.sh .setup/', // lands as .setup/memory-sync.sh, the protected script
+    'git mv staging/memory-sync.sh .setup', 'git mv a.sh staging/memory-sync.sh .setup/', 'git mv x/.setup .',
+    'git mv -f staging/*.sh .setup/', 'git mv -f staging/* .setup/', 'git mv -f staging/memory-*.sh .setup', // a glob source can expand to the protected name
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'git mv notes old-notes', 'git mv home/a.md home/b.md', 'git mv notes .setup/', // an unrelated folder; a file INTO the holder only lands there
+    'git mv notes/*.md .setup/', 'git mv notes/* .', 'git mv notes/* archive/', // a glob that cannot name the script, or lands elsewhere
+    'git add .', 'git add .setup', 'git status', 'git diff -- .setup', 'git rm notes.md', 'git rm -r --cached .setup', 'git rm -r --no-cached --cached .setup', // --cached leaves the files on disk
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
