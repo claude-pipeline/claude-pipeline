@@ -669,3 +669,4 @@ full record.
 - 2026-12-23 · #1737 · Guard: harmless let searches are no longer refused; the loop reader is linear (#1704 #1701) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 358 runs (134 high)
 - 2026-12-23 · #1727 · Guard: a wildcard path through a linked folder is checked; no ask for an already-free round on a stacked PR (#1710 #1708) · risk high · rounds 3 · arbiter 3 (opus 1) · merged · Codex 7d: 364 runs (135 high)
 - 2026-12-23 · #1742 · Guard: a line with many cd steps can no longer hide a protected folder; four rare perl/ruby edits are tracked (#1715 #1717 #1718 #1719) · risk high · rounds 5 · arbiter 5 · awaiting-owner-merge · Codex 7d: 366 runs (137 high)
+- 2026-12-23 · #1730 · Guard: a sync is judged in the folder it runs in, a receiving folder is no source, a single-quoted SQL name is no loop (#1667 #1666 #1686) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 370 runs (139 high)
