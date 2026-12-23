@@ -1466,6 +1466,15 @@ test('after-deploy: a marked CRLF file is refused for its CRLF and still told to
       assert.equal(hur.decision, 'deny', `${label} ${what} unmarked`);
       assert.doesNotMatch(hur.reason, /only after the (production )?deploy/, `${label} ${what} unmarked`);
     }
+    // #1633: a CRLF file whose marker is written with a listed look-alike (an en dash) and that also holds a refused character (é) is read as marked, as the LF look-alike refusal reads it
+    // Failure caught: the CRLF refusal counting the folded marker only when the fold is clean, so this file got no timing sentence and the owner applied a marked migration before its deploy.
+    const dq = `-- pipeline: apply\u2013after-deploy\nSELECT 'caf\u00e9';\n${SQL}`.replace(/\n/g, '\r\n');
+    const ds = await scene();
+    ds.answer = () => ghBase({ text: dq });
+    const dr = apply(ds, { query: dq });
+    assert.equal(dr.decision, 'deny', `${label} en dash + é + CRLF`);
+    assert.match(dr.reason, /carriage return/, `${label} en dash + é + CRLF`);
+    assert.match(dr.reason, /marked apply-after-deploy.*only after the production deploy/, `${label} en dash + é + CRLF`);
   }
 });
 
