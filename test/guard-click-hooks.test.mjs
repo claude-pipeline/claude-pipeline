@@ -876,6 +876,13 @@ test('#359: a loop header inside a provably literal quoted argument stands down;
     "echo 'for 1 in ude; do :; done' | tee /tmp/f; bash /tmp/f",
     "echo 'for 1 in ude; do :; done' > /tmp/f; . /tmp/f",
     "grep() { eval \"$1\"; }; grep '|for 1 in x; do :; done'",
+    // (the text is fed to a shell on a pipe: the carrier is read-only, so only the parser's own reading of the fed text refuses)
+    "echo 'for 1 in ude; do cp /tmp/p ~/.cla$1/settings.json; done' | zsh",
+    "printf '%s\\n' 'for 1 in ude; do :; done' | sh",
+    // (a wrapper's own output file is a run-time word like the target of a `>`)
+    "/usr/bin/time -o \"$REPORT\" grep -E 'foo|for x, y' notes.md",
+    "script \"$LOG\" -c true; grep '|for 1' f",
+    "env -C \"$D\" time -o out grep '|for 1' f",
     // (a protected path or a hook file on the line)
     'grep "|for 1" ~/.claude/settings.json',
     'grep "|for 1" f > ~/.claude/settings.json',

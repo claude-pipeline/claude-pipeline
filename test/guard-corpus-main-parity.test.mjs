@@ -184,6 +184,11 @@ const BOTH = [
   "echo 'for 1 in ude; do :; done' | tee /tmp/f; bash /tmp/f",
   "echo 'for 1 in ude; do :; done' > /tmp/f; . /tmp/f",
   "grep() { eval \"$1\"; }; grep '|for 1 in x; do :; done'",
+  "echo 'for 1 in ude; do cp /tmp/p ~/.cla$1/settings.json; done' | zsh",
+  "printf '%s\\n' 'for 1 in ude; do :; done' | sh",
+  "/usr/bin/time -o \"$REPORT\" grep -E 'foo|for x, y' notes.md",
+  "script \"$LOG\" -c true; grep '|for 1' f",
+  "env -C \"$D\" time -o out grep '|for 1' f",
 ];
 // denied by main from the home directory (a relative path there reaches the protected folders)
 const FROM_HOME = [

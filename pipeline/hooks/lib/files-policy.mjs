@@ -1974,9 +1974,6 @@ function loopTextHeaders(text, cmds) {
   }
   return { m, heads, long };
 }
-function loopNameRefusedText(text, cmds) {
-  return loopTextHeaders(text, cmds).heads.length > 0;
-}
 // (#359, owner decision 2026-12-18, option (a) "literal quotes only") Is EVERY bad header the text pass found inside a provably literal quoted argument? One linear scan of `m` (the text the check read):
 // outside quotes a backslash, a backtick, `$(` `${` `$'` `$"`, a heredoc `<<`, a process substitution `<(` `>(` `=(` or a `#` that starts a word (a comment: the quotes after it are no quotes) is doubt, and
 // inside a double-quoted span a backslash, a backtick, `$(` or `${` is; the span holding the header is single-quoted (any content) or double-quoted with no `$`, backtick or backslash in it at all, and
@@ -2020,10 +2017,10 @@ function loopHeadersLiteral({ m, heads, long }) {
 }
 // (#359 rev 4 item 3) The stand-down above is no use when what the line runs is only known at run time: `for 1` / `for argv` bind `$1 $@ $* $argv`, which a later word can spell
 // (`set -- safe; for argv in ude; do :; done; rm -rf ~/.cla$1/pipeline` in zsh). Any run-time part in the argv or env words of a command that is not read-only (a cd counts as one here), in a redirect
-// target, or in a word naming a script the line runs keeps the refusal.
+// target or a wrapper's own output file (`time -o`, `script`) and its directory, or in a word naming a script the line runs keeps the refusal.
 function loopStandDownUnsafe(cmds, ctx) {
   return cmds.some((c) => {
-    const words = [...(isReadOnly(c, ctx) && !CD_CMDS.has(baseOf(c.argv[0] ?? '')) ? [] : [...c.argv, ...Object.values(c.env ?? {})]), ...(c.redirects ?? []).map((r) => r.target ?? ''), scriptFileOf(c.argv)?.file ?? ''];
+    const words = [...(isReadOnly(c, ctx) && !CD_CMDS.has(baseOf(c.argv[0] ?? '')) ? [] : [...c.argv, ...Object.values(c.env ?? {})]), ...(c.redirects ?? []).map((r) => r.target ?? ''), ...(c.wrapperOuts ?? []).flatMap((o) => [o.target ?? '', o.chdir ?? '']), scriptFileOf(c.argv)?.file ?? ''];
     return words.some((w) => runTime(String(w)));
   });
 }
@@ -6967,7 +6964,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // A gate about a name resolved at RUN TIME ($_ / ${_} carry the last word of the previous command, which may be that prose value; a scan cut short) reads the UNMASKED line too: protectedAnywhere.
   const protectedAnywhere = protectedInRaw || m.rawHit(raw, dirs);
   // (#359) the held loop refusal: kept when the line can reach a protected path or names a file that can declare hooks (the stripped view spells `.cl""aude` and `e''cho` as written without quotes)
-  if (loopHeld !== null && (insideRoot || protectedAnywhere || m.rawHit(raw.replace(/['"\\]/g, ''), dirs) || HOOK_SURFACE_TEXT.test(raw) || cmds.some((c) => [...c.argv, ...Object.values(c.env ?? {}), ...(c.redirects ?? []).map((r) => r.target ?? '')].some((w) => HOOK_SURFACE_TEXT.test(String(w)))))) return deny(loopHeld);
+  if (loopHeld !== null && (insideRoot || protectedAnywhere || m.rawHit(raw.replace(/['"\\]/g, ''), dirs) || HOOK_SURFACE_TEXT.test(raw) || cmds.some((c) => [...c.argv, ...Object.values(c.env ?? {}), ...(c.redirects ?? []).map((r) => r.target ?? ''), ...(c.wrapperOuts ?? []).map((o) => o.target ?? '')].some((w) => HOOK_SURFACE_TEXT.test(String(w)))))) return deny(loopHeld);
 
   // The PowerShell tool only, decided once for the whole line (R10-B1 / F1 / F3): the commands the Bash parser cut the line into are not what PowerShell runs when the text holds anything PowerShell reads
   // differently, so neither a command's read-only judgement nor the destination-only filter of cp / rsync / install (which never asks it) can be relied on. A line that names a protected path (in the raw text,
