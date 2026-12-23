@@ -558,6 +558,7 @@ function makeCtx(opts) {
     hitPipelineAncestor: pipelineAncestor,
     hitHolder: holderHit, // (R2-B2 / R3-B3: only for what a command moves or removes, never for the folder a shell stands in or a word that merely names it)
     holders,
+    linked, // (the link targets themselves, every hop and spelling: see linkTargetRoots)
     reviewFile, reviewDir, transcriptRoots,
     hitTree: (p) => { const q = unFirm(p); return treeRoots.some((r) => isInside(q, r, platform)); },
     unFirm,
@@ -3901,6 +3902,8 @@ function rsyncOperands(words, ctx, quoted, split = true) {
   return { pos, expanded, dry, filesFrom, relative, maybe, own };
 }
 
+// #1665: the options of the one delayed-updates copy the holder rule lets through (see delayedCopyOnly), spelled in full: nothing that deletes, follows a folder link on the receiving side, renames or maps what is written
+const DELAYED_COPY_OPTION = /^(?:--(?:delay-updates|archive|verbose|recursive|compress|progress|stats|human-readable|itemize-changes|update|checksum)|-[avrtpogDzhiu]+)$/;
 // R4-B1 / item 6 (#288): rsync's options as the shell passes them. A same-line name is replaced by its value (`D=--delete; rsync -a "$D" SRC ~/`) and a value that holds blanks is several words; a word that
 // can still be an option (it starts with `-`, `$` or a backtick) and holds a part only known at run time is a possible --delete / --remove-source-files, like a value the shell may split on other
 // characters (IFS). { del: deletes at the destination, rm: deletes its sources, unknown: either, as far as can be told }
@@ -7888,12 +7891,40 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = name === 'mv' ? destsOf(wordsOf(c), name)[0] : undefined;
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, dirs, 'holder'));
   };
+  // #1665 (failure caught: `rsync -a --delay-updates /tmp/empty/ DIR/` into the folder of a linked script refused, though it deletes nothing: `--del…` reads as a deletion, a reading that stays, #1693). The one surely harmless shape:
+  // the typed line (a nested text never carries typedLine: an earlier command may have filled its source), this rsync alone, plain characters, listed options only, and a source folder whose listing holds no name
+  // on the way from the destination to a link target in it (rsync replaces only names its source holds). Anything short of that keeps the refusal. (win32: an MSYS rsync may read a POSIX path as another folder)
+  const delayedCopyOnly = (c) => {
+    if (opts.typedLine !== true || ctx.platform === 'win32' || cmds.length !== 1 || cmds.truncated || cmds.dynamic || cmds.ctlBroken) return false;
+    if ((c.depth ?? 0) !== 0 || c.wrapped || c.spawn || c.fanWords || c.viaRunner || Object.keys(c.env ?? {}).length > 0 || (c.redirects ?? []).length > 0 || (c.wrapperOuts ?? []).length > 0) return false;
+    if (!/^[A-Za-z0-9 \t./_,+=-]+$/.test(raw) || c.argv[0] !== 'rsync' || raw.trim().split(/[ \t]+/).join(' ') !== c.argv.join(' ')) return false;
+    const args = c.argv.slice(1);
+    const options = args.filter((a) => a.startsWith('-'));
+    if (!options.includes('--delay-updates') || !options.every((a) => DELAYED_COPY_OPTION.test(a))) return false;
+    const operands = args.filter((a) => !a.startsWith('-'));
+    // (a leading `=` is zsh's command path, and a `..` after a link is not where the text says)
+    if (operands.length !== 2 || !operands[0].endsWith('/') || operands.some((a) => a.startsWith('=') || /(?:^|\/)\.\.(?:\/|$)/.test(a))) return false;
+    if (unknownCwd()) return false;
+    const fold = (s) => s.normalize('NFC').toUpperCase().toLowerCase(); // (a case-insensitive volume: upper then lower also folds `ſ` and `ß`)
+    return cwdDirs.every((d) => { // (where the shell can be: `dirs` also holds rsync's own destination)
+      checkDeadline(ctx.budget);
+      const [source, dest] = operands.map((a) => trimSlashes(pathsFor().normalize(isAbs(a) ? a : `${d}/${a}`), 1));
+      const names = ctx.readDir(source);
+      if (!Array.isArray(names)) return false; // (unreadable: nothing is known about what it writes)
+      const held = new Set(names.map((n) => fold(String(n))));
+      const into = [dest, realResolve(dest, ctx.api, 0, ctx.budget)].map((q) => `${trimSlashes(fold(ctx.unFirm(q)))}/`);
+      const below = (targets) => targets.flatMap((t) => { const q = fold(ctx.unFirm(t)); return into.filter((r) => q.startsWith(r)).map((r) => q.slice(r.length).split('/')[0]); });
+      // (no link target found under the destination: the holder was matched some other way, so refuse. The names are read against every protected root, a root that is itself a link included)
+      return below(ctx.linked).length > 0 && !below(ctx.roots).some((n) => held.has(n));
+    });
+  };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
   // its options, so the last operand that is no option's value, as for a contents merge below): a holder that is only READ as the source (a backup of it) stays open.
   const rsyncEmptiesHolder = (c, f) => {
     if (tooMany || opts._writesOnly === true) return false;
     if (rsyncDryRun(c)) return false; // (#1664: a preview deletes nothing)
+    if (delayedCopyOnly(c)) return false; // (#1665)
     if (f.rm || f.unknown) return operandsOf(c).some((w) => m.pathHit(w, dirs, 'holder'));
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
