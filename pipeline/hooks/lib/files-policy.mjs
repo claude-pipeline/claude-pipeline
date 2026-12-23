@@ -3828,7 +3828,8 @@ function splitOperands(argv, name, clusterTarget = false) {
   }
   let dests;
   let sources;
-  if (target) { dests = [target]; sources = pos; } else if (dirMode) { dests = pos; sources = []; } else if (pos.length >= 2) { dests = [pos[pos.length - 1]]; sources = pos.slice(0, -1); } else { dests = []; sources = []; }
+  // (R1-B2 of #1764: `ln SRC`, one operand, links it in the command's own directory, as ./basename(SRC))
+  if (target) { dests = [target]; sources = pos; } else if (dirMode) { dests = pos; sources = []; } else if (name === 'ln' && pos.length === 1) { dests = ['.']; sources = pos; } else if (pos.length >= 2) { dests = [pos[pos.length - 1]]; sources = pos.slice(0, -1); } else { dests = []; sources = []; }
   const written = [...dests];
   for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), name === 'rsync' ? remoteSource(toPosix(src)) : toPosix(src)])) {
     const b = posix.basename(trimSlashes(s));
@@ -7833,7 +7834,7 @@ function evaluateBashForFilesFrame(command, opts) {
     });
   };
   // a recursive cp merges; plain cp and install skip folders, and mv's rename onto a filled folder fails. An option word only known at run time may be -r: one that starts with `-`, or an unquoted one (a quoted "$x" is
-  // one plain operand; "$@" and "${x[@]}" are several words). #1748: a path (`$SRC/*`) is none: a `/` outside its substitutions and `${…}`; a stray `)` leaves that unknown, and the first of several words ("${x[@]}"/*) may still be an option.
+  // one plain operand; "$@" and "${x[@]}" are several words, as are an unquoted $*, ${*} and ${x[*]}). #1748: a path (`$SRC/*`) is none: a `/` outside its substitutions and `${…}`; a stray `)` leaves that unknown, and the first of several words ("${x[@]}"/*) may still be an option.
   const pathLike = (w) => {
     const open = [];
     let tick = false;
@@ -7851,7 +7852,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const cpRecurses = (c) => wordsOf(c).slice(1).some((w) => {
     const e = RUNTIME_PART.test(w) ? expandRefs(w, ctx) : w;
     if (e.split(/\s+/).some((p) => /^-[^-tS]*[rRa]/.test(p) || /^--(?:rec|ar)/.test(p))) return true;
-    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (!c.quotedWords?.has(w) && !pathLike(e)))));
+    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (!c.quotedWords?.has(w) && (/\$\{?\*|\[\*\]/.test(w) || !pathLike(e))))));
   });
   const landsInHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)

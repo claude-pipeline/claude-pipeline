@@ -2938,6 +2938,7 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
 // #1735: failure caught = `ln -sf staging/* .setup/` or `ln -f "staging/$F" .setup/` replaces memory-sync.sh as the refused `mv -f` does, but `ln` was never asked what lands.
 // #1736: failure caught = `cp staging/*(N) .setup/` (a zsh glob qualifier hid the name), or `cp -r staging/*(D) ~/claude-memory/` and `shopt -s dotglob; cp -r staging/* .` (the wildcard now names the dot folder `.setup`), pass.
 // #1748: failure caught = the everyday `cp $SRC/* .` is refused as a recursive merge, `$SRC/*` being read as a possible `-r`.
+// R1 of #1764: failure caught = `cp ${args[*]}/job* .` (several words, the first may be -r), or a one-operand `ln -sf ../staging/memory-sync.sh` (the link lands in that directory), passes.
 test('#1607 #1695 a copy or move that can replace the script in the folder of a link target is refused; a single-file copy into it and unrelated copies stay open', () => {
   const S = '/home/u/.claude/scripts';
   const M = '/home/u/claude-memory';
@@ -2981,12 +2982,14 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'shopt -s dotglob; cp -r staging/* .', 'setopt globdots; cp -r staging/* .',
     // (a wildcard with text after its `*` or `?` reaches the dot folder only through the merging copy's own reading)
     'cp -r staging/*etup(D) .', 'cp -r staging/?setup(D) .', 'cp -r staging/*etup(D) ~/claude-memory/', 'shopt -s dotglob; cp -r staging/*etup .', 'setopt globdots; cp -r staging/?set* .',
+    'cd .setup && ln -sf ../staging/memory-sync.sh', 'cd .setup && ln -sf ../staging/*', 'cd .setup && ln -f "../staging/$F"',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   assert.equal(bash('cp -r staging/*etup .', { ...fake, env: { BASHOPTS: 'dotglob' } }), 'deny', 'BASHOPTS: cp -r staging/*etup .');
   for (const cmd of [
     'ln -s /tmp/notes.md .setup/', 'ln -s notes/*.md .setup/', 'ln -sf notes/* archive/', 'ln -s "$f" ~/bin/',
     'cp notes/*.md(N) .setup/', 'cp -r notes/*(N) .',
     'cp -r notes/*etup . && echo "(Done)"', // a D in parentheses elsewhere on the line is not this word's qualifier
+    'ln -s /tmp/notes.md', 'cd .setup && ln -s /tmp/notes.md', 'cd /tmp/out && ln -sf /tmp/staging/memory-sync.sh', 'ln -s "$F"',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
   const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };
@@ -2994,8 +2997,9 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp -r backup/job* .', 'cp -a backup/* .', 'rsync -a backup/job* .', 'cp -pR backup/job? .', 'cp --recursive backup/job[s] .', 'cp --archive -t /home/u/repo backup/j*',
     'cp $OPTS backup/job* .', 'cp "${OPTS[@]}" backup/job* .', // an option only known at run time may be -r
     'cp $(echo -r /x) backup/job* .', 'cp $(echo ")" /x) backup/job* .', 'cp ${OPTS:-/x} backup/job* .', 'cp -r $SRC/* .', 'cp "${a[@]}"/job* .', // #1748: a `/` inside a substitution makes no path, nor does one after several words
+    'cp ${args[*]}/job* .', 'cp $*/job* .', 'cp ${*}/job* .',
   ]) assert.equal(bash(cmd, jobs), 'deny', cmd);
-  for (const cmd of ['cp $SRC/* .', 'cp $(dirname $x)/job* .', 'cp ${SRC}/job* .', 'cp `dirname $x`/job* .']) assert.equal(bash(cmd, jobs), 'allow', cmd); // #1748: a path is no option
+  for (const cmd of ['cp $SRC/* .', 'cp $(dirname $x)/job* .', 'cp ${SRC}/job* .', 'cp `dirname $x`/job* .', 'cp "${a[*]}"/job* .']) assert.equal(bash(cmd, jobs), 'allow', cmd); // #1748: a path is no option
   for (const cmd of ['cp -r /tmp/x/claude-mem* ~/', 'rsync -a /tmp/x/claude-mem* ~/']) assert.equal(bash(cmd, fake), 'deny', cmd);
   // R2-B1 of #1726: failure caught = GNU's `-rt DIR` (the target directory, inside a cluster) was read as no target, so the copy was checked backwards
   assert.equal(bash('cp -rt . backup/job*', jobs), 'deny', 'cp -rt . backup/job*');
