@@ -7849,10 +7849,15 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return slash;
   };
+  // (R2-B1 of #1764: quotedWords lists a word with ANY quoting, so a `*` form is looked for in what is left once the quoted spans are removed. `"${a[*]}"` is written `"$*"` first: withoutQuotes cannot read a `${` inside quotes. A line it cannot read counts as unquoted.)
+  const starUnquoted = (c) => {
+    const t = withoutQuotes(c.raw?.replace(/\$\{(?:\*|[A-Za-z_]\w*\[\*\])\}/g, '$*'));
+    return t === null || /\$\{?\*|\[\*\]/.test(t);
+  };
   const cpRecurses = (c) => wordsOf(c).slice(1).some((w) => {
     const e = RUNTIME_PART.test(w) ? expandRefs(w, ctx) : w;
     if (e.split(/\s+/).some((p) => /^-[^-tS]*[rRa]/.test(p) || /^--(?:rec|ar)/.test(p))) return true;
-    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (!c.quotedWords?.has(w) && (/\$\{?\*|\[\*\]/.test(w) || !pathLike(e))))));
+    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (/\$\{?\*|\[\*\]/.test(w) && starUnquoted(c)) || (!c.quotedWords?.has(w) && !pathLike(e)))));
   });
   const landsInHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)

@@ -2998,8 +2998,9 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp $OPTS backup/job* .', 'cp "${OPTS[@]}" backup/job* .', // an option only known at run time may be -r
     'cp $(echo -r /x) backup/job* .', 'cp $(echo ")" /x) backup/job* .', 'cp ${OPTS:-/x} backup/job* .', 'cp -r $SRC/* .', 'cp "${a[@]}"/job* .', // #1748: a `/` inside a substitution makes no path, nor does one after several words
     'cp ${args[*]}/job* .', 'cp $*/job* .', 'cp ${*}/job* .',
+    'cp $*/"nightly backup"/job* .', 'cp ${args[*]}"/job"* .', 'cp ""${*}/job* .', // quoting elsewhere in the word leaves the `$*` unquoted
   ]) assert.equal(bash(cmd, jobs), 'deny', cmd);
-  for (const cmd of ['cp $SRC/* .', 'cp $(dirname $x)/job* .', 'cp ${SRC}/job* .', 'cp `dirname $x`/job* .', 'cp "${a[*]}"/job* .']) assert.equal(bash(cmd, jobs), 'allow', cmd); // #1748: a path is no option
+  for (const cmd of ['cp $SRC/* .', 'cp $(dirname $x)/job* .', 'cp ${SRC}/job* .', 'cp `dirname $x`/job* .', 'cp "${a[*]}"/job* .', 'cp "$*"/job* .', 'cp $SRC/"my dir"/job* .']) assert.equal(bash(cmd, jobs), 'allow', cmd); // #1748: a path is no option
   for (const cmd of ['cp -r /tmp/x/claude-mem* ~/', 'rsync -a /tmp/x/claude-mem* ~/']) assert.equal(bash(cmd, fake), 'deny', cmd);
   // R2-B1 of #1726: failure caught = GNU's `-rt DIR` (the target directory, inside a cluster) was read as no target, so the copy was checked backwards
   assert.equal(bash('cp -rt . backup/job*', jobs), 'deny', 'cp -rt . backup/job*');
