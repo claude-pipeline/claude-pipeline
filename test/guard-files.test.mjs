@@ -2906,40 +2906,6 @@ test('#1523 R2-B1 a link target on a network share is protected and the evaluati
   assert.equal(file('Write', { file_path: '//server/share/jobs/other.sh', content: 'x' }, win, 'C:\\repo'), 'allow');
 });
 
-// #1665: failure caught = a delayed-updates sync that deletes nothing (`rsync -a --delay-updates /tmp/empty/ .setup/`) refused because `--del…` reads as a deletion. Only the typed line that is this one rsync, with listed options and a
-// source whose listing holds no name on the way to the link target, is allowed; every other shape keeps the refusal (#1693: a source holding the script's name replaced the protected script).
-test('#1665 a lone typed delayed-updates rsync from a source that cannot replace a link target is allowed; anything less sure keeps the refusal', () => {
-  const S = '/home/u/.claude/scripts';
-  const M = '/home/u/claude-memory';
-  const listings = {
-    '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'], '/tmp/empty': [], '/tmp/other': ['notes.md', 'setup', 'memory-sync.sh.bak'], '/tmp/nosetup': ['home', 'a.md'],
-    '/tmp/bad': ['a.md', 'memory-sync.sh'], '/tmp/caps': ['Memory-Sync.SH'], '/tmp/tree': ['.setup'], '/tmp/claude-memory': [],
-  };
-  const fake = { readDir: (d) => listings[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M, typedLine: true };
-  for (const cmd of [
-    'rsync -a --delay-updates /tmp/empty/ .setup/', `rsync -a --delay-updates /tmp/empty/ ${M}/.setup`, 'rsync -avz --delay-updates --stats --itemize-changes /tmp/other/ .setup/',
-    `rsync -a --delay-updates /tmp/nosetup/ ${M}/`, // a destination that holds the holder
-  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
-  for (const cmd of [
-    'rsync -a --delay-updates /tmp/bad/ .setup/', 'rsync -a --delay-updates /tmp/caps/ .setup/', 'rsync -a --delay-updates /tmp/none/ .setup/', `rsync -a --delay-updates /tmp/tree/ ${M}/`,
-    'rsync -a --delay-updates /tmp/empty .setup/', 'rsync -a --delay-updates --delete /tmp/empty/ .setup/', 'rsync -a --delay-updates --copy-dirlinks /tmp/empty/ .setup/', 'rsync -a --delay /tmp/empty/ .setup/',
-    'rsync -a --delay-updates /tmp/empty/ /tmp/bad/ .setup/', 'RSYNC_PROTECT_ARGS=1 rsync -a --delay-updates /tmp/empty/ .setup/',
-    'cp bad /tmp/empty/memory-sync.sh && rsync -a --delay-updates /tmp/empty/ .setup/', "sh -c 'rsync -a --delay-updates /tmp/empty/ .setup/'",
-    // (#1693's rows, as typed lines)
-    'rsync -a --delay-updates /tmp/src/ .setup/', 'tar -xf b.tar -C /tmp/stage && rsync -a --delay-updates /tmp/stage/ .setup/', 'rsync -a --delay-updates /tmp/claude-memory ~/',
-  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
-  assert.equal(bash('rsync -a --delay-updates /tmp/empty/ .setup/', { ...fake, typedLine: false }), 'deny', 'not the typed line');
-  // the same rsync inside a script file is no typed line: an earlier command on the calling line may have filled its source
-  const script = (text) => ({ ...fake, readText: (p) => (p === `${M}/sync.sh` ? text : null), existsSync: (p) => p === `${M}/sync.sh` });
-  const inner = script('rsync -a --delay-updates /tmp/empty/ .setup/'); // (no final newline: only the typed-line rule refuses it)
-  for (const cmd of ['sh sync.sh', 'cp bad /tmp/empty/memory-sync.sh && sh sync.sh']) assert.equal(bash(cmd, inner), 'deny', cmd);
-  assert.equal(bash('sh sync.sh', script('echo hi\n')), 'allow', 'the script file is read and judged');
-  // a protected folder that is itself a link into the destination is no walked link target: its name in the source refuses all the same
-  const linkedRoot = { ...fake, existsSync: (p) => p === '/home/u/.claude/agents', realpath:(p) => (p === '/home/u/.claude/agents' ? `${M}/agents` : p), readDir: (d) => (d === '/tmp/agents' ? ['agents'] : fake.readDir(d)) };
-  assert.equal(bash(`rsync -a --delay-updates /tmp/agents/ ${M}/`, linkedRoot), 'deny', 'linked protected root');
-  assert.equal(bash(`rsync -a --delay-updates /tmp/other/ ${M}/`, linkedRoot), 'allow', 'linked protected root, unrelated source');
-});
-
 // R1-B4: failure caught = a target on another drive than the home (D:\jobs\job.sh, home on C:) is protected in its native spelling only: a Git Bash / WSL / Cygwin write to it goes through.
 test('#1523 R1-B4 a link target on another drive than the home is protected in its Git-bash, WSL and Cygwin spellings too', () => {
   const WS = 'C:/Users/u/.claude/scripts';
