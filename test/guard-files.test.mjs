@@ -2543,6 +2543,10 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
     `${R}node --check app.js && git commit -q -m ${message359()}`, `${R}git status --short > /tmp/status.txt && git commit -q -m ${message359()}`,
     `${R}git status --short > /tmp/status.txt; git commit -q --message ${message359('let "reviewers" retry (#1) [a]* ~x')} 2>&1 | tail -3 || true`,
     `${R}node --check app.js; git commit -qam ${message359()} -m 'and more' && git status --short`,
+    // a body read in a substitution that stays one word, on a line where nothing reads words as arithmetic
+    `${R}x=${message359()}`, `${R}x=${message359().slice(1, -1)}`, `${R}echo ${message359()}`,
+    // a test elsewhere on the line cannot receive the message: the line makes no other value at run time
+    `${R}[ -f app.js ] && git commit -q -m ${message359()} || exit 1`,
   ].filter((cmd) => bash(cmd) !== 'allow');
   assert.deepEqual(refused, []);
 });
@@ -2644,6 +2648,24 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
       // or not a commit's argument at all
       `x=$(cat <<'E'\nlet reviewers retry\nE\n); git commit -q -m "$x"`, `npx vitest run ${message359()}`, `echo ${message359()} > /tmp/f.md`, `x=$(git commit -q -m ${message359()})`,
     ].map((line) => `${R}git status > /tmp/status.txt; ${line}`),
+    // a body that becomes words or a value: never where a command or an expansion reads them as arithmetic, or where the word splits
+    ...(() => {
+      const quoted = message359('x -eq 1'); // `"$(cat …)"`
+      const bare = quoted.slice(1, -1);
+      return [
+        ...[`test ${bare}`, `[ ${bare} ]`, `/bin/test ${bare}`, `/usr/bin/printf %d ${bare}`, `printf %d ${bare}`, `printf %d ${quoted}`, `test ${quoted}`, `[ ${quoted} ]`,
+          `exit ${bare}`, `exit ${quoted}`, `break ${bare}`, `continue ${bare}`, `sleep ${bare}`, `sleep ${quoted}`],
+        ...[`git commit -q -m ${bare}`, `git commit -q -m ""${bare}""`, `echo ${bare}`, `echo ""${bare}""`, `echo x${quoted}`, `echo x=${bare}`, `ls ${bare}`],
+        // a value the line keeps, then evaluates
+        ...[`x=${bare}; [ $x ]`, `x=${quoted}; printf %d x`, `x=${bare}; exit x`, `x=${bare}; echo \${b[$x]}`, `x=${bare}; echo $b[$x]`, `x=${bare}; s=abc; echo \${s:$x}`, `SECONDS=${bare}`,
+          `x=${quoted}; RANDOM=x`, `for SECONDS in ${quoted}; do :; done`, `git commit -q -m ${quoted}; printf %d "$(git log -1 --format=%B)"`],
+      ];
+    })().map((line) => `${R}${line}`),
+    // ... and a file the line writes, read back where its text is evaluated
+    ...['[ $(cat /tmp/a.md) ]', '[ "$(< /tmp/a.md)" -eq 1 ]', 'printf %d "$(< /tmp/a.md)"', 'exit $(cat /tmp/a.md)', 'x=$(cat /tmp/a.md); printf %d x', `printf %d 'a[$(cat /tmp/a.md)]'`,
+      'x=$(cat /tmp/a.md); echo ${b[$x]}', 'SECONDS=$(cat /tmp/a.md)'].map((use) => `${data('/tmp/a.md', 'x -eq 1')}\n${use}`),
+    // a depth-0 command's own quoted words, and another substitution's
+    `${R}[ 'x -eq 1' ]`, `${R}printf %d '1 -lt 2'`, `${R}test "$(jq -rn '"x -eq 1"')"`,
   ].filter((cmd) => !arithRefused(cmd));
   assert.deepEqual(allowed, []);
   // (refused by an earlier rule as well: pinned so that hiding never opens them)

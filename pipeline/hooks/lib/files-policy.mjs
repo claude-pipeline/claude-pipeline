@@ -2975,6 +2975,20 @@ const noShellText = (c, ctx) => {
   return bareName(c.argv[0]) === tool && !SHELL_NAMES.has(tool) && !PS_READ_ONLY.has(tool) && !PROGRAM_TOOLS.has(tool) && isReadOnly(c, ctx);
 };
 const dataTargets = (c) => writeTargetsOf(c).filter(fileTarget).every((t) => DATA_FILE.test(t.target) && !PACKAGE_JSON.test(t.target));
+// The commands of that list that zsh lets read their words as arithmetic (`[ $x -eq 1 ]`, `printf %d x`, `exit $x`), its integer parameters (a value assigned to one is evaluated) and the expansions that evaluate too: a subscript, an offset, a flag
+const ARITH_WORDS = new Set(['test', '[', 'printf', 'sleep', 'exit', 'break', 'continue']);
+const ZSH_INTEGER = /^(?:ARGC|BAUD|COLUMNS|DIRSTACKSIZE|EGID|ERRNO|EUID|FUNCNEST|GID|HISTCMD|HISTSIZE|KEYTIMEOUT|LINENO|LINES|LISTMAX|LOGCHECK|MAILCHECK|OPTIND|PERIOD|PPID|RANDOM|REPORTMEMORY|REPORTTIME|SAVEHIST|SECONDS|SHLVL|TMOUT|TRY_BLOCK_ERROR|TRY_BLOCK_INTERRUPT|TTYIDLE|UID|ZSH_SUBSHELL)\+?$/;
+const ARITH_EXPANSION = /[\w}@*#?!$-]\[|\$\{(?:[^}$:]*:(?![-=?+])|[#=~^+]*[($])/;
+const evaluatesArithmetic = (c) => ARITH_WORDS.has(baseOf(c.argv[0] ?? '')) || [...Object.keys(c.env ?? {}), ...(c.argv[0] === 'for' ? c.argv.slice(1) : [])].some((name) => ZSH_INTEGER.test(name));
+const RUNTIME_VALUE = /`|\$(?!\?)/; // (a substitution or a variable; `$?` is a number)
+// The command is one assignment whose whole value is a `$(cat <<'E' … )`, quoted or not
+const assignsCatWord = (c) => {
+  const head = /^[A-Za-z_]\w*=(?="?\$\(cat <<')/.exec(c.raw);
+  if (!head) return false;
+  const value = c.raw.slice(head[0].length);
+  const quoted = value.startsWith('"') ? value : `"${value}"`;
+  return catWordClose(quoted, 0) === quoted.length - 1;
+};
 // A zsh glob qualifier (`*(e:'…':)`, `*(+f)`) or `$~v` runs code from a word of a listed command: an unquoted `(` (not `$(`) or that flag in any command is doubt.
 const ZSH_WORD_CODE = /(?<![$\\])\(|\$\{?~/;
 // the text with its quoted spans blanked (keepDouble: only the single-quoted ones), or null when the quotes do not pair up
@@ -3058,6 +3072,11 @@ function maskData(raw, cmds, ctx) {
   const outside = spans.reduce((out, [a, b], i) => out + raw.slice(i ? spans[i - 1][1] : 0, a), '') + raw.slice(spans.at(-1)?.[1] ?? 0);
   const expanding = blankQuoted(outside, true); // (single-quoted text and a quoted body do not expand)
   if (expanding === null || [expanding, ...spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b))].some((t) => ASSIGNING_EXPANSION.test(t))) return null;
+  // Where a command or an expansion on the line reads words as arithmetic, a value made at run time could reach it (by a variable, a file, git), so nothing is hidden: the commit message rule below alone allows its own substitution
+  const unquoted = spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b));
+  const arith = cmds.some(evaluatesArithmetic) || [expanding, ...unquoted].some((t) => ARITH_EXPANSION.test(t));
+  const reaches = (text) => arith && [text, ...unquoted].some((t) => RUNTIME_VALUE.test(t));
+  const exposed = reaches(outside);
   // (the bodies are matched to their readers by order, which holds for one body or for bodies all at the top level)
   const here = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<' || r.op === '<<-').map(() => c));
   if (here.length !== spans.length || (spans.length > 1 && here.some((c) => (c.depth ?? 0) !== 0))) return null;
@@ -3078,9 +3097,6 @@ function maskData(raw, cmds, ctx) {
   const bodySafe = (c) => !programs || bareName(c.argv[0]) !== 'cat' || (restSource && !onward && writeTargetsOf(c).some(fileTarget));
   // A reader in a substitution hands its output to the command around it, or to a variable a later one reads: then no command on the line may send output away.
   const outputStays = (c) => (c.depth ?? 0) === 0 || !cmds.some(leaves);
-  // (a body is hidden only when every body has its reader: a `<<` missing from the commands, or one other reader, hides no body)
-  // (a commit message is never program text, so it may name a spawn word: its reader sends nothing away, and a program on the line already returned above)
-  if (readers.length === spans.length && readers.every((c) => okReader(c) && bodySafe(c) && outputStays(c))) spans.forEach(([a, b, quoted], i) => { if (quoted && (commits(readers[i]) || !reachesSpawn(raw.slice(a, b)))) edits.push([a, b]); });
   // Tile the depth-0 commands onto the line: each starts exactly where the one before ended, plus separators and heredoc bodies.
   const bodies = new Map(spans.map(([a, b]) => [a, b]));
   const tiles = new Map();
@@ -3102,8 +3118,13 @@ function maskData(raw, cmds, ctx) {
     at += c.raw.length;
   }
   skip();
+  // A body read in a substitution becomes words, or a value, of the command around it: data only where that cannot split or glob, as a whole double-quoted word or the whole value of one assignment
+  const staysOneWord = (c, [a, b]) => (c.depth ?? 0) === 0 || (at === raw.length && [...tiles].some(([t, [from, to]]) => from <= a && b <= to && (assignsCatWord(t) || literalSpans(t.raw, true).some(([p, q]) => from + p <= a && b <= from + q))));
+  // (a body is hidden only when every body has its reader: a `<<` missing from the commands, or one other reader, hides no body)
+  // (a commit message is never program text, so it may name a spawn word: its reader sends nothing away, and a program on the line already returned above)
+  if (!exposed && readers.length === spans.length && readers.every((c, i) => okReader(c) && bodySafe(c) && outputStays(c) && staysOneWord(c, spans[i]))) spans.forEach(([a, b, quoted], i) => { if (quoted && (commits(readers[i]) || !reachesSpawn(raw.slice(a, b)))) edits.push([a, b]); });
   // (quoted words only on a line tiled to its end: a comment or any text no command owns is doubt)
-  for (const [c, [a]] of at === raw.length ? tiles : []) {
+  for (const [c, [a]] of at === raw.length && !exposed ? tiles : []) {
     const program = programArg(c) === 2;
     const name = bareName(c.argv[0]);
     // (the words after a `--` are a command, not a message; echo's words are its output, which the line may hand on: not hidden. Nor are another command's once its output leaves the terminal: `jq -n`, `gh -q` and `rg -r` print their words)
@@ -3115,7 +3136,7 @@ function maskData(raw, cmds, ctx) {
     for (const [x, y] of literalSpans(c.raw)) if (message || c.raw.slice(x, y) === c.argv[2]) edits.push([a + x, a + y]);
   }
   // Whatever else the line writes or runs, the body of a `cat` in a substitution is data when it is proven to be one commit's message: the whole value of its `-m`, in a commit tiled onto the line that keeps its own output.
-  if (at === raw.length && spans.length === 1 && (here[0].depth ?? 0) > 0) {
+  if (at === raw.length && spans.length === 1 && (here[0].depth ?? 0) > 0 && !reaches(outside.replace('$(cat <<', ''))) {
     const [x, y, quoted] = spans[0];
     const starts = new Map([...tiles].map(([c, [a]]) => [a, c]));
     const keepsOutput = (from) => {
