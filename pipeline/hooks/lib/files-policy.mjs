@@ -2530,6 +2530,18 @@ function lineTouches(names, cmds, ctx) {
 }
 // The names that move where git finds its repository or its configuration.
 const GIT_MOVERS = ['GIT_CONFIG_PARAMETERS', 'PATH', 'HOME', 'XDG_CONFIG_HOME', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_COUNT', 'GIT_COMMON_DIR', 'GIT_CEILING_DIRECTORIES'];
+// The texts of a git directory's own configuration (the common directory's `config` for a linked worktree, and `config.worktree`); one that cannot be read is not a string
+function gitDirConfigs(gitdir, mayBeLinked, ctx) {
+  // (R1-F1: a linked worktree's own git dir holds no `config`: the common dir's is the one that counts, and an absent one is skipped; any other git dir's config must be readable)
+  const own = pathsFor().join(gitdir, 'config');
+  const common = mayBeLinked ? ctx.readText(pathsFor().join(gitdir, 'commondir')) : null;
+  const linked = typeof common === 'string' && common.trim() !== '';
+  const configs = linked ? [pathsFor().join(posix.resolve(gitdir, toPosix(common.trim())), 'config'), ...(ctx.api.existsSync(own) ? [own] : [])] : [own];
+  // (the per-worktree file `config.worktree` is read when extensions.worktreeConfig is on: its core.worktree moves the root too)
+  return [...configs, pathsFor().join(gitdir, 'config.worktree')].filter((q, qi) => qi < configs.length || ctx.api.existsSync(q)).map((q) => ctx.readText(q));
+}
+// (a worktree key anywhere, with or without a value and past any whitespace git skips (isspace: also \f \v \r), an include of another file, or a file that cannot be read: the root may be elsewhere)
+const mayMoveRoot = (texts) => texts.some((x) => typeof x !== 'string') || texts.some((x) => /(?:^|\])\s*worktree(?:config)?\s*(?:=|$)/mi.test(x) || /^\s*\[\s*include/mi.test(x));
 // The repo root a `.git` walk finds from `start` (a directory or a file): a directory; undefined when none is found; null when the repository's own configuration may move the root (core.worktree, an include)
 function gitRootFrom(start, ctx) {
   const sub = (x) => x ?? '';
@@ -2543,18 +2555,12 @@ function gitRootFrom(start, ctx) {
         if (!g) return null;
         gitdir = posix.resolve(d, toPosix(g[1]));
       }
-      // (R1-F1: a linked worktree's own git dir holds no `config`: the common dir's is the one that counts, and an absent one is skipped; any other git dir's config must be readable)
-      const own = pathsFor().join(gitdir, 'config');
-      const common = typeof text === 'string' ? ctx.readText(pathsFor().join(gitdir, 'commondir')) : null;
-      const linked = typeof common === 'string' && common.trim() !== '';
-      const configs = linked ? [pathsFor().join(posix.resolve(gitdir, toPosix(common.trim())), 'config'), ...(ctx.api.existsSync(own) ? [own] : [])] : [own];
-      // (a worktree key anywhere, with or without a value and past any whitespace git skips (isspace: also \f \v \r), or an include of another file, anywhere in the repo's, the user's or the XDG config: the root may be elsewhere)
+      const texts = gitDirConfigs(gitdir, typeof text === 'string', ctx);
+      // (the user's and the XDG config count too)
       const xdg = ctx.env.XDG_CONFIG_HOME && isAbs(toPosix(ctx.env.XDG_CONFIG_HOME)) ? toPosix(ctx.env.XDG_CONFIG_HOME) : pathsFor().join(ctx.homePosix, '.config');
       const users = [pathsFor().join(ctx.homePosix, '.gitconfig'), pathsFor().join(xdg, 'git/config')];
-      // (the per-worktree file `config.worktree` is read when extensions.worktreeConfig is on: its core.worktree moves the root too)
-      const texts = [...configs, pathsFor().join(gitdir, 'config.worktree')].filter((q, qi) => qi < configs.length || ctx.api.existsSync(q)).map((q) => ctx.readText(q));
       for (const q of users) if (ctx.api.existsSync(q)) texts.push(ctx.readText(q));
-      if (texts.some((x) => typeof x !== 'string') || texts.some((x) => /(?:^|\])\s*worktree(?:config)?\s*(?:=|$)/mi.test(x) || /^\s*\[\s*include/mi.test(x))) return null;
+      if (mayMoveRoot(texts)) return null;
       return d;
     }
     // (R1-F3: git also finds a repository when the directory is itself a git directory, and honours its core.worktree: a walk that meets one reads the root as unknown)
@@ -4691,6 +4697,7 @@ function assignReadings(command, opts) {
   return out;
 }
 const SKIP_READING = new Set(['HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME']); // (collectVars never records these)
+const KEEPS_GROUP_CD = new Set(['pwsh', 'powershell', 'iex', 'invoke-expression', 'cmd']); // (a `( cd … )` in their text lasts past the parentheses)
 
 const MAX_LINE_DIRS = 32;
 const MAX_DIR_WORDS = 200_000; // (listed directories times words on the line, asked only past MAX_LINE_DIRS)
@@ -4714,7 +4721,8 @@ function collectDirs(cmds, ctx, cdOnly = false) {
   const optionOnly = new Set();
   // Why: a cd in `( … )` / `$( … )` does not move what follows the group: a directory only such cds reach is joined to a relative target only of a command inside all the groups of one of them (#1753)
   const inGroups = new Map(); // directory -> the group ids of each cd that reaches it; a directory not listed here is every command's
-  const uncertain = cmds.ctlBroken || cmds.truncated || cmds.dynamic;
+  // Why: PowerShell and cmd.exe run a `( cd … )` in the same session, so a line that is theirs, or hands them text, has no groups to go by
+  const uncertain = cmds.ctlBroken || cmds.truncated || cmds.dynamic || ctx.shell === 'powershell' || cmds.some((c) => KEEPS_GROUP_CD.has(baseOf(c.argv[0] ?? '')));
   const groupsOf = (c) => (uncertain || c.ctl?.loop || c.ctl?.fn || c.ctl?.trap ? null : c.grp ?? null); // (null: cannot be told, so joined to everything and by everything)
   const keep = (d, own, absolute, at) => {
     if (own) { if (!dirs.includes(d)) optionOnly.add(d); own.add(d); } else optionOnly.delete(d);
@@ -8129,23 +8137,35 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // #1762: git pointed at another work tree may read its paths there too, so those folders are ADDED to the command's own; a git directory alone makes the command's folder the top. unknown: a tree only known at run time
   const gitWorkTrees = (c, globals, ds) => {
-    const bound = (n) => c.env?.[n] ?? (Object.hasOwn(ctx.vars, n) || ctx.unknownVars.has(n) || ctx.pickUnknown.has(n) || ctx.srcChanged.has(n) ? `$${n}` : undefined);
+    // (a variable the line does not set comes from the hook's own environment; on Windows its backslashes are separators)
+    const inherited = (n) => (ctx.platform === 'win32' && ctx.env[n] ? toPosix(ctx.env[n]) : ctx.env[n]);
+    const bound = (n) => c.env?.[n] ?? (Object.hasOwn(ctx.vars, n) || ctx.unknownVars.has(n) || ctx.pickUnknown.has(n) || ctx.srcChanged.has(n) ? `$${n}` : inherited(n));
     const named = [bound('GIT_WORK_TREE')];
-    let gitDir = bound('GIT_DIR') !== undefined;
+    let gitDir = bound('GIT_DIR');
     for (const [k, a] of globals.entries()) {
       const [, opt, glued] = /^(--work-tree|--git-dir)(?:=(.*))?$/s.exec(a) ?? []; // (git reads core.worktree from the repository's own config file only: `-c core.worktree=DIR` moves nothing)
-      if (opt === '--git-dir') gitDir = true;
+      if (opt === '--git-dir') gitDir = glued ?? globals[k + 1] ?? '';
       else if (opt === '--work-tree') named.push(glued ?? globals[k + 1] ?? '');
     }
     const trees = [];
     let unknown = false;
+    // the folders a value names, seen from the command's own; null when it is only known at run time
+    const folders = (v) => {
+      const e = expandRefs(v, ctx);
+      if (!e || /[$`(){}\\*?[]/.test(e) || (e.startsWith('~') && !isAbs(e))) return null;
+      return ds.map((d) => (isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e)));
+    };
     for (const v of named) {
       if (v === undefined) continue;
-      const e = expandRefs(v, ctx);
-      if (!e || /[$`(){}\\*?[]/.test(e) || (e.startsWith('~') && !isAbs(e))) unknown = true;
-      else for (const d of ds) trees.push(isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e));
+      const to = folders(v);
+      if (to === null) unknown = true; else trees.push(...to);
     }
-    if (gitDir && !trees.length) trees.push(...ds);
+    // Why: with a git directory and no work tree named, the directory's own config may name the tree (core.worktree)
+    if (gitDir !== undefined && named.every((v) => v === undefined)) {
+      const at = folders(gitDir);
+      if (at === null || unique(at).some((g) => mayMoveRoot(gitDirConfigs(g, true, ctx)))) unknown = true;
+    }
+    if (gitDir !== undefined && !trees.length) trees.push(...ds);
     // (a tree only known at run time may be any folder above a link target's)
     if (unknown) for (const h of ctx.holders) for (let d = posix.dirname(h); !trees.includes(d); d = posix.dirname(d)) trees.push(d);
     return { trees: unique(trees), unknown };

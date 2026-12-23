@@ -436,10 +436,11 @@ function sudoChdir(argv, end, shortVal, longVal) {
 }
 
 // Why: two wrapper folders apply one after the other: an absolute one replaces the first, a plain relative literal goes below it, anything else is unknown (#1760)
+// (a Windows drive path or a backslash is unknown too: the parser is not told the platform, which decides whether `D:/x` is absolute)
 function nestedChdir(outer, inner) {
   if (typeof inner !== 'string') return null;
   if (outer === undefined || inner.startsWith('/')) return inner;
-  if (typeof outer !== 'string' || !inner || inner.startsWith('~') || /[$`*?[\]{}]/.test(inner) || inner.split('/').includes('..')) return null;
+  if (typeof outer !== 'string' || !inner || inner.startsWith('~') || /^[A-Za-z]:|[$`*?[\]{}\\]/.test(inner) || inner.split('/').includes('..')) return null;
   return `${outer.replace(/\/+$/, '')}/${inner}`;
 }
 
