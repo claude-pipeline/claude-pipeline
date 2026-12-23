@@ -3074,6 +3074,8 @@ test('#1722 git rm reads a variable or un-normalised path before a wildcard, `?`
     'git --icase-pathspecs rm -r "$HOME/claude-memory/.SETUP"', 'git rm -r ":(icase)$HOME/claude-memory/.SETUP"', 'git --glob-pathspecs --icase-pathspecs rm -r .SETUP', 'git --noglob-pathspecs --icase-pathspecs rm -r .SETUP',
     'GIT_ICASE_PATHSPECS=1 git rm -r .SETUP', 'export GIT_ICASE_PATHSPECS=1 && git rm -r .SETUP', 'env GIT_ICASE_PATHSPECS=1 git rm -r .SETUP', 'GIT_ICASE_PATHSPECS=1; export GIT_ICASE_PATHSPECS; git rm -r .SETUP',
     'git rm "$PWD/*.sh"', 'git rm "${PWD}/*.sh"', 'git -C home rm "$PWD/*.sh"', // $PWD is the shell's folder, not -C's
+    // PR #1766: the brackets and escapes a variable brings in are read after it is expanded
+    "P='*syn[c\\]].sh'; git rm \"$P\"", "P='*\\.sh'; git rm \"$P\"", "P='*syn[!\\]].sh'; git rm -- \"${P}\"", "P='memory-syn[c\\]].sh'; git rm \":(glob).setup/$P\"",
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'git rm "$HOME/other/*.sh"', "git rm 'a?b.md'", "git rm '[ab].md'", "git rm '*\\.sh'", 'git --icase-pathspecs rm -r .SETUP', 'GIT_ICASE_PATHSPECS=1 git rm -r .SETUP',
@@ -3082,7 +3084,7 @@ test('#1722 git rm reads a variable or un-normalised path before a wildcard, `?`
     "git rm 'notes?.md'", "git rm 'notes/[ab]?.sh'", "git rm 'notes\\.md'", 'git rm "$HOME/claude-memory/notes/*.sh"', // cannot reach the script
     'git rm -r .SETUP', 'git --icase-pathspecs rm -r readme', 'git --icase-pathspecs rm NOTES.md', // without the switch another name; with it, only the name it spells in another case
     "git rm -r '\\.setup'", 'git rm "$PWD/notes/*.sh"', // an escape makes a pattern, which names files, never a folder
-    "git rm --cached '.setup?memory-sync.sh'", "git rm 'notes/[a\\]].md'",
+    "git rm --cached '.setup?memory-sync.sh'", "git rm 'notes/[a\\]].md'", "P='notes/[a\\]].md'; git rm \"$P\"",
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // PR #1766 R1-B1: the variable already exported before the line runs counts as the switch does
   assert.equal(bash('git rm -r .SETUP', { ...fake, env: { GIT_ICASE_PATHSPECS: '1' } }), 'deny');

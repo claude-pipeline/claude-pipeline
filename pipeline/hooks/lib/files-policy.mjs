@@ -8065,8 +8065,8 @@ function evaluateBashForFilesFrame(command, opts) {
   const PWD_HEAD = /^\$(?:PWD|\{PWD\})(?=\/|$)/;
   // (#1766: inside a bracket `\]` is a member and a first `]` is literal, so each complete bracket is read as `?` (broader) before the escapes go; group 1 is its closing `]`, optional so the scan never goes back)
   const GIT_BRACKET = /\\[^]|\[[!^]?\]?(?:\[:[a-z]*:\]|\\[^]|[^\\\]])*(\])?/g;
-  const readReaches = (word, from, anyCase, glob) => {
-    const plain = word.replace(GIT_BRACKET, (x, close) => (close ? '?' : x)).replace(/\\(.)/g, '$1');
+  const readReaches = (word, from, anyCase, glob) => [word, expandKeepingBackslash(word, ctx)].some((written) => { // (PR #1766: and as the variables hold it: their `\]` and `\.` are git's to read too)
+    const plain = written.replace(GIT_BRACKET, (x, close) => (close ? '?' : x)).replace(/\\(.)/g, '$1');
     const flat = (x) => (glob ? x : x.replace(/\//g, '\x01'));
     const targets = (anyCase ? [...ctx.roots, ...ctx.holders] : ctx.roots).map(flat);
     return from.some((d) => (PWD_HEAD.test(plain) ? unique([d, ...dirs]) : [d]).some((pwd) => {
@@ -8075,7 +8075,7 @@ function evaluateBashForFilesFrame(command, opts) {
       const re = globToRe(flat(trimSlashes(isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e))), ctx.ci || anyCase);
       return targets.some((t) => re.test(t));
     }));
-  };
+  });
   const pathspecReaches = ({ magic, rest }, ds, anyCase) => {
     if (!magic) return m.pathHit(rest, ds, 'holder') || wholeReaches(rest.replace(/\*+/g, '**'), ds) || readReaches(rest, ds, anyCase, false); // (git's `*` crosses `/`)
     if (magic.has('exclude')) return false;
@@ -8086,7 +8086,7 @@ function evaluateBashForFilesFrame(command, opts) {
     // (the later looks: a glob that reaches the linked script itself, `:(glob).setup/**`, names no holder)
     return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
       || (!magic.has('glob') && wholeReaches(p, from))
-      || ((anyCase || magic.has('icase') || !magic.has('glob') || rest.includes('\\')) && readReaches(rest || '.', from, anyCase || magic.has('icase'), magic.has('glob')));
+      || ((anyCase || magic.has('icase') || !magic.has('glob') || mayHoldBackslash(rest, ctx)) && readReaches(rest || '.', from, anyCase || magic.has('icase'), magic.has('glob')));
   };
   // #1694 #1724: `git mv` / `git rm` with -n / --dry-run only report. A SURE preview only: of -n, --dry-run and --no-dry-run (short clusters and git's abbreviations count; a shortened --no- is read as the last) the last one
   // wins; a path after `--` / `--end-of-options` and the value of --pathspec-from-file are no options; and no word before those may turn into --no-dry-run when it runs: a variable or substitution (but a literal `$HOME/`),
