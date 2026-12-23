@@ -3843,7 +3843,7 @@ function splitOperands(argv, name, clusterTarget = false) {
     if (a === '--') { pos.push(...args.slice(i + 1)); break; }
     if (sure) {
       const kind = installOption(a, args[i + 1]);
-      if (kind === 'value') { values.push(args[++i]); continue; }
+      if (kind === 'value') { if (!a.startsWith('--') && a.includes('T')) noTarget = true; values.push(args[++i]); continue; } // (`-Tm 644` holds -T too)
       sure = kind === 'flag';
     }
     if (a === '-t' || a === '--target-directory') { target = args[++i]; continue; }
@@ -8065,10 +8065,10 @@ function evaluateBashForFilesFrame(command, opts) {
     return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
       || (!magic.has('glob') && wholeReaches(p, from));
   };
-  // #1709: git mv without -f never overwrites an existing file. The whole typed line is one plain `git mv` (no global option, quote, variable, separator or force flag, and no word that starts with a wildcard, which may
-  // expand to a file named -f): then a wildcard landing is judged without the linked scripts that are plain files directly in DEST now. Reading the disk is safe here: the file that must still exist is itself protected,
+  // #1709: git mv without -f never overwrites an existing file. The whole typed line is one plain `git mv` (no global option, quote, variable, separator or force flag, and before `--` no word that starts with a wildcard,
+  // which may expand to a file named -f; after `--` git reads every word as a path): then a wildcard landing is judged without the linked scripts that are plain files directly in DEST now. Reading the disk is safe here: the file that must still exist is itself protected,
   // the guard refuses its removal, and nothing else is on the line. A missing script, a folder and everything else protected stay in the roots.
-  const PLAIN_GIT_MV = /^[ \t]*git[ \t]+mv(?:[ \t]+(?:-[knv]+|--verbose|--dry-run|--|(?:[A-Za-z0-9_./]|~\/)[A-Za-z0-9_./*?+@%,-]*))+[ \t]*$/;
+  const PLAIN_GIT_MV = /^[ \t]*git[ \t]+mv(?:[ \t]+(?:-[knv]+|--verbose|--dry-run|(?:[A-Za-z0-9_./]|~\/)[A-Za-z0-9_./*?+@%,-]*))*(?:[ \t]+--(?:[ \t]+(?:[A-Za-z0-9_./*?]|~\/)[A-Za-z0-9_./*?+@%,-]*)+)?[ \t]*$/;
   const unforcedMatchers = (c, dest) => {
     const { ds, unknown } = dirsOf(c);
     if (opts.typedLine !== true || ctx.shell === 'powershell' || unknown || ds.length !== 1 || !PLAIN_GIT_MV.test(raw)) return m;

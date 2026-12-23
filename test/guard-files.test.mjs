@@ -3024,6 +3024,8 @@ test('#1702 the value of install -g / -o / -m is no source; a word that may be o
     'install -g $G deploy/', // a run-time value may hold more words
     'cp -g deploy README.md .', // cp has no -g that takes a word
     'install -g deploy deploy/*', 'install -g deploy deploy/j*', // one wildcard operand expands to sources and a destination
+    // R1-B1 (#1770): -T in a cluster that ends in an option with a value still makes `deploy` the file to write, not a folder to write into
+    'install -T -m 644 README.md deploy', 'install -Tm 644 README.md deploy', 'install -Tg staff README.md deploy', 'install -To root README.md deploy',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // BSD install's -D and -T take a value (-D destdir, -T tags), so after one `-g` may be that value and `deploy` a source
   for (const cmd of ['install -D -g deploy README.md .', 'install -T -g deploy README.md .', 'install -Dm 644 -g deploy README.md .']) assert.equal(bash(cmd, { ...MAC, ...fake }), 'deny', `macOS: ${cmd}`);
@@ -3065,11 +3067,13 @@ test('#1709 a plain unforced git mv of a wildcard into the folder of an existing
   for (const cmd of [
     'git mv staging/*.sh .setup/', 'git mv -k staging/*.sh .setup', 'git mv staging/a.sh staging/*.sh .setup/', 'git mv -v -n --verbose --dry-run -- staging/memory-* .setup/',
     'git mv staging/*.sh ~/claude-memory/.setup/', `git mv staging/?.sh ${M}/.setup/`,
+    'git mv -- *.sh .setup/', 'git mv -k -- ?.sh .setup/', // R1-B5 (#1770): after `--` git reads every word as a path, so a leading wildcard is no option
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   for (const cmd of [
     'git mv -f staging/*.sh .setup/', 'git mv -kf staging/*.sh .setup/', 'git mv --force staging/*.sh .setup/', 'git mv --forc staging/*.sh .setup/', 'git mv staging/*.sh .setup/ -f',
     'git mv $OPTS staging/*.sh .setup/', 'git mv *.sh .setup/', 'git mv ?f staging/*.sh .setup/', 'git mv "staging/$F" .setup/', // a word that may be -f
     'git mv staging/memory-sync.sh .setup/', 'git mv staging/*.sh staging/memory-sync.sh .setup/', // a name written out stays refused
+    'git mv *.sh -- .setup/', 'git mv -f -- *.sh .setup/', 'git mv -- *.sh .setup/ && true',
     'git mv staging/*.sh .setup/ && true', './x.sh; git mv staging/*.sh .setup/', 'git mv staging/*.sh .setup/\ntrue', 'git -C . mv staging/*.sh .setup/', // not one plain git mv alone on the line
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   const plain = 'git mv staging/*.sh .setup/';
