@@ -2436,6 +2436,10 @@ test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped q
     `rg -w 'let' ${P} || true`, `rg -w 'let' ${P} | awk -F: '{print $1}' | sort | uniq -c`, `grep 'local' -ri ${P} | sed -n '1,40p'`, `rg -w 'let' ${P} | node -e 'process.stdin.pipe(process.stdout)'`,
     // (#1672: an escaped quote inside a double-quoted search word is part of the word; the `<<` stays inside the quoted span)
     `rg -F -e 'let' -e "<<\\"EOF" ${P}`, `rg -F -e 'let' -e \\" ${P}`,
+    // (R1-B1: a closed ANSI-C search word holding `<<` is one quoted span, read with its backslash escapes)
+    `rg -F -e 'let' -e $'\\t<<' ${P}`, `rg -F -e 'let' -e $'a\\'<<' ${P}`,
+    // (the escaped quote does not end the ANSI-C body: ` <<EOF` is part of rg's search word, as the shell reads it)
+    `rg -e $'\\' <<EOF' -e 'let' ${P} | awk 1`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `eval 'let' x=1; cat ${P}`, `rg -w 'let' ${P}; eval 'let' x=1`, `rg -w 'let' ${P} | bash -c 'l''et x=1'`, `rg 'let' ${P} && sh -c "integer n=y"`, `rg -w 'let' ${P}; eval 'typeset' -i n=y`,
@@ -2446,6 +2450,8 @@ test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped q
     `rg -w 'let' ${P} | awk 1 <<EOF`,
     // (#1672: the escaped quote no longer swallows a following evaluator; an ANSI-C quote cannot be scanned, so it fails closed)
     `rg -F -e "<<\\"EOF" ${P}; eval 'let' x=1`, `rg $'\\'' -e 'let' ${P} | awk 1 <<EOF`,
+    // (R1-B1: an unterminated ANSI-C body or a `$$'` opener keeps the scan null, so the whole-line look stays)
+    `rg -F -e 'let' -e $'<< ${P}`, `rg -F -e 'let' -e $$'<<' ${P}`,
   ]) {
     const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
     assert.equal(r.decision, 'deny', cmd);
