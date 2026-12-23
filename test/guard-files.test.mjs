@@ -2709,9 +2709,11 @@ test('#1605 git mv (and git rm) of the folder of a link target is refused; git a
     'git rm -r --cached --no-cached .setup', // the last of the two decides: this one deletes the files
     'git mv -f staging/memory-sync.sh .setup/', // lands as .setup/memory-sync.sh, the protected script
     'git mv staging/memory-sync.sh .setup', 'git mv a.sh staging/memory-sync.sh .setup/', 'git mv x/.setup .',
+    'git mv -f staging/*.sh .setup/', 'git mv -f staging/* .setup/', 'git mv -f staging/memory-*.sh .setup', // a glob source can expand to the protected name
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'git mv notes old-notes', 'git mv home/a.md home/b.md', 'git mv notes .setup/', // an unrelated folder; a file INTO the holder only lands there
+    'git mv notes/*.md .setup/', 'git mv notes/* .', 'git mv notes/* archive/', // a glob that cannot name the script, or lands elsewhere
     'git add .', 'git add .setup', 'git status', 'git diff -- .setup', 'git rm notes.md', 'git rm -r --cached .setup', 'git rm -r --no-cached --cached .setup', // --cached leaves the files on disk
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });

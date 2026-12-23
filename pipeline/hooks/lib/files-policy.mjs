@@ -7730,8 +7730,9 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = pos[pos.length - 1];
     if (srcs.some((w) => m.pathHit(w, ds, 'holder'))) return true;
     if (dest === undefined) return false;
-    const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..' && !/[*?[]/.test(b)).map((b) => `${trimSlashes(dest)}/${b}`);
-    return [dest, ...lands].some((w) => m.rawHit(w, ds) || m.pathHit(w, ds)) || lands.some((w) => m.pathHit(w, ds, 'holder'));
+    const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..').map((b) => `${trimSlashes(dest)}/${b}`);
+    // (a glob landing may expand to the script's name, so it is judged as written; not as a holder: `git mv notes/* .` would match the holder folder itself)
+    return [dest, ...lands].some((w) => m.rawHit(w, ds) || m.pathHit(w, ds)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'));
   };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
