@@ -2689,6 +2689,21 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   assert.equal(bash('npm ci', { ...nm, cwd: '/home/u/other' }), 'allow', 'npm ci elsewhere');
 });
 
+// #1710: failure caught = a wildcard word was never read through a symlinked folder, so `rm <link>/.setup/*.sh` or a `git mv -f` into `<link>/.setup/` removed or replaced a linked script the exact path refuses.
+test('#1710 a wildcard path through a symlinked folder is judged at the folder it really is', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const links = { [`${S}/memory-sync.sh`]: `${M}/.setup/memory-sync.sh`, '/home/u/link': M, '/home/u/a[1]': M };
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory', 'link', 'a[1]'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => links[p] ?? null };
+  assert.equal(bash('rm /home/u/link/.setup/memory-sync.sh', fake), 'deny', 'control: the exact path through the link');
+  for (const cmd of ['rm /home/u/link/.setup/*.sh', 'git mv -f staging/*.sh /home/u/link/.setup/', 'cd /home/u/link/.setup && rm *.sh', 'rm -rf /home/u/link/.set*', 'rm /home/u/a[1]/.setup/memory-sync.sh']) {
+    assert.equal(bash(cmd, fake), 'deny', cmd);
+  }
+  for (const cmd of ['rm /home/u/link/home/*.md', 'ls /home/u/link/.setup/*.sh', 'rm /home/u/link/.setup/*.txt']) {
+    assert.equal(bash(cmd, fake), 'allow', cmd);
+  }
+});
+
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
 // treated the hook as allowing. A clock that jumps past the deadline at the first link check must end the evaluation in the fail-closed "took too long" denial, with no further link check.
 test('#1598 the link-target walk polls the evaluation deadline between link checks: a deadline passing mid-walk denies (never allows) and the walk stops reading', () => {

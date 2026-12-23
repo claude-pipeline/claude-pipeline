@@ -1831,11 +1831,12 @@ function makeMatchers(ctx) {
   // An ancestor dir named exactly in a Windows-style command (backslashes are lost from argv, so read the raw text).
   const ancestorRaw = (text) => !!text && refVariants(String(text), ctx).some((v) => ancRes.some((re) => re.test(v)));
 
-  const globHit = (g) => {
+  // (`named: false`, #1710: a reading that exists only because a folder is a link. The `.review` spelling rule is about what the line wrote; through another name, hitReviewGlob judges by the entries really matched, #111)
+  const globHit = (g, named = true) => {
     const star = g.search(/[*?[]/);
     const lit = g.slice(0, g.lastIndexOf('/', star) + 1) || '/';
     if (ctx.hit(lit)) return true;
-    if (reviewGlob(g) || transcriptGlob(g) || configDirGlob(g)) return true;
+    if ((named && reviewGlob(g)) || transcriptGlob(g) || configDirGlob(g)) return true;
     if (ctx.hitReviewGlob(g)) return true; // (#111: the same glob through another name for the review folder)
     // a glob that can match a protected root or anything inside one (~/.claude/skills/*/SKILL.md, ~/.c*/pipeline/x) ...
     if (ctx.roots.some((r) => globReaches(g, r, ctx.ci))) return true;
@@ -1850,6 +1851,20 @@ function makeMatchers(ctx) {
   // exactly an ancestor dir when `withAncestors`). Catches what the textual scan cannot: `..` segments and relative
   // paths after `cd`.
   const realMemoPath = new Map(); // (R6-F4: the real reading of an absolute word, once per word)
+  const realOf = (p) => {
+    let rl = realMemoPath.get(p);
+    if (rl === undefined) { checkDeadline(ctx.budget); rl = realResolve(p, ctx.api, 0, ctx.budget); realMemoPath.set(p, rl); } // (#1033: the clock is read before each lookup of a word)
+    return rl;
+  };
+  // #1710: a wildcard path has no real location of its own: the folder before its first wildcard segment is resolved and the rest joined back on. The literal reading stays too (a real folder may be named `a[1]`, and be a link).
+  const realReadings = (p) => {
+    const star = p.search(/[*?[]/);
+    if (star < 0) return [realOf(p)];
+    const cut = p.lastIndexOf('/', star);
+    let dir = p.slice(0, cut) || '/';
+    if (/^[A-Za-z]:$/.test(dir)) dir += '/';
+    return [pathsFor().join(realOf(dir), p.slice(cut + 1)), realOf(p)];
+  };
   const pathHit = (tok, dirs, withAncestors = true, plausible = null) => {
     let parts = [tok];
     if (tok.startsWith('-')) {
@@ -1870,21 +1885,20 @@ function makeMatchers(ctx) {
           const full = isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e);
           // R5-F5 (#288): a `..` after a symlink is the physical parent of the link's target (`/tmp/link/../.claude/x`), which the lexical join above has already dropped: the physical reading is judged too
           const fulls = [full];
+          const linked = new Set(); // (#1710: the readings of a wildcard word that only its folder's real location gives)
+          const add = (p) => !fulls.includes(p) && fulls.push(p) > 0;
+          const through = (p) => { for (const r of realReadings(p)) if (add(r) && /[*?[]/.test(e)) linked.add(r); };
           if (/(?:^|\/)\.\.(?:\/|$)/.test(e)) {
             checkDeadline(ctx.budget); // (#1033: the clock is read before each lookup of a word)
             const ph = physicalDots(isAbs(e) ? e : `${trimSlashes(d)}/${e}`, ctx.api);
-            if (ph !== null && ph !== full) fulls.push(ph, realResolve(ph, ctx.api, 0, ctx.budget));
+            if (ph !== null && ph !== full) { add(ph); add(realOf(ph)); through(ph); }
           }
-          if (!/[*?[]/.test(e)) {
-            // R6-F4 / R7-B2: a word that reaches a protected place through a symlink (`/tmp/link/settings.json`, the link being the home directory; `cp x s` from /tmp with s a link to a protected file) is read the way the
-            // kernel resolves it too: `full` is already absolute whether the word was written absolute or joined to a directory, so this holds for every glob-free reading
-            let rl = realMemoPath.get(full);
-            if (rl === undefined) { checkDeadline(ctx.budget); rl = realResolve(full, ctx.api, 0, ctx.budget); realMemoPath.set(full, rl); } // (#1033: the clock is read before each lookup of a word)
-            if (rl !== full && !fulls.includes(rl)) fulls.push(rl);
-          }
+          // R6-F4 / R7-B2: a word that reaches a protected place through a symlink (`/tmp/link/settings.json`, the link being the home directory; `cp x s` from /tmp with s a link to a protected file) is read the way the
+          // kernel resolves it too: `full` is already absolute whether the word was written absolute or joined to a directory, so this holds for every reading
+          through(full);
           for (const fl of fulls) {
             // (R3-B3: 'holder' is asked ONLY of what a command moves or removes: the folder that holds a link target, or a glob that can match one; no other word counts as naming it)
-            if (/[*?[]/.test(fl) ? (withAncestors === 'holder' ? holderGlob(fl) : globHit(fl)) : (ctx.hit(fl) || (withAncestors === 'holder' ? ctx.hitHolder(fl) : withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e))) return true;
+            if (/[*?[]/.test(fl) ? (withAncestors === 'holder' ? holderGlob(fl) : globHit(fl, !linked.has(fl))) : (ctx.hit(fl) || (withAncestors === 'holder' ? ctx.hitHolder(fl) : withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e))) return true;
           }
         }
       }
