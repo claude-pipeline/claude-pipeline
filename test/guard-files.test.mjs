@@ -2758,6 +2758,7 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a --delete .setup/ /tmp/backup/', // the holder is only read
     'rsync -a /tmp/notes.md .setup/', // one plain file that is not the protected name
     'rsync -a /tmp/backup .setup/', // lands as .setup/backup
+    'rsync -rt /tmp/src/ /tmp/other/', // (to rsync, -t keeps the times: no target directory)
     'rsync -a .setup/ /tmp/out/', 'rsync -a /tmp/src/ /tmp/other/', `rsync -a /tmp/src/ ${M}/home/`, // the holder is only read, or not the destination
     'rsync -an /tmp/src/ .setup/', 'rsync -a --dry-run /tmp/src/ .setup/', 'rsync -a /tmp/src/ .setup/ -n', // previews
     'cd /tmp/staging && rsync -a /tmp/template/ ./', // the sync runs in the folder the cd moved to
@@ -2784,6 +2785,7 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a backup: .setup/', 'rsync -a h::mod/ .setup/', // nothing after the host: the folder's contents
     'rsync -a h::mod .setup/', 'rsync -a rsync://h/mod .setup/', // a module named bare is a folder
     'rsync -a "$HOST:report.txt" .setup/', // (a host only known at run time stays refused)
+    'rsync -a h:report.txt :memory-sync.sh .setup/', 'rsync -a h:report.txt : .setup/', 'rsync -a h::m/a ::m/memory-sync.sh .setup/', // a later source may leave the host out
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'rsync -a backup:report.txt .setup/', 'rsync -a .setup/memory-sync.sh backup:', // another name; the script is only read
@@ -2841,6 +2843,14 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp $OPTS backup/job* .', 'cp "${OPTS[@]}" backup/job* .', // an option only known at run time may be -r
   ]) assert.equal(bash(cmd, jobs), 'deny', cmd);
   for (const cmd of ['cp -r /tmp/x/claude-mem* ~/', 'rsync -a /tmp/x/claude-mem* ~/']) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // R2-B1 of #1726: failure caught = GNU's `-rt DIR` (the target directory, inside a cluster) was read as no target, so the copy was checked backwards
+  assert.equal(bash('cp -rt . backup/job*', jobs), 'deny', 'cp -rt . backup/job*');
+  for (const cmd of [
+    'cp -at .setup/ staging/memory-sync.sh', 'cp -rt.setup/ staging/*', 'install -Dt .setup/ staging/*', 'mv -ft .setup/ staging/*',
+    'mv -ft /tmp/out .setup', // GNU moves the holder away
+    'cp -rt /tmp/backup/. .setup/', // (macOS has no -t: the reading without it stays judged)
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of ['cp -rt /tmp/out/ staging/*', 'cp -rt .setup/ /tmp/notes.md']) assert.equal(bash(cmd, fake), 'allow', cmd);
   for (const cmd of [
     'cp backup/job* .', 'mv backup/job* .', 'git mv backup/job* .', 'install backup/job* .', // none of these merges a folder into an existing one
     'cp -r backup/doc* .', // cannot name the holder

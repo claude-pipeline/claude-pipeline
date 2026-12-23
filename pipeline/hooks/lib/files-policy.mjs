@@ -3763,19 +3763,28 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
 // `sources` are the other words; copying SRC into a directory writes DIR/basename(SRC), which matters when that
 // lands on a protected path (cp -a /tmp/backup/.claude ~/).
 function destsOf(argv, name) {
-  return splitOperands(argv, name).written;
+  return operandReadings(argv, name).flatMap((r) => r.written);
+}
+// R2-B1 (#1726): GNU cp / mv / install / ln read a `t` inside a cluster (`cp -rt DIR`, `-rtDIR`) as the target directory; BSD / macOS has no -t. Where the two differ, BOTH readings are judged. (To rsync, -t is --times.)
+const CLUSTER_TARGET = new Set(['cp', 'mv', 'install', 'ln']);
+// the word a mover only receives into, which no check of what it moves reads: none when the two readings differ
+const onlyDest = (argv, name) => { const [r, other] = operandReadings(argv, name); return other ? undefined : r.written[0]; };
+function operandReadings(argv, name) {
+  const r = splitOperands(argv, name, CLUSTER_TARGET.has(name));
+  return r.clustered ? [r, splitOperands(argv, name)] : [r];
 }
 // R1-B2 (#1726): the path an rsync source on another machine names: `host:path`, `user@host:path`, `host::module/path` (a colon before the first slash, an `[IPv6]` host included) and `rsync://host/path` write the path's
 // name, never the host's; nothing after the host is that folder's contents, and a module named bare (`host::module`) is a folder too: read with a trailing slash, its name still judged. (To cp / mv / install `a:b` is a
 // file name.) Readers judge it BESIDE the word as written, so it only ever adds a refusal (`$HOST:x`).
-const RSYNC_REMOTE = /^(?:rsync:\/\/[^/]*\/?|(?:[^/:[]*\[[^\]/]*\]|[^/:]+):(?::(?:[^/]*\/)?)?)/;
-const RSYNC_BARE_MODULE = /^(?:rsync:\/\/[^/]*\/|(?:[^/:[]*\[[^\]/]*\]|[^/:[]+)::)[^/]+$/i;
+const RSYNC_REMOTE = /^(?:rsync:\/\/[^/]*\/?|(?:[^/:[]*\[[^\]/]*\]|[^/:]*):(?::(?:[^/]*\/)?)?)/; // (an empty host: rsync lets a later source leave it out, `h:a :b`)
+const RSYNC_BARE_MODULE = /^(?:rsync:\/\/[^/]*\/|(?:[^/:[]*\[[^\]/]*\]|[^/:[]*)::)[^/]+$/i;
 const remoteSource = (s) => (RSYNC_REMOTE.test(s) ? `${s.replace(RSYNC_REMOTE, '') || './'}${RSYNC_BARE_MODULE.test(s) ? '/' : ''}` : s);
 // (R4 #288: the same split, with the sources too: rsync --remove-source-files deletes them)
-function splitOperands(argv, name) {
+function splitOperands(argv, name, clusterTarget = false) {
   const args = argv.slice(1);
   const pos = [];
   let target = null;
+  let clustered = false; // (a target was read from inside a cluster)
   let noTarget = false; // (#457: -T / --no-target-directory, GNU cp and install: the destination IS the copy, a folder source lands as its contents)
   const dirMode = name === 'install' && args.some((a) => a === '-d' || a === '--directory');
   for (let i = 0; i < args.length; i++) {
@@ -3786,7 +3795,9 @@ function splitOperands(argv, name) {
     if (/^-t.+/.test(a) && !a.startsWith('--')) { target = a.slice(2); continue; }
     if (a === '--no-target-directory') noTarget = true;
     else if (a.length > 1 && a[0] === '-' && a[1] !== '-') { // (a short cluster, read up to its first letter that takes a value: -t DIR, -S SUFFIX, install's -m MODE / -o OWNER / -g GROUP)
-      for (let j = 1; j < a.length && !'tSmog'.includes(a[j]); j++) if (a[j] === 'T') noTarget = true;
+      let j = 1;
+      for (; j < a.length && !'tSmog'.includes(a[j]); j++) if (a[j] === 'T') noTarget = true;
+      if (clusterTarget && a[j] === 't') { target = a.slice(j + 1) || args[++i]; clustered = true; continue; }
     }
     if (a.length > 1 && a.startsWith('-')) continue;
     pos.push(a);
@@ -3799,7 +3810,7 @@ function splitOperands(argv, name) {
     const b = posix.basename(trimSlashes(s));
     if (b && b !== '.' && b !== '..' && !/[*?[]/.test(b)) written.push(`${trimSlashes(d)}/${b}`);
   }
-  return { written, dests, sources, noTarget };
+  return { written, dests, sources, noTarget, clustered };
 }
 
 // R1-B3 / R1-B2 (#300): rsync's own reading of its words (splitOperands is cp's: it takes `--exclude VALUE` / `--timeout 30` for operands and `-t` for a target directory). The options that take a
@@ -7769,10 +7780,9 @@ function evaluateBashForFilesFrame(command, opts) {
   });
   const landsInHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
-    const r = splitOperands(wordsOf(c), name);
     const { ds } = dirsOf(c);
     const merges = name === 'cp' && cpRecurses(c);
-    return r.dests.some((d) => landsOnTarget(d, r.sources, ds, merges));
+    return operandReadings(wordsOf(c), name).some((r) => r.dests.some((d) => landsOnTarget(d, r.sources, ds, merges)));
   };
   // #300: a CONTENTS merge into home or a parent of it (`rsync -a /tmp/x/ ~/`, `cp -a /tmp/x/. ~/`, `cp /tmp/x/.* ~/`) writes what the source holds (a `.claude/settings.json` staged there included) straight into the protected tree, and
   // destsOf cannot see it: it writes DIR/basename(SRC) and skips a basename of `.` or a glob. The sources that are a contents form: an rsync source with a trailing slash, a source whose basename is `.` or a glob that starts with a dot
@@ -7791,10 +7801,11 @@ function evaluateBashForFilesFrame(command, opts) {
       return b === '.' || (ds !== null && b === '..') || /^\.[^/]*[*?[]/.test(b);
     });
     if (name !== 'rsync') {
-      const r = splitOperands(words, name);
-      // #457: cp / install -T (--no-target-directory) copy the CONTENTS of a folder source onto the destination: `cp -rT /tmp/x ~` writes the staged protected files over the real ones, whatever the source is called
-      if (r.noTarget && (name === 'cp' || name === 'install') && r.dests.some(hit)) return true;
-      return contents(r.dests, r.sources.map((s) => (RUNTIME_PART.test(s) ? expandRefs(s, ctx) : s))); // (R1-B4: the source as the shell will pass it)
+      return operandReadings(words, name).some((r) => {
+        // #457: cp / install -T (--no-target-directory) copy the CONTENTS of a folder source onto the destination: `cp -rT /tmp/x ~` writes the staged protected files over the real ones, whatever the source is called
+        if (r.noTarget && (name === 'cp' || name === 'install') && r.dests.some(hit)) return true;
+        return contents(r.dests, r.sources.map((s) => (RUNTIME_PART.test(s) ? expandRefs(s, ctx) : s))); // (R1-B4: the source as the shell will pass it)
+      });
     }
     // R3-F1: bash and zsh read a changed unquoted word differently; each reading that is no dry run is judged, and either one finding a contents merge counts
     return [true, false].some((split) => {
@@ -7837,7 +7848,7 @@ function evaluateBashForFilesFrame(command, opts) {
       }
       if (implicitCwd(c, name) && homeWord('.', wd.ds, name, wd.unknown)) return true;
       // (mv / ln INTO home or a parent writes DIR/basename(SRC), judged below like cp; what they move or link away is a source)
-      const dest = MOVERS.has(name) ? destsOf(wordsOf(c), name)[0] : undefined;
+      const dest = MOVERS.has(name) ? onlyDest(wordsOf(c), name) : undefined;
       return operandsOf(c).some((w) => w !== dest && hit(w));
     });
     if (homeWriter) return deny(`${baseOf(homeWriter.argv[0])} is given the home directory or a directory above it, which holds the protected pipeline files, and is not a read-only command (${PROTECTED_MSG})`);
@@ -7889,7 +7900,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // R3-B3: the folder that holds a link target is named only by what is moved or removed: rm / rmdir operands and mv sources (a destination folder only receives)
   const movesHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || !(name === 'rm' || name === 'rmdir' || name === 'mv')) return false;
-    const dest = name === 'mv' ? destsOf(wordsOf(c), name)[0] : undefined;
+    const dest = name === 'mv' ? onlyDest(wordsOf(c), name) : undefined;
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, dirs, 'holder'));
   };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
@@ -7898,14 +7909,15 @@ function evaluateBashForFilesFrame(command, opts) {
   // (`cd /tmp/staging && cp -a /tmp/template/. .` is no copy into the repo the session started in). (rsync has its own reading of a contents source: rsyncFillsHolder, #1696.)
   const copiesContentsIntoHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || name === 'rsync' || !ctx.holders.length) return false; // (#951: with no link target there is no holder, and reading each path would still spend the expansion budget)
-    const r = splitOperands(wordsOf(c), name);
     const { ds } = dirsOf(c);
-    if (r.written.slice(r.dests.length).some((l) => m.pathHit(l, ds, 'holder'))) return true;
-    if (!r.dests.some((d) => m.pathHit(d, ds, 'holder'))) return false;
-    return r.noTarget || r.sources.some((src) => {
-      const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
-      const b = posix.basename(trimSlashes(s));
-      return b === '.' || b === '..' || (s.endsWith('/') && ctx.platform === 'darwin');
+    return operandReadings(wordsOf(c), name).some((r) => {
+      if (r.written.slice(r.dests.length).some((l) => m.pathHit(l, ds, 'holder'))) return true;
+      if (!r.dests.some((d) => m.pathHit(d, ds, 'holder'))) return false;
+      return r.noTarget || r.sources.some((src) => {
+        const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
+        const b = posix.basename(trimSlashes(s));
+        return b === '.' || b === '..' || (s.endsWith('/') && ctx.platform === 'darwin');
+      });
     });
   };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
