@@ -2765,6 +2765,64 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
+// #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
+// destination it reports is `.setup/`, which (R3-B3) is no longer judged as a holder. A contents copy (source `/.`, or a trailing slash on macOS, or -T) into a holder, or a folder that holds one, is refused; a copy of one
+// plain file into it, a folder copy that lands as a named subfolder, and a contents copy elsewhere stay open.
+test('#1607 a contents copy (cp -a SRC/. DEST/) into the folder of a link target is refused; a single-file copy into it and unrelated copies stay open', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'cp -a /tmp/backup/. .setup/', // the issue's command, from the repo
+    'cp -a /tmp/backup/. .setup',
+    `cp -a /tmp/backup/. ${M}/.setup/`,
+    `cp -R /tmp/backup/. ${M}`, // a destination that holds the holder
+    'cp -r /tmp/backup/. .setup/',
+    'cp -rT /tmp/backup .setup',
+    'cp -a -t .setup/ /tmp/backup/.',
+    'install -m 644 /tmp/backup/. .setup/',
+    'cp -a /tmp/backup/sub/.. .setup/', // a `..` source is the parent folder's contents
+    'cp -r /tmp/x/.setup .', // a folder named like the holder lands as the holder
+    `cp -r /tmp/x/.setup ${M}/`,
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'cp /tmp/notes.md .setup/', // one plain file that is not the protected name
+    'cp -a /tmp/backup/. /tmp/other/', // a contents copy elsewhere
+    `cp -a /tmp/backup/. ${M}/home/`,
+    'cp -a .setup/. /tmp/backup/', // the holder is only read
+    'cp -r /tmp/backup .setup/', // lands as .setup/backup
+    'cd /tmp/staging && cp -a /tmp/template/. .', // the copy runs in the folder the cd moved to, not in the repo the session started in
+    'cd /tmp/staging && cp -a /tmp/template/. ./',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // a trailing slash on the source is a contents copy on macOS only (BSD cp), as for the home check
+  assert.equal(bash('cp -R /tmp/backup/ .setup/', { ...MAC, ...fake }), 'deny', 'macOS: trailing slash');
+  assert.equal(bash('cp -R /tmp/backup/ .setup/', fake), 'allow', 'Linux: trailing slash');
+});
+
+// #1605: failure caught = `git mv .setup .setup-old` moves the folder that holds a linked script (the scheduled link dangles) but movesHolder only judged commands named rm / rmdir / mv, and this one is named `git`.
+// The sources of a git mv (and the paths of git rm) are judged as for mv; git's own options and other git commands that merely name the folder stay open.
+test('#1605 git mv (and git rm) of the folder of a link target is refused; git add and unrelated git mv stay open', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'git mv .setup .setup-old', // the issue's command, from the repo
+    `git mv ${M}/.setup ${M}/.setup-old`,
+    'git mv -f .setup .setup-old', 'git mv -k -v .setup x', 'git mv -- .setup x', 'git mv x .setup2 .setup /tmp/dir/',
+    'git -C . mv .setup .setup-old', `git -c core.x=y -C ${M} mv .setup x`, 'git --no-pager mv .setup x',
+    'git rm -r .setup', 'git rm -rf .setup',
+    'git rm -r --cached --no-cached .setup', // the last of the two decides: this one deletes the files
+    'git mv -f staging/memory-sync.sh .setup/', // lands as .setup/memory-sync.sh, the protected script
+    'git mv staging/memory-sync.sh .setup', 'git mv a.sh staging/memory-sync.sh .setup/', 'git mv x/.setup .',
+    'git mv -f staging/*.sh .setup/', 'git mv -f staging/* .setup/', 'git mv -f staging/memory-*.sh .setup', // a glob source can expand to the protected name
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'git mv notes old-notes', 'git mv home/a.md home/b.md', 'git mv notes .setup/', // an unrelated folder; a file INTO the holder only lands there
+    'git mv notes/*.md .setup/', 'git mv notes/* .', 'git mv notes/* archive/', // a glob that cannot name the script, or lands elsewhere
+    'git add .', 'git add .setup', 'git status', 'git diff -- .setup', 'git rm notes.md', 'git rm -r --cached .setup', 'git rm -r --no-cached --cached .setup', // --cached leaves the files on disk
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';
