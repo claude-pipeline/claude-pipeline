@@ -35,12 +35,13 @@ export class GitError extends Error {
 
 // interHunkContext/algorithm/indentHeuristic decide where git cuts hunks and which of several equal diffs it prints, so
 // leaving them to user config would let the same change hash differently on two machines. log.showSignature=false keeps
-// a signature verdict out of `git log` / `git show` output we parse.
+// a signature verdict out of `git log` / `git show` output we parse. diff.submodule=short keeps a pointer bump a normal `diff --git`
+// record: `log` / `diff` print a `Submodule …` summary that the diff parser drops.
 const FORCED_CONFIG = [
   '-c', 'core.quotePath=true', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false',
   '-c', 'diff.renames=true', '-c', 'color.ui=false',
   '-c', 'diff.interHunkContext=0', '-c', 'diff.algorithm=myers', '-c', 'diff.indentHeuristic=true',
-  '-c', 'log.showSignature=false',
+  '-c', 'log.showSignature=false', '-c', 'diff.submodule=short',
 ];
 // core.autocrlf is deliberately NOT forced for status / working-tree reads / `diff HEAD`: with Git for Windows' default
 // (autocrlf=true) a CRLF working file is the same content as its LF blob, and forcing false would make isClean() false
