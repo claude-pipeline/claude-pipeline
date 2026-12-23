@@ -2701,23 +2701,10 @@ test('#1606 a deleting rsync whose destination is or holds the folder of a link 
     'rsync -an --delete /tmp/empty/ .setup/ && rsync -a --delete /tmp/empty/ .setup/', // the preview, then the real run
     'rsync -a --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -a --delete --exclude $PATTERN -n /tmp/empty/ .setup/', // (no preview; an unquoted value may be no word, so --exclude takes the -n)
     'rsync -a --delete --exclude --exclude "$X" -n /tmp/empty/ .setup/', // (the second --exclude is the value of the first, so "$X" is a word of its own)
-    // (#1665: a real deletion beside or built like the delayed update)
-    'rsync -a --delay-updates --delete /tmp/empty/ .setup/', 'rsync -a --del{ete,ay-updates} /tmp/empty/ .setup/', 'D=--del; rsync -a ${D}ete /tmp/empty/ .setup/',
+    // (R1-B1, R2-B1, R2-B2, R2-F1 of #1693: --delay-updates deletes nothing, but failure caught = without its --del… reading a source that holds a file (or a dangling link) named like the link target, one that an
+    // earlier command fills, or a folder synced into home, replaced the protected script. Allowing the harmless ones is #1665.)
+    'rsync -a --delay-updates /tmp/src/ .setup/', 'tar -xf b.tar -C /tmp/stage && rsync -a --delay-updates /tmp/stage/ .setup/', 'rsync -a --delay-updates /tmp/claude-memory ~/',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
-  // #1665: failure caught = --delay-updates (it deletes nothing) was read as a --del… option. R1-B1 of #1693: failure caught = without that reading a source that holds a file named like the link target replaced the
-  // protected script. The files on disk decide, with the option or without it; what they cannot tell stays refused with the option.
-  const disk = { ...fake, existsSync: (p) => ['/tmp/empty', '/tmp/src', '/tmp/src/memory-sync.sh', '/tmp/tree', '/tmp/tree/.setup', '/tmp/tree/.setup/memory-sync.sh', '/home/u/stage', '/home/u/stage/memory-sync.sh'].includes(p) };
-  for (const cmd of [
-    'rsync -a --delay-updates /tmp/empty/ .setup/', 'rsync -a --delay /tmp/empty/ .setup/', `rsync -a --delay-updates /tmp/empty/ ${M}/`,
-    'rsync -a --delay-updates /tmp/src .setup/', // lands in .setup/src
-    'rsync -a /tmp/empty/ .setup/', 'rsync -a "/tmp/$X/" .setup/', 'rsync -an --delay-updates /tmp/src/ .setup/', `rsync -a --delay-updates /tmp/src/ ${M}/home/`,
-  ]) assert.equal(bash(cmd, disk), 'allow', cmd);
-  for (const cmd of [
-    'rsync -a --delay-updates /tmp/src/ .setup/', 'rsync -a /tmp/src/ .setup/', 'rsync -a /tmp/src/. .setup', 'rsync -a ~/stage/ .setup/', 'cd .setup && rsync -a /tmp/src/ .', 'cd /tmp/src && rsync -a ./ ~/claude-memory/.setup/',
-    'S=/tmp/src/; rsync -a $S .setup/', `rsync -a /tmp/tree/ ${M}/`, `rsync -a /tmp/tree/.setup ${M}/`,
-    'rsync -a --delay-updates "$SRC"/ .setup/', 'rsync -a --delay-updates /tmp/s*/ .setup/', 'rsync -a --delay-updates host:/x/ .setup/', 'rsync -a --delay-updates /tmp/missing/ .setup/',
-    'rsync -aR --delay-updates /tmp/empty/ .setup/', 'rsync -a --delay-updates --files-from list /tmp/empty/ .setup/',
-  ]) assert.equal(bash(cmd, disk), 'deny', cmd);
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.

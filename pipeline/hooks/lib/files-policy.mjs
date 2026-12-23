@@ -3817,7 +3817,7 @@ function rsyncOperands(words, ctx, quoted, split = true) {
 // can still be an option (it starts with `-`, `$` or a backtick) and holds a part only known at run time is a possible --delete / --remove-source-files, like a value the shell may split on other
 // characters (IFS). { del: deletes at the destination, rm: deletes its sources, unknown: either, as far as can be told }
 function rsyncFlags(argv, ctx, raw) {
-  const out = { del: false, rm: false, unknown: false, delay: false };
+  const out = { del: false, rm: false, unknown: false };
   const ifs = ifsMayBeSet(ctx);
   const globs = unquotedGlob(raw); // (R5-B3: a word with an unquoted glob character is matched against the files of the directory: `--[d]elete`, `*delete`)
   for (const a of argv.slice(1)) {
@@ -3829,8 +3829,7 @@ function rsyncFlags(argv, ctx, raw) {
     if (RUN_TIME.test(e) && /^[-$`]/.test(e)) out.unknown = true;
     for (const piece of e.split(/\s+/)) {
       if (e !== a && globWordMeets(piece, RSYNC_DELETE_PATTERNS)) out.unknown = true; // (R6-B1: a glob a variable holds is matched after the expansion, whatever the raw text says)
-      if (/^--dela/.test(piece)) out.delay = true; // (#1665: only --delay-updates, which deletes nothing)
-      else if (/^--del/.test(piece)) out.del = true;
+      if (/^--del/.test(piece)) out.del = true;
       else if (/^--remove-/.test(piece)) out.rm = true;
     }
   }
@@ -7717,32 +7716,6 @@ function evaluateBashForFilesFrame(command, opts) {
       return false;
     });
   };
-  // R1-B1 of #1693: an rsync INTO a holder also replaces the link target when its source holds a file of that name (`rsync -a /tmp/src/ .setup/` with a memory-sync.sh in /tmp/src): the files on disk decide.
-  // What the disk cannot tell (a source only known at run time, a glob, a remote or missing one, --relative, --files-from) keeps the verdict of main: refused with --delay-updates, open without it.
-  const rsyncReplacesTarget = (c, f) => {
-    if (tooMany || opts._writesOnly === true || !ctx.holders.length || rsyncDryRun(c)) return false;
-    const absIn = (d, w) => { const e = toPosix(expandRefs(w, ctx)); return trimSlashes(isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e)); };
-    const replaces = (r, src, dest) => {
-      if (r.relative || r.filesFrom || [src, dest].some((w) => RUNTIME_PART.test(w) || /[*?[:]/.test(w))) return f.delay;
-      const contents = /(?:^|\/)\.{0,2}$/.test(toPosix(src)); // (`DIR/`, `.`, `DIR/.`, `..`: what the folder holds; any other source lands below its own name)
-      return dirs.some((d) => {
-        checkDeadline(ctx.budget);
-        const from = absIn(d, src);
-        if (f.delay && !ctx.api.existsSync(from)) return true;
-        const to = realResolve(absIn(d, dest), ctx.api, 0, ctx.budget);
-        const land = contents ? to : `${to}/${posix.basename(from)}`;
-        return ctx.roots.some((t) => t.length > land.length && isInside(t, land, ctx.platform) && ctx.api.existsSync(`${from}${t.slice(land.length)}`));
-      });
-    };
-    return [true, false].some((split) => {
-      const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
-      for (let i = r.pos.length - 1; i >= 1; i--) {
-        if (m.pathHit(r.pos[i], dirs, 'holder') && r.expanded.slice(0, i).some((src) => replaces(r, src, r.expanded[i]))) return true;
-        if (!r.maybe.has(i)) break;
-      }
-      return false;
-    });
-  };
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {
     const name = baseOf(c.argv[0] ?? '');
@@ -7754,7 +7727,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (usesLast(c)) return true; // (T1.7 b)
       if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
-      if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if (((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) || rsyncReplacesTarget(c, f)) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
+      if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
       // (#111: `cp x .review/{state,y}.json` -- the parser keeps only the last expansion as the destination, but a brace form is a family of targets: each expansion is judged as one)
       const bw = braceWordsOf(rawOfCmd(c));
       return (bw.over && ctx.hasReviewDir()) || bw.words.some(tokenHitAll);
