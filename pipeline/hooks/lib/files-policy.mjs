@@ -2909,8 +2909,8 @@ function maskData(raw, cmds, ctx) {
     if (Object.keys(c.env ?? {}).length > 0) continue; // (`x='let y' cat FILE`: no consumer)
     const program = programArg(c) === 2;
     const name = bareName(c.argv[0]);
-    // (the words after a `--` are a command, not a message)
-    const message = pipelineCall(c, ctx) ? !c.argv.includes('--') : LISTERS.has(name) || name === 'jq' || name === 'gh' || (name === 'git' && gitSub(c.argv) === 'commit');
+    // (the words after a `--` are a command, not a message; echo's words are its output, which the line may hand on: not hidden)
+    const message = pipelineCall(c, ctx) ? !c.argv.includes('--') : (LISTERS.has(name) && name !== 'echo') || name === 'jq' || name === 'gh' || (name === 'git' && gitSub(c.argv) === 'commit');
     if (!program && !message) continue;
     // (a comment, a here-document or an expansion or escape outside single quotes: none of a message command's words is hidden, as maskQuotedLet reads it)
     if (message && ((c.redirects ?? []).some((r) => r.op === '<<') || (blankQuoted(c.raw) ?? '#').includes('#'))) continue;
