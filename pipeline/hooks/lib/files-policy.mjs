@@ -2647,43 +2647,61 @@ const WRITE_OPS = new Set(['>', '>>', '>|', '>&', '&>', '&>>', '<>']);
 const LAST_WORD_RE = /\$(?:_|\{_)(?![A-Za-z0-9_])/; // `$_` / `${_}`: the last word of the previous command (not `$_x`)
 // R7-F3 (#266): an arithmetic context on a line that names a protected file: `$((`, `((`, `$[`, a `let` word, a numeric test operator word (`-eq`, `-lt` ...), an integer declaration (`typeset -i`, `declare -i`, `local -i`, `integer`) and a lone `_` in ANY spelling (bare, quoted, escaped or assigned:
 // `${x:_}`, `$a[_]`, `printf %d "_"`, `n=_`, `[ "_" -gt 0 ]` read it as arithmetic; any `_` not touching a letter, digit or `_` fails closed; `$_` and `${_}` are expansions of the last word, not a name, and are judged by LAST_WORD_RE). Each alternative is a literal, a lookaround or a one-class run, so the scan is linear.
-// #1621: a quote opens the let / integer word too (`eval 'let x=1'; cat <protected file>` was allowed): `'` and `"` join the lead-in class of that alternative only, here and in ARITH_CONTEXT_NO_TEST (fail closed; maskQuotedLet still turns the prose word of a known-safe line into `lXt` first).
-const ARITH_CONTEXT = /\(\(|\$\[|(?:^|[\s;&|(){`'"])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|\s-(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u; // (#685: the operator word also ends at `;` `&` `|` `)` or the line end: `printf %d 1 -lt; ls …` hands zsh printf the word `-lt` to evaluate)
+// #1621: a quote opens the let / integer word too (`eval 'let x=1'; cat <protected file>` was allowed): `'` and `"` join the lead-in class of that alternative only, here and in ARITH_CONTEXT_NO_TEST (fail closed; maskQuotedLet still turns the prose word of a known-safe line into `lXt` first). #1636: the integer-declaration alternative gets the same quote lead-in (`eval 'typeset -i n=y'`), and ARITH_SECOND_LOOK (below ARITH_CONTEXT_NO_TEST) catches a quote or backslash inside or right after the word.
+const ARITH_CONTEXT = /\(\(|\$\[|(?:^|[\s;&|(){`'"])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`'"])(?:typeset|declare|local)\s+-[A-Za-z]*i|\s-(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u; // (#685: the operator word also ends at `;` `&` `|` `)` or the line end: `printf %d 1 -lt; ls …` hands zsh printf the word `-lt` to evaluate)
 // Items 5b/10 (guard false refusals): the line as the arithmetic gate reads it. The JavaScript of `node -e` / `-p` PROGRAM, when PROGRAM is the whole of one word, written at command position with nothing before it
-// that can open a quote, a comment, an expansion or a heredoc (no quote, `#`, `$`, backslash, backtick or `<<`: `node -e …` first on the line, or after `cd /repo && `), is not shell code: in a SINGLE-quoted program `((` and a `let` word are no arithmetic, in a DOUBLE-quoted
+// that can open an unpaired quote, a comment, an expansion or a heredoc (no `#`, `$`, backslash, backtick or `<<`, and quotes that pair up (#1637): `node -e …` first on the line, after `cd /repo && ` or after `grep 'x' F | `), is not shell code: in a SINGLE-quoted program `((` and a `let` word are no arithmetic, in a DOUBLE-quoted
 // program with no `$` and no backtick in it (so no expansion can run) and no backslash (one makes the word be read as written) a `((` and a `let` word (#1621) are none. Only those spellings are rewritten: `$((`, `$[`, a lone `_`, `((` / let in shell code, a program word with an
 // unquoted part and every other match of ARITH_CONTEXT are read as written.
 const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--print)\s+(?:'([^']*)'|"((?:[^"\\$`]|\\[^$`])*)")(?=\s|$|[;&|)])/g;
-// #1603: the English word `let` / `integer` inside a quoted argument (`agent-log publish --line '… let Claude close …'`) is prose, not the shell builtin. Only that alternative, and only when ALL hold (else the line is read as written): the parse is complete;
-// the raw line has no `$`, backtick, backslash, `<<`, process substitution or unquoted `#` and its quotes pair up (a simple scan, as for the node -e rewrite above); and EVERY command is known not to evaluate its argument text as shell code: the installed pipeline CLI (`node <…>/pipeline.mjs`, no `job`, `--` or
-// `--test-cmd`, which run their words), a read-only lister or a plain `cd DIR` / `cd -- DIR` (#1621), plain (no env prefix, wrapper, pager / preprocessor option, group or substitution). The word is rewritten in place (`lXt`), so the length and every other alternative of ARITH_CONTEXT are unchanged.
-// #1642: a literal `$HOME/` / `${HOME}/` is the home folder, as ~ is (the R19 home rule below): it does not count as the `$` that turns the mask off, so `rg -F "… 'let x=1'" "$HOME/.claude/pipeline"` is read like
-// its ~ spelling. No command on such a line can set HOME (an env prefix or an assignment is no no-evaluator). Any other name, `${HOME…}` with an operator, `$HOME` with no `/` after it, and every other expansion keep the mask off.
-const QUOTED_LET = /(?<![\w])(let|integer)(?=\s)/g;
+// #1603: the English word `let` / `integer` inside a quoted argument (`agent-log publish --line '… let Claude close …'`) is prose, not the shell builtin. Only those alternatives, and only when ALL hold (else the line is read as written): the parse is complete;
+// the raw line has no `<<`, process substitution or unquoted `#`, no `$`, backtick or backslash anywhere but INSIDE a single-quoted span (#1637: single-quoted text is literal, so `rg 'let \w+' DIR` stays prose; an unquoted or double-quoted one can expand or escape), and its quotes pair up (quoteSpans, a simple scan, as for the node -e rewrite below); and EVERY command is known not to evaluate its argument text as shell code: the installed pipeline CLI (`node <…>/pipeline.mjs`, no `job`, `--` or
+// `--test-cmd`, which run their words), a read-only lister, a plain `cd DIR` / `cd -- DIR` (#1621) or a plain `sort` / `uniq` / `jq` (#1637), plain (no env prefix, wrapper, pager / preprocessor option, group or substitution). The word is rewritten in place (same length: `lXt`), so every other alternative of ARITH_CONTEXT is unchanged.
+// #1637: the whole-word set is let, integer, typeset, declare and local, so the second look (ARITH_SECOND_LOOK, which reads the line without its quotes) does not fire on prose like `rg 'local' -i DIR`. NOT accepted as no-evaluators: sed (its `e` command runs a shell) and awk (`system()`); sort refuses any word starting `--co` (`--compress-program` runs a program and GNU accepts abbreviations such as `--comp`) and a bare `--c` / `--c=…` (ambiguous, sort rejects it; kept refused to fail closed); R1-B2: `--check` runs nothing and stays accepted. R1-B1: the second look is also skipped when every command is such a no-evaluator (see the gate before the arithmetic deny).
+// #1642: a literal `$HOME/` / `${HOME}/` is the home folder, as ~ is (the R19 home rule below): it does not count as a `$` that turns the mask off, unquoted or double-quoted, so `rg -F "… 'let x=1'" "$HOME/.claude/pipeline"`
+// is read like its ~ spelling. No command on such a line can set HOME (an env prefix or an assignment is no no-evaluator). Any other name, `${HOME…}` with an operator, `$HOME` with no `/` after it, and every other expansion keep the mask off.
 const HOME_PREFIX = /\$(?:HOME|\{HOME\})(?=\/)/g;
+const noHome = (s) => s.replace(HOME_PREFIX, '');
+const QUOTED_WORD = /(?<!\w)(let|integer|typeset|declare|local)(?!\w)/g;
+const MASKED_WORD = { let: 'lXt', integer: 'inXeger', typeset: 'tXpeset', declare: 'dXclare', local: 'lXcal' };
 const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
   (c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx) && c.argv[2] !== 'job' && !c.argv.slice(2).some((w) => w === '--' || w === '--test-cmd' || w.startsWith('--test-cmd=')))
   || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w)))
-  || plainCd(c)); // (R1-B1 #1621: a plain `cd DIR` evaluates nothing, so `cd DIR && rg 'let '` keeps its quoted word masked)
-function maskQuotedLet(raw, cmds, ctx) {
-  if (!/(?:let|integer)\s/.test(raw) || /[$`\\]|<<|[<>]\(/.test(raw.replace(HOME_PREFIX, '')) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
-  let out = '';
-  for (let i = 0; i < raw.length;) {
-    const q = raw[i];
-    if (q === '#') return raw; // (an unquoted comment: a quote scan cannot tell what it hides)
-    if (q !== "'" && q !== '"') { out += q; i++; continue; }
-    const j = raw.indexOf(q, i + 1);
-    if (j < 0) return raw;
-    out += q + raw.slice(i + 1, j).replace(QUOTED_LET, (w) => (w === 'let' ? 'lXt' : 'inXeger')) + q;
-    i = j + 1;
+  || plainCd(c) // (R1-B1 #1621: a plain `cd DIR` evaluates nothing, so `cd DIR && rg 'let '` keeps its quoted word masked)
+  || ['uniq', 'jq'].includes(bareName(c.argv[0])) || (bareName(c.argv[0]) === 'sort' && !c.argv.some((w) => /^--c(?:o|=|$)/.test(w)))); // (#1637; R1-B2: `--check` runs nothing)
+// The quoted spans of `s` as [open, close, quote] triples (each quote jumps to the next same character), or null when a quote is unpaired.
+function quoteSpans(s) {
+  const spans = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] !== "'" && s[i] !== '"') continue;
+    const j = s.indexOf(s[i], i + 1);
+    if (j < 0) return null;
+    spans.push([i, j, s[i]]);
+    i = j;
   }
-  return out;
+  return spans;
+}
+function maskQuotedLet(raw, cmds, ctx) {
+  if (raw.search(QUOTED_WORD) < 0 || /<<|[<>]\(/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
+  const spans = quoteSpans(raw);
+  if (!spans) return raw;
+  let out = '';
+  let at = 0;
+  for (const [i, j, q] of spans) {
+    const unquoted = raw.slice(at, i);
+    const inner = raw.slice(i + 1, j);
+    if (/[#$`\\]/.test(noHome(unquoted)) || (q === '"' && /[$`\\]/.test(noHome(inner)))) return raw; // (an unquoted comment: a quote scan cannot tell what it hides)
+    out += unquoted + q + inner.replace(QUOTED_WORD, (w) => MASKED_WORD[w]) + q;
+    at = j + 1;
+  }
+  const rest = raw.slice(at);
+  return /[#$`\\]/.test(noHome(rest)) ? raw : out + rest;
 }
 function arithView(line, cmds, ctx) {
   const raw = maskQuotedLet(line, cmds, ctx);
   return raw.replace(INLINE_NODE_WORD, (all, single, double, at) => {
     const before = raw.slice(0, at);
-    if (/['"#$\\`]|<</.test(before)) return all; // (R1-B3 / R1-F1: a quote, a comment, an expansion, an escape or a heredoc anywhere before the word: a quote scan cannot tell where the shell is quoted once a comment, an ANSI-C quote, a nested "${…}" or an escape is in play, so the line is read as written)
+    if (/[#$\\`]|<</.test(before) || !quoteSpans(before)) return all; // (R1-B3 / R1-F1: a comment, an expansion, an escape or a heredoc anywhere before the word, or a quote that does not pair up (#1637: paired quotes are fine, `grep 'x' F | node -e '…'`): a quote scan cannot tell where the shell is quoted once those are in play, so the line is read as written)
     const head = all.slice(0, all.search(/['"]/));
     if (single !== undefined) return `${head}'${single.replace(/\((?=\()/g, '( ').replace(/(?<!\w)let(?=\s)/g, 'lXt')}'`;
     if (double.includes('\\')) return all;
@@ -2696,7 +2714,9 @@ function arithView(line, cmds, ctx) {
 // evaluates a %d argument as arithmetic), a plain `cd DIR` / `cd -- DIR`, or a `find` with no -exec/-delete/-fprint word (FIND_UNSAFE). Any other line, a wrapper, a path or an unknown command keeps the operator alternative.
 // #1505 / #1506: the allowlist was widened for `cd -- DIR && ls -lt` and `find DIR -name '*.jsonl' | …; ls -lt` (a `| xargs …` stage on a protected path is still refused by the separate fan-out gate below). Quotes are fine: every command is judged from the parser's de-quoted argv (`'printf'`, `pr''intf` and `"test"` are still printf / test, so
 // still no lister), `$` and backtick are refused anywhere (a double-quoted body cannot expand) and a single-quoted body is literal; xargs is unwrapped by the parser, so its inner command is the one judged (`xargs ls -lt` is `ls`, `xargs test 1` is `test`).
-const ARITH_CONTEXT_NO_TEST = /\(\(|\$\[|(?:^|[\s;&|(){`'"])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u;
+const ARITH_CONTEXT_NO_TEST = /\(\(|\$\[|(?:^|[\s;&|(){`'"])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`'"])(?:typeset|declare|local)\s+-[A-Za-z]*i|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u;
+// #1636: the second look. A quote or backslash inside or right after the word (`eval 'let' x=1`, `eval let\ x=1`, `eval l''et x=1`, `eval 'typeset' -i n=y`) hides it from the alternatives above, whose lead-in class is the only place a quote is allowed. ONE linear extra test instead of more character classes: only the let / integer and integer-declaration alternatives, on the arithmetic view with every `'`, `"` and backslash removed (the line is refused when the view OR this second look matches). The prose word of a known-safe line is masked first (maskQuotedLet), so `rg 'local' -i DIR` does not reach it.
+const ARITH_SECOND_LOOK = /(?:^|[\s;&|(){`])(?:(?:let|integer)(?=\s)|(?:typeset|declare|local)\s+-[A-Za-z]*i)/;
 // #1506: the end-of-word alternative of the operator (`printf %d 1 -lt;`: the word stands last before `;` `&` `|` `)` or the line end) can only mean a numeric test where a command that evaluates operators (test, [, [[, printf, let, eval, a shell,
 // a wrapper that runs another command) or a run-time word (`$` / backtick / backslash, a parser that gave up) can be on the line; elsewhere `ls DIR -lt` is an option cluster, as on the merge base (whitespace after the operator still counts everywhere).
 const ARITH_CONTEXT_SPACE_ONLY = new RegExp(ARITH_CONTEXT.source.replace('(?=[\\s;&|)]|$)', '(?=\\s)'), 'u');
@@ -3969,7 +3989,10 @@ const PROC_BLANKS = String.raw`(?:[ \t]|\\\r?\n)*`;
 // #1604: the same shapes as carriedLoopNames reads (#1559): `time` may take `-p` / `--`, and a keyword chain also counts after a closing word (`]]`, a standalone `}`, `fi` / `done` / `esac`, not preceded by a non-separator, so the `}` of `${pat}` is none) that has no `;` of its own: `if { true; } then case …`)
 const PROC_KEYWORD = String.raw`(?:do|then|else|if|elif|while|until|time(?:(?:[ \t]|\\\r?\n)+(?:-p|--))*)`;
 const PROC_KEYWORDS = String.raw`(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*`;
-const PROC_AFTER_CLOSING = String.raw`(?:(?<![^\s;&|(){!])(?:\]\]|\})|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|(?<![^\s;&|(){!])(?:\]\]|\})(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac))(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
+// (#1655: a `]]` / `}` is a closing word only when it is in command position itself (after a separator: `{ true; }`) or follows a blank or a `\<newline>` after ANY `[[` / `{` opened in command position (`[[ -f x ]]`, the zsh `{ echo a }`). The body between opener and closer is not read: quoting and nesting hide the real closer from a regex (`${a:- }`, `*" } "*`, `$(awk '{ print $1 } END …')`, a nested `{ [[ -f x ]] && true }`), and a miss is the unsafe side (a case unseen, a carried name missed) while an over-read only refuses an odd line.
+// A `]]` that is only an argument, with no opener before it (`printf '%s\n' ]] if case notes`), closes nothing, so the `if case` after it opens no case)
+const PROC_CLOSER = String.raw`(?:(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS})|(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*(?:\[\[|\{)[^]*(?:[ \t]|\\\r?\n)))(?:\]\]|\})`;
+const PROC_AFTER_CLOSING = String.raw`(?:${PROC_CLOSER}|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac))(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
 const PROC_CASE = new RegExp(String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS}|${PROC_AFTER_CLOSING}))case\s`, 'y');
 // (#1558: the same command position after the newline that ends a comment, which PROC_BREAK misses when a `\` ends the comment: `# note \<nl> if case …` opens a case as `; if case …` does; #1625: a chain of closing words may start there too: `# note \<nl> fi if case …`)
 const AFTER_COMMENT_CASE = new RegExp(String.raw`^${PROC_BLANKS}(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*$`);
@@ -4153,7 +4176,9 @@ function quoteLevels(text, literal) {
   }
   return level;
 }
-function carriedLoopNames(text) {
+// (#1656: the loop reader reads its separators, gaps and keyword chains as the `$(…)` reader does: an escaped newline is no separator (PROC_BREAK) and a `\<newline>` is a blank (PROC_BLANKS), so after `rg -l \<nl> fi if case notes` the `fi` is an argument and in `; \<nl>done` the `done` is real. The newline that ends a comment ending in `\` is a boundary again: carriedLoopNames blanks that `\` before reading (R1-B2). #1655: a `]]` / `}` closing word is read as PROC_CLOSER reads it)
+const LOOP_TOKENS = new RegExp(String.raw`(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})(done)(?=$|[\s;&|)<>'\"\`])|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+|(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}|${PROC_CLOSER}(?:[ \t]|\\\r?\n)+)(?:(?:\]\]|\}|fi|done|esac|${PROC_KEYWORD})(?:[ \t]|\\\r?\n)+)*)(?:fi|done|esac)(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+))(case)\s|(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})(esac)(?=$|[\s;&|)<>'\"\`])`, 'g');
+export function carriedLoopNames(text) { // (exported for test/guard-files-order-76.test.mjs, which reads the loop and `$(…)` readers directly; #1673)
   const out = new Set();
   const found = [...text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)];
   if (found.length > MAX_CARRIED_LOOPS) return null;
@@ -4166,6 +4191,8 @@ function carriedLoopNames(text) {
   for (const m of loops) {
     const off = m.index + m[0].length;
     const rest = text.slice(off);
+    // (R1-B2: the `\` that ends a comment is comment text, so its newline ends the command: read it as a plain newline, same length)
+    const loose = rest.replace(/\\(?=\r?\n)/g, (b, k) => (!literal[off + k] && text[level[off + k]] === '#' ? ' ' : b));
     const reads = new Set();
     let depth = 0;
     let cases = 0;
@@ -4174,7 +4201,7 @@ function carriedLoopNames(text) {
     // (#1291: only a `done` in command position, after `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
     // No line-start case: `rest` begins in the loop's word list, so `for s in done b` would close at once. A closing quote or backtick may follow (`bash -c '…; done'`).
     // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer. #1559: a keyword before `case` counts only in command position: after `; & | newline ( ) { !`, or after a closing word (`]]`, a standalone `}`, `fi` / `done` / `esac`) that has no `;` of its own (#1625: `fi` / `done` / `esac` count only in command position, after a separator, after a `]]` / `}` word, or after a run of closing words / keywords that starts at one of them (#1625 R2): `rg -l fi if case notes` has the word `fi` as an argument), and `time` may take `-p` / `--`. So `rg -l if case notes` opens no case, nor does `rg -l ${pat} if case notes` (that `}` ends a `${…}`). PROC_CASE (inside `$(…)` / `<(…)`) reads the same shapes since #1604)
-    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){!][ \t]*(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)*|(?<![^\s;&|(){!])(?:\]\]|\})[ \t]+(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)+|(?<=(?:[;&|\n(){!][ \t]*|(?<![^\s;&|(){!])(?:\]\]|\})[ \t]+)(?:(?:\]\]|\}|fi|done|esac|(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*))[ \t]+)*)(?:fi|done|esac)[ \t]+(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)+))(case)\s|(?<=(?:[;&\n){]|\|\||;\|)[ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
+    for (const t of loose.matchAll(LOOP_TOKENS)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
       // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
       // command position, so the word in `echo "test case passed"` opens no case)
@@ -7632,7 +7659,14 @@ function evaluateBashForFilesFrame(command, opts) {
   // R7-F3 (#266): in arithmetic zsh reads a bare name `_` (the last word of the previous command) and evaluates its text again, a subscript with a substitution included. `echo 'path[$(cmd)]'; echo $((_))`
   // plants nothing a rule can refuse, and the reader names no protected file, so it is never judged: on a line that names a protected file an arithmetic context anywhere denies the line. The gate reads the UNMASKED line (post-push review of #288): a path inside a prose value
   // (a quoted echo argument, a commit message) is masked out of protectedInRaw, but the planted text can sit anywhere.
-  if (protectedAnywhere && (listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arithView(raw, cmds, ctx))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
+  const arith = protectedAnywhere ? arithView(raw, cmds, ctx) : '';
+  // R1-B1 (#1660): the second look (quotes stripped) is skipped when the parse is complete and EVERY command is a no-evaluator (the same test maskQuotedLet applies): `rg -w 'let' "$HOME/…"` gives the mask up on the `$`, but no command can run the word, so it is data. eval / bash -c / a quoted `let` command word are never no-evaluators, so they keep the look.
+  // R2-B1: the `<<` / `<(` / `>(` test looks only OUTSIDE quoted spans (`rg -F -e 'let' -e '<<' DIR` searches for the literal text, quoteSpans); an unpaired quote (quoteSpans null) keeps the gate off, so it fails closed.
+  // R3-B1: a raw line with no such marker at all never runs the scan (quoteSpans ignores backslashes, so `rg -F -e 'let' -e \" DIR` reads as unpaired and would switch the gate off for a plain search).
+  const quotedSpans = /<<|[<>]\(/.test(raw) ? quoteSpans(raw) : [];
+  const outsideQuotes = quotedSpans && quotedSpans.reduceRight((s, [a, b]) => s.slice(0, a) + ' ' + s.slice(b + 1), raw);
+  const noEvaluators = outsideQuotes != null && !/<<|[<>]\(/.test(outsideQuotes) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => evaluatesNoText(c, ctx));
+  if (protectedAnywhere && ((listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arith) || (!noEvaluators && ARITH_SECOND_LOOK.test(arith.replace(/['"\\]/g, ''))))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
 
   const winAncestor = (c) => c.raw.includes('\\') && m.ancestorRaw(rawOfCmd(c));
   // Why: in a rerun that assumes the directory (after a cd only known at run time) every relative word resolves inside the assumed protected directory (`npm`, `test`), so a word counts only when it can name

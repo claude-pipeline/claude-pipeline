@@ -2381,6 +2381,52 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
   }
 });
 
+// cp #1636: failure caught = a quote in front of, inside or right after the integer-declaration / let word hid it from the arithmetic rule (`eval 'typeset -i n=y'; cat <protected>` evaluated `y` as arithmetic and read the file);
+// assert it is THIS rule that refuses. The second look strips every quote and backslash from the line and tests the let / integer / integer-declaration alternatives only.
+test('#1636 a quote or backslash in front of, inside or right after the let / integer-declaration word does not hide it from the arithmetic rule', () => {
+  const P = '~/.codex/sessions/2026/11/20/a.jsonl';
+  for (const cmd of [
+    `eval 'typeset -i n=y'; cat ${P}`, `bash -c 'declare -i n=y' ${P}`, `eval 'let' x=1; cat ${P}`, `eval let\\ x=1; cat ${P}`, `eval l''et x=1; cat ${P}`,
+    `eval 'typeset' -i n=y; cat ${P}`, `eval "local" -i n=y; cat ${P}`, `eval typeset\\ -i n=y; cat ${P}`, `eval 'integer' n=1; cat ${P}`,
+  ]) {
+    const r = evaluateBashForFiles(cmd, { ...LINUX, cwd: '/repo' });
+    assert.equal(r.decision, 'deny', cmd);
+    assert.match(r.reason, /arithmetic context/, cmd);
+  }
+});
+
+// cp #1637: failure caught = harmless reads refused as "holds an arithmetic context" where the two masks of #1621 gave up: a search word with a backslash in single quotes, a `| sort` / `| uniq` stage, a quote before a `node -e` stage, and prose `local` / `typeset -i` in a quoted search word.
+// Deny side: the single-quote exemption is only for `$` / backtick / backslash INSIDE single quotes; a double-quoted backslash, an evaluating stage (sort's --compress-program and its abbreviations, sed, awk) and an unpaired quote keep the refusal.
+test('#1637 prose let / local / typeset words in quoted read-only arguments, sort / uniq / jq stages and a paired quote before node -e stay allowed; evaluating stages keep the refusal', () => {
+  const P = '~/.codex/sessions/2026/11/20/a.jsonl';
+  const LIB = '~/.claude/pipeline/lib';
+  for (const cmd of [
+    `grep 'x' ${P} | node -e 'let n=0; process.stdin.on("data", d => n += d.length)'`,
+    `rg 'let \\w+' ${LIB}`, `rg -n 'let x' ${LIB} | sort`, `rg -n 'let x' ${LIB} | sort | uniq -c`, `rg 'local' -i ${LIB}`, `rg -n 'typeset -i' ${LIB}`,
+    `grep "it's" ${P} | node -e '((1))'`, `rg -n 'let x' ${LIB} | jq .`, `rg -n 'let x' ${LIB} | sort -u`,
+    // (R1-B1: a `$HOME` path word gives the mask up, but every command is a no-evaluator, so the quote-stripped second look has nothing to find; R1-B2: sort --check runs no program)
+    'rg -w \'let\' "$HOME/.claude/pipeline/lib"', `rg 'let' ${LIB} | sort --check`,
+    // (R2-B1: a `<<` / `<(` that sits inside a quoted search word is data, not a heredoc, so it does not switch the no-evaluator gate off)
+    `rg -F -e 'let' -e '<<' ${LIB}`, `rg -F -e 'let' -e '<(' ${LIB}`,
+    // (R3-B1: a backslash-escaped quote is an unpaired quote to the scan, but a raw line with no `<<` / `<(` marker never needs the scan)
+    `rg -F -e 'let' -e \\" ${LIB}`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    ...[`rg 'let x' ${P} | sort --compress-program=sh`, `rg 'let x' ${P} | sort --comp=sh`, `rg "let \\w" ${P}`, `rg 'let x' ${P} | awk '{print}'`, `rg 'let x' ${P} | sed -n p`, `grep 'a" | node -e '((1))' ${P}`],
+    // (an unquoted, evaluating or expanded word next to the exempt spans keeps the refusal)
+    `rg 'let \\w+' ${P} $HOME`, `rg 'let x' ${P} | sort -o 'a'; let y=1`, `rg 'let x' ${P} | sort --compress-program sh`, `rg 'let x' ${P} | sort -S1 -T x --c=sh`,
+    `grep 'x' ${P} | node -e "let n=\${y}"`, `echo "a" ${P} | node -e '((1))' | sh -c 'let x=1'`,
+    // (R2-B1: an UNQUOTED heredoc / process substitution keeps the second look; an unpaired quote keeps it too)
+    `rg 'let x' ${P} <<EOF`, `rg 'let x' ${P} <(echo y)`, `rg -e 'let x' -e '<<' ${P} <<EOF`, `rg -e 'let x' -e '<< ${P}`,
+    // (R3-S1: the quoted `'let'` has no space after it, so only the quote-stripped second look refuses these: it must still see the UNQUOTED heredoc / process substitution)
+    `rg -e 'let' -e '<<' ${P} <<EOF`, `rg -e 'let' -e '<(' ${P} <(echo y)`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  const r = evaluateBashForFiles(`rg 'let x' ${P} | sort --comp=sh`, { ...LINUX, cwd: '/repo' });
+  assert.match(r.reason, /arithmetic context/);
+  const r2 = evaluateBashForFiles(`rg -e 'let' -e '<<' ${P} <<EOF`, { ...LINUX, cwd: '/repo' });
+  assert.match(r2.reason, /arithmetic context/);
+});
+
 // cp #1642: failure caught = a read-only search whose quoted pattern mentions a shell example (`rg -F "example: bash -c 'let x=1'" "$HOME/.claude/pipeline"`) refused as "holds an arithmetic context":
 // the `$` of `$HOME` turned the #1603 prose mask off for the whole line. A literal `$HOME/` / `${HOME}/` is the home folder, as ~ is (see the R19 home rule); any other expansion still keeps the refusal.
 // cp #1649: `bash -o 'pipefail' -c 'let x=1'` (a quoted option value before -c) must reach the same arithmetic rule as the unquoted spelling.

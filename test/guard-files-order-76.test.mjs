@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve, dirname, basename } from 'node:path';
-import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
+import { evaluateBashForFiles, carriedLoopNames } from '../pipeline/hooks/lib/files-policy.mjs';
 
 const PROJ = '/home/u/proj';
 const CL = '.cl' + 'aude';
@@ -352,8 +352,57 @@ allow('dest=report; for stage in build test; do rg -l fi if case notes; echo "$d
 allow('dest=report; for stage in build test; do rg -l done if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
 // ... a `\<newline>` continuation before the argument `fi` is no command end either.
 allow('dest=report; for stage in build test; do echo "$dest"; x=$(rg -l \\\n fi if case notes); done; dest=$stage; cp result "$dest"');
+// Failure caught (#1655): a printed `]]` argument counted as a closing word after any blank, so `printf '%s\n' ]] if case notes` in a substitution opened a fictitious case, the substitution's `)` was missed, the loop's `done` with it, and the harmless copy after the loop was refused.
+// A `]]` / `}` closes a word only when a `[[` / `{` was opened in command position before it.
+allow('dest=report; for stage in build test; do echo "$dest"; x=$(printf \'%s\\n\' ]] if case notes); done; dest=$stage; cp result "$dest"');
+// Failure caught (#1656): the loop-level reader read the newline of a `\<newline>` continuation as a command separator, so `fi` after it (an argument of `rg`) made `if case` open a fictitious case, `done |` read as a pattern label and the copy after the loop was refused.
+allow('dest=report; for stage in build test; do rg -l \\\n fi if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
 // ... while a closing word after a real separator still opens a case (the #1604 shapes), at the loop level too.
 deny('previous=report; for stage in build test; do if true; then :; fi if case $stage in\ndone) true;;\nesac; then :; fi; cp result "$previous"; previous=$stage; done');
+// (#1673: a `]]` / `}` that closes a `[[` / `{` opened in command position still starts a closing-word chain, in `$(…)` and in the loop-level reader alike: without that alternative the real `case` was hidden, the `done)` label ended the loop scan and the name carried
+// across passes (`previous`) was missed, a protected script run by the second pass went unjudged. At evaluateBashForFiles these rows pass with or without the alternative (other parser paths refuse them), so carriedLoopNames is read directly.)
+test('carriedLoopNames sees `previous` as carried after a `[[ … ]] fi if case` in $(…) and a zsh `{ cmd } fi if case` in the loop body', () => {
+  const tail = ' $stage in a) :;;\ndone) :;; esac; then :; fi';
+  assert.ok(carriedLoopNames('for stage in build test; do x=$(if [[ -f x ]] fi if case' + tail + '); cp result "$previous"; previous=$stage; done').has('previous'));
+  assert.ok(carriedLoopNames('for stage in build test; do { echo a } fi if case' + tail + '; cp result "$previous"; previous=$stage; done').has('previous'));
+});
+// ... while a `]]` / `}` that is only an argument (#1655, R1-S1) or a `\<newline>` continuation before `fi` (#1656) opens no case. No balancing `esac` here: a spurious case would stay open through the loop's real end, so `previous` (assigned after the loop) would count as carried.
+test('carriedLoopNames reads no case after an argument `]]` or after a continued line', () => {
+  assert.ok(!carriedLoopNames('for stage in build test; do x=$(printf %s ]] if case notes); cp result "$previous"; done; previous=$stage').has('previous'));
+  assert.ok(!carriedLoopNames('for stage in build test; do printf %s ]] if case notes; cp result "$previous"; done | cat; previous=$stage').has('previous'));
+  assert.ok(!carriedLoopNames('for stage in build test; do rg -l \\\n fi if case notes; cp result "$previous"; done | cat; previous=$stage').has('previous'));
+});
+// Failure caught (#1655 R1-S1): the loop-level reader (not only `$(…)`) must read a printed `]]` as an argument too.
+allow('dest=report; for stage in build test; do printf \'%s\\n\' ]] if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// Failure caught (#1656 R1-B1/B2): once the loop reader took the continuation-aware newline as its boundary, a `\<newline>` after a `;` (bash removes it: `; done`) and the newline that ends a comment ending in `\` were no boundary, so the real `done` was missed and the harmless copy after the loop was refused.
+allow('dest=report; for stage in build test; do echo "$dest"; \\\ndone; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest" # path ends in \\\ndone; dest=$stage; cp result "$dest"');
+// ... and the miss direction (R1-F1): a real `case` after `do \<newline>` or after a comment ending in `\`, and a real `esac` after `;; \<newline>`, were no tokens, so the `done)` label ended the scan and the carried `previous` was missed.
+test('carriedLoopNames reads a case after a continuation or a comment-ending newline', () => {
+  const loop = (open, close) => `for stage in build test; do ${open}case $stage in\ndone) true;;${close}esac; cp result "$previous"; previous=$stage; done`;
+  assert.ok(carriedLoopNames(loop('\\\n ', '\n')).has('previous'));
+  assert.ok(carriedLoopNames(loop('echo hi # note \\\n ', '\n')).has('previous'));
+});
+// ... and the `esac` after `;; \<newline>` closes the case: the loop then ends at `done | cat`, so the name assigned AFTER it is not carried (R2-S1: with the esac skipped the case stays open, `done |` reads as a pattern label and `previous` counts as carried).
+test('carriedLoopNames reads an esac after a continuation', () => {
+  assert.ok(!carriedLoopNames('for stage in build test; do case $stage in\ndone) true;; \\\n esac; cp result "$previous"; done | cat; previous=$stage').has('previous'));
+});
+deny('previous=report; for stage in build test; do \\\n case $stage in\ndone) true;;\nesac; cp result "$previous"; previous=$stage; done');
+deny('previous=report; for stage in build test; do echo hi # note \\\n case $stage in\ndone) true;;\nesac; cp result "$previous"; previous=$stage; done');
+allow('previous=report; for stage in build test; do case $stage in\ndone) true;; \\\n esac; cp result "$previous"; done | cat; previous=$stage');
+// (R1-B3, R2-B1, R2-F1: only a STANDALONE `]]` / `}` (blank before, blank / separator / end after) ends the body of a `[[` / `{`: the `]]` of `[[:digit:]]` and `[A-F[:digit:]]`, the `}` of `{2}`, a nested `${a:-${b}}` and a quoted "}" are part of a word, so the real `]]` still starts the chain and `then case` opens a case)
+test('carriedLoopNames finds the real closing word after a bracket expression, a brace or a nested expansion in a [[ … ]] test', () => {
+  for (const cond of ['$stage == *[[:digit:]]*', '$stage == *[A-F[:digit:]]*', '$stage =~ ^v[0-9]{2}$', '-n ${FOO:-${BAR}}', '-n ${map[${key}]}', '$stage == *"}"*']) {
+    assert.ok(carriedLoopNames(`for stage in build test; do if [[ ${cond} ]] then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done`).has('previous'), cond);
+  }
+});
+// Failure caught (#1655 R3-B1/R3-F1): a regex cannot see quoting or nesting, so a "no standalone ]] / } between" rule lost the real closing word to a space default, a quoted ' } ' / ' ]] ', awk text in a substitution, a nested zsh group or a continued line; `then case` opened no case, the `done)` label ended the loop scan and the carried `previous` was missed.
+test('carriedLoopNames finds the real closing word whatever text sits between the opener and it', () => {
+  const loop = (cond) => `for stage in build test; do if ${cond} then case $stage in\ndone) :;; esac; fi; echo "$previous"; previous=$stage; done`;
+  for (const cond of ['[[ $line == ${separator:- } ]]', '[[ $line == *" } "* ]]', '[[ $line == *" ]] "* ]]', "[[ $(awk '{ print $1 } END { print NR }' f) == x ]]", '{ [[ -f x ]] && true }', '[[ -f x \\\n]]']) {
+    assert.ok(carriedLoopNames(loop(cond)).has('previous'), cond);
+  }
+});
 // ... and a closing-word chain right after the newline that ends a comment (a `\` there is no continuation) is command position too, inside `$(…)`.
 deny('previous=report; for stage in build test; do x=$(if true; then :; # note \\\n fi if case $stage in a) :;;\ndone) :;; esac; then :; fi); cp result "$previous"; previous=$stage; done');
 // Failure caught (#1558): after a comment that ends in `\`, only a bare `case` on the next line opened a case, so in `if case` / `then case` the pattern's `)` closed the `<(` early, the apostrophe in the
