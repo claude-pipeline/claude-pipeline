@@ -2046,18 +2046,56 @@ function loopStandDownUnsafe(cmds, ctx) {
     return words.some((w) => runTime(String(w)));
   });
 }
+// The words of `raw` written as ONE whole `q`-quoted word: the quote ends at a blank, and it starts at one, or behind a text that `lead` takes (`--exclude="$X"`). { words: [the word, where it starts], bare: the text outside the quotes };
+// null: cannot be told (unreadable quoting, or a comment outside the quotes, which can hold a quoted twin of a word the shell expands). Bounded by blanks: a whole word, which also rules out `$'…'`.
+function wholeQuoted(raw, q, lead = (l) => l === '') {
+  const spans = quoteSpans(raw);
+  if (!spans) return null;
+  let bare = '';
+  let from = 0;
+  for (const [a, b] of spans) { bare += `${raw.slice(from, a)} `; from = b + 1; }
+  bare += raw.slice(from);
+  if (/#/.test(bare)) return null;
+  const words = [];
+  for (const [a, b, quote] of spans) {
+    if (quote !== q || !/^[ \t\n]?$/.test(raw[b + 1] ?? '')) continue;
+    let k = a;
+    while (k > 0 && !/[ \t\n'"]/.test(raw[k - 1])) k--; // (linear: it stops at the quote before)
+    const before = raw.slice(k, a);
+    if (/^[ \t\n]?$/.test(raw[k - 1] ?? '') && lead(before)) words.push([before + raw.slice(a + 1, b), k]);
+  }
+  return { words, bare };
+}
+// #1745: which words of this rsync command stand in its text as one double-quoted word in EVERY occurrence, however a name in them is written elsewhere (`--exclude "$N" /tmp/$N/`). Every doubt answers no.
+function quotedInPlace(c, ctx) {
+  const no = () => false;
+  if (ctx.shell === 'powershell' || c.wrapped || c.spawn || c.viaRunner || c.fanWords || ctx.shadowed?.has(c)) return no;
+  const raw = String(c.raw ?? '').replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1'); // (a continued line is one line)
+  // (a plain literal start: no expansion, glob or quoting, and no `NAME=`, which before the command name is no argument)
+  const read = wholeQuoted(raw, '"', (l) => /^[\w./:=@,+-]*$/.test(l) && !/^[A-Za-z_]\w*\+?=/.test(l));
+  // (outside the quotes: an escape can join a blank to a word; a substitution, a subshell, a heredoc or another `{ }` group holds text that is no word of this command)
+  if (!read || /[\\`()]|<<|(?:^|[ \t\n])[{}](?:[ \t\n]|$)/.test(read.bare)) return no;
+  // (a redirect target is no argument: `> "$X"`, `2>> "$X"`, `>| "$X"`, `&> "$X"`)
+  const redirected = (at) => {
+    let k = at;
+    while (k > 0 && /[ \t\n]/.test(raw[k - 1])) k--;
+    while (k > 0 && '|&!'.includes(raw[k - 1])) k--;
+    return k > 0 && '<>'.includes(raw[k - 1]);
+  };
+  const tally = (list) => list.reduce((m, w) => m.set(w, (m.get(w) ?? 0) + 1), new Map());
+  const whole = tally(read.words.filter(([, at]) => !redirected(at)).map(([w]) => w));
+  const given = tally(c.argv);
+  return (w) => whole.has(w) && whole.get(w) === given.get(w);
+}
 // #1686: an argument of a database client written as ONE single-quoted word is passed on as text (`$id` there is a SQL parameter). Says which argv words are such; every doubt answers no.
 function literalSqlWord(c, ctx) {
   const no = () => false;
   const cmd = c.argv[0] ?? '';
   const client = cmd.startsWith('/') ? baseOf(cmd) : cmd;
   if (!SQL_CLIENT_NAMES.has(client) || c.wrapped || c.spawn || c.viaRunner || ctx.shadowed?.has(c)) return no;
-  const raw = String(c.raw ?? '');
-  const spans = quoteSpans(raw);
-  // (a comment outside the quotes can hold a quoted twin of a word the shell expands)
-  if (!spans || /#/.test(spans.reduceRight((s, [a, b]) => s.slice(0, a) + ' ' + s.slice(b + 1), raw))) return no;
-  // (bounded by blanks: a whole word, which also rules out `$'…'`)
-  const whole = spans.filter(([a, b, q]) => q === "'" && /^[ \t\n]?$/.test(raw[a - 1] ?? '') && /^[ \t\n]?$/.test(raw[b + 1] ?? '')).map(([a, b]) => raw.slice(a + 1, b));
+  const read = wholeQuoted(String(c.raw ?? ''), "'");
+  if (!read) return no;
+  const whole = read.words.map(([w]) => w);
   const count = (list, w) => list.filter((x) => x === w).length;
   return (w) => count(whole, w) === count(c.argv, w) && sqlShellEscapes(w, { family: sqlFamilyOf(client) }).length === 0;
 }
@@ -6823,9 +6861,10 @@ function evaluateBashForFilesFrame(command, opts) {
     const whole = new Set();
     const starts = new Set();
     for (const [, n, joined] of unknown ? [] : t.matchAll(/\$([A-Za-z_]\w*|[\d@*#?$!-])(\x01?)/g)) (joined ? starts : whole).add(n);
+    const inPlace = quotedInPlace(c, ctx); // (#1745: the name may be written unquoted elsewhere while this word is quoted where it stands)
     for (const w of held) {
       checkDeadline(ctx.budget);
-      if (unknown || [...w.matchAll(/\$\{?([A-Za-z_]\w*|[\d@*#?$!-])/g)].some(([, r]) => whole.has(r) || [...starts].some((n) => r.startsWith(n)))) ctx.partQuoted.add(w);
+      if (unknown || (!inPlace(w) && [...w.matchAll(/\$\{?([A-Za-z_]\w*|[\d@*#?$!-])/g)].some(([, r]) => whole.has(r) || [...starts].some((n) => r.startsWith(n))))) ctx.partQuoted.add(w);
     }
   }
   for (const c of cmds) {

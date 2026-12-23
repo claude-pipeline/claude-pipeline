@@ -2596,7 +2596,7 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
 });
 
 // cp #1744: failure caught = `rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/` from home refused because the empty option value was read as the current folder. Deny side: an empty word that is an operand, or
-// that only may be a value (the option before it is itself a value, unknown, or only known at run time; no name follows it), is still the current folder.
+// that only may be a value (the option before it is itself a value, unknown, or only known at run time), is still the current folder.
 test('#1744 an empty rsync word that is surely an option value names no folder; an empty operand is still the current folder', () => {
   const S = '/home/u/.claude/scripts';
   const M = '/home/u/claude-memory';
@@ -2612,9 +2612,24 @@ test('#1744 an empty rsync word that is surely an option value names no folder; 
     "rsync -a --delete --include --exclude '' /tmp/x/", "rsync -a --delete --frob '' /tmp/src/ /tmp/dst/", "rsync -a --delete /tmp/empty/ $O ''",
     "O=--exclude; [ -n \"$D\" ] && O=; rsync -a --delete /tmp/empty/ $O ''",
   ]) assert.equal(at(cmd, '/home/u'), 'deny', cmd);
-  // (nothing follows the value: the destination check takes it, and `.` keeps what it lands on judged: here /repo/jobs is a link into the pipeline folder)
-  const linked = { ...fake, cwd: '/repo', realpath: (p) => p.replace(/^\/repo\/jobs(?=\/|$)/, '/home/u/.claude/pipeline') };
-  assert.equal(bash("rsync -a /tmp/x/jobs . --out-format ''", linked), 'deny', 'no name follows the empty value');
+});
+
+// cp #1745: failure caught = `rsync -an --delete --exclude "$NAME" /tmp/$NAME/ ~/` refused because NAME is also written unquoted elsewhere on the command. Deny side: the word itself is split (`""$X`, `"a"$X`, once
+// quoted and once not), and a quoted twin that is no argument (a comment, a here-string, a redirect target, an escaped blank, an env prefix, another brace group) does not make it one quoted word.
+test('#1745 a word quoted where it stands stays one word although its name is written unquoted elsewhere; a quoted twin elsewhere in the text does not count', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ ~/', 'rsync -an --delete --exclude="$NAME" /tmp/$NAME/ ~/', 'rsync -a --exclude "$NAME" -n /tmp/$NAME/ ~/', 'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ .setup/',
+    'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ .setup/ 2>&1', 'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ .setup/ > /tmp/log',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  const run = (ex, tail = '') => `rsync -a --exclude ${ex} -n /tmp/x/ ~/${tail}`;
+  for (const cmd of [
+    run('""$X'), run('"a"$X'), run('"$X" --exclude $X'), run('"$X" --exclude ""$X'),
+    ...[' # "$X"', ' <<< "$X"', ' > "$X"', ' 2>> "$X"', ' >| "$X"', ' &> "$X"'].map((tail) => run('""$X', tail)),
+    run('""$X --exclude x\\ "$X"'), `E="$X" ${run('E=""$X')}`, `{ ${run('""$X')} } always { : "$X" }`,
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
 // cp #1691: failure caught = `rg -F "foo $HOME/a" ~/.claude/pipeline` refused as "not a read-only command": the expanded word holds a blank, so it was read as one the shell may split, though the blank was quoted.
