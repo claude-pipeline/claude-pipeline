@@ -719,7 +719,7 @@ export function applyClaudeRuling(item, { decision, reason, ruledAt }) {
     reason,
     // #1842: a dismissal on a review.regression_only_paths file stays marked, so the owner's merge still lists it
     ...(ruled !== 'ACCEPT' && isSameOnBase(item) ? { sameOnBase: item.final.sameOnBase } : {}),
-    claude: { ruledAt,cause: needsHumanCause(item), critical: isCriticalDismissal(item, decision), overruled: structuredClone(item.final) },
+    claude: { ruledAt, cause: needsHumanCause(item), critical: isCriticalDismissal(item, decision), overruled: structuredClone(item.final) },
   };
   return next;
 }
