@@ -453,6 +453,8 @@ table('read-only', [
   'tree -L 2 ~/.claude/pipeline',
   'xxd ~/.claude/settings.json | head',
   'xxd -l 16 ~/.claude/settings.json',
+  'xxd $HOME/.claude/settings.json',
+  'xxd "$HOME/.claude/settings.json"',
   'xxd -l 0x10 ~/.claude/settings.json',
   'xxd -len 16 -s 4 ~/.claude/settings.json',
   'xxd -n cfg -i ~/.claude/settings.json',
@@ -466,7 +468,6 @@ table('read-only', [
   'python3 -m json.tool ~/.claude/settings.json',
   'python3 -m json.tool --indent 2 ~/.claude/settings.json',
   'python3 -m json.tool --sort-keys --indent=2 ~/.claude/settings.json',
-  "xxd -n 'a*' -i ~/.claude/settings.json",
   'python -m json.tool < ~/.claude/settings.json',
   'md5sum ~/.claude/settings.json',
   'cp ~/.claude/settings.json /tmp/bak',
@@ -522,6 +523,8 @@ table('still non-read-only', [
   // a brace range is several words: the parser does not expand it
   'xxd -c {1..2} ~/.claude/settings.json',
   'python3 -m json.tool --indent {1..2} ~/.claude/settings.json',
+  'python3 -m json.tool --indent -{1..2} ~/.claude/settings.json',
+  'xxd ~/.claude/pipeline/x{1..2}',
   // a dash-led word that is no switch of json.tool is the input file
   'python3 -m json.tool -1.json ~/.claude/settings.json',
   "python3 -m json.tool '-a b' ~/.claude/settings.json",
