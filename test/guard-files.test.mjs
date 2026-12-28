@@ -2547,6 +2547,11 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
     `${R}x=${message359()}`, `${R}x=${message359().slice(1, -1)}`, `${R}echo ${message359()}`,
     // a test elsewhere on the line cannot receive the message: the line makes no other value at run time
     `${R}[ -f app.js ] && git commit -q -m ${message359()} || exit 1`,
+    // ... and a `$` or backtick inside a commit's single-quoted word is text, not such a value
+    `${R}[ -f README.md ] && git commit -m 'Document $HOME in config((value))'`,
+    `${R}[ -f README.md ] && git commit -q -m 'keep \`x\` ((as is))' -m '$(y) let it be'`,
+    // a whole quote attached to a long option is a quoted word, so a later message is still found
+    ...[`--author="A B <a@example.org>"`, `--author='$A (B) <a@example.org>'`].map((author) => `${R}git status > /tmp/status.txt; git commit ${author} -m ${message359()}`),
   ].filter((cmd) => bash(cmd) !== 'allow');
   assert.deepEqual(refused, []);
 });
@@ -2666,6 +2671,15 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
       'x=$(cat /tmp/a.md); echo ${b[$x]}', 'SECONDS=$(cat /tmp/a.md)'].map((use) => `${data('/tmp/a.md', 'x -eq 1')}\n${use}`),
     // a depth-0 command's own quoted words, and another substitution's
     `${R}[ 'x -eq 1' ]`, `${R}printf %d '1 -lt 2'`, `${R}test "$(jq -rn '"x -eq 1"')"`,
+    // beside a test, a `$` still makes a run-time value everywhere but in a commit's single-quoted word that stays on the terminal
+    ...[`git log "--grep=$y"`, 'ls $y', 'ls `y`', `printf %d 'a[$(cmd)]'`, `[ 'x[$(cmd)]' -eq 1 ]`, `x='a[$(cmd)]'; [ $x -eq 1 ]`, `x='a[$(cmd)]'; printf %d x`,
+      `x='a[$(cmd)]' ls`, `for x in 'a[$(cmd)]'; do printf %d x; done`].map((use) => `${R}[ -f a ] && ${use}; git commit -q -m '((x))'`),
+    ...['> /tmp/f', '| tr a b'].map((to) => `${R}[ -f a ] && git commit -q -m 'keep $HOME ((x))' ${to}`),
+    `${R}[ -f a ] && x=$(git commit -q -m 'keep $HOME ((x))')`, `${R}[ -f a ] && git commit -q -m "keep $HOME" -m '((x))'`,
+    // an attached quote hides no unquoted word, and only a whole one on another option is taken as quoted
+    `${R}git status > /tmp/status.txt; git commit --author=$x -m ${message359()} -m -e`,
+    `${data()}\ngit commit --author="a" -t /tmp/f.txt -m 'let y'`,
+    ...['--author=x"a b"', '--author="a"b', '--template="a b"', '--message="a b"', '--author="$(x) y"', '--author="`x` y"'].map((arg) => `${R}git status > /tmp/status.txt; git commit ${arg} -m ${message359()}`),
   ].filter((cmd) => !arithRefused(cmd));
   assert.deepEqual(allowed, []);
   // (refused by an earlier rule as well: pinned so that hiding never opens them)

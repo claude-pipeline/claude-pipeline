@@ -3013,13 +3013,15 @@ function literalSpans(s, catWords = false) {
   const out = [];
   const start = (k) => k === 0 || ' \t\n;|&'.includes(s[k - 1]);
   const end = (k) => k >= s.length || ' \t\n;|&<>'.includes(s[k]);
+  // (the word scan also takes a quote attached to a long option, `--author="A B"`, under the same rules; `--message=` is a message, so not that one)
+  const attached = (k) => catWords && /(?:^|[ \t\n;|&])--(?!message=)[A-Za-z][\w-]{0,30}=$/.test(s.slice(Math.max(0, k - 40), k));
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (ch === "'" || ch === '"') {
       const cat = catWords && ch === '"' && start(i) ? catWordClose(s, i) : -1;
       if (cat >= 0 && (end(cat + 1) || s[cat + 1] === ')')) { out.push([i + 1, cat]); i = cat; continue; }
       const close = s.indexOf(ch, i + 1);
-      if (close < 0 || !start(i) || !end(close + 1)) return out;
+      if (close < 0 || !(start(i) || attached(i)) || !end(close + 1)) return out;
       const inner = s.slice(i + 1, close);
       if (ch === '"' && /[\\`]|\$[({]/.test(inner)) return out;
       if (ch === "'" || !inner.includes('$')) out.push([i + 1, close]);
@@ -3069,14 +3071,14 @@ function maskData(raw, cmds, ctx) {
   const spans = /<</.test(raw) ? cmds.heredocSpans : [];
   if (!Array.isArray(spans)) return null;
   // the line outside its here-document bodies
-  const outside = spans.reduce((out, [a, b], i) => out + raw.slice(i ? spans[i - 1][1] : 0, a), '') + raw.slice(spans.at(-1)?.[1] ?? 0);
+  const outsideOf = (t) => spans.reduce((out, [a, b], i) => out + t.slice(i ? spans[i - 1][1] : 0, a), '') + t.slice(spans.at(-1)?.[1] ?? 0);
+  const outside = outsideOf(raw);
   const expanding = blankQuoted(outside, true); // (single-quoted text and a quoted body do not expand)
   if (expanding === null || [expanding, ...spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b))].some((t) => ASSIGNING_EXPANSION.test(t))) return null;
   // Where a command or an expansion on the line reads words as arithmetic, a value made at run time could reach it (by a variable, a file, git), so nothing is hidden: the commit message rule below alone allows its own substitution
   const unquoted = spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b));
   const arith = cmds.some(evaluatesArithmetic) || [expanding, ...unquoted].some((t) => ARITH_EXPANSION.test(t));
   const reaches = (text) => arith && [text, ...unquoted].some((t) => RUNTIME_VALUE.test(t));
-  const exposed = reaches(outside);
   // (the bodies are matched to their readers by order, which holds for one body or for bodies all at the top level)
   const here = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<' || r.op === '<<-').map(() => c));
   if (here.length !== spans.length || (spans.length > 1 && here.some((c) => (c.depth ?? 0) !== 0))) return null;
@@ -3118,6 +3120,14 @@ function maskData(raw, cmds, ctx) {
     at += c.raw.length;
   }
   skip();
+  // For the hiding below (not the message rule), a `$` or backtick in a commit's whole single-quoted word is text, not a run-time value: on a line tiled to its end, where the commit keeps its own output
+  let told = '';
+  let taken = 0;
+  for (const [c, [a]] of arith && at === raw.length ? tiles : []) {
+    if (!commits(c) || leaves(c)) continue;
+    for (const [x, y] of literalSpans(c.raw)) if (c.raw[x - 1] === "'") { told += raw.slice(taken, a + x) + ' '.repeat(y - x); taken = a + y; }
+  }
+  const exposed = reaches(outsideOf(told + raw.slice(taken)));
   // A body read in a substitution becomes words, or a value, of the command around it: data only where that cannot split or glob, as a whole double-quoted word or the whole value of one assignment
   const staysOneWord = (c, [a, b]) => (c.depth ?? 0) === 0 || (at === raw.length && [...tiles].some(([t, [from, to]]) => from <= a && b <= to && (assignsCatWord(t) || literalSpans(t.raw, true).some(([p, q]) => from + p <= a && b <= from + q))));
   // (a body is hidden only when every body has its reader: a `<<` missing from the commands, or one other reader, hides no body)

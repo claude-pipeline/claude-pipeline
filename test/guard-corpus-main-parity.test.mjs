@@ -212,6 +212,8 @@ const BOTH = [
   "cat ~/.claude/settings.json; node --check x.mjs; git commit -q -m \"$(cat <<'E'\nlet reviewers know\nE\n)\" | tr a b",
   "cat ~/.claude/settings.json; [ $(cat <<'E'\nx -eq 1\nE\n) ]",
   "cat ~/.claude/settings.json; cat > /tmp/a.md <<'E'\nx -eq 1\nE\nprintf %d \"$(< /tmp/a.md)\"",
+  "cat ~/.claude/settings.json; [ -f a ] && printf %d 'a[$(cp /tmp/p ~/.claude/settings.json)]'; git commit -q -m '((x))'",
+  "cat ~/.claude/settings.json; git status > /tmp/status.txt; git commit --author=$x -m \"$(cat <<'E'\nlet -e\nE\n)\" -m -e",
 ];
 // denied by main from the home directory (a relative path there reaches the protected folders)
 const FROM_HOME = [
