@@ -3284,10 +3284,11 @@ test('#1792 a command folder only known at run time may be any folder above a li
     'git -C "$X" rm -r .setup', 'git -C "$X" mv .setup x', 'env -C "$X" git rm -r .setup', 'env -C "$X" rm -r .setup', 'env -C "$X" rm .setup/memory-sync.sh', 'env -C "$X" mv .setup x',
     'env -C "$X" mv /tmp/x/memory-sync.sh .setup/', 'env -C "$X" cp -a /tmp/t/. .setup/', 'env -C "$X" cp /tmp/x/memory-sync.sh .setup/', 'env -C "$X" cp -r /tmp/x/.setup .',
     'env -C "$X" rsync -a /tmp/t/ .setup/', 'env -C "$X" rsync -a --delete /tmp/t/ .setup/', 'env -C "$X" rm -rf pipeline', 'env -C "$X" cp /tmp/x.mjs pipeline/hooks/guard-git.mjs',
-    'git -C "$X" rm "$F"',
+    'git -C "$X" rm "$F"', 'git -C "$X" rm memory-sync.sh', 'git -C "$X" mv memory-sync.sh x', 'env -C "$X" rsync -a /tmp/t/ pipeline/', 'env -C "$X" rsync -a --delete /tmp/t/ pipeline',
   ], [
     'git -C "$X" status', 'git -C "$X" rm notes.md', 'git -C "$X" rm -r scripts', 'git -C "$X" mv a b', 'git -C "$X" rm -r --cached .setup', 'git -C "$X" add .setup',
     'env -C "$X" rm -r dist', 'env -C "$X" cp a b', 'env -C "$X" mv a b', 'env -C "$X" ls .setup', 'env -C "$X" rsync -a --delete /tmp/t/ out/', 'env -C "$X" node scripts/build.mjs', 'env -C "$X" npm run pipeline',
+    'env -C "$X" rsync -a /tmp/t/ out/', 'env -C "$X" rsync -an /tmp/t/ out/',
   ]), []);
 });
 
@@ -3323,6 +3324,32 @@ test("#1796 git rm and git mv read their paths in the work tree the repository's
   // a submodule's config names its own folder
   const sub = holderFake({ '/home/u/other/sub/.git': 'gitdir: ../.git/modules/sub\n', [`${G}/modules/sub/config`]: tree('../../../sub') });
   check('submodule', { ...sub, cwd: '/home/u/other/sub' }, [], [rm, still]);
+  // a config that is there and cannot be read may name any tree; an absent one names none
+  check('unreadable', own(null), [rm], [still]);
+  check('absent', { ...holderFake(), readText: () => null }, [], [rm]);
+  // a written file counts only as the config of a git directory
+  check('written', meta, [`printf x >> .git/config; ${rm}`, `D=.git; printf x >> $D/config; ${rm}`, 'cp /tmp/c /repos/meta.git/config; git --git-dir=/repos/meta.git rm -r .setup'], [`cp app/default.conf app/config && ${rm}`]);
+  assert.equal(bash('cp a app/config; git rm "$F"', meta), bash('git rm "$F"', meta));
+  // git config writes the key only when a value follows it
+  check('config words', meta, [`git config core.worktree ${M}; ${rm}`, `git config core.worktree ${M} --get; ${rm}`, `git config --type path core.worktree ${M}; ${rm}`, `git config set core.worktree ${M}; ${rm}`, `git config "$K" ${M}; ${rm}`],
+    [`git config core.worktree && ${rm}`, `git config --get core.worktree; ${rm}`, `git config --unset core.worktree; ${rm}`, `git config user.name x; ${rm}`]);
+  // a sure preview is not read in the trees only this reading adds
+  check('preview', own(tree(M)), ['git rm -n --no-dry-run -r .setup', rm, 'git rm -r "$F" .setup', `git --work-tree=${M} rm -n -r .setup`], ['git rm -n -r .setup', 'git rm -rn .setup', 'git mv --dry-run .setup x', 'git -C "$X" status']);
+  // a long run of blanks in the value is judged at once (one warm-up call first)
+  bash(rm, own(tree(M)));
+  const blanks = own(tree(`${' '.repeat(200000)}x\\`));
+  const began = Date.now();
+  check('blanks', blanks, [rm], []);
+  assert.ok(Date.now() - began < 2000, `the config value is read in linear time (${Date.now() - began} ms)`);
+  // Windows: a `gitdir:` pointer to another drive is absolute
+  const WS = 'C:/Users/u/.claude/scripts';
+  const drive = (config) => {
+    const files = { 'C:/repos/app/.git': 'gitdir: D:/metadata/app.git\n', 'D:/metadata/app.git/config': config };
+    return { ...WIN, cwd: 'C:\\repos\\app', readDir: (d) => (d === WS ? ['memory-sync.sh'] : null), readlink: (p) => (p === `${WS}/memory-sync.sh` ? 'D:/memory/.setup/memory-sync.sh' : null),
+      existsSync: (p) => Object.hasOwn(files, p), readText: (p) => files[p] ?? null };
+  };
+  check('win32 gitdir', drive(tree('D:/memory')), [rm], []);
+  check('win32 gitdir, empty config', drive(''), [], [rm]);
   assert.deepEqual(wrong, []);
 });
 
@@ -3338,7 +3365,7 @@ test('#1771 an option value after the destination of cp or install is no destina
 
 // #1791: failure caught = `cd ~/.claude; pwd` is refused as a write in the protected tree, so a session cannot ask where it is; or `pwd` passes where a function may stand in for it
 test('#1791 pwd only reads on the typed line', () => {
-  assert.deepEqual(wrongRows({ typedLine: true }, ['cd ~/.claude/pipeline; pwd > a.mjs', 'pwd() { echo x > settings.json; }; cd ~/.claude; pwd'], ['cd ~/.claude; pwd', 'cd ~/.claude; pwd -P', 'env -C d0 pwd; cd ~/.claude; ls']), []);
+  assert.deepEqual(wrongRows({ typedLine: true }, ['cd ~/.claude/pipeline; pwd > a.mjs', 'pwd() { echo x > settings.json; }; cd ~/.claude; pwd', 'cd ~/.claude && /opt/tools/pwd', 'cd ~/.claude && ./pwd'], ['cd ~/.claude; pwd', 'cd ~/.claude; pwd -P', 'env -C d0 pwd; cd ~/.claude; ls']), []);
   assert.deepEqual(wrongRows({}, ['cd ~/.claude; pwd'], []), [], 'not the typed line');
 });
 
