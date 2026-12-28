@@ -2899,6 +2899,25 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   ]) assert.equal(bash(cmd, sub), 'deny', cmd);
   // ... a SOURCE written that way is only read, and one plain file of another name may still be put there
   for (const cmd of [`cp -a ${M}/.setup/sub/.? /tmp/dest/`, `rsync -a ${M}/.setup/sub/.? /tmp/dest/`, `cp /tmp/notes.md ${M}/.setup/sub/.?`]) assert.equal(bash(cmd, sub), 'allow', cmd);
+  // R4-B2 (#1873): failure caught = an archive unpacked into the folder that holds a link target replaces the script under a member name the command never shows. Creating and listing only read the folder.
+  const H = `${M}/.setup`;
+  const inHolder = { ...sub, cwd: H };
+  for (const cmd of [
+    'tar -tf /tmp/u.tar', 'tar -tzvf /tmp/u.tgz', 'unzip -l /tmp/u.zip', 'unzip -p /tmp/u.zip a.txt', 'tar -czf /tmp/x.tgz .', 'tar czf /tmp/x.tgz .', `tar -C ${H} -cf /tmp/x.tar .`, `tar -cf /tmp/x.tar -C ${H} .`,
+    'tar -xf /tmp/u.tar -C /tmp/stage', 'unzip /tmp/u.zip -d /tmp/stage', `tar -xf /tmp/u.tar -C ${M}/home`,
+  ]) assert.equal(bash(cmd, inHolder), 'allow', cmd);
+  for (const cmd of ['tar -xzf pkg.tgz', 'unzip a.zip', 'tar xf pkg.tar', 'tar -xzf pkg.tgz -C vendor', 'unzip -od out a.zip']) assert.equal(bash(cmd, { ...sub, cwd: '/home/u/proj' }), 'allow', cmd);
+  for (const cmd of ['tar -xzf /tmp/u.tgz', 'tar xf /tmp/u.tar', 'unzip /tmp/u.zip', 'unzip -o -j /tmp/u.zip', 'curl -s https://x.test/u.tgz | tar -xz']) assert.equal(bash(cmd, inHolder), 'deny', cmd);
+  for (const dir of [H, M, `${H}/sub/.?`]) {
+    for (const cmd of [
+      `tar -xf /tmp/u.tar -C ${dir}`, `bsdtar -xC ${dir} -f /tmp/u.tar`, `tar xCf ${dir} /tmp/u.tar`, `tar xfC /tmp/u.tar ${dir}`, `tar -xf /tmp/u.tar -C${dir}`,
+      `tar -xf /tmp/u.tar --directory=${dir}`, `gtar --extract --file=/tmp/u.tar --directory ${dir}`, `tar -xf /tmp/u.tar --dir=${dir}`, `tar -f /tmp/u.tar -C ${dir}`,
+      `unzip -o /tmp/u.zip -d ${dir}`, `unzip -od ${dir} /tmp/u.zip`, `unzip /tmp/u.zip -d${dir}`,
+    ]) assert.equal(bash(cmd, sub), 'deny', cmd);
+  }
+  for (const cmd of [`cd ${H} && unzip -o /tmp/u.zip`, `tar -C ${M} -C .setup -xf /tmp/u.tar`]) assert.equal(bash(cmd, sub), 'deny', cmd);
+  // ... the same spellings of a protected folder's parent reading
+  for (const cmd of ['tar -xC /home/u/.claude/todos/.? -f /tmp/a.tar', 'tar xCf /home/u/.claude/todos/.? /tmp/a.tar', 'unzip -od /home/u/.claude/todos/.? /tmp/a.zip', 'unzip /tmp/a.zip -d/home/u/.claude/todos/.?']) assert.equal(bash(cmd, up), 'deny', cmd);
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code

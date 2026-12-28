@@ -4821,6 +4821,51 @@ function baseDirsOf(argv) {
   return out;
 }
 
+// cp #1873: the folder words an extraction by tar / unzip writes into, in every spelling of the option; [] = none given (it writes into the folder it runs in); null = it only creates, lists or prints. A mode that
+// cannot be told is extraction. Not read: members named with an absolute path (-P), --one-top-level=DIR, a -C that applies only to the members written after it, and other unpackers (cpio, pax, 7z, ditto).
+const UNPACKERS = new Set(['tar', 'bsdtar', 'gtar', 'unzip']);
+const TAR_ONLY_READS = new Set(['create', 'list', 'append', 'update', 'catenate', 'concatenate', 'diff', 'compare', 'delete', 'test-label', 'help', 'version']);
+function unpackFolders(argv) {
+  const unzip = baseOf(argv[0] ?? '') === 'unzip';
+  const args = argv.slice(1);
+  const folderLetter = unzip ? 'd' : 'C';
+  const valueLetters = unzip ? 'dPOI' : 'bCfFHIKNTVXg';
+  const readLetters = unzip ? 'lvtpczZh' : 'ctrudA';
+  const folders = [];
+  let reads = args.length === 0;
+  let extracts = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') break;
+    if (a.startsWith('--')) {
+      if (unzip) continue;
+      const eq = a.indexOf('=');
+      const flag = a.slice(2, eq < 0 ? undefined : eq);
+      if (flag === 'cd' || (flag.length >= 3 && 'directory'.startsWith(flag))) {
+        const v = eq < 0 ? args[++i] : a.slice(eq + 1);
+        if (v !== undefined) folders.push(v);
+      } else if (flag === 'extract' || flag === 'get') extracts = true;
+      else if (TAR_ONLY_READS.has(flag)) reads = true;
+      continue;
+    }
+    const bundle = !unzip && i === 0 && !a.startsWith('-'); // (the old style, `tar xCf DIR a.tar`: the values follow as words, in the letters' order)
+    if (!bundle && !a.startsWith('-')) continue;
+    let taken = 0;
+    for (let k = bundle ? 0 : 1; k < a.length; k++) {
+      const ch = a[k];
+      if (valueLetters.includes(ch)) {
+        const glued = bundle ? '' : a.slice(k + 1);
+        const v = glued || args[i + 1 + taken++];
+        if (ch === folderLetter && v !== undefined) folders.push(v);
+        if (!bundle) break; // (the rest of the cluster was the value)
+      } else if (readLetters.includes(ch)) reads = true;
+      else if (ch === 'x' && !unzip) extracts = true;
+    }
+    i += taken;
+  }
+  return reads && !extracts ? null : folders;
+}
+
 // ---- prose flags -------------------------------------------------------------------------------------
 
 // A commit message, PR body or test name that quotes a protected path is prose, not a reference. Only for the tools
@@ -7820,7 +7865,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return dirOpts === 1;
   };
-  const dirsOf = (c) => {
+  const dirsOf = (c, own = false) => { // (`own`: the folder the command starts in, before its own -C)
     let cur = withReal(narrowDirs.get(c) ?? dirs);
     let unknown = false;
     const apply = (v, tool = '') => {
@@ -7836,7 +7881,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (to === null) unknown = true; else cur = withReal(to);
     };
     if (c.chdir === null) unknown = true; else if (typeof c.chdir === 'string') apply(c.chdir);
-    if (['git', 'make', 'gmake', 'tar', 'bsdtar', 'gtar'].includes(baseOf(c.argv[0] ?? ''))) for (const v of baseDirsOf(c.argv)) apply(v, baseOf(c.argv[0]));
+    if (!own && ['git', 'make', 'gmake', 'tar', 'bsdtar', 'gtar'].includes(baseOf(c.argv[0] ?? ''))) for (const v of baseDirsOf(c.argv)) apply(v, baseOf(c.argv[0]));
     return { ds: cur, unknown };
   };
   const NON_PATH_OPTIONS = new Set(['base', 'base-href', 'public-path', 'basename', 'deploy-url']); // (a URL prefix, not a path: `vite build --base=/`)
@@ -8098,6 +8143,20 @@ function evaluateBashForFilesFrame(command, opts) {
       });
     });
   };
+  // cp #1873 (R4-B2): an archive unpacked into a folder writes member names the command never shows, so the folder itself is judged: a protected one, or one that holds a link target (or holds that one), where a member
+  // can replace the script. With no folder word it is the folder the command runs in. Creating and listing add nothing here.
+  const unpacksIntoProtected = (c, name) => {
+    if (tooMany || opts._writesOnly === true || !UNPACKERS.has(name)) return false;
+    const folders = unpackFolders(wordsOf(c));
+    if (folders === null) return false;
+    const { ds } = dirsOf(c, true);
+    if (!folders.length) return ctx.holders.length > 0 && m.pathHit('.', ds, 'holder');
+    let at = '';
+    return folders.some((f) => {
+      at = at && !isAbs(f) && !/^[~$]/.test(f) ? `${at}/${f}` : f; // (a later relative -C starts from the one before)
+      return m.rawHit(at, ds) || m.pathHit(at, ds, true, null, true) || (ctx.holders.length > 0 && m.pathHit(at, ds, 'holder', null, true));
+    });
+  };
   // #1697: `git rm` also reads magic at the head of a pathspec, long (`:(top,icase)x`) or short (`:/x`, `:!x`): top = from the repository's top folder, exclude = selects nothing, icase = any case. A list read from a file is
   // not read: it may name anything in the repository, as `:/` does. -> { magic: Set | null (a plain path), rest }
   const gitPathspec = (w) => {
@@ -8224,7 +8283,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(destHit)) || (['tar', 'bsdtar', 'gtar', 'unzip'].includes(name) && baseDirsOf(c.argv).some(destHit)) || movesHolder(c, name) || (name === 'mv' && landsInHolder(c, name)) || (name === 'git' && gitMovesHolder(c));
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(destHit)) || (UNPACKERS.has(name) && baseDirsOf(c.argv).some(destHit)) || unpacksIntoProtected(c, name) || movesHolder(c, name) || (name === 'mv' && landsInHolder(c, name)) || (name === 'git' && gitMovesHolder(c));
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
