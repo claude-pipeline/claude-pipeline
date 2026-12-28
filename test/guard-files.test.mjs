@@ -2896,6 +2896,7 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -an --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -an --delete --exclude="$PATTERN" /tmp/empty/ .setup/', 'rsync -a --delete --exclude "$PATTERN" -n /tmp/empty/ .setup/',
     // #1733: failure caught = `--list-only`, which only lists, was refused as the write it names
     'rsync -a --list-only /tmp/src/ .setup/', 'rsync -a --delete --list-only /tmp/empty/ .setup/',
+    'rsync -a --list-only /tmp/notes.md ~/.claude/', 'rsync -a --list-only --exclude node_modules /tmp/src/ .setup/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // cp #1668: a source with no trailing slash is synced into DEST/basename(SRC), and --delete clears only inside it, so `rsync -a --delete /tmp/assets .` leaves .setup/ alone
   for (const cmd of [
@@ -2923,6 +2924,9 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a --delete --exclude --exclude "$X" -n /tmp/empty/ .setup/', // (the second --exclude is the value of the first, so "$X" is a word of its own)
     // (#1733: a --list-only that is a value or stands after --, and a listing followed by the real run, are no preview)
     'rsync -a --delete --exclude --list-only /tmp/empty/ .setup/', 'rsync -a --delete -- --list-only /tmp/empty/ .setup/', 'rsync -a --list-only /tmp/src/ .setup/ && rsync -a /tmp/src/ .setup/',
+    // (R1-B2 of #1801: failure caught = a listing still writes its log file, and a redirect still writes its target)
+    'rsync -a --list-only --log-file=.setup/memory-sync.sh /tmp/src/ .setup/', 'rsync -a --list-only --log-file .setup/memory-sync.sh /tmp/src/ .setup/', 'rsync -a --list-only /tmp/src/ .setup/ > .setup/memory-sync.sh',
+    'RSYNC_RSH=/tmp/x.sh rsync -a --list-only host:/src/ .setup/', // (the variable names a program the listing runs)
     // (R1-B1, R2-B1, R2-B2, R2-F1 of #1693: --delay-updates deletes nothing, but failure caught = without its --del… reading a source that holds a file (or a dangling link) named like the link target, one that an
     // earlier command fills, or a folder synced into home, replaced the protected script. Allowing the harmless ones is #1665.)
     'rsync -a --delay-updates /tmp/src/ .setup/', 'tar -xf b.tar -C /tmp/stage && rsync -a --delay-updates /tmp/stage/ .setup/', 'rsync -a --delay-updates /tmp/claude-memory ~/',
@@ -2971,11 +2975,13 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp -r /tmp/x/.* .', `cp -r /tmp/x/.set* ${M}/`, // a dot wildcard can land as the holder
     // #1763: failure caught = GNU takes any unambiguous prefix of --target-directory, so the destination was dropped and the script overwritten
     'cp --target-dir=.setup /tmp/x/memory-sync.sh', 'cp --target-dir .setup /tmp/x/memory-sync.sh', 'mv --target=.setup /tmp/x/memory-sync.sh','install --t=.setup /tmp/x/memory-sync.sh',
-    'cp --target-dir {/tmp/out,.setup/memory-sync.sh} /tmp/x/notes.md', // (each word of a brace list is a target)
+    // (R1-B1 of #1801: failure caught = an option name used as the backup suffix was read as the target option, so the real destination was not judged)
+    'cp -b -S --target-dir /tmp/x/notes.md .setup/memory-sync.sh', 'cp --suffix --t /tmp/x/notes.md .setup/memory-sync.sh', 'cp -S .b --target-dir=.setup /tmp/x/memory-sync.sh',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
-  // #1763: a later relative word is judged in the shortened target folder too
-  assert.equal(bash(`cp --target-dir ${M} /tmp/notes.md; echo x > .setup/memory-sync.sh`, { ...fake, cwd: '/tmp/w' }), 'deny');
+  // (R1-B3 of #1801: cp moves no shell, so a later redirect is not read in its shortened target folder)
+  assert.equal(bash(`cp --target-dir ${M} /tmp/notes.md; echo x > .setup/memory-sync.sh`, { ...fake, cwd: '/tmp/w' }), 'allow');
   for (const cmd of [
+    'cp --target-dir {/tmp/out,.setup/memory-sync.sh} /tmp/x/notes.md', // (R1-B4 of #1801: the first brace word is the target, the script is only read)
     'cp /tmp/notes.md .setup/', // one plain file that is not the protected name
     'cp -a /tmp/backup/. /tmp/other/', // a contents copy elsewhere
     `cp -a /tmp/backup/. ${M}/home/`,

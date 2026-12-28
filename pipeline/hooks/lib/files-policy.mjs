@@ -1431,8 +1431,7 @@ function braceWordsOf(raw) {
   const words = [];
   toks.forEach((t, k) => {
     if (!t.brace) return;
-    const long = (s) => (s.startsWith('--ta') ? fullTargetOpt(s, 'cp') : s); // (#1763: no command name here, so only `--ta…` and longer: no other option in play starts so)
-    const viaT = /^(?:-t|--target-directory=)/.test(long(t.text)) || /^(?:-t|--target-directory)$/.test(long(toks[k - 1]?.text ?? ''));
+    const viaT = /^(?:-t|--target-directory=)/.test(t.text) || /^(?:-t|--target-directory)$/.test(toks[k - 1]?.text ?? '');
     // (only a later word known to be non-empty makes it a source: `$E`, `$(…)` or `""` may expand to nothing and leave it the destination)
     if (!viaT && toks.slice(k + 1).some((u) => u.text !== '' && !u.text.startsWith('-') && !/[$`]/.test(u.text))) return;
     const r = expandBraceWord(t.text);
@@ -3841,7 +3840,7 @@ function splitOperands(argv, name, clusterTarget = false) {
   let noTarget = false; // (#457: -T / --no-target-directory, GNU cp and install: the destination IS the copy, a folder source lands as its contents)
   const dirMode = name === 'install' && args.some((a) => a === '-d' || a === '--directory');
   for (let i = 0; i < args.length; i++) {
-    const a = fullTargetOpt(args[i], name);
+    const a = fullTargetOpt(args[i], name, args[i - 1]);
     if (a === '--') { pos.push(...args.slice(i + 1)); break; }
     if (a === '-t' || a === '--target-directory') { target = args[++i]; continue; }
     if (a.startsWith('--target-directory=')) { target = a.slice('--target-directory='.length); continue; }
@@ -3932,7 +3931,7 @@ function rsyncOperands(words, ctx, quoted, split = true) {
       const sub = SUBST_TEXT.test(e); // (an option word that holds a substitution is only known at run time: it is no dry run)
       if (e[1] === '-') {
         const eq = e.indexOf('=');
-        const o = (eq < 0 ? e.slice(2) : e.slice(2, eq)).replace(/^list-only$/, 'dry-run'); // (#1733: --list-only only lists, so it reads as a dry run)
+        const o = eq < 0 ? e.slice(2) : e.slice(2, eq);
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
         if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) takeNext(); } // (its value is the next word)
         else if (o === 'dry-run' && eq < 0 && !sub && sure) dry = true;
@@ -4744,7 +4743,7 @@ function collectDirs(cmds, ctx, cdOnly = false) {
 // The directory words of commands whose other arguments are read relative to them.
 function baseDirsOf(argv) {
   const name = baseOf(argv[0] ?? '');
-  const args = argv.slice(1).map((a) => fullTargetOpt(a, name));
+  const args = argv.slice(1);
   const out = [];
   const flagValue = (short, long) => {
     for (let i = 0; i < args.length; i++) {
@@ -6284,7 +6283,7 @@ function linkTargets(argv) {
   const pos = [];
   let dirMode = false;
   for (let i = 1; i < argv.length; i++) {
-    const a = fullTargetOpt(argv[i], baseOf(argv[0] ?? ''));
+    const a = fullTargetOpt(argv[i], baseOf(argv[0] ?? ''), argv[i - 1]);
     if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
     if (a === '-t' || a === '--target-directory') { dirMode = true; i++; continue; }
     if (a.startsWith('--target-directory=') || (/^-t./.test(a) && !a.startsWith('--'))) { dirMode = true; continue; }
@@ -7891,6 +7890,16 @@ function evaluateBashForFilesFrame(command, opts) {
     const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
     return r.dry && !rsyncFlags([c.argv[0], ...r.own], ctx, c.raw).unknown;
   }) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx);
+  const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHSWX]+|-(?:archive|recursive|verbose|quiet|progress|stats|human-readable|itemize-changes|compress|checksum|dry-run|times|perms|links|update|del|delete(?:-before|-during|-delay|-after|-excluded)?|(?:ex|in)clude(?:-from)?(?:=.*)?))$/s;
+  // #1733: an rsync that surely only lists and writes nothing anywhere: every other option a known plain one (a log, batch, backup or remote-shell option is not), no word made at run time, no RSYNC_… variable
+  const rsyncListsOnly = (c) => {
+    if (c.fanWords || ctx.shadowed?.has(c) || /RSYNC_/.test(raw) || unquotedGlob(c.raw) || /[{}]/.test(withoutQuotes(c.raw)) || c.argv.some((a) => /[{}]/.test(a) || RUNTIME_PART.test(a) || (a.startsWith('-') && a !== '--' && a !== '--list-only' && !PLAIN_RSYNC.test(a)))) return false;
+    for (let i = 1; i < c.argv.length && c.argv[i] !== '--'; i++) {
+      if (c.argv[i] === '--list-only') return true;
+      if (/^--(?:ex|in)clude(?:-from)?$/.test(c.argv[i])) i++; // (its value)
+    }
+    return false;
+  };
   // #1695: a source known only as a wildcard or a run-time name can land on the protected script (`cp /tmp/backup/* .setup/`, `mv "staging/$F" .setup/`). What lands, DEST/basename(SRC), is judged: in a DEST that is, or holds, a holder
   // as a written file (elsewhere `cp "$f" ~/` is everyday work), a run-time name being any name directly in DEST (DEST/*). A name written out, or a wildcard that starts with a dot (`.*`), can also land AS a dot-named holder, wherever DEST is.
   // R1-B1 (#1726): a merging copy (rsync, cp -r / -a) writes INTO an existing folder of the same name, so there (`merges`) a wildcard that can name a holder folder directly in DEST is judged as that folder, a visible one too.
@@ -7974,6 +7983,7 @@ function evaluateBashForFilesFrame(command, opts) {
       const wd = dirsOf(c);
       const hit = (w) => homeWord(w, wd.ds, name, wd.unknown);
       if (DEST_ONLY.has(name)) {
+        if (name === 'rsync' && rsyncListsOnly(c)) return false; // (#1733)
         if (mergesContents(c, name, hit)) return true;
         if (name !== 'rsync') return false;
         const f = rsyncFlags(c.argv, ctx, c.raw);
@@ -8132,7 +8142,6 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1668: a source written with no trailing slash is synced to DEST/basename(SRC), and --delete clears only inside it: those paths are judged instead of DEST. null (judge DEST) unless every word can be told:
   // every option is a known plain one (a backup, partial, temp or batch option writes outside DEST/basename, so anything not listed keeps DEST), no run-time part but an untouched `$HOME/`, no unquoted glob or brace,
   // no words xargs may add, and every source a plain local name.
-  const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHSWX]+|-(?:archive|recursive|verbose|quiet|progress|stats|human-readable|itemize-changes|compress|checksum|dry-run|times|perms|links|update|del|delete(?:-before|-during|-delay|-after|-excluded)?|(?:ex|in)clude(?:-from)?(?:=.*)?))$/s;
   const syncedInto = (c, r, i) => {
     const dest = r.pos[i];
     const oddHome = homeNamed(raw);
@@ -8200,6 +8209,7 @@ function evaluateBashForFilesFrame(command, opts) {
     // (a destination word is never filtered: a writer may create a protected name that does not exist yet)
     if (DEST_ONLY.has(name)) {
       if (usesLast(c)) return true; // (T1.7 b)
+      if (name === 'rsync' && rsyncListsOnly(c)) return false; // (#1733: it writes no file; its redirects are judged on their own)
       if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
       if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
