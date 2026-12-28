@@ -3266,6 +3266,81 @@ test('#1762 git rm and git mv read their paths in the work tree git is pointed a
   assert.equal(bash('git --git-dir="$X" status', fake), 'allow');
 });
 
+// (each row that gets the wrong verdict, so that one run names them all)
+const wrongRows = (opts, deny, allow) => [['deny', deny], ['allow', allow]].flatMap(([want, cmds]) => cmds.filter((cmd) => bash(cmd, opts) !== want).map((cmd) => `${want}: ${cmd}`));
+// ~/.claude/scripts/memory-sync.sh links into claude-memory/.setup; `files` are further readable files, by path
+const holderFake = (files = {}) => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const repos = [M, '/home/u/other'];
+  const all = { ...Object.fromEntries(repos.map((r) => [`${r}/.git/config`, ''])), ...files };
+  return { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: '/home/u/other',
+    existsSync: (p) => repos.some((r) => p === `${r}/.git`) || Object.hasOwn(files, p), readText: (p) => all[p] ?? null };
+};
+
+// #1792: failure caught = `git -C "$X" rm -r .setup` or `env -C "$X" rm -rf pipeline` passes: the holder checks read the line's folders only, although the command may stand anywhere
+test('#1792 a command folder only known at run time may be any folder above a link target or a protected root', () => {
+  assert.deepEqual(wrongRows(holderFake(), [
+    'git -C "$X" rm -r .setup', 'git -C "$X" mv .setup x', 'env -C "$X" git rm -r .setup', 'env -C "$X" rm -r .setup', 'env -C "$X" rm .setup/memory-sync.sh', 'env -C "$X" mv .setup x',
+    'env -C "$X" mv /tmp/x/memory-sync.sh .setup/', 'env -C "$X" cp -a /tmp/t/. .setup/', 'env -C "$X" cp /tmp/x/memory-sync.sh .setup/', 'env -C "$X" cp -r /tmp/x/.setup .',
+    'env -C "$X" rsync -a /tmp/t/ .setup/', 'env -C "$X" rsync -a --delete /tmp/t/ .setup/', 'env -C "$X" rm -rf pipeline', 'env -C "$X" cp /tmp/x.mjs pipeline/hooks/guard-git.mjs',
+    'git -C "$X" rm "$F"',
+  ], [
+    'git -C "$X" status', 'git -C "$X" rm notes.md', 'git -C "$X" rm -r scripts', 'git -C "$X" mv a b', 'git -C "$X" rm -r --cached .setup', 'git -C "$X" add .setup',
+    'env -C "$X" rm -r dist', 'env -C "$X" cp a b', 'env -C "$X" mv a b', 'env -C "$X" ls .setup', 'env -C "$X" rsync -a --delete /tmp/t/ out/', 'env -C "$X" node scripts/build.mjs', 'env -C "$X" npm run pipeline',
+  ]), []);
+});
+
+// #1795: failure caught = `env -C sub env -C C:/Users/u/.claude rm -rf pipeline` passes on Windows: the parser read the drive path as a folder it cannot know
+test('#1795 a Windows drive path in a nested wrapper replaces the outer folder', () => {
+  assert.deepEqual(wrongRows({ ...WIN, cwd: 'C:\\repo' }, ['env -C sub env -C C:/Users/u/.claude rm -rf pipeline'], ['env -C sub env -C D:/build ls', 'env -C sub env -C D:/build rm -r out']), []);
+});
+
+// #1796: failure caught = `git rm -r .setup`, run elsewhere, deletes in the tree that the repository's own config names, or that an earlier command of the line pointed it at
+test("#1796 git rm and git mv read their paths in the work tree the repository's own config names", () => {
+  const M = '/home/u/claude-memory';
+  const G = '/home/u/other/.git';
+  const tree = (v) => `[core]\n\tworktree = ${v}\n`;
+  const own = (text, files) => holderFake({ [`${G}/config`]: text, ...files });
+  const rm = 'git rm -r .setup';
+  const still = 'git rm notes.md';
+  const wrong = [];
+  const check = (label, opts, deny, allow) => wrong.push(...wrongRows(opts, deny, allow).map((row) => `${label} -> ${row}`));
+  for (const v of [M, '../../claude-memory', `"${M}"`, '~/claude-memory', '"/home/u/claude\\x2dmemory"', '']) check(v, own(tree(v)), [rm, 'git mv .setup x'], [still]);
+  check('config.worktree', own('', { [`${G}/config.worktree`]: tree(M) }), [rm], [still]);
+  const inGitDir = own(tree(M));
+  check('run inside the git directory', { ...inGitDir, cwd: G, existsSync: (p) => ['HEAD', 'objects', 'refs'].some((n) => p === `${G}/${n}`) }, [rm], [still]);
+  // set earlier on the line
+  const meta = holderFake({ '/repos/meta.git/config': '' });
+  for (const [set, run] of [[`git config core.worktree ${M}; `, 'git'], [`git config Core.WorkTree ${M}; `, 'git'], [`git config "$K" ${M}; `, 'git'],
+    [`git --git-dir=/repos/meta.git config core.worktree ${M}; `, 'git --git-dir=/repos/meta.git'], [`git --git-dir=.git --work-tree=${M} init; `, 'git'], [`GIT_WORK_TREE=${M} git init; `, 'git'],
+    [`printf '[core] worktree=${M}' >> .git/config; `, 'git']]) check(set, meta, [`${set}${run} rm -r .setup`, `${set}${run} mv .setup x`], [`${set}${run} rm notes.md`]);
+  check('loop', meta, [`for i in 1 2; do ${rm}; git config core.worktree ${M}; done`], [`for i in 1 2; do ${still}; git config core.worktree ${M}; done`]);
+  // no other tree: nothing named, an include (git ignores it here), the user's own config, a tree that is not a holder; a read or another key sets nothing
+  check('nothing set', holderFake(), [], [rm, still, `git config user.name x; ${rm}`, `git config user.name "$N"; ${rm}`, `git config --get core.worktree; ${rm}`]);
+  const userFile = { '/home/u/.gitconfig': `[include]\n\tpath = x\n${tree(M)}` };
+  for (const [name, fake] of [['include', own('[include]\n\tpath = x\n')], ['~/.gitconfig', holderFake(userFile)], ['other', own(tree('/home/u/other'))]]) check(name, fake, [], [rm, still]);
+  // a submodule's config names its own folder
+  const sub = holderFake({ '/home/u/other/sub/.git': 'gitdir: ../.git/modules/sub\n', [`${G}/modules/sub/config`]: tree('../../../sub') });
+  check('submodule', { ...sub, cwd: '/home/u/other/sub' }, [], [rm, still]);
+  assert.deepEqual(wrong, []);
+});
+
+// #1771: failure caught = `install /tmp/x/job.sh deploy/ -m 755` replaces the linked deploy/job.sh: GNU reads the option after the destination, the guard read `755` as the destination
+test('#1771 an option value after the destination of cp or install is no destination', () => {
+  const S = '/home/u/.claude/scripts';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude'], [S]: ['j.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/j.sh` ? '/repo/deploy/job.sh' : null) };
+  const src = '/tmp/x/job.sh deploy/';
+  assert.deepEqual(wrongRows(fake, [
+    `install ${src} -m 755`, `install ${src} -g staff`, `install ${src} --mode 755`, `cp ${src} -S .bak`, `cp ${src} --suffix .bak`, `cp ${src} -vS .bak`, `cp ${src} --sparse always`, 'cp -a /tmp/t/. deploy/ -S .bak',
+  ], ['install /tmp/x/a.sh deploy/ -m 755', 'cp /tmp/x/a.sh deploy/ -S .bak', 'install /tmp/x/job.sh out/ -m 755', 'cp deploy/job.sh out/ -S .bak']), []);
+});
+
+// #1791: failure caught = `cd ~/.claude; pwd` is refused as a write in the protected tree, so a session cannot ask where it is
+test('#1791 pwd only reads', () => {
+  assert.deepEqual(wrongRows({}, ['cd ~/.claude/pipeline; pwd > a.mjs'], ['cd ~/.claude; pwd', 'cd ~/.claude; pwd -P', 'env -C d0 pwd; cd ~/.claude; ls']), []);
+});
+
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
 test('#1523 R2-B1 a link target on a network share is protected and the evaluation ends', () => {
   const WS = 'C:/Users/u/.claude/scripts';
