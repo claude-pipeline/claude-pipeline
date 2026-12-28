@@ -2892,7 +2892,7 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
     }
   }
   // security scan: the same last-name `..` when the destination is the folder that HOLDS a link target: the copy writes into it, over the script
-  const sub ={ ...fake, readDir: (d) => (d === `${M}/.setup/sub` ? [] : dirs[d] ?? null) };
+  const sub = { ...fake, readDir: (d) => (d === `${M}/.setup/sub` ? [] : dirs[d] ?? null) };
   for (const cmd of [
     `cp -a /tmp/x/. ${M}/.setup/sub/.?`, `cp /tmp/backup/* ${M}/.setup/sub/.?`, `rsync -a /tmp/x/ ${M}/.setup/sub/.?`,
     `rsync -a --delete /tmp/empty/ ${M}/.setup/sub/.?`, `mv /tmp/backup/* ${M}/.setup/sub/.?`,
