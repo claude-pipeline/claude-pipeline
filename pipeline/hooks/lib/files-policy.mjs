@@ -252,7 +252,7 @@ function readLinkIfAny(p) {
 // parent folder: its siblings stay writable. Bounded, because the hook runs on every tool call: at most WALK_DEPTH levels below a root
 // and WALK_ENTRIES entries in all, the roots that hold the owner's own scripts / hooks first (a big install tree comes last, so it cannot
 // use up the allowance). A link is never descended into where it stands. #1597: a folder that a link ends in is walked too, after all the roots, its links followed the same way (the script that runs may sit
-// behind one); those folders share one more allowance of WALK_ENTRIES, and each is read once among them, so a link loop ends.
+// behind one); those folders share one more allowance of WALK_ENTRIES, and each starts one walk of its own, to the full depth, so a link loop ends.
 const WALK_DEPTH = 3;
 const WALK_ENTRIES = 512;
 const WALK_FIRST = new Set(['scripts', 'hooks', 'pipeline-local', 'settings.json', 'settings.local.json']);
@@ -278,14 +278,12 @@ function linkTargetRoots(lexRoots, api, readDir, budget) {
       cur = target;
     }
   };
-  const walk = (root, seen) => {
+  const walk = (root) => {
     checkDeadline(budget); // (#1598 R1-B1: the clock is read before each folder read, a missing root or an ordinary file included: each is a disk call)
     let level = Array.isArray(readDir(root)) ? [root] : [];
     for (let depth = 0; depth < WALK_DEPTH && level.length && left > 0; depth++) {
       const next = [];
       for (const dir of level) {
-        if (seen?.has(dir)) continue;
-        seen?.add(dir);
         checkDeadline(budget);
         const names = readDir(dir);
         if (!Array.isArray(names)) continue;
@@ -305,8 +303,8 @@ function linkTargetRoots(lexRoots, api, readDir, budget) {
     if (left <= 0) break;
   }
   left = WALK_ENTRIES;
-  const seen = new Set();
-  for (let i = 0; i < ends.length && left > 0; i++) if (!seen.has(ends[i])) walk(ends[i], seen); // (`ends` grows as these walks follow further links)
+  const started = new Set(); // (each end starts its own walk once, whatever an earlier walk passed through: that one may have stopped at its depth limit there)
+  for (let i = 0; i < ends.length && left > 0; i++) if (!started.has(ends[i])) { started.add(ends[i]); walk(ends[i]); } // (`ends` grows as these walks follow further links)
   return out;
 }
 

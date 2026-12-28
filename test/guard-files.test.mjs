@@ -2894,6 +2894,14 @@ test('#1523 the targets of symlinks inside the config scripts folder are protect
     { [`${S}/loop`]: L, [`${L}/self`]: L, [`${L}/up`]: '/home/u/shared', [`${L}/peer`]: '/home/u/shared/loop2', '/home/u/shared/loop2/back': L },
   );
   assert.equal(file('Write', { file_path: '/home/u/notes.md', content: 'x' }, loop), 'allow', 'a link loop');
+  // failure caught = an earlier linked folder passed through a later target at its depth limit, so that target was skipped and a link below it was never read
+  for (const order of [['a', 'b'], ['b', 'a']]) {
+    const overlap = tree(
+      { '/home/u': ['.claude'], [S]: order, '/home/u/shared': ['sub'], '/home/u/shared/sub': ['deeper'], '/home/u/shared/sub/deeper': ['hooks'], '/home/u/shared/sub/deeper/hooks': ['job.sh'] },
+      { [`${S}/a`]: '/home/u/shared', [`${S}/b`]: '/home/u/shared/sub', '/home/u/shared/sub/deeper/hooks/job.sh': '/home/u/jobs/job.sh' },
+    );
+    assert.equal(file('Write', { file_path: '/home/u/jobs/job.sh', content: 'x' }, overlap), 'deny', `link order ${order}`);
+  }
   // a big linked folder has its own allowance: a link in the last ordinary root is still followed
   const P = '/home/u/.claude/pipeline-versions';
   const big = tree(
