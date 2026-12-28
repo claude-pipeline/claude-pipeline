@@ -4626,7 +4626,7 @@ function assignReadings(command, opts) {
   let twice = false;
   for (const m of command.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=/g)) { if (seen.has(m[1])) { twice = true; break; } seen.add(m[1]); }
   if (!twice && !(/(?:^|[\s;&|(){])(?:for|foreach)\s/.test(command) && /(?<![\w$.\/-])[A-Za-z_]\w*\+?=(?:[^\s"'$]|"[^"$]*"|'[^'$]*')*(?:\$|"[^"]*\$|'[^']*\$)/.test(command))) return null;
-  const cmds = simpleCommands(command, { env: opts.env ?? process.env });
+  const cmds = simpleCommands(command, { env: opts.env ?? process.env, drives: drivesOf(opts) });
   const values = new Map();
   const add = (k, v) => { if (!SKIP_READING.has(k)) values.set(k, [...new Set([...(values.get(k) ?? []), String(v)])]); };
   for (const c of cmds) {
@@ -6426,7 +6426,7 @@ function setPositionals(argv) {
 function sourcedEffects(text, ctx, depth = 0, seenFiles = new Set(), rep = false, cdpSeed = false) { // (rep: the file is sourced from a frame that can run it again, R18)
   const out = { vars: new Map(), cds: [], all: false, unknownCd: false, bareCd: false, cdpath: cdpSeed || mentionsCdpath(text) }; // (#385: cdpSeed: the file that sources this one already had CDPATH in play)
   const cdpNow = () => ctx.cdpath === true || out.cdpath; // (R20-F1: read at each cd, a nested file may set it after this point; R19: a file that mentions CDPATH may set it: its plain cd names are not followed)
-  const cmds = simpleCommands(text, { bashState: ctx.bashState, expired: () => budgetExpired(ctx.budget) });
+  const cmds = simpleCommands(text, { bashState: ctx.bashState, drives: ctx.platform === 'win32', expired: () => budgetExpired(ctx.budget) });
   // (#352 R23-F2: a script line whose shape the parser cannot follow (ctlBroken: a bare { or } argument that splits the word groups, `echo { F=x }`, a zsh condition-then-body form, a {fd} word) may or may
   // not run the commands read from it: what it binds, and the directory it ends in, are unknown)
   if (cmds.truncated || cmds.dynamic || cmds.ctlBroken) out.all = true;
@@ -6732,6 +6732,8 @@ function evaluateBashForFilesUnchecked(command, opts = {}) {
   }
 }
 const MAX_LOOP_READINGS = 64;
+// (#1795: on Windows a drive path in a nested wrapper is absolute)
+const drivesOf = (opts) => (opts.platform ?? process.platform) === 'win32';
 // (the loop headers whose names are bound at run time)
 const LOOP_HEADS = new Set(['for', 'foreach', 'select']);
 // (a reading where the loop did not run: the name is not set by the line, as main read every loop variable)
@@ -6739,7 +6741,7 @@ const LOOP_NOT_RUN = Symbol('loop not run');
 // A zsh parameter expansion with flags (`${(P)N::=x}` assigns the variable N names) or a bash indirect one (`${!N}`).
 // The readings of a text's loop variables: one Map (name -> word) per combination, [null] when there are too many, null when the text has no loop.
 function loopReadings(command, opts) {
-  const cmds = simpleCommands(command, { env: opts.env ?? process.env });
+  const cmds = simpleCommands(command, { env: opts.env ?? process.env, drives: drivesOf(opts) });
   const loops = new Map();
   const workingOf = new Map(); // (#746 D: a loop name the line also assigns plainly, one working loop and inert stretches elsewhere: only that loop's words are read, see loopEpochName)
   for (const c of cmds) {
@@ -6805,7 +6807,7 @@ function evaluateBashForFilesFrame(command, opts) {
   if (variantsOf(raw).some((t) => setsAdmin(t, ctx.platform) || setsAdmin(t.replace(/['"`]\s*\+\s*['"`]/g, '').replace(/['"`\\]/g, ''), ctx.platform))) return deny('the command sets PIPELINE_ADMIN; only the owner may set it, when launching Claude Code (naming it, e.g. in grep or prose, is fine)');
   if (hasDisableAll(raw) || hasDisableAll(flat)) return deny('the command mentions disableAllHooks, which would switch the pipeline hooks off');
 
-  const cmds = simpleCommands(ctx.shell === 'powershell' ? psLineEnds(raw) : raw, { ps: ctx.shell === 'powershell', env: opts.env ?? process.env, bashState: opts._bashState, expired: () => budgetExpired(opts._budget) }); // a scan that outlasts the deadline gives up: truncated, so denied
+  const cmds = simpleCommands(ctx.shell === 'powershell' ? psLineEnds(raw) : raw, { ps: ctx.shell === 'powershell', env: opts.env ?? process.env, drives: ctx.platform === 'win32', bashState: opts._bashState, expired: () => budgetExpired(opts._budget) }); // a scan that outlasts the deadline gives up: truncated, so denied
   ctx.loopPlain = new Set(cmds.filter((c) => c.argv[0] === 'for' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(c.argv[1] ?? '') && loopAndPlain(cmds, c.argv[1])).map((c) => c.argv[1])); // (#746 D': the loop names the line also assigns plainly: their refusals carry a hint)
   // Truncated means part of the line was never looked at, so nothing on it can be called harmless (500 `true;` then
   // `e''cho x > ~/.cl""aude/settings.json` must not slip through on a text match).
@@ -6951,7 +6953,7 @@ function evaluateBashForFilesFrame(command, opts) {
   if (findDbRefsWrite(cmds, raw)) return deny('pipeline db-refs changes which databases count as live; only the owner may run it, from their own terminal (`pipeline db-refs show` is allowed)');
   {
     // (B10: a quoted command string is parsed again with the same env and deadline; its own bashState, `{ bound: true }`: a prose word that binds BASH must not force the whole-evaluation rerun above)
-    const reparse = (text) => simpleCommands(text, { env: opts.env ?? process.env, bashState: { bound: true }, expired: () => opts._budget.now() > opts._budget.deadline });
+    const reparse = (text) => simpleCommands(text, { env: opts.env ?? process.env, drives: ctx.platform === 'win32', bashState: { bound: true }, expired: () => opts._budget.now() > opts._budget.deadline });
     const io = { depth: opts._depth ?? 0, cwd: opts.cwd, env: opts.env ?? process.env, home: opts.home || os.homedir(), readBytes: ctx.readBytes, platform: ctx.platform, remote: opts._remote === true };
     const dbCli = findLiveDbCli(cmds, scanRaw, readDbRefs(opts.home || os.homedir()), wordsOf, reparse, io); // #262: an agent-run supabase CLI or psql-family line, or a Management API call, that can reach a non-local database
     if (dbCli) return deny(dbCli);

@@ -436,10 +436,10 @@ function sudoChdir(argv, end, shortVal, longVal) {
 }
 
 // Why: two wrapper folders apply one after the other: an absolute one replaces the first, a plain relative literal goes below it, anything else is unknown (#1760)
-// (a Windows drive path or a backslash is unknown too: the parser is not told the platform, which decides whether `D:/x` is absolute)
-function nestedChdir(outer, inner) {
+// (a Windows drive path or a backslash is unknown too, unless the caller says drive paths count, `drives`: then `D:/x` and `D:\x` are absolute, #1795)
+function nestedChdir(outer, inner, drives) {
   if (typeof inner !== 'string') return null;
-  if (outer === undefined || inner.startsWith('/')) return inner;
+  if (outer === undefined || inner.startsWith('/') || (drives && /^[A-Za-z]:[\\/]/.test(inner))) return inner;
   if (typeof outer !== 'string' || !inner || inner.startsWith('~') || /^[A-Za-z]:|[$`*?[\]{}\\]/.test(inner) || inner.split('/').includes('..')) return null;
   return `${outer.replace(/\/+$/, '')}/${inner}`;
 }
@@ -4466,7 +4466,7 @@ class Parser {
       }
       if (!fan && (base(a[0]) === 'xargs' || base(a[0]) === 'parallel')) fan = a;
       if (!SHELL_OWN_WRAPPERS.has(base(a[0]))) spawn = true;
-      if (un.chdir !== undefined) chdir = nestedChdir(chdir, un.chdir);
+      if (un.chdir !== undefined) chdir = nestedChdir(chdir, un.chdir, this.ctx.drives);
       // the other readings of an `env` option not understood (unwrapEnv `alts`), judged too; their environment is unsure (no GH_REPO / GH_HOST
       // is read from it). More than ALT_CAP on one line gives up: truncated, which the guards deny.
       for (const alt of un.alts ?? []) {
@@ -4927,6 +4927,7 @@ export function simpleCommands(str, opts) {
     if (binds && bashState) bashState.bound = true;
     ctx.bashPlain = (opts?.env ?? process.env).BASH === undefined && !binds && !bashState?.bound;
     ctx.sessionEnv = opts?.env; // (R2-B2: the launching session's environment, only where the caller gave it)
+    ctx.drives = opts?.drives === true; // (#1795: the caller evaluates for Windows)
     ctx.runnerPlain = !rebindsRunner(parser.src); // (#746 C1: nothing on the line can make `npx` or its PATH lookup something else)
     parser.parseTop(0);
   } catch {
