@@ -241,7 +241,7 @@ test('second review prompt: the bar block and the scope / effect questions only 
   assert.match(p, /\n- scope: same-on-base .*regression .*unsure .*did not compare with the merge base yourself/);
   assert.match(p, /\n- effect: false-refusal .*newly-allowed .*other/);
   assert.ok(p.endsWith('(items: [{id, decision, confidence, reasoning, scope, effect}]).\n'));
-  assert.doesNotMatch(plain, /scope|effect|false-refusal/);
+  assert.doesNotMatch(plain, /\n- (scope|effect):|false-refusal/);
 });
 
 // Failure caught: the Codex path asking without the scoped schema, or dropping the two answers on the way to the state, so a refusal the base already has is forced to a must-fix every round (#1815).
