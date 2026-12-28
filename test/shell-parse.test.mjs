@@ -1569,6 +1569,9 @@ test('#902: each wrapper output keeps the directory change that came BEFORE its 
   assert.deepEqual(at('env -C a env -C "$X" time -o x.log ls'), [['x.log', null]], 'the second only known at run time: unknown');
   for (const d of ['D:/build', "'D:\\build'", 'D:build', "'sub\\dir'"]) assert.deepEqual(at(`env -C one env -C ${d} time -o x.log ls`), [['x.log', null]], `${d}: no folder below the first`);
   assert.deepEqual(at('time -o x.log env -C sub ls'), [['x.log', undefined]]);
+  // #1795: failure caught = on Windows a drive path read as unknown; `D:name` has no slash and names a folder on the drive that is not told
+  const win = (d) => simpleCommands(`env -C one env -C ${d} time -o x.log ls`, { drives: true })[0].wrapperOuts.map((o) => o.chdir);
+  assert.deepEqual(['D:/build', "'D:\\build'", 'D:build'].map((d) => win(d)[0]), ['D:/build', 'D:\\build', null]);
 });
 
 test('#902: more than 16 distinct output words on one command is refused (truncated, with its own reason); 16 and any number of repeats are not', () => {
