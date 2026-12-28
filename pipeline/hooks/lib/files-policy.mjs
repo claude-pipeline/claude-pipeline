@@ -115,8 +115,8 @@ const zshDotQualifier = (s) => String(s).split(/\s/).some((tok) => tok.split(')'
   return open >= 0 && seg.indexOf('D', open + 1) > open;
 }));
 // (the option names, which switch it on for every wildcard of the line. #1812: zsh ignores case and every underscore in a name, has the alias DOT_GLOB, and spells GLOB_DOTS `-4` in `set` / `setopt`; the words
-// before that cluster stop at the next `set`, so a long run of them is scanned once)
-const DOT_OPTION = /d_*o_*t_*g_*l_*o_*b|g_*l_*o_*b_*d_*o_*t_*s|GLOBIGNORE|(?<![\w-])set(?:opt)?(?:[ \t]+(?![^\s;&|]*(?<![\w-])set(?:opt)?[ \t])[^\s;&|]+)*?[ \t]+["']?-[A-Za-z0-9]*4/i;
+// before that cluster stop at the next `set`, so a long run of them is scanned once. #1874: in `set -- -4` it is a positional argument, but only behind flags that take no value: `set -o --` and `setopt --` still switch it on)
+const DOT_OPTION = /d_*o_*t_*g_*l_*o_*b|g_*l_*o_*b_*d_*o_*t_*s|GLOBIGNORE|(?<![\w-])set(?:opt|(?!(?:[ \t]+-[efuvx]+)*[ \t]+--[ \t]))(?:[ \t]+(?![^\s;&|]*(?<![\w-])set(?:opt)?[ \t])[^\s;&|]+)*?[ \t]+["']?-[A-Za-z0-9]*4/i;
 const DOT_GLOB = { test: (s) => DOT_OPTION.test(s) || zshDotQualifier(s) };
 // The same names in command or program text, wherever they sit (a literal path, or one built from pieces: '.review', 'state.json').
 const reviewTextBody = (sep) => `(?<![\\w.\\-])\\.review${sep}(?:state\\.json|round-\\d+(?![\\w.\\-])|final-gate\\.json|substitute-attempts\\.json|[\\w.\\-]*-smoke\\.json|prod-before\\.json|published-baseline\\.json)`;

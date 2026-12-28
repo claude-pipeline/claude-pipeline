@@ -3226,12 +3226,15 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     // (a wildcard with text after its `*` or `?` reaches the dot folder only through the merging copy's own reading)
     'cp -r staging/*etup(D) .', 'cp -r staging/?setup(D) .', 'cp -r staging/*etup(D) ~/claude-memory/', 'shopt -s dotglob; cp -r staging/*etup .', 'setopt globdots; cp -r staging/?set* .',
     'cd .setup && ln -sf ../staging/memory-sync.sh', 'cd .setup && ln -sf ../staging/*', 'cd .setup && ln -f "../staging/$F"',
+    // #1874: zsh still switches it on after `--` for `setopt`, and where `--` is the name `-o` takes; a quoted `"--"` stays refused
+    'set -4 -- x; cp -r staging/* .', 'set -- x; set -4; cp -r staging/* .', 'setopt -- -4; cp -r staging/* .', 'set -o -- -4; cp -r staging/* .', 'set +o -- -4; cp -r staging/* .', 'set -eo -- -4; cp -r staging/* .', 'set "--" -4; cp -r staging/* .',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   assert.equal(bash('cp -r staging/*etup .', { ...fake, env: { BASHOPTS: 'dotglob' } }), 'deny', 'BASHOPTS: cp -r staging/*etup .');
   for (const cmd of [
     'ln -s /tmp/notes.md .setup/', 'ln -s notes/*.md .setup/', 'ln -sf notes/* archive/', 'ln -s "$f" ~/bin/',
     'cp notes/*.md(N) .setup/', 'cp -r notes/*(N) .',
     'setopt nullglob; cp -r staging/* .', 'git log -4 && cp -r staging/* .', 'set -e; git log -4; cp -r staging/* .', // #1812: no dot option
+    'set -- -4; cp -r staging/* .', 'set -x -- -4; cp -r staging/* .', // #1874: after `--`, -4 is a positional argument
     'cp -r notes/*etup . && echo "(Done)"', // a D in parentheses elsewhere on the line is not this word's qualifier
     'ln -s /tmp/notes.md', 'cd .setup && ln -s /tmp/notes.md', 'cd /tmp/out && ln -sf /tmp/staging/memory-sync.sh', 'ln -s "$F"',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
