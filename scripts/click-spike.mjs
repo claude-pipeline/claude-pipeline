@@ -7,6 +7,9 @@
 // (the prompt, the AskUserQuestion tool_use and its tool_result; cwd neutral; usage and classifier fields dropped) to
 // <out>/<case>.jsonl (default test/fixtures/click/<build>/). Last, it checks the discriminator the recorder relies on and exits 1
 // when any case no longer shows it: then DO NOT add the build to CLICK_BUILDS (clicks stay refused on it; typing still works).
+// The scratch hook also runs on PostToolUse and records the SHAPE of every hook input (key and type names, never a value). A run of the whole matrix (pass or fail) writes <out>/run.json beside the
+// fixtures: build, script hash, exit code and, per case, the verdict, keys sent, hook input shapes and the fixture's hash. The tests check it (runRecordProblems) and build the click tests' hook input
+// from it: commit the whole folder. A partial run writes no run.json, and one into the same folder leaves the record not matching the fixtures it rewrote: run the whole matrix again.
 // Exit codes: 0 = the WHOLE matrix ran and every case passed (the only run that may justify adding a build); 1 = a case failed;
 // 2 = usage, or started inside Claude Code; 3 = a partial run (--only) whose cases passed: it is NOT a verdict and never recommends adding the build.
 // The keys the script sends are logged with their time: the pre-dialog handlers (folder trust, auto-mode tip) re-check for the AskUserQuestion call before EVERY key and stop as soon as it
