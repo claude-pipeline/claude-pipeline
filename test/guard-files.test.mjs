@@ -3789,6 +3789,16 @@ test('#1840 under an unknown command folder the other writers are read from the 
     'tee out.log', 'sed s/a/b/ settings.json', 'sed -i s/a/b/ hooks/useThing.ts', 'chmod +x scripts/build.sh', 'chmod a+w skills', 'dd if=settings.json of=/tmp/x',
     'perl -Mstrict -ne print settings.json', 'find pipeline -name x', 'node scripts/build.mjs', 'npm run pipeline', 'touch README.md',
   ])), []);
+  // #1866: failure caught = there `find … -fprint settings.json` or sed's `w settings.json` still overwrote the installed file, and `find -O3 pipeline -delete` still emptied the folder
+  assert.deepEqual(wrongRows(protectedFake(), inUnknownDir([
+    'find /tmp/a -fprint settings.json', 'find /tmp/a -fprint0 settings.json', 'find /tmp/a -fprintf settings.json %p', 'find /tmp/a -fls settings.json',
+    'sed -n \'w settings.json\' /tmp/x', 'sed \'s/a/b/w settings.json\' /tmp/x', 'gsed -n -e \'w settings.json\' /tmp/x',
+    'find -O3 pipeline -delete', 'find -D tree pipeline -delete', 'find -L -O3 -D tree -H pipeline -delete', 'find -D tree pipeline -fprint /tmp/out.txt -delete',
+    'find -E pipeline -delete', 'find -x pipeline -delete', 'find -f pipeline -- -delete', 'find -- pipeline -delete', 'find -L pipeline -delete',
+  ]), inUnknownDir([
+    'find /tmp/a -fprint /tmp/out.txt', 'sed -n \'w /tmp/out.txt\' /tmp/x', 'find -O3 build -name x', 'find -D tree build -delete', 'sed -n p settings.json', 'sed s/w/x/ settings.json',
+    'find pipeline -fprint /tmp/out.txt', // (#1860: the start folder of an output-only find is only read)
+  ])), []);
 });
 
 // #1795: failure caught = `env -C sub env -C C:/Users/u/.claude rm -rf pipeline` passes on Windows: the parser read the drive path as a folder it cannot know

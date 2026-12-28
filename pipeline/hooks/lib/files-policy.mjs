@@ -8500,12 +8500,17 @@ function evaluateBashForFilesFrame(command, opts) {
     if (['tee', 'touch', 'truncate'].includes(name)) return words.some((w) => m.pathHit(w, rootParents(), false));
     if (name === 'dd') return words.some((w) => w.startsWith('of=') && m.pathHit(w.slice(3), rootParents(), false));
     const args = wordsOf(c).slice(1);
-    const find = name === 'find' && args.some((a) => FIND_UNSAFE.test(a));
+    // #1866: the files a find action or sed's `w` command writes are created, as tee creates them
+    const outputs = name === 'find' ? args.filter((a, i) => /^-(?:fprint0?|fprintf|fls)$/.test(args[i - 1] ?? '')) : ['sed', 'gsed'].includes(name) ? sedWriteTargets(args) : [];
+    if (outputs.some((w) => m.pathHit(w, rootParents(), false))) return true;
+    const find = name === 'find' && args.some((a) => /^-(?:delete|exec|execdir|ok|okdir)$/.test(a)); // (#1860: the other actions leave the start folders only read)
     if (!(find || ['chmod', 'chown', 'chgrp', 'chflags', 'shred', 'unlink'].includes(name) || (['sed', 'gsed'].includes(name) && args.some(inPlaceFlag))
       || (['perl', 'ruby'].includes(name) && args.some((a) => /^-[acFlnpsSwW0-9]*i/.test(a))))) return false;
     let targets = words;
-    if (find) { // (only its start folders, after a leading -H / -L / -P)
-      const rest = args.slice(args.findIndex((a) => !/^-[HLP]+$/.test(a)));
+    if (find) { // (only its start folders, after a leading -H / -L / -P, -O<level> and `-D VALUE`)
+      let k = 0;
+      while (/^-(?:[HLP]+|O\d+|D)$/.test(args[k] ?? '')) k += args[k] === '-D' ? 2 : 1;
+      const rest = args.slice(k);
       const end = rest.findIndex((a) => /^[-(!]/.test(a));
       targets = end < 0 ? rest : rest.slice(0, end);
     }
