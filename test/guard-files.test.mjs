@@ -2859,6 +2859,8 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   // security scan: failure caught = a dot wildcard as the LAST name of a destination can be `..`, and the copy then writes into the parent folder, which was not judged
   const up = { ...fake, readDir: (d) => (d === '/home/u/.claude/todos' || d === '/home/u/proj' ? [] : dirs[d] ?? null) };
   for (const cmd of ['cp -R /tmp/x/. /home/u/.claude/todos/.?', 'cp -R /tmp/x/. /home/u/.claude/todos/.?/', 'cp -t /home/u/.claude/todos/.? /tmp/x/a', 'git mv -f /tmp/x /home/u/.claude/todos/.?']) assert.equal(bash(cmd, up), 'deny', cmd);
+  for (const cmd of ['tar -C /home/u/.claude/todos/.? -xf /tmp/a.tar', 'unzip /tmp/a.zip -d /home/u/.claude/todos/.?']) assert.equal(bash(cmd, up), 'deny', cmd); // (the folder an archive is unpacked into)
+  assert.equal(bash('tar -C /home/u/.claude/todos -xf /tmp/a.tar', up), 'allow', 'unpacking into the folder itself');
   // ... a `.*` SOURCE is no destination: decided as before (`rm .*` and `mv .* dest` were refused before this rule and still are, so they show nothing here)
   for (const cmd of ['cp -R .* /tmp/dest/', 'cp -R /home/u/proj/.* /tmp/dest/', 'cp -R /home/u/.claude/todos/.* /tmp/dest/']) assert.equal(bash(cmd, { ...up, cwd: '/home/u/proj' }), 'allow', cmd);
   // R3-B1: failure caught = one large folder listed early spent the whole `**` allowance, so a linked folder or file beside it was never looked at
