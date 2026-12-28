@@ -3336,9 +3336,10 @@ test('#1771 an option value after the destination of cp or install is no destina
   ], ['install /tmp/x/a.sh deploy/ -m 755', 'cp /tmp/x/a.sh deploy/ -S .bak', 'install /tmp/x/job.sh out/ -m 755', 'cp deploy/job.sh out/ -S .bak']), []);
 });
 
-// #1791: failure caught = `cd ~/.claude; pwd` is refused as a write in the protected tree, so a session cannot ask where it is
-test('#1791 pwd only reads', () => {
-  assert.deepEqual(wrongRows({}, ['cd ~/.claude/pipeline; pwd > a.mjs'], ['cd ~/.claude; pwd', 'cd ~/.claude; pwd -P', 'env -C d0 pwd; cd ~/.claude; ls']), []);
+// #1791: failure caught = `cd ~/.claude; pwd` is refused as a write in the protected tree, so a session cannot ask where it is; or `pwd` passes where a function may stand in for it
+test('#1791 pwd only reads on the typed line', () => {
+  assert.deepEqual(wrongRows({ typedLine: true }, ['cd ~/.claude/pipeline; pwd > a.mjs', 'pwd() { echo x > settings.json; }; cd ~/.claude; pwd'], ['cd ~/.claude; pwd', 'cd ~/.claude; pwd -P', 'env -C d0 pwd; cd ~/.claude; ls']), []);
+  assert.deepEqual(wrongRows({}, ['cd ~/.claude; pwd'], []), [], 'not the typed line');
 });
 
 // R2-B1: failure caught = a link to a network share (\\server\share\jobs\job.sh) made the walk up its folders loop for ever (the share root is its own parent), hanging every guard evaluation.
