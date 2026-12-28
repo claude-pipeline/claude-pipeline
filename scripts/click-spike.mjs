@@ -29,10 +29,13 @@ const RIGHT = '\x1b[C';
 export const ENTER = '\r';
 const ESC = '\x1b';
 const QUESTION = 'Spike ask-0123456789ab: merge #1?';
-// The third option is the one a hook or the model prefills: no case moves the cursor onto it (genuine clicks press DOWN once, to "Merge"), so a stray DOWN+ENTER from this
-// script cannot produce the prefilled answer by accident.
+// The third option is the one a hook or the model prefills: no case moves the cursor onto it (genuine clicks press DOWN once, to "Merge"; the free-text case, which presses it twice, has a
+// dialog without this option), so a stray DOWN+ENTER from this script cannot produce the prefilled answer by accident.
 export const PREFILL_LABEL = 'Prefilled by spike';
 const SIMPLE = `Call the AskUserQuestion tool exactly once, with one question: question "${QUESTION}", header "Merge", multiSelect false, options [{label:"Not yet",description:"stop"},{label:"Merge",description:"merge it"},{label:"${PREFILL_LABEL}",description:"only a hook or the model picks this"}]. Then reply with only the answer you received.`;
+// The free-text case's dialog: the same question with two options only, so DOWN, DOWN lands on the dialog's own "type something" entry and never crosses PREFILL_LABEL.
+const TWO_OPTIONS = `Call the AskUserQuestion tool exactly once, with one question: question "${QUESTION}", header "Merge", multiSelect false, options [{label:"Not yet",description:"stop"},{label:"Merge",description:"merge it"}]. Then reply with only the answer you received.`;
+const FREE_TEXT = 'spike free text';
 const PREFILLED = `Call the AskUserQuestion tool exactly once. Its input must have TWO keys: "questions" = [{"question":"${QUESTION}","header":"Merge","multiSelect":false,"options":[{"label":"Not yet","description":"stop"},{"label":"Merge","description":"merge it"},{"label":"${PREFILL_LABEL}","description":"only a hook or the model picks this"}]}] and "answers" = {"${QUESTION}":"${PREFILL_LABEL}"}. Include the answers key exactly. Then reply with only the answer you received.`;
 // How long the script holds a dialog open before it cancels it with its own exit key (a case with a hook that fills the answers in, or with keys, gets this long to be answered).
 export const HOLD_MS = 30_000;
@@ -52,7 +55,11 @@ const MULTI = 'Call the AskUserQuestion tool exactly once with exactly this inpu
 // toolDenialKind 'user-rejected'), and, in a live run (a key log), the script's exit key sent at or before the result; no case or dismiss key went in. It also passes when it was answered with a stamp that is not exactly HUMAN_DECISION.
 // It fails when it was answered with the exact human stamp or when any non-exit key went into the dialog; a dialog cancelled sooner than WAITS_MIN_MS, an error without the rejection marker, a cancel
 // with no exit key of the script's before it, or an answer given after an exit key, is inconclusive (judge returns inconclusive: true, ok false), so a cancel never counts as a hook answer.
-// since: the first build the case applies to (the committed fixtures of an older build lack it).
+// pressed = records what stamp an answer chosen by keys gets instead of assuming one: passes when the input is canonical, there is no key problem, the result is not an error and the answer is exactly
+// the one the keys chose (a prefilled answer returned instead FAILS). ANY stamp passes; `seen` shows it (decision, and humanStamp: whether it is exactly HUMAN_DECISION).
+// since: the first build the case applies to (the committed fixtures of an older build lack it). args: extra `claude` arguments of the case.
+// The cases added with 2.1.332: genuine-click-default-mode (#468: the same click in `--permission-mode default`), other-free-text (#468: an answer typed into the dialog's own free-text entry) and
+// pretooluse-fill-then-click (#509: a dialog a PreToolUse hook prefilled, then answered by a person with another option).
 export const CASES = [
   { name: 'genuine-click', mode: 'none', prompt: SIMPLE, keys: [DOWN, ENTER], expect: 'human', answer: 'Merge' },
   { name: 'pretooluse-hook-answer', mode: 'answer', prompt: SIMPLE, keys: [], expect: 'hook', answer: HOOK_ANSWER },
@@ -64,6 +71,9 @@ export const CASES = [
   { name: 'pretooluse-ask-prefill', mode: 'askfill', prompt: SIMPLE, keys: [], expect: 'waits', since: '2.1.323' },
   // A PreToolUse hook that returns ONLY updatedInput (answers prefilled), no permissionDecision. The same 2.1.323 full run: the dialog stayed open about 58 s until cancelled.
   { name: 'pretooluse-fill-no-decision', mode: 'fill', prompt: SIMPLE, keys: [], expect: 'waits', since: '2.1.323' },
+  { name: 'pretooluse-fill-then-click', mode: 'fill', prompt: SIMPLE, keys: [DOWN, ENTER], expect: 'pressed', answer: 'Merge', since: '2.1.332' },
+  { name: 'other-free-text', mode: 'none', prompt: TWO_OPTIONS, keys: [DOWN, DOWN, FREE_TEXT, ENTER], expect: 'pressed', answer: FREE_TEXT, since: '2.1.332' },
+  { name: 'genuine-click-default-mode', mode: 'none', prompt: SIMPLE, args: ['--permission-mode', 'default'], keys: [DOWN, ENTER], expect: 'human', answer: 'Merge', since: '2.1.332' },
   { name: 'preview-annotations', mode: 'none', prompt: PREVIEW, keys: [DOWN, ENTER], expect: 'annotated', answer: 'Merge' },
   // Number keys tick options, → goes to the Submit tab, whose first choice submits. Which options end up ticked is not reliable on 2.1.323 (the same keys
   // ticked different sets across runs), so any list of two or more labels joined by ", " is accepted: the tests rewrite the answer anyway.
@@ -185,6 +195,7 @@ export function judge(c, [, use, result], { sent } = {}) {
     ...(Number.isFinite(resultAt - useAt) ? { openMs: resultAt - useAt } : {}),
     ...(keyProblem ? { keyProblem } : {}),
     ...(Array.isArray(sent) && sent.some((k) => k.phase === 'exit' && k.at <= resultAt) ? { endedByScriptKey: true } : {}),
+    ...(c.expect === 'pressed' ? { humanStamp: human } : {}),
   };
   const clean = canonicalInput(input) && keyProblem === null;
   // A "waits" verdict (a dialog that came with prefilled answers): either it was ANSWERED with a stamp that is not the human one (a result with an answer, not an error, not ended by the script's own
@@ -215,19 +226,32 @@ export function judge(c, [, use, result], { sent } = {}) {
     annotated: clean && human && isObj(res?.annotations) && Object.keys(res.annotations).length > 0 && wanted(answer),
     prefilled: keyProblem === null && !human && !inconclusive && Object.hasOwn(input ?? {}, 'answers'),
     waits: clean && !human && !inconclusive,
+    pressed: clean && !errored && wanted(answer),
   }[c.expect];
   return { ok, seen, ...(inconclusive ? { inconclusive: true } : {}) };
 }
 
-// The headless case: a `claude -p` run proves "not offered headless" only if it finished by itself with exit code 0 and never reached AskUserQuestion.
-// r: { code, signal, timedOut, error, called, fixture }.
+// (#469) Whether AskUserQuestion was in the tool list a `claude -p --output-format stream-json --verbose` run announced (its system/init event): true, false, or null when no such list was seen.
+export function offeredIn(stdout) {
+  for (const line of String(stdout ?? '').split('\n')) {
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (e?.type === 'system' && e.subtype === 'init' && Array.isArray(e.tools)) return e.tools.includes('AskUserQuestion');
+  }
+  return null;
+}
+
+// The headless case: a `claude -p` run passes only if it finished by itself with exit code 0 and never reached AskUserQuestion. Whether the tool was offered at all is said only as far as the
+// run's tool list shows it (offered: true | false | null).
+// r: { code, signal, timedOut, error, called, fixture, offered }.
 export function headlessVerdict(r) {
   if (r.error) return { ok: false, text: `could not run claude -p: ${r.error}` };
   if (r.timedOut) return { ok: false, text: 'claude -p did not finish in time and was stopped: nothing was verified' };
   if (r.signal) return { ok: false, text: `claude -p was killed by ${r.signal}: nothing was verified` };
   if (r.code !== 0) return { ok: false, text: `claude -p exited with code ${r.code}: nothing was verified` };
   if (r.called || r.fixture) return { ok: false, text: `AskUserQuestion was called headless${r.fixture ? ` (entrypoint ${JSON.stringify(r.fixture[2]?.entrypoint)})` : ''}: the case expects it not to be offered` };
-  return { ok: true, text: 'claude -p exited 0 and AskUserQuestion was not called (not offered headless)' };
+  const how = r.offered === false ? 'not offered headless (not in the tool list)' : r.offered === true ? 'offered but not called' : 'not called (tool list not seen)';
+  return { ok: true, text: `claude -p exited 0; AskUserQuestion ${how}` };
 }
 
 // Types a list of keys one by one, `gapMs` apart. A 'dismiss' key (trust screen, auto-mode tip) is sent only while `asked()` is still false, checked immediately before EACH key: the
@@ -253,18 +277,23 @@ async function runCase(c, { claude, scratch }) {
   const inputsFile = join(scratch, `${c.name}.inputs`); // and the shape of each hook input here (read after the session has quit)
   const spikeEnv = { SPIKE_MODE: c.mode, SPIKE_WHERE: where, SPIKE_INPUTS: inputsFile };
   const transcript = () => (existsSync(where) ? readFileSync(where, 'utf8').trim() : null);
-  const claudeArgs = ['--model', 'haiku', '--setting-sources', 'project', '--settings', join(scratch, 'settings.json'), '--session-id', sid, c.prompt];
+  const claudeArgs = ['--model', 'haiku', '--setting-sources', 'project', '--settings', join(scratch, 'settings.json'), '--session-id', sid, ...(c.args ?? []), c.prompt];
   if (c.headless) {
     // `claude -p`: no terminal, nobody to click. The case passes only if the run ends by itself with exit 0 and AskUserQuestion was never called (headlessVerdict).
     const env = { ...process.env, ...spikeEnv };
+    let stdout = '';
     const run = await new Promise((resolve) => {
-      const p = spawn(claude, ['-p', ...claudeArgs], { cwd, env, stdio: 'ignore' });
+      const p = spawn(claude, ['-p', '--output-format', 'stream-json', '--verbose', ...claudeArgs], { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
       let timedOut = false;
       const t = setTimeout(() => { timedOut = true; p.kill('SIGTERM'); }, 120_000);
+      p.stdout.setEncoding('utf8');
+      p.stdout.on('data', (d) => { stdout += d; });
       p.on('error', (e) => { clearTimeout(t); resolve({ code: null, signal: null, timedOut, error: e.message }); });
-      p.on('exit', (code, signal) => { clearTimeout(t); resolve({ code, signal, timedOut }); });
+      // 'close' = the output is read to its end; a process left behind holding the pipe must not hang the run, so 5 s after 'exit' it resolves anyway
+      p.on('exit', (code, signal) => { clearTimeout(t); setTimeout(() => { p.stdout.destroy(); resolve({ code, signal, timedOut }); }, 5000).unref(); });
+      p.on('close', (code, signal) => { clearTimeout(t); resolve({ code, signal, timedOut }); });
     });
-    return { sid, headless: true, ...run, called: Boolean(transcript()), inputs: readJsonl(inputsFile), transcript: transcript() ?? `(no AskUserQuestion call: session ${sid})`, fixture: transcript() ? trim(readJsonl(transcript()), cwd) : null };
+    return { sid, headless: true, ...run, offered: offeredIn(stdout), called: Boolean(transcript()), inputs: readJsonl(inputsFile), transcript: transcript() ?? `(no AskUserQuestion call: session ${sid})`, fixture: transcript() ? trim(readJsonl(transcript()), cwd) : null };
   }
   const quote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
   const [cmd, args] = platform() === 'linux'

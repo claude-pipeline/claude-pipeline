@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CASES, DOWN, ENTER, HOLD_MS, HOOK, PARTIAL_EXIT, PREFILL_LABEL, WAITS_MIN_MS, headlessVerdict, judge, selectCases, sendKeys, trim, verdict } from '../scripts/click-spike.mjs';
+import { CASES, DOWN, ENTER, HOLD_MS, HOOK, PARTIAL_EXIT, PREFILL_LABEL, WAITS_MIN_MS, headlessVerdict, judge, offeredIn, selectCases, sendKeys, trim, verdict } from '../scripts/click-spike.mjs';
 import { CLICK_BUILDS, HUMAN_DECISION } from '../pipeline/hooks/lib/owner-go-click.mjs';
 
 const FIX = new URL('./fixtures/click/', import.meta.url);
@@ -32,6 +32,8 @@ test('judge accepts every committed fixture of every allowlisted build for the c
     for (const c of cases) {
       const j = judge(c, load(build, c.name));
       assert.equal(j.ok, true, `${build}/${c.name}: expected ${c.expect}, saw ${JSON.stringify(j.seen)}`);
+      // a recording made with its extra argument ignored would claim a mode that was never tried
+      if (c.args?.[0] === '--permission-mode') assert.equal(load(build, c.name)[0].permissionMode, c.args[1], `${build}/${c.name}`);
     }
   }
   // a case newer than the build may still have a fixture (an owner re-record of an older build): it is judged when present
@@ -108,6 +110,42 @@ test('R1-B2: the headless probe passes only when the run exited 0 on its own and
   assert.match(headlessVerdict({ ...clean, code: 3 }).text, /exit/);
 });
 
+test('#469: the headless text claims "not offered" only when the run\'s own tool list shows it', () => {
+  const clean = { code: 0, signal: null, timedOut: false, fixture: null };
+  const init = (tools) => `not json\n{"type":"system","subtype":"hook_started"}\n${JSON.stringify({ type: 'system', subtype: 'init', tools })}\n{"type":"result"}\n`;
+  assert.equal(offeredIn(init(['Bash', 'Read'])), false);
+  assert.equal(offeredIn(init(['Bash', 'AskUserQuestion'])), true);
+  for (const unread of ['', 'garbage {', 'null\n', JSON.stringify({ type: 'system', subtype: 'init' }), undefined]) assert.equal(offeredIn(unread), null, String(unread));
+  const text = (offered) => { const h = headlessVerdict({ ...clean, offered }); assert.equal(h.ok, true, 'the pass rule does not depend on the list'); return h.text; };
+  assert.match(text(false), /not offered headless \(not in the tool list\)/);
+  assert.match(text(true), /offered but not called/);
+  assert.ok(!/not offered/.test(text(true)));
+  assert.match(text(null), /not called \(tool list not seen\)/);
+  assert.ok(!/not offered/.test(text(null)));
+});
+
+test('#509/#468: "pressed" passes on exactly the answer the keys chose, whatever the stamp, and records the stamp', () => {
+  const c = byName('pretooluse-fill-then-click');
+  const clicked = load('2.1.323', 'genuine-click');
+  const human = judge(c, clicked);
+  assert.deepEqual([human.ok, human.seen.humanStamp], [true, true], JSON.stringify(human.seen));
+  const other = structuredClone(clicked);
+  other[2].permissionDecision = { ...HUMAN_DECISION, reasonCode: 'hook:PreToolUse' };
+  const stamped = judge(c, other);
+  assert.deepEqual([stamped.ok, stamped.seen.humanStamp, stamped.seen.decision.reasonCode], [true, false, 'hook:PreToolUse']);
+  const prefilled = structuredClone(clicked);
+  for (const q of Object.keys(prefilled[2].toolUseResult.answers)) prefilled[2].toolUseResult.answers[q] = PREFILL_LABEL;
+  assert.equal(judge(c, prefilled).ok, false, 'the prefilled answer came back instead of the pressed one');
+  const errored = structuredClone(clicked);
+  errored[2].message.content[0].is_error = true;
+  assert.equal(judge(c, errored).ok, false, 'an error result is no answer the keys chose');
+  const extra = structuredClone(clicked);
+  extra[1].message.content.find((b) => b.type === 'tool_use').input.answers = { x: 'y' };
+  assert.equal(judge(c, extra).ok, false, 'a noncanonical input');
+  const at = Date.parse(clicked[2].timestamp);
+  assert.equal(judge(c, clicked, { sent: [{ key: ENTER, at: at + 900, phase: 'case' }] }).ok, false, 'answered before the script\'s own Enter');
+});
+
 test('R1-F1: judge fails a keys:[] case when a key was sent after the tool_use, and a key case answered before its own Enter', () => {
   const noKeys = byName('pretooluse-ask-prefill');
   assert.deepEqual(noKeys.keys, []);
@@ -143,6 +181,7 @@ test('R1-F1: the prefilled answer is a label no script key sequence selects, in 
   assert.ok(at >= 2, 'a third option or later');
   assert.match(prefilled, new RegExp('"answers" = \\{"[^"]+":"' + PREFILL_LABEL + '"\\}'));
   for (const c of CASES.filter((x) => x.prompt === simple)) assert.ok(c.keys.filter((k) => k === DOWN).length < at, `${c.name}: its keys never move the cursor onto the prefilled option`);
+  assert.ok(!byName('other-free-text').prompt.includes(PREFILL_LABEL), 'it presses DOWN twice, so its dialog must not hold the prefilled option');
   for (const name of ['pretooluse-hook-answer', 'permissionrequest-hook-answer']) {
     assert.ok(byName(name).answer.test(PREFILL_LABEL), `${name}: a re-recorded hook answer is the prefill label`);
     assert.ok(byName(name).answer.test('Merge'), `${name}: the older recordings (hook prefilled Merge) still pass`);
