@@ -997,6 +997,7 @@ table('bare cd / links / base dirs', [
   'ln -t /tmp ~',
   'ln --target-dir /tmp ~', // #1763: a shortened --target-directory: home was taken for the link's name
   'ln -s -S --t ~ /tmp/h', // (R1-B1 of #1801: --t is the backup suffix here, so home is what is linked)
+  'ln -s -S --target-directory ~ /tmp/h', // the full backup suffix name leaves the linked home judged
   'git -C ~ checkout -- .claude/settings.json',
   'git -C ~ restore .claude/skills/ship/SKILL.md',
   'git -C ~/.claude restore settings.json',

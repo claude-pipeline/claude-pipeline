@@ -19,7 +19,7 @@
 import fs from 'node:fs';
 import { frontmatterHooksValue } from './frontmatter.mjs';
 import { SQL_UNKNOWN_VAR, SQL_CLIENT_NAMES, sqlFamilyOf } from './sql-clients.mjs';
-import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, fullTargetOpt } from './package-scripts.mjs';
+import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, fullTargetOpt, FS_VALUE_OPTS } from './package-scripts.mjs';
 import os from 'node:os';
 import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, loopHeadWords, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
 import { readDbRefs } from './db-refs.mjs';
@@ -3974,6 +3974,7 @@ function splitOperands(argv, name, clusterTarget = false) {
       for (; j < a.length && !'tSmog'.includes(a[j]); j++) if (a[j] === 'T') noTarget = true;
       if (clusterTarget && a[j] === 't') { target = a.slice(j + 1) || args[++i]; clustered = true; continue; }
     }
+    if (Object.hasOwn(FS_VALUE_OPTS, name) && FS_VALUE_OPTS[name].includes(a)) { i++; continue; }
     if (a.length > 1 && a.startsWith('-')) continue;
     if (a === '' && name === 'rsync') continue; // (#1744: wordsOf leaves an rsync word empty only when it is surely an option's value, never the destination)
     pos.push(a);
@@ -6528,11 +6529,13 @@ function setsSeamForPipeline(cmds) {
 function linkTargets(argv) {
   const pos = [];
   let dirMode = false;
+  const name = baseOf(argv[0] ?? '');
   for (let i = 1; i < argv.length; i++) {
-    const a = fullTargetOpt(argv[i], baseOf(argv[0] ?? ''), argv[i - 1]);
+    const a = fullTargetOpt(argv[i], name, argv[i - 1]);
     if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
     if (a === '-t' || a === '--target-directory') { dirMode = true; i++; continue; }
     if (a.startsWith('--target-directory=') || (/^-t./.test(a) && !a.startsWith('--'))) { dirMode = true; continue; }
+    if (Object.hasOwn(FS_VALUE_OPTS, name) && FS_VALUE_OPTS[name].includes(a)) { i++; continue; }
     if (a.length > 1 && a.startsWith('-')) continue;
     pos.push(a);
   }

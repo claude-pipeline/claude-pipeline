@@ -3118,6 +3118,7 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp --target-dir=.setup /tmp/x/memory-sync.sh', 'cp --target-dir .setup /tmp/x/memory-sync.sh', 'mv --target=.setup /tmp/x/memory-sync.sh','install --t=.setup /tmp/x/memory-sync.sh',
     // (R1-B1 of #1801: failure caught = an option name used as the backup suffix was read as the target option, so the real destination was not judged)
     'cp -b -S --target-dir /tmp/x/notes.md .setup/memory-sync.sh', 'cp --suffix --t /tmp/x/notes.md .setup/memory-sync.sh', 'cp -S .b --target-dir=.setup /tmp/x/memory-sync.sh',
+    'cp -b -S --target-directory /tmp/x/notes.md .setup/memory-sync.sh', 'cp --suffix --target-directory /tmp/x/notes.md .setup/memory-sync.sh',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // (R1-B3 of #1801: cp moves no shell, so a later redirect is not read in its shortened target folder)
   assert.equal(bash(`cp --target-dir ${M} /tmp/notes.md; echo x > .setup/memory-sync.sh`, { ...fake, cwd: '/tmp/w' }), 'allow');
