@@ -3869,7 +3869,7 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
     if (name === 'rg' && args.some((a) => a === '--pre' || a.startsWith('--pre='))) return false;
     return !(['less', 'more', 'bat', 'rg'].includes(name) && toolEnvTouched(cmd, ctx, GIT_TOOL_ENV));
   }
-  if (name === 'pwd') return argv[0] === 'pwd' && ctx.plainPwd === true &&!cmd.depth && !ctx.shadowed?.has(cmd) && argv.slice(1).every((a) => /^-[LP]+$/.test(a)); // (#1791: see plainPwd)
+  if (name === 'pwd') return argv[0] === 'pwd' && ctx.plainPwd === true && !cmd.depth && !ctx.shadowed?.has(cmd) && argv.slice(1).every((a) => /^-[LP]+$/.test(a)); // (#1791: see plainPwd)
   if (name === 'find') return !args.some((a) => FIND_UNSAFE.test(a));
   if (name === 'git') return gitReadOnly(args) && !toolEnvTouched(cmd, ctx, GIT_TOOL_ENV);
   if (name === 'gh') return ghReadOnly(args, cmd, ctx);
@@ -8479,8 +8479,9 @@ function evaluateBashForFilesFrame(command, opts) {
     if (sub !== 'mv' && sub !== 'rm') return false;
     const flags = [];
     const pos = [];
+    let end = args.length; // (where a `--` ends the options)
     for (let k = i + 1; k < args.length; k++) {
-      if (args[k] === '--') { pos.push(...args.slice(k + 1)); break; }
+      if (args[k] === '--') { end = k; pos.push(...args.slice(k + 1)); break; }
       if (args[k].startsWith('-') && args[k].length > 1) {
         flags.push(args[k]);
         if (sub === 'rm' && /^--pathspec-fr[a-z-]*$/.test(args[k])) k++; // (its value, the list file, is no pathspec)
@@ -8489,8 +8490,10 @@ function evaluateBashForFilesFrame(command, opts) {
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
     const { ds: own, unknown: lost } = dirsOf(c);
     // (a sure preview removes and moves nothing: it is not read in the trees an unknown folder, the line or the repository's config add)
+    // (#1824: words after `--` are pathspecs, never options. The text is cut there only when its first ` -- ` is surely that word: no escape, no `--` taken as a value; a cut inside quotes is unreadable to unquotedGlob)
+    const head = end < args.length && args.indexOf('--') === end && !c.raw.includes('\\') ? c.raw.split(/(?<=[ \t])--(?=[ \t]|$)/)[0] : c.raw;
     const preview = flags.some((f) => f === '--dry-run' || /^-[A-Za-z]*n[A-Za-z]*$/.test(f)) && !flags.some((f) => f.startsWith('--no-d'))
-      && !c.fanWords && !unquotedGlob(c.raw) && !/[{}]/.test(withoutQuotes(c.raw)) && !c.argv.some((a) => RUNTIME_PART.test(a));
+      && !c.fanWords && !unquotedGlob(head) && !/[{}]/.test(withoutQuotes(head)) && ![c.argv[0], ...args.slice(0, end)].some((a) => RUNTIME_PART.test(a));
     const { trees, unknown } = gitWorkTrees(c, args.slice(0, i), own, lost, preview);
     const ds = unique([...own, ...trees]);
     if (unknown && (pos.some((w) => homeWord(w, ds, 'git', true)) || flags.some((f) => /^--pathspec-fr/.test(f)))) return true;
