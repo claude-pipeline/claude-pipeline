@@ -279,6 +279,17 @@ function getopt(args, shortVal = '', longVal = []) {
   }
   return { pos, opts };
 }
+// xxd [options] [infile [outfile]]: options (one or two dashes) end at the first word that is none, at `--` (consumed) or at a lone `-` (the first operand). These take the next word when nothing is
+// attached, or the letters attached spell the long name; -capitalize and every other option take none.
+const XXD_NEXT_WORD = /^-(?:c(?:$|ols)|g(?:$|roup)|l(?:$|en)|n(?:$|ame)|o(?:$|ffset)|s(?:$|kip|eek)|R$)/;
+export function xxdOperands(args) {
+  let i = 0;
+  for (; i < args.length && /^-./.test(args[i]); i++) {
+    if (args[i] === '--') { i++; break; }
+    if (XXD_NEXT_WORD.test(args[i].replace(/^--/, '-'))) i++;
+  }
+  return args.slice(i);
+}
 // `file` as read from inside `dir`; an absolute, `~`, drive or run-time-led name may be a place of its own and is left as it is
 const underDir = (dir, file) => (dir && !/^(?:[/\\~$`]|[A-Za-z]:)/.test(file) ? `${dir.replace(/\/+$/, '')}/${file}` : file);
 // `name` as read from each of `froms`: a run-time-led name may be relative to one or a place of its own, so both readings are kept (one more per name, never double)
@@ -629,7 +640,7 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
     return out === null ? null : [{ idx, dest: out, items: stdinItems(cmd) }];
   }
   if (name === 'xxd') { // xxd [infile [outfile]]
-    const { pos } = getopt(args, 'clgsoiL', ['cols', 'len', 'groupsize', 'seek']);
+    const pos = xxdOperands(args);
     return pos.length >= 2 ? [{ idx, dest: pos[1], items: [{ scan: pos[0] }, { unknown: true }] }] : null;
   }
   if (name === 'tee') {
@@ -1157,7 +1168,7 @@ function isPure(cmd, name, lineEnv = {}, io = {}) {
   if (name === 'sed' || name === 'gsed') return !args.some((a) => sedInPlaceArg(a) || OUTPUT_LONG.test(a)) && !sedArgsUnsafe(args);
   if (AWK_NAMES.has(name)) return awkArgsPure(args, { ...cmd.env, ...lineEnv }, io.readProgram);
   if (name === 'find') return !args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(a));
-  if (name === 'xxd') return !args.includes('-r') && args.filter((a) => !a.startsWith('-')).length <= 1;
+  if (name === 'xxd') { const ops = xxdOperands(args); return !args.includes('-r') && (ops.length <= 1 || ops[1] === '-'); }
   if (name === 'uniq') { const { pos, bad } = getoptStrict(args, UNIQ_OPTIONS); return !bad && pos.length <= 1; }
   if (name === 'sort') return sortArgsPure(args);
   if (name === 'rg') return !args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a)) && !args.some((a) => OUTPUT_LONG.test(a));
