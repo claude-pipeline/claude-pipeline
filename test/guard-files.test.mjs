@@ -3117,11 +3117,12 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
   // #1807: failure caught = a dry run, which writes nothing, was refused as the write it previews
   for (const cmd of [
     'rsync -an backup:memory-sync.sh .setup/', 'rsync -a --dry-run backup:memory-sync.sh .setup/', "rsync -anv 'backup:notes memory-sync.sh' .setup/",
+    'rsync -an --no-devices backup:memory-sync.sh .setup/', 'rsync -an --no-dirs backup:memory-sync.sh .setup/', // (neither switches the dry run off)
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // ... and every word that is no sure preview, or that writes or runs something in a dry run, stays refused
   for (const cmd of [
     'rsync -a --exclude -n backup:memory-sync.sh .setup/', 'rsync -a -- -n backup:memory-sync.sh .setup/', 'rsync -a --timeout -n backup:memory-sync.sh .setup/',
-    'rsync -an --no-n backup:memory-sync.sh .setup/', 'rsync -a --dry-run --no-dry-run backup:memory-sync.sh .setup/', 'rsync -an --no-dry backup:memory-sync.sh .setup/',
+    'rsync -an --no-n backup:memory-sync.sh .setup/', 'rsync -a --dry-run --no-dry-run backup:memory-sync.sh .setup/', 'rsync -an --no-dry backup:memory-sync.sh .setup/', 'rsync -an --no-d backup:memory-sync.sh .setup/',
     'rsync -an --log-file=.setup/memory-sync.sh backup:memory-sync.sh .setup/', 'rsync -an --write-batch=.setup/x backup:memory-sync.sh .setup/', 'rsync -an --only-write-batch .setup/x backup:memory-sync.sh .setup/',
     ...['-e /tmp/x.sh', '--rsh=/tmp/x.sh', '--rsync-path=/tmp/x.sh', '-M--log-file=x', '-T .setup', '--daemon'].map((o) => `rsync -an ${o} backup:memory-sync.sh .setup/`),
     ...['-fn', '-en', '-Tn', '-Bn', '-Mn'].map((o) => `rsync -a ${o} backup:memory-sync.sh .setup/`), // (the n is the value of the letter before it)

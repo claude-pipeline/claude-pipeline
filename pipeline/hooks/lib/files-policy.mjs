@@ -8170,8 +8170,8 @@ function evaluateBashForFilesFrame(command, opts) {
   const RSYNC_LIMIT = /^--(?:timeout|contimeout|bwlimit|max-size|min-size|max-delete|modify-window|port)(?:=[\w.]+)?$/;
   const plainListing = (a) => PLAIN_RSYNC.test(a) || /^-(?:(?![efBTM])[A-Za-z0-9])+$/.test(a) || /^--no-[a-z-]+$/.test(a) || RSYNC_LIMIT.test(a) || (a.startsWith('--') && RSYNC_FLAG_LONG.includes(a.slice(2)) && !/^--(?:daemon|detach)$/.test(a));
   const rsyncWritesNothing = (c) => {
-    // (#1807: `-n` / `--dry-run` count unless a `--no-n…` / `--no-d…` word could switch the dry run off again; a cluster with a letter that takes a value is no plain word, refused below)
-    const dryStays = !c.argv.some((a) => /^--no-[nd]/.test(a));
+    // (#1807: `-n` / `--dry-run` count unless `--no-n` or `--no-dry-run`, shortened down to `--no-d`, could switch the dry run off again; a cluster with a letter that takes a value is no plain word, refused below)
+    const dryStays = !c.argv.some((a) => a === '--no-n' || (a.length >= '--no-d'.length && '--no-dry-run'.startsWith(a)));
     const previews = (a) => a === '--list-only' || (dryStays && /^(?:--dry-run|-[A-Za-z0-9]*n[A-Za-z0-9]*)$/.test(a));
     if (!c.argv.some(previews)) return false;
     const oddHome = homeNamed(raw);
