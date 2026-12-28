@@ -3947,7 +3947,7 @@ const remoteSource = (s) => (RSYNC_REMOTE.test(s) ? `${s.replace(RSYNC_REMOTE, '
 // expand variables and quotes: such a path, or one with braces (remoteRunTime), can name what only run time tells.
 const bracePieces = (x) => { const b = braceExpand(x, {}); return b === x ? [x] : b.split(' '); }; // (unexpanded stays whole: an escaped blank is in it)
 // #1813: the far side's shell also reads the path as any shell reads words: quotes and escapes dropped, split on unquoted blanks, unquoted braces (nested too) expanded. One pass; a quoted or escaped brace or comma
-// is hidden (BRACE_HIDE) so that it expands nothing. unread: what only run time tells (an open quote, a `$` or backtick, `$'…'`, more text or brace words than are read).
+// is hidden (BRACE_HIDE) so that it expands nothing. unread: what cannot be read (an open quote, `$'…'`, more text or brace words than are read). A `$` or backtick stays in its word, judged as any run-time name is.
 const remoteWords = (p) => {
   if (p.length > 5000) return { words: [], unread: true }; // (braceExpand's own limit)
   const raw = [];
@@ -3970,10 +3970,16 @@ const remoteWords = (p) => {
   const words = raw.flatMap((w) => {
     if (w === '') return ['./']; // (rsync reads an empty word as the current folder)
     const r = expandBraceWord(w);
-    unread ||= r.over;
-    return r.list.filter(Boolean).map((x) => x.replace(//g, '{').replace(//g, '}').replace(//g, ','));
+    let { list } = r;
+    // (a long number range alone only numbers a name, `img{1..100}.jpg`: the word is read again with each such range cut to its first number, which also gives the names the cap left out)
+    if (r.over) {
+      const cut = expandBraceWord(w.replace(/\{(-?\d+)\.\.-?\d+(?:\.\.-?\d+)?\}/g, '$1'));
+      list = [...list, ...cut.list];
+      unread ||= cut.over;
+    }
+    return list.filter(Boolean).map((x) => x.replace(//g, '{').replace(//g, '}').replace(//g, ','));
   });
-  return { words, unread: unread || q !== '' || words.some((w) => RUN_TIME.test(w)) };
+  return { words, unread: unread || q !== '' };
 };
 // (every reading stands beside the path as written, which a newer rsync sends literally; `$(remote)` stands for what cannot be read, so it is refused where a run-time name is)
 const remoteReadings = (s) => {
