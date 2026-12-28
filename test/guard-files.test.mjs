@@ -2928,6 +2928,15 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   for (const cmd of ['tar -xOf /tmp/package.tar README.md', 'tar xOf /tmp/package.tar README.md', 'tar -xf /tmp/package.tar --to-stdout README.md', `tar -C ${H} -xzOf /tmp/u.tgz a`]) assert.equal(bash(cmd, inHolder), 'allow', cmd);
   // ... while an `O` inside an option's value is no option
   for (const cmd of ['tar -xf /tmp/package.tar README.md', 'tar -xfO', 'tar -x -s/xOy/z/ -f /tmp/u.tar', 'tar -xs,a,O, -f /tmp/u.tar', 'tar -xLO -f /tmp/u.tar']) assert.equal(bash(cmd, inHolder), 'deny', cmd);
+  // security scan: failure caught = extractions into a holder read as a listing, or as writing elsewhere: after its archive unzip takes `-t` as a member name, `--` does not end its search for -d, and a letter of an
+  // old-style tar bundle that the guard does not know takes a value moves the folder to a later word
+  const through = [
+    `unzip -o /tmp/u.zip -x -t -d ${H}`, `unzip /tmp/u.zip -p -d${H}`,
+    `unzip -o -- /tmp/u.zip -d ${H}`,
+    `tar xsCf ,a,b, ${H} /tmp/u.tar`, `tar xLCf 10 ${H} /tmp/u.tar`, `tar xWCf x ${H} /tmp/u.tar`, `cd ${M} && tar xsCf ,a,b, .setup /tmp/u.tar`,
+  ];
+  assert.deepEqual(through.filter((cmd) => bash(cmd, sub) !== 'deny'), []);
+  for (const cmd of ['unzip -o /tmp/u.zip -x -t -d /tmp/stage', 'unzip -o -- /tmp/u.zip -d /tmp/stage', 'unzip -l -- /tmp/u.zip', 'tar xCf /tmp/stage /tmp/u.tar', 'tar xsCf ,a,b, /tmp/stage /tmp/u.tar']) assert.equal(bash(cmd, inHolder), 'allow', cmd);
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code

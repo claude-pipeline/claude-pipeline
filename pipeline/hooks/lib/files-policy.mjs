@@ -4821,8 +4821,9 @@ function baseDirsOf(argv) {
   return out;
 }
 
-// cp #1873: the folder words an extraction by tar / unzip writes into, in every spelling of the option; [] = none given (it writes into the folder it runs in); null = it only creates, lists or prints. A mode that
-// cannot be told is extraction. Not read: members named with an absolute path (-P), --one-top-level=DIR, a -C that applies only to the members written after it, and other unpackers (cpio, pax, 7z, ditto).
+// cp #1873: the folder words an extraction by tar / unzip writes into, in every spelling of the option -> { folders (none given: it writes into the folder it runs in), maybe }; null = it only creates, lists or prints. A mode that
+// cannot be told is extraction. `maybe`: an old-style tar bundle with `C` hands the words after it to its value letters in order, and `s`, `W` and `L` take one in bsdtar or GNU tar but not here, so each word they may
+// have reached is also judged as a folder of its own (the archive name among them: refused in this rare form where a folder of that name would be). Not read: members named with an absolute path (-P), --one-top-level=DIR, a -C that applies only to the members written after it, and other unpackers (cpio, pax, 7z, ditto).
 const UNPACKERS = new Set(['tar', 'bsdtar', 'gtar', 'unzip']);
 const TAR_ONLY_READS = new Set(['create', 'list', 'append', 'update', 'catenate', 'concatenate', 'diff', 'compare', 'delete', 'test-label', 'help', 'version']);
 function unpackFolders(argv) {
@@ -4832,12 +4833,19 @@ function unpackFolders(argv) {
   const valueLetters = unzip ? 'dPOI' : 'bCfFHIKNTVXg';
   const readLetters = unzip ? 'lvtpczZh' : 'ctrudA';
   const folders = [];
+  const maybe = [];
+  let past = false; // (unzip, past its archive name: a word there names a member, save `-d DIR`)
   let reads = args.length === 0;
   let extracts = false;
   let prints = false; // (tar `-O`: the members go to standard output and no file is written, as with `unzip -p`)
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--') break;
+    if (past) {
+      const v = a.startsWith('-d') ? a.slice(2) || args[++i] : undefined;
+      if (v !== undefined) folders.push(v);
+      continue;
+    }
+    if (a === '--' && !unzip) break; // (to unzip `--` is no end of the options)
     if (a.startsWith('--')) {
       if (unzip) continue;
       const eq = a.indexOf('=');
@@ -4851,7 +4859,7 @@ function unpackFolders(argv) {
       continue;
     }
     const bundle = !unzip && i === 0 && !a.startsWith('-'); // (the old style, `tar xCf DIR a.tar`: the values follow as words, in the letters' order)
-    if (!bundle && !a.startsWith('-')) continue;
+    if (!bundle && !a.startsWith('-')) { past = unzip; continue; }
     let taken = 0;
     for (let k = bundle ? 0 : 1; k < a.length; k++) {
       const ch = a[k];
@@ -4864,9 +4872,10 @@ function unpackFolders(argv) {
       else if (ch === 'x' && !unzip) extracts = true;
       else if (ch === 'O' && !unzip && (bundle || !/[sWL]/.test(a.slice(1, k)))) prints = true; // (after `s`, `W` or `L`, which take a value in bsdtar or GNU tar, it may be part of that value)
     }
+    if (bundle && a.includes('C')) maybe.push(...args.slice(i + 1, i + 1 + taken + (a.match(/[sWL]/g)?.length ?? 0)));
     i += taken;
   }
-  return prints || (reads && !extracts) ? null : folders;
+  return prints || (reads && !extracts) ? null : { folders, maybe };
 }
 
 // ---- prose flags -------------------------------------------------------------------------------------
@@ -8150,14 +8159,16 @@ function evaluateBashForFilesFrame(command, opts) {
   // can replace the script. With no folder word it is the folder the command runs in. Creating and listing add nothing here.
   const unpacksIntoProtected = (c, name) => {
     if (tooMany || opts._writesOnly === true || !UNPACKERS.has(name)) return false;
-    const folders = unpackFolders(wordsOf(c));
-    if (folders === null) return false;
+    const found = unpackFolders(wordsOf(c));
+    if (found === null) return false;
+    const { folders, maybe } = found;
     const { ds } = dirsOf(c, true);
     if (!folders.length) return ctx.holders.length > 0 && m.pathHit('.', ds, 'holder');
+    const reaches = (at) => m.rawHit(at, ds) || m.pathHit(at, ds, true, null, true) || (ctx.holders.length > 0 && m.pathHit(at, ds, 'holder', null, true));
     let at = '';
-    return folders.some((f) => {
+    return maybe.some(reaches) || folders.some((f) => {
       at = at && !isAbs(f) && !/^[~$]/.test(f) ? `${at}/${f}` : f; // (a later relative -C starts from the one before)
-      return m.rawHit(at, ds) || m.pathHit(at, ds, true, null, true) || (ctx.holders.length > 0 && m.pathHit(at, ds, 'holder', null, true));
+      return reaches(at);
     });
   };
   // #1697: `git rm` also reads magic at the head of a pathspec, long (`:(top,icase)x`) or short (`:/x`, `:!x`): top = from the repository's top folder, exclude = selects nothing, icase = any case. A list read from a file is
