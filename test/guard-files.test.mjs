@@ -3265,6 +3265,24 @@ test('#1605 git mv (and git rm) of the folder of a link target is refused; git a
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
+// #1804: failure caught = `git $X rm -r .setup` deletes the folder of a linked script: the run-time word was read as the subcommand.
+test('#1804 a word only known at run time before the git subcommand does not hide a git mv / rm of the folder of a link target', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'git $X status', 'git $X log', 'git $X log -- .setup', 'git $X diff -- .setup', 'git $X add .setup',
+    'git $X rm notes.md', 'git $X mv notes old-notes', 'git $X rm -r --cached .setup', 'git -C "$X" status',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    'git $X rm -r .setup', 'git "$X" rm -r .setup', 'git $X mv .setup .setup-old',
+    'git ${X:+--no-pager} rm -r .setup', 'git $(cat opts) rm -r .setup',
+    'git --no-pager $X rm -r .setup', 'git $X --no-pager rm -r .setup', 'git $X $Y mv .setup x',
+    'git $X . rm -r .setup', // X=-C: the run-time word takes the next word as its value
+    'git $X mv -f staging/memory-sync.sh .setup/',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+});
+
 // #1709: failure caught = `git mv staging/*.sh .setup/` is refused although git without -f never overwrites an existing file. Only a whole typed line that is one plain `git mv`, with the script on disk in DEST, is let through:
 // any way to force it, a word that may become an option, another command on the line or a missing script would let the move replace (or create) the script.
 test('#1709 a plain unforced git mv of a wildcard into the folder of an existing linked script is allowed; a move that could force or create it is refused', () => {

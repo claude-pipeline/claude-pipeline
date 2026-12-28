@@ -8346,14 +8346,28 @@ function evaluateBashForFilesFrame(command, opts) {
     if (unknown) for (const h of ctx.holders) for (let d = posix.dirname(h); !trees.includes(d); d = posix.dirname(d)) trees.push(d);
     return { trees: unique(trees), unknown };
   };
+  // #1804: every index the subcommand may stand at. A word only known at run time there may vanish, be an option, or take the NEXT word as its value (X=-C in `git $X . rm`),
+  // so it is passed over, and a plain word right after it may be that value. With no such word this is the one index after git's own options.
+  const gitSubPlaces = (args) => {
+    const places = [];
+    let afterRuntime = false;
+    for (let i = 0; i < args.length; i++) {
+      if (args[i].startsWith('-')) {
+        if (GIT_VALUE_GLOBALS.has(args[i])) i++;
+        afterRuntime = false;
+      } else if (RUNTIME_PART.test(args[i])) afterRuntime = true;
+      else {
+        places.push(i);
+        if (!afterRuntime) break;
+        afterRuntime = false;
+      }
+    }
+    return places;
+  };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
   // what lands there (`git mv -f staging/memory-sync.sh .setup/` replaces the script), so that name, and the destination itself, are judged as written files. Paths are read from the command's own directory (git -C).
-  const gitMovesHolder = (c) => {
-    if (tooMany || opts._writesOnly === true) return false;
-    const args = wordsOf(c).slice(1);
-    let i = 0;
-    while (i < args.length && args[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(args[i]) ? 2 : 1;
+  const gitMovesHolderAt = (c, args, i) => {
     const sub = args[i];
     if (sub !== 'mv' && sub !== 'rm') return false;
     const flags = [];
@@ -8389,6 +8403,11 @@ function evaluateBashForFilesFrame(command, opts) {
     const hits = (w, by) => by.rawHit(w, ds) || by.pathHit(w, ds);
     return hits(dest, m) || lands.some((w) => hits(w, /[*?[]/.test(w) ? globs : m)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
       || (ctx.holders.length > 0 && landsOnTarget(dest, srcs, ds, false, globs)); // (#1695: a run-time name, a dot wildcard)
+  };
+  const gitMovesHolder = (c) => {
+    if (tooMany || opts._writesOnly === true) return false;
+    const args = wordsOf(c).slice(1);
+    return gitSubPlaces(args).some((i) => gitMovesHolderAt(c, args, i));
   };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
