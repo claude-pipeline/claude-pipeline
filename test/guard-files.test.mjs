@@ -3002,6 +3002,8 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a --delete .setup/ /tmp/backup/', // the holder is only read
     'rsync -a /tmp/notes.md .setup/', // one plain file that is not the protected name
     'rsync -a /tmp/backup .setup/', // lands as .setup/backup
+    // #1665: failure caught = --delay-updates read as a deletion: a plain copy into the holder or into home was refused
+    'rsync -a --delay-updates /tmp/notes.md .setup/', 'rsync -a --delay-updates /tmp/backup .setup/', 'rsync -a --delay-updates /tmp/x ~/',
     'rsync -rt /tmp/src/ /tmp/other/', // (to rsync, -t keeps the times: no target directory)
     'rsync -a .setup/ /tmp/out/', 'rsync -a /tmp/src/ /tmp/other/', `rsync -a /tmp/src/ ${M}/home/`, // the holder is only read, or not the destination
     'rsync -an /tmp/src/ .setup/', 'rsync -a --dry-run /tmp/src/ .setup/', 'rsync -a /tmp/src/ .setup/ -n', // previews
@@ -3037,9 +3039,11 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -an --delete /tmp/empty/ .setup/ && rsync -a --delete /tmp/empty/ .setup/', // the preview, then the real run
     'rsync -a --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -a --delete --exclude $PATTERN -n /tmp/empty/ .setup/', // (no preview; an unquoted value may be no word, so --exclude takes the -n)
     'rsync -a --delete --exclude --exclude "$X" -n /tmp/empty/ .setup/', // (the second --exclude is the value of the first, so "$X" is a word of its own)
-    // (R1-B1, R2-B1, R2-B2, R2-F1 of #1693: --delay-updates deletes nothing, but failure caught = without its --del… reading a source that holds a file (or a dangling link) named like the link target, one that an
-    // earlier command fills, or a folder synced into home, replaced the protected script. Allowing the harmless ones is #1665.)
+    // (R1-B1, R2-B1, R2-B2, R2-F1 of #1693: a contents sync or a folder synced into home with --delay-updates replaces a file (or a dangling link) named like the link target, one an earlier command may fill. The
+    // flag deletes nothing (#1665), and the same sync without it is refused too, #1696.)
     'rsync -a --delay-updates /tmp/src/ .setup/', 'tar -xf b.tar -C /tmp/stage && rsync -a --delay-updates /tmp/stage/ .setup/', 'rsync -a --delay-updates /tmp/claude-memory ~/',
+    // #1665: failure caught = the flag read as harmless next to a word that does remove files (--partial-dir stages in DIR and clears it) or on a copy that writes the protected name
+    'rsync -a --delay-updates --partial-dir=.setup /tmp/memory-sync.sh .', 'rsync -a --delay-updates --delete /tmp/empty/ .setup/', 'rsync -a --delay-updates /tmp/memory-sync.sh .setup/',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // R1-B2 of #1726: failure caught = a source on another machine kept its host in the landing name (`backup:memory-sync.sh`), so the copy that writes memory-sync.sh was allowed
   for (const cmd of [
