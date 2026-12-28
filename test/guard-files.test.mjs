@@ -2645,6 +2645,9 @@ test('#1744 an empty rsync word that is surely an option value names no folder; 
     // (what lands as DEST/basename(SRC) is judged from the destination alone, which the empty value must not replace)
     const land = "rsync -a /tmp/backup/.claude ~/ --out-format ''";
     assert.equal(at(land, cwd), 'deny', `${land} (${cwd})`);
+    // (failure caught: a cp's word `a""$X` marked the rsync's quoted `"a$X"` as split, so the `''` was read as the destination and a `.claude` copied into home passed)
+    const afterCp = `cp a""$X b c; rsync -a --exclude "a$X" /tmp/backup/.claude ~/ --out-format ''`;
+    assert.equal(at(afterCp, cwd), 'deny', `${afterCp} (${cwd})`);
   }
   for (const o of ['--frob', '--log-format']) {
     const cmd = `rsync -a --delete /tmp/empty/ ${o} --include --include --exclude '' --timeout 30`;
