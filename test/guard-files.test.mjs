@@ -3639,6 +3639,7 @@ test('#1792 a command folder only known at run time may be any folder above a li
     'git -C "$X" status', 'git -C "$X" rm notes.md', 'git -C "$X" rm -r scripts', 'git -C "$X" mv a b', 'git -C "$X" rm -r --cached .setup', 'git -C "$X" add .setup',
     'env -C "$X" rm -r dist', 'env -C "$X" cp a b', 'env -C "$X" mv a b', 'env -C "$X" ls .setup', 'env -C "$X" rsync -a --delete /tmp/t/ out/', 'env -C "$X" node scripts/build.mjs', 'env -C "$X" npm run pipeline',
     'env -C "$X" rsync -a /tmp/t/ out/', 'env -C "$X" rsync -an /tmp/t/ out/',
+    'env -C "$X" rsync -a --exclude \'*\' pipeline/ /tmp/backup/', 'env -C "$X" rsync -a --include "-*" pipeline/ /tmp/backup/',
   ]), []);
 });
 

@@ -8363,7 +8363,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const from = (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
     if (name === 'rsync') {
       if (rsyncDryRun(c)) return false;
-      const f = rsyncFlags(c.argv, ctx, c.raw);
+      const f = rsyncFlags(c.argv, ctx, c);
       return [true, false].some((split) => {
         const { pos, expanded, maybe } = rsyncOperands(wordsOf(c), ctx, c, split);
         if (f.rm || f.unknown) return pos.some((w) => m.pathHit(w, from));
