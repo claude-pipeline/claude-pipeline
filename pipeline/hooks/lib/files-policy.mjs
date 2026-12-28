@@ -8403,9 +8403,9 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     const dest = name === 'mv' ? onlyDest(wordsOf(c), name) : undefined;
     const removed = ['rm', 'rmdir', 'mv'].includes(name) ? operandsOf(c).filter((w) => w !== dest) : [];
-    // (#1839: ditto merges a folder's contents into DEST, so no source lands there by name)
+    // (#1839: ditto merges a folder's contents into DEST, so no source lands there by name and a DEST above a root counts too)
     const written = name === 'rm' || name === 'rmdir' ? [] : name === 'ditto' ? dittoDests(c).map((d) => d.dest) : destsOf(wordsOf(c), name);
-    return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, false));
+    return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, name === 'ditto'));
   };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
   // and a destination folder is no holder to the check of what is written, so it is judged here: a source `.` / `…/.` / `…/..` (the folder's contents), a trailing slash on macOS (BSD cp copies the contents), or -T (the source IS the

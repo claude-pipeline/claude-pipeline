@@ -3126,6 +3126,7 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'ln -f -S -S --target-dir=.setup /tmp/x/memory-sync.sh', 'ln -s -S -S --target-dir /tmp ~',
     'cp -r -S -- --target-dir=/home/u /tmp/x/.', 'cp -b -S --target-directory /tmp/x/notes.md .setup/memory-sync.sh',
     'cp $X -S --target-dir=.setup /tmp/x/memory-sync.sh',
+    'install --strip- -S --target-dir=.setup /tmp/x/memory-sync.sh', 'install -b -S -d /tmp/x/memory-sync.sh .setup', // the shortest --strip-program; a suffix that spells install's directory mode
   ], ['cp -S .b --target-dir=/tmp/out .setup/memory-sync.sh', 'cp -r -S -S --target-dir=/tmp/out /tmp/x/.', 'cp -S .b /tmp/a /tmp/b']), []);
   // (R1-B3 of #1801: cp moves no shell, so a later redirect is not read in its shortened target folder)
   assert.equal(bash(`cp --target-dir ${M} /tmp/notes.md; echo x > .setup/memory-sync.sh`, { ...fake, cwd: '/tmp/w' }), 'allow');
@@ -3649,10 +3650,12 @@ test('#1792 a command folder only known at run time may be any folder above a li
     'env -C "$X" ditto /tmp/backup out', 'env -C "$X" ditto .setup /tmp/backup', 'env -C "$X" ditto pipeline /tmp/backup',
     // #1823: --delete alone clears only the destination. #1826: a named source lands as DEST/basename, a trailing slash or a preview lands none
     'env -C "$X" rsync -a --delete pipeline/ /tmp/backup/', 'env -C "$X" rsync -a /tmp/t .', 'env -C "$X" rsync -a /tmp/pipeline/ out', 'env -C "$X" rsync -an /tmp/pipeline .',
-    'git -C "$X" status', 'git -C "$X" rm notes.md', 'git -C "$X" rm -r scripts', 'git -C "$X" mv a b', 'git -C "$X" rm -r --cached .setup', 'git -C "$X" add .setup',
+    'env -C "$X" ditto /tmp/backup notes/out', 'git -C "$X" status', 'git -C "$X" rm notes.md', 'git -C "$X" rm -r scripts', 'git -C "$X" mv a b', 'git -C "$X" rm -r --cached .setup', 'git -C "$X" add .setup',
     'env -C "$X" rm -r dist', 'env -C "$X" cp a b', 'env -C "$X" mv a b', 'env -C "$X" ls .setup', 'env -C "$X" rsync -a --delete /tmp/t/ out/', 'env -C "$X" node scripts/build.mjs', 'env -C "$X" npm run pipeline',
     'env -C "$X" rsync -a /tmp/t/ out/', 'env -C "$X" rsync -an /tmp/t/ out/',
   ]), []);
+  // #1839: with no linked script too, a ditto into a folder above a protected root writes over that root
+  assert.deepEqual(wrongRows({ cwd: '/home/u/other' }, ['env -C "$X" ditto /tmp/backup .claude', 'env -C "$X" ditto /tmp/backup .claude --arch arm64'], ['env -C "$X" ditto /tmp/backup out', 'env -C "$X" ditto .claude /tmp/backup']), []);
 });
 
 // #1795: failure caught = `env -C sub env -C C:/Users/u/.claude rm -rf pipeline` passes on Windows: the parser read the drive path as a folder it cannot know

@@ -429,9 +429,9 @@ const fullTargetOpt = (word, name) => word.replace(/^--[a-z-]+(?==|$)/, (o) => (
 // does `prev`, read alone, take the next word as the backup suffix or install's strip program?
 const takesSuffix = (prev, name) => /^-[^-]*S$/.test(prev) || (prev.length >= 4 && '--suffix'.startsWith(prev)) || (name === 'install' && prev.length >= 9 && '--strip-program'.startsWith(prev));
 // #1838: GNU's reading of an option: is the next word its value? A short letter only as the first value letter of its cluster and its last character (`-S.bS` holds its value), a long name in an accepted prefix.
-const takesValue = (opt, name) => (name === 'install' ? /^-[^-Stmog]*[Stmog]$/ : /^-[^-St]*[St]$/).test(opt) || (opt.length >= 3 && '--target-directory'.startsWith(opt)) || (opt.startsWith('--') && takesSuffix(opt, name));
+const takesValue = (opt, name) => (name === 'install' ? /^-[^-Stmog]*[Stmog]$/ : /^-[^-St]*[St]$/).test(opt) || (opt.length >= 3 && '--target-directory'.startsWith(opt)) || (opt.startsWith('--') && takesSuffix(opt, name)) || (name === 'install' && opt === '--strip-');
 // #1838: whether a word is an option or the value of the word before it cannot always be told, so every possible reading of the words is returned (each with the shortened target options written in full) and any of them may
-// refuse: the word before read alone (what was refused stays refused); the options read in order, a value word being consumed (a `--` or a target option taken as a value is written as a plain flag); and in order with a word
+// refuse: the word before read alone (what was refused stays refused); the options read in order, a value word being consumed (one that looks like an option is written as a plain flag); and in order with a word
 // only known at run time taking the suffix option after it as its value (`$X -S`: $X may itself be -S).
 export function targetReadings(words, name) {
   if (!['cp', 'mv', 'ln', 'install'].includes(name)) return [words];
@@ -440,7 +440,7 @@ export function targetReadings(words, name) {
     let value = false;
     for (let i = 1; i < words.length; i++) {
       const w = words[i];
-      if (value) { value = false; if (w === '--' || /^(?:--target-directory|-[^-]*t)/.test(w)) out[i] = '-v'; }
+      if (value) { value = false; if (/^-./.test(w)) out[i] = '-v'; }
       else if (w === '--') break;
       else { out[i] = fullTargetOpt(w, name); value = takesValue(w, name); }
       if (runTime && /[$`]/.test(w) && takesSuffix(words[i + 1] ?? '', name)) value = true;
