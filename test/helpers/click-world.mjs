@@ -1,6 +1,6 @@
-// The world builder of the click tests (moved out of owner-go-click.test.mjs so a second file can use it; no other change): a temp home, an issued ask and a spike transcript rewritten to the ask's dialog.
+// The world builder of the click tests (moved out of owner-go-click.test.mjs so a second file can use it): a temp home, an issued ask and a spike transcript rewritten to the ask's dialog.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { approvalGap, ownerGoDir } from '../../pipeline/hooks/lib/owner-go.mjs';
@@ -63,7 +63,7 @@ export function world(t, { parts = mergeParts(), answer = null, fixture = 'genui
   const w = {
     home, file, issued, askId: issued.askId, dialog, prompt, use, result, session: use.sessionId, toolUseId: block.id, answeredAt, issuedAt, text,
     now: () => answeredAt + 1000,
-    input: { hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion', session_id: use.sessionId, transcript_path: file, cwd: '/work/app', tool_use_id: block.id, tool_input: { questions: [dialog] }, tool_response: {} },
+    input: { hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion', session_id: use.sessionId, transcript_path: file, cwd: '/work/app', tool_use_id: block.id, tool_input: hookToolInput(build, fixture === 'multiselect-click' ? fixture : 'genuine-click', dialog, chosen), tool_response: {} },
   };
   w.click = (over = {}, input = {}) => recordClick({ ...w.input, ...input }, { home, now: w.now, sleep: noSleep, hookCheck: OK, ...over });
   w.records = () => { try { return readFileSync(join(ownerGoDir(home), `${w.session}.jsonl`), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
