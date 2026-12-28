@@ -2919,6 +2919,13 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   // #1865: failure caught = the folder `.setup` names could be removed or moved with the shell's folder written another way
   for (const cmd of ['git rm -r "$(pwd)/.setup"', 'rm -rf "${PWD%/}/.setup"', 'mv "`pwd`/.setup" /tmp/x', 'git -C home rm -r "$(pwd -P)/.setup"']) assert.equal(bash(cmd, inRepo), 'deny', `in ${M}: ${cmd}`);
   for (const cmd of ['rm -rf "$(pwd)/node_modules"', 'cat "$(pwd)/.setup/memory-sync.sh"', 'PWD=/tmp/x; rm -rf "${PWD%/}/.setup"']) assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
+  // failure caught = under `env -C /tmp` a copy into the holder written as `$PWD` was read from env's folder, though the shell fills `$PWD` in before env moves
+  for (const cmd of [
+    'cp -a /tmp/x/. "$PWD/.setup"', 'cp -a /tmp/x/. "$PWD/.setup/"', 'rsync -a /tmp/x/ "$PWD/.setup/"', 'rsync -a --delete /tmp/x/ "$PWD/.setup/"', 'ditto /tmp/x "$PWD/.setup"', 'cp /tmp/x/* "$PWD/.setup/"',
+  ]) assert.equal(bash(`env -C /tmp ${cmd}`, inRepo), 'deny', `in ${M}: env -C /tmp ${cmd}`);
+  // R1-B2: failure caught = the reverse, `$PWD` read from env's folder refused a copy that lands in the project the shell stands in; a shell that env starts does stand there
+  for (const cmd of ['cp -a /tmp/x/. "$PWD/.setup"', 'rsync -a /tmp/x/ "$PWD/.setup/"', 'ditto /tmp/x "$PWD/.setup"']) assert.equal(bash(`env -C ${M} ${cmd}`, fake), 'allow', `env -C ${M} ${cmd}`);
+  assert.equal(bash(`env -C ${M} sh -c 'cp -a /tmp/x/. "$PWD/.setup"'`, fake), 'deny');
   // #1775 #1865: failure caught = an rsync that only reads the shell's folder (or previews into it) was refused where a linked script lives, the folder's word taken for a possible --delete
   for (const cwd of [M, `${M}/.setup`]) {
     for (const pwd of ['$PWD', '$(pwd)', '${PWD%/}']) {
@@ -2928,6 +2935,10 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
     for (const cmd of [
       'rsync -a --delete /tmp/x/ "$PWD"', 'rsync -a --remove-source-files "$PWD/" h:/b/', 'rsync -a $OPTS "$PWD/" h:/b/', 'rsync -a "$X" "$PWD/" h:/b/', 'rsync -a /tmp/x/ $PWD/$X .',
       'PWD=--delete; rsync -a /tmp/x/ $PWD .', 'read PWD; rsync -a /tmp/x/ "$PWD" .', 'rm -rf "$PWD"', 'mv "$PWD" /tmp/x',
+      // R1-B1: the word splits at run time, so a variable after the folder can be an option that takes the `-n` behind it
+      'NAME="x --exclude"; rsync -a --delete /tmp/src $PWD/$NAME -n ~/', 'NAME="x --exclude"; rsync -a --delete /tmp/src ${PWD%/}/$NAME -n ~/',
+      // failure caught = a `pwd` the line redefines prints a deletion flag, read as the shell's folder
+      'pwd(){ echo --remove-source-files; }; rsync -a $(pwd) .setup/ /tmp/out/', 'alias pwd="echo --remove-source-files"; rsync -a $(pwd) .setup/ /tmp/out/', 'enable -n pwd; rsync -a `pwd` .setup/ /tmp/out/',
     ]) assert.equal(bash(cmd, { ...fake, cwd }), 'deny', `in ${cwd}: ${cmd}`);
   }
   // #1775: failure caught = a link to the folder that holds the linked script was let through with that folder written as the shell's
@@ -3244,6 +3255,8 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'git status "$PWD"', 'find "$PWD" -name x', 'rsync -a "$PWD/" h:/b/', 'rsync -an --delete /tmp/x/ "$PWD"', // (home is only read, or nothing is written)
   ]) assert.equal(bash(cmd, atHome), 'allow', cmd);
   for (const cmd of ['cp -a /tmp/x/. "$PWD"', 'cp -a /tmp/x/. "${PWD}/"', 'rsync -a /tmp/x/ "$PWD"', 'rm -rf "$PWD/dist"']) assert.equal(bash(cmd), 'allow', `in a project: ${cmd}`);
+  // R1-B2: failure caught = a wrapper's `-C` folder was taken for the shell's, refusing a copy into the project
+  for (const cmd of ['cp -a /tmp/x/. "$PWD"', 'ditto /tmp/x "$PWD"', 'rsync -a --delete /tmp/x/ "$PWD"']) assert.equal(bash(`env -C /home/u ${cmd}`), 'allow', `env -C /home/u ${cmd}`);
   // #1865: failure caught = the same copy into home was allowed with the destination written as `${PWD:-.}`, `${PWD%/}` or `$(pwd)`, other spellings of the folder the shell stands in
   for (const dest of ['"${PWD:-.}"', '"${PWD-/tmp/y}"', '"${PWD%/}"', '"$(pwd)"', '"$(pwd)/"', '"`pwd`"', '"$( pwd -P )"', '"$(pwd -L)"']) {
     assert.equal(bash(`cp -a /tmp/x/. ${dest}`, atHome), 'deny', `home: ${dest}`);

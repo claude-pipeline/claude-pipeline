@@ -1890,11 +1890,11 @@ function makeMatchers(ctx) {
       if (rs.over) return true;
       // Why: a target built by a command substitution (`"$(echo ~/.claude)"/settings.json`) is only known at run time: when its own text names a protected thing it is refused
       if (/\$\(|`/.test(part) && sensitive(part)) return true;
-      // #1775: a word that still starts with `$PWD` is judged as that path under each folder too, beside the word as written
+      // #1775: a word that still starts with `$PWD` is judged as that path under each folder too, beside the word as written (under `dirs.pwd`, the shell's own folders, where the list carries them: seenFrom)
       const words = rs.flatMap((reading) => {
         const e = expandRefs(reading, ctx);
         const at = pwdSpelled(reading, ctx, e);
-        return PWD_HEAD.test(at) ? [e, ...dirs.map((d) => at.replace(PWD_HEAD, () => d))] : [e];
+        return PWD_HEAD.test(at) ? [e, ...(dirs.pwd ?? dirs).map((d) => at.replace(PWD_HEAD, () => d))] : [e];
       });
       for (const e of words) {
         const bases = isAbs(e) ? [''] : dirs;
@@ -6628,12 +6628,14 @@ function linkReachesProtected(cmds, dirs, ctx) {
     }
     if (prog !== 'ln') continue;
     for (const t of linkTargets(c.argv)) {
-      const e = pwdSpelled(t, ctx).replace(PWD_HEAD, '.'); // (#1775: `$PWD` is read like `.`)
-      if (/[*?[]/.test(e)) continue; // a glob target is judged by the glob rules
-      for (const d of isAbs(e) ? [''] : dirs) {
-        const full = pathsFor().normalize(isAbs(e) ? e : pathsFor().join(d, e));
-        for (const p of unique([full, realResolve(full, ctx.api)])) {
-          if (ctx.hit(p) || ctx.hitAncestor(p) || ctx.hitTranscriptDir(p) || ctx.roots.some((r) => isInside(r, p, ctx.platform))) return t;
+      // #1775: `$PWD` is read like `.`, beside the word as written: a `pwd` the line redefines, or a PWD it gives, may name another folder, so this reading takes no refusal away
+      for (const e of unique([expandRefs(t, ctx), pwdSpelled(t, ctx).replace(PWD_HEAD, '.')])) {
+        if (/[*?[]/.test(e)) continue; // a glob target is judged by the glob rules
+        for (const d of isAbs(e) ? [''] : dirs) {
+          const full = pathsFor().normalize(isAbs(e) ? e : pathsFor().join(d, e));
+          for (const p of unique([full, realResolve(full, ctx.api)])) {
+            if (ctx.hit(p) || ctx.hitAncestor(p) || ctx.hitTranscriptDir(p) || ctx.roots.some((r) => isInside(r, p, ctx.platform))) return t;
+          }
         }
       }
     }
@@ -7092,8 +7094,10 @@ function evaluateBashForFilesFrame(command, opts) {
   if (cmds.undecidable) return deny(UNDECIDABLE_HEREDOC);
   if (cmds.truncated) return deny(cmds.refused === REFUSED_WRAPPER_OUTS || cmds.refused === CARRIAGE_RETURN ? cmds.refused : cmds.refused ? `the command line uses ${cmds.refused}, which the guard does not read; ${refusalAdvice(cmds.refused)}` : 'the command line is too complex to check (the parser gave up); split it into simpler commands');
   ctx.shadowed = shadowedCommands(cmds, ctx);
-  // #1791: `pwd` only reads where no function can stand in for it: the Bash tool's own typed line, which defines, redefines, sources and evals nothing, from a session folder that is not protected
-  ctx.plainPwd = opts.typedLine === true && !(cmds.fns?.size > 0) && cmds.redef !== true && !cmds.dynamic && !cmds.truncated && !cmds.some((c) => ['source', '.', 'eval'].includes(baseOf(c.argv[0] ?? ''))) && !cwdProtected(ctx);
+  // `pwd` is surely the builtin only on a line that defines, redefines, sources and evals nothing and is read whole (#1775: what `$(pwd)` prints)
+  ctx.pwdBuiltin = !(cmds.fns?.size > 0) && cmds.redef !== true && !cmds.dynamic && !cmds.truncated && !cmds.some((c) => ['source', '.', 'eval'].includes(baseOf(c.argv[0] ?? '')));
+  // #1791: `pwd` only reads where no function can stand in for it: the Bash tool's own typed line, with the builtin, from a session folder that is not protected
+  ctx.plainPwd = opts.typedLine === true && ctx.pwdBuiltin && !cwdProtected(ctx);
   ctx.heredocPlants = /<</.test(raw) && plantsInText(raw); // (R5-F3: a heredoc body is on no command; the line's text is judged for an assigning expansion, a quoted body included)
   if (closeBracketNotLast(cmds)) return deny('a command follows a closing ]] on the same piece (zsh\'s short `if [[ … ]] cmd` form), or ]] is an argument next to a [[: the guard cannot tell which ]] closes the test; write `[[ … ]] && cmd` or `if [[ … ]]; then cmd`');
   // (#269 R13-F1, R13-F2; owner decision 2026-11-12: text-level refusals, on top of the parser-based checks)
@@ -8121,11 +8125,12 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return dirOpts === 1;
   };
-  // (shell: the folders the shell itself may stand in, before the command moves with -C or --chdir: what `$PWD` names)
+  // (shell: the folders the shell itself may stand in, before the command moves with -C or --chdir: what `$PWD` names. A wrapper's `-C` folder and the folders of options are none of them, save for a
+  // command inside a wrapper's script, chdir null, whose shell the wrapper started there)
   // (gitDirWords: the -C values of a git command already read by the caller, instead of the ones baseDirsOf finds)
   const dirsOf = (c, gitDirWords = null) => {
-    const shell = withReal(narrowDirs.get(c) ?? dirs);
-    let cur = shell;
+    const shell = withReal(narrowDirs.get(c) ?? (c.chdir === null ? dirs : cwdDirs));
+    let cur = withReal(narrowDirs.get(c) ?? dirs);
     let unknown = false;
     const apply = (v, tool = '') => {
       const tl = tool === 'git' ? TOPLEVEL_WORD.exec(v) : null;
@@ -8230,13 +8235,18 @@ function evaluateBashForFilesFrame(command, opts) {
     return false;
   };
   // #1775: rsync's words for its flags and dry run, with the shell's folder filled in: it is absolute, so such a word is no option. Only where it surely stays one: the shell stands in one folder
-  // (cwdDirs: `dirs` also holds folders a command names, rsync's destination included) with no blank in its name, the line gives no PWD or IFS, and no run-time part is left in the word.
+  // (cwdDirs: `dirs` also holds folders a command names, rsync's destination included) with no blank in its name, the line gives no PWD or IFS, and nothing after the folder's spelling is made at run time
+  // (such a part may split the word in two, `$PWD/$NAME`, and the second be an option).
   // (The command is not copied: its folders are looked up by identity.)
   const shellFilled = (c, words) => {
     if (!words.some((w) => RUNTIME_PART.test(w))) return words;
     const at = narrowDirs.get(c) ?? cwdDirs;
     if (at.length !== 1 || withReal(at).some((d) => /\s/.test(d)) || lineTouches(['PWD'], cmds, ctx) || ifsMayBeSet(ctx)) return words;
-    return words.map((w) => { const f = pwdPaths(w, at)[0]; return f && !RUNTIME_PART.test(f) ? f : w; });
+    return words.map((w) => {
+      const head = PWD_HEAD.exec(w) ?? PWD_PARAM.exec(w) ?? (ctx.pwdBuiltin ? PWD_COMMAND.exec(w) : null);
+      const f = head && !RUNTIME_PART.test(w.slice(head[0].length)) ? pwdPaths(w, at)[0] : undefined;
+      return f && !RUNTIME_PART.test(f) ? f : w;
+    });
   };
   // an rsync that surely only previews (see the home check below for the conditions; R1-B2 of #1693: a quoted option value only known at run time is no option word)
   const rsyncDryRun = (c) => [true, false].every((split) => {
@@ -8316,7 +8326,13 @@ function evaluateBashForFilesFrame(command, opts) {
   const foldersAbove = (paths) => { const out = new Set(); for (const p of paths) for (let d = posix.dirname(p); !out.has(d); d = posix.dirname(d)) out.add(d); return [...out]; };
   let aboveHolders = null;
   const holderParents = () => (aboveHolders ??= unique([...ctx.holders, ...foldersAbove(ctx.holders)]));
-  const holderDirs = (c, known = null) => { const { ds, unknown } = dirsOf(c); return unknown ? unique([...(known ?? ds), ...holderParents()]) : (known ?? ds); };
+  // the folders a holder check reads a word under, with the ones `$PWD` names: the shell fills it in before `env -C` moves
+  const seenFrom = (list, shell) => Object.assign([...list], { pwd: shell });
+  const holderDirs = (c, known = null) => {
+    const { ds, unknown, shell } = dirsOf(c);
+    const list = unknown ? unique([...(known ?? ds), ...holderParents()]) : (known ?? ds);
+    return known ? list : seenFrom(list, shell);
+  };
   const landsInHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
     const ds = holderDirs(c);
@@ -8551,6 +8567,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const dittoFillsHolder = (c) => {
     if (tooMany || opts._writesOnly === true) return false;
     const { ds, unknown, shell } = dirsOf(c);
+    const from = seenFrom(ds, shell);
     const args = wordsOf(c).slice(1);
     const dash = args.indexOf('--');
     // (#1766: after an option word `--` may be its value (`--bom --`), so the words are then read both ways, with that terminator and with none)
@@ -8564,7 +8581,7 @@ function evaluateBashForFilesFrame(command, opts) {
         && sources.every((k) => { const e = expandRefs(args[k], ctx); return !RUNTIME_NAME.test(args[k]) && ds.every((d) => ctx.readText(isAbs(e) ? e : `${trimSlashes(d)}/${e}`) !== null); });
       for (let j = pos.length - 1; j >= 1; j--) {
         const dest = args[pos[j]];
-        if (((ctx.holders.length > 0 && m.pathHit(dest, ds, 'holder')) || [dest, ...pwdPaths(dest, shell)].some((w) => homeWord(w, ds, 'ditto', unknown))) && !filesOnly(pos.slice(0, j))) return true;
+        if (((ctx.holders.length > 0 && m.pathHit(dest, from, 'holder')) || [dest, ...pwdPaths(dest, shell)].some((w) => homeWord(w, ds, 'ditto', unknown))) && !filesOnly(pos.slice(0, j))) return true;
         if (!isOption(pos[j] - 1) || args[pos[j] - 1].includes('=')) break;
       }
       return false;
@@ -8861,8 +8878,8 @@ function evaluateBashForFilesFrame(command, opts) {
   const rsyncEmptiesHolder = (c, f) => {
     if (tooMany || opts._writesOnly === true) return false;
     if (rsyncDryRun(c)) return false; // (#1664: a preview deletes nothing)
-    const { ds, unknown } = dirsOf(c); // (#1667: the command's own folders, and the line's too when they are not known)
-    const from = unknown ? unique([...ds, ...dirs, ...holderParents()]) : ds;
+    const { ds, unknown, shell } = dirsOf(c); // (#1667: the command's own folders, and the line's too when they are not known)
+    const from = seenFrom(unknown ? unique([...ds, ...dirs, ...holderParents()]) : ds, shell);
     if (f.rm || f.unknown) {
       const sink = f.del || f.unknown ? null : rsyncReceiver(c, from);
       return operandsOf(c).some((w) => w !== sink && m.pathHit(w, from, 'holder'));
