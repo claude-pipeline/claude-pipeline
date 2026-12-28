@@ -3963,6 +3963,14 @@ const mayHoldBraces = (raw) => {
   const at = text.indexOf('{');
   return at >= 0 && /,|\.\./.test(text.slice(at));
 };
+// #1800: every expansion of a word that starts with a plain character stays no option (`/tmp/*/`, `/tmp/{a..c}/`); so does a glob of plain characters with a literal `.` (`*.txt`: a match that starts
+// with a dash holds the `.`, so it is an attached value or a usage error and takes no next word)
+const SURE_START = /^[\w./](?![(#])/;
+const DOTTED_GLOB = /^(?!-)(?=[^.]*\.)[\w./*?-]+$/;
+const harmlessGlob = (t) => SURE_START.test(t) || DOTTED_GLOB.test(t);
+// #1799: a brace sequence or one-item brace (`{e..e}`; zsh's BRACE_CCL `{e}`). A comma list is already expanded by the parser, a bare `{}` is a placeholder, `${NAME}` is no brace.
+const BRACE_GROUP = /\{[^,{}]+\}/;
+const dropNames = (t) => t.replace(/\$\{\w+\}/g, '');
 // R2-B1 / #459: bash splits an UNQUOTED word that a same-line name changed on blanks (an empty value is no word), and each piece is an argument of its own: `FLAGS='-a --include n'; rsync $FLAGS SRC/ ~/`
 // is not a cluster with an n in it, `A='-a /tmp/x/'` holds an operand, `X=; … $X` leaves no last word. A quoted word (cmd.quotedWords) stays one.
 // #1720: ... unless an expansion in it is also written unquoted (ctx.partQuoted: `""$X`, `"a"$X`), which bash splits; an empty value next to quoting is still one empty word.
@@ -3996,20 +4004,32 @@ function rsyncOperands(words, ctx, c, split = true) {
   const values = new Set(); // (R1-B2 of #1693: the indexes of the words an option takes as its value)
   let after = false;
   let rest = false;
+  const globWord = (word) => (RUNTIME_PART.test(word) ? !oneWord(word) || patterns?.has(word) : patterns?.has(word) || (!quoted?.has(word) && !literal?.has(word)));
+  let rawBraces; // (read once: is a brace group left in the command's text outside its quotes, or can the text not be read?)
+  const braced = (w) => {
+    if (!BRACE_GROUP.test(dropNames(w)) || SURE_START.test(w)) return false;
+    if (!quoted?.has(w)) return true;
+    if (rawBraces === undefined) { const t = withoutQuotes(typeof c.raw === 'string' ? dropNames(c.raw) : c.raw); rawBraces = t === null || BRACE_GROUP.test(t); }
+    return rawBraces;
+  };
+  // #1800 #1799: before `--`, a word the shell can turn into an option that takes the next word (it starts with a glob, or a brace makes it: `[-]e`, `-{e..e}`): no later -n is sure
+  const noteShift = ([w, e, n]) => {
+    if (braced(words[n + 1]) || (e[0] !== '-' && globWord(w) && GLOB_IN_WORD.test(e) && !harmlessGlob(e))) loose = Math.min(loose, n);
+  };
   for (let i = 0; i < items.length; i++) {
     const [w, e] = items[i];
     const unsure = after; // (this word follows an unknown or ambiguous long option: it is never read as a dry-run flag, and it may be an operand)
     // (R1-B1: an unquoted glob that matches no file is no word at all under nullglob, so where it is (or may be) an option's value, that option takes the next word instead: no later -n is sure)
     const noteGlobValue = (text = items[i][1]) => {
       const [word, , n] = items[i];
-      const globbed = RUNTIME_PART.test(word) ? !oneWord(word) || patterns?.has(word) : patterns?.has(word) || (!quoted?.has(word) && !literal?.has(word));
-      if (globbed && GLOB_IN_WORD.test(text)) loose = Math.min(loose, n);
+      if (globWord(word) && GLOB_IN_WORD.test(text)) loose = Math.min(loose, n);
     };
-    const takeNext = () => { if (++i < items.length) { values.add(items[i][2]); if (!shifted) optionValues.add(items[i][2]); noteGlobValue(); } };
+    const takeNext = () => { if (++i < items.length) { values.add(items[i][2]); if (!shifted) optionValues.add(items[i][2]); noteGlobValue(); noteShift(items[i]); } };
     if (unsure) noteGlobValue();
     const option = !rest && e.length > 1 && e[0] === '-';
     // (an option whose NAME is an unquoted glob can become another one, which takes the next word: neither it nor a later word is surely the dry-run flag)
     if (option) noteGlobValue(e.split('=', 1)[0]);
+    if (!rest) noteShift(items[i]);
     const preview = () => { dry = true; dryAt = Math.min(dryAt, items[i][2]); };
     const sure = !unsure && items[i][2] < loose; // (only then can this word be the dry-run flag)
     after = false;
