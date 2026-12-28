@@ -725,11 +725,14 @@ test('h: commands on the read-only list that write a named file are writers', ()
   for (const mk of [
     (m) => `xxd -l 64 restore.*; ${m}; bash restore.sh`, (m) => `xxd -l 64 $F; ${m}; bash restore.sh`, (m) => `xxd -l 64 "$@"; ${m}; bash restore.sh`,
     (m) => `xxd -l 64 "$F"; ${m}; bash restore.sh`, (m) => `xxd -l 64 ""$F; ${m}; bash restore.sh`, (m) => `xxd -l 64 "\${(f)F}"; ${m}; bash restore.sh`,
-    (m) => `xxd -l 64 n{1..2}.sh; ${m}; bash restore.sh`,
+    (m) => `xxd -l 64 n{1..2}.sh; ${m}; bash n2.sh`,
     // ... and a lone unquoted glob / expansion, which may be the input and the output
     (m) => `xxd restore.*; ${m}; bash restore.sh`, (m) => `xxd $F; ${m}; bash restore.sh`,
-  ]) denyBoth((_, mid) => mk(mid), { ...SPEC, 'restore.sh': 'ok' });
-  allowBoth((_, mid) => `xxd -l 64 ok.sh; ${mid}; bash restore.sh`, { ...SPEC, 'restore.sh': 'ok' });
+  ]) denyBoth((_, mid) => mk(mid), { ...SPEC, 'restore.sh': 'ok', 'n2.sh': 'ok' });
+  // the control, asked of the tracker (the files policy refuses every such `mid; bash` line, so no verdict can show it): a one-word call writes nothing, the quoted variable may
+  const unmodelled = (l) => [...writesOf(simpleCommands(l)).unmodelled];
+  assert.deepEqual(unmodelled('xxd -l 64 ok.sh'), []);
+  assert.deepEqual(unmodelled('xxd -l 64 "$F"'), [0]);
   // ... while the usual options are fine
   for (const c of ['grep -o x f.sh', 'ls -lo', 'git diff --stat', 'git log --oneline', 'sort -u ok.sh', 'uniq -c ok.sh', 'head -n 3 ok.sh', 'stat -f %z ok.sh']) allowBoth((_, _m, mid) => `${c}; ${mid}; bash n.sh`);
 });
