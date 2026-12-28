@@ -900,6 +900,39 @@ test('#359: a loop header inside a provably literal quoted argument stands down;
   assert.match(r.reason, /a loop variable that is a positional parameter.*-f query\.sql/);
 });
 
+// #1686: failure caught = `sqlite3 :memory: '… select $id …'` refused though the shell passes a single-quoted `$id` on as text (a SQL parameter); and, the other way, leaving out a word the shell expands, or one
+// that a shell, an eval or a redefined client runs as code.
+test("#1686: a database client's single-quoted SQL parameter is no shell expansion; every other run-time word keeps the refusal", () => {
+  const sql = 'WITH t AS (select $id AS n) SELECT n FROM t';
+  const q = `'${sql}'`;
+  const allowed = [`sqlite3 :memory: ${q}`, `/usr/bin/sqlite3 :memory: ${q}`, `mysql -e ${q}`, `sqlite3 :memory: ${q} ${q}`]; // (no psql -c row: the live-database rule refuses a `$` in one)
+  allowed.push(`sqlite3 :memory: '${sql} WHERE n = :wanted'`); // (`:name` is a SQLite parameter; only psql reads it as its own variable)
+  const denied = [
+    `mysql -e '\\! echo x\n${sql}'`, // mysql's own shell escape still counts
+    `sqlite3 :memory: "${sql}"`,
+    `sqlite3 :memory: ${q} $X`,
+    `sqlite3 :memory: ${q} 'x'$X`,
+    `sqlite3 :memory: ${q} "(x $p)"`,
+    `sqlite3 :memory: ${q} '(x $p)' "(x $p)"`, // the same text once quoted and once not
+    `sqlite3 :memory: ${q} '(x $p)'z "(x $p)"`, // the quoted twin is only part of another word
+    `sqlite3 :memory: ${q} z'(x $p)' "(x $p)"`,
+    `sqlite3 :memory: ${q} "(x $p)" # '(x $p)'`, // a comment holds the quoted twin
+    `sqlite3 :memory: ${q} "(x $p)" <<< '(x $p)'`, // a here-string holds it
+    `trap ${q} EXIT`,
+    `sqlite3() { :; }; sqlite3 :memory: ${q}`,
+    `sqlite3() { eval "$2"; }; sqlite3 :memory: ${q}`,
+    `sqlite3 :memory: '.shell echo x\n${sql}'`, // the client would run it as a shell line
+    `env sqlite3 :memory: ${q}`,
+    `command sqlite3 :memory: ${q}`,
+    `sqlite3 :memory: ${q} $'(x $p)'`, // not a plain single quote
+    `sqlite3 :memory: ${q} '(x $p)'""`, // not one whole quoted word
+    `./sqlite3 :memory: ${q}`,
+    `sqlite3 :memory: ${q}; rm -rf ~/.claude/pipeline`,
+  ];
+  assert.deepEqual(allowed.filter((c) => bash(c, {}, '/home/u') !== 'allow'), [], 'these lines are still refused');
+  assert.deepEqual(denied.filter((c) => bash(c, {}, '/home/u') !== 'deny'), [], 'these lines were not refused');
+});
+
 test('R11-F1: a quoted ]] in a [[ condition does not hide the command after the real closing ]]', () => {
   const failures = [];
   // R11-F1: a quoted ']]' inside the condition (the parser has lost the quotes) must not hide the cd after the real closing ]]; run from the home folder, where `cd .claude/plans` lands in a protected place

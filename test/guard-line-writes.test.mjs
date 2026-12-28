@@ -388,8 +388,6 @@ test('#1619: an inline program given through a cluster with digits (perl -0777ne
   for (const l of ["perl -i -pe 's/a/b/' -l n.sh", "perl -i -pe 's/a/b/' -F n.sh", "ruby -i -pe 'x' -l n.sh", "perl -i -pe 's/a/b/' -MStorable n.sh", "perl -i -pe 's/a/b/' -MEncode n.sh", "ruby -i -pe 'x' -rdate n.sh"]) assert.deepEqual(editOf(l), ['n.sh'], l);
   // #1652: a `--` that is the value of -I does not end the options (failure: the backup copy n.sh.bak goes unrecorded)
   for (const l of ["perl -I -- -pi.bak -e 's/a/b/' n.sh", "ruby -I -- -pi.bak -e 'x' n.sh"]) { assert.deepEqual(editOf(l), ['n.sh'], l); assert.deepEqual(bakOf(l), ['n.sh.bak'], l); }
-  // lock: options are still read after an operand (failure: stopping at `gems` loses the backup)
-  assert.ok(bakOf("ruby --disable gems -pi.bak -e 'x' n.sh").includes('n.sh.bak'));
   // R1-B1: after the program, options end at the first file word (failure: `-r second.txt` read as a require, so second.txt's edit and backup go unrecorded)
   const after = "ruby -pi.bak -e 'chomp!' first.txt -r second.txt";
   for (const f of ['first.txt', 'second.txt']) assert.ok(editOf(after).includes(f), f);
@@ -401,10 +399,39 @@ test('#1619: an inline program given through a cluster with digits (perl -0777ne
   assert.ok(editOf("ruby -pi -e 'x' $OPTS -r n.sh").includes('n.sh'));
   // R1-B2: ruby -C / -X change the directory (failure: the edit and the backup are recorded in the line's directory, not under test/)
   for (const sw of ['-C test', '-X test', '-Ctest']) { const l = `ruby ${sw} -pi.bak -e 'chomp!' input.txt`; assert.deepEqual(editOf(l), ['test/input.txt'], l); assert.deepEqual(bakOf(l), ['test/input.txt.bak'], l); }
-  // a run-time directory or file stays run-time (failure: a `$F` that is an absolute path is pinned under test/); a -C after the script may be the script's own argument
+  // a run-time directory stays run-time. #1718: a run-time file name under a directory may be relative or absolute, so both are recorded (failure: test/input.txt edited and backed up with no record)
   assert.deepEqual(editOf('ruby -C "$D" -pi -e x input.txt'), ['$D/input.txt']);
-  assert.deepEqual(editOf('ruby -C test -pi -e x "$F" /abs/n.sh'), ['$F', '/abs/n.sh']);
+  assert.deepEqual(editOf('ruby -C test -pi -e x "$F" /abs/n.sh'), ['$F', 'test/$F', '/abs/n.sh']);
+  assert.deepEqual(bakOf('F=input.txt; ruby -C test -pi.bak -e \'chomp!\' "$F"'), ['$F.bak', 'test/$F.bak']);
+  // #1717: ruby's long options that take the next word (failure: `gems` recorded as a file the line edits and backs up)
+  for (const o of ['--disable gems', '--enable gems', '--encoding UTF-8', '--external-encoding UTF-8', '--internal-encoding UTF-8', '--dump syntax']) { const l = `ruby ${o} -pi.bak -e 'x' n.sh`; assert.deepEqual(editOf(l), ['n.sh'], l); assert.deepEqual(bakOf(l), ['n.sh.bak'], l); }
+  // (failure: a run-time value, or the word after an operand, may be a file: dropping it loses the record)
+  assert.ok(editOf("ruby -pi -e 'x' --disable $F").includes('$F'));
+  assert.ok(editOf("ruby -pi -e 'x' $OPTS --disable n.sh").includes('n.sh'));
+  // #1719: after a script, a detached -e is the script's own argument and the word after it a file (failure: n.sh edited and backed up with no record)
+  for (const l of ['perl -pi.bak script.pl -e n.sh', 'ruby -pi.bak script.rb -e n.sh']) { assert.ok(editOf(l).includes('n.sh'), l); assert.ok(bakOf(l).includes('n.sh.bak'), l); }
+  // (failure: a `$OPTS` before -e makes the program text a file the line edits)
+  assert.deepEqual(editOf("perl $OPTS -pi -e 's/$x/y/' f"), ['$OPTS', 'f']);
+  // #1719: an attached -xDIR changes into DIR (failure: sub/n.sh edited, only n.sh recorded); it composes with ruby -C, and a bare -x names no directory
+  for (const l of ['perl -xsub -pi.bak show.pl n.sh', 'ruby -xsub -pi.bak show.rb n.sh', "ruby -xsub -pi.bak -e 'x' n.sh"]) { assert.deepEqual(editOf(l), ['n.sh', 'sub/n.sh'], l); assert.deepEqual(bakOf(l), ['n.sh.bak', 'sub/n.sh.bak'], l); }
+  // ruby changes directory for -C / -X / -xDIR as each is written (failure: the wrong order, or only the last -xDIR, is recorded); the reading without -x stays beside it
+  for (const [sw, ...want] of [['-C b -xa', 'b', 'b/a'], ['-xa -C b', 'b', 'a/b'], ['-xa -xb', '', 'a/b'], ['-xa -Xb', 'b', 'a/b']]) assert.deepEqual(editOf(`ruby ${sw} -pi -e x n.sh`), want.map((d) => (d ? `${d}/n.sh` : 'n.sh')), sw);
+  assert.deepEqual(editOf('perl -xa -xb -pi -e x n.sh'), ['n.sh', 'b/n.sh']); // (perl: the last one, not compounded)
+  // (failure: a run-time directory after another one is read as absolute only, so a/$D/n.sh is edited with no record, or as relative only)
+  assert.deepEqual(editOf('ruby -C a -C "$D" -pi -e x n.sh'), ['$D/n.sh', 'a/$D/n.sh']);
+  assert.deepEqual(editOf('ruby -C a -x$D -pi -e x n.sh'), ['a/n.sh', '$D/n.sh', 'a/$D/n.sh']);
+  assert.deepEqual(editOf('perl -x -pi -e x n.sh'), ['n.sh']);
+  // #1719: EVERY detached -e after a script is the script's own argument (failure: the second file is edited and backed up with no record); --expression / --file too
+  for (const [l, ...files] of [['perl -pi.bak script.pl -e first.txt -e second.txt', 'first.txt', 'second.txt'], ['perl -pi.bak "$SCRIPT" -e input.txt', 'input.txt'], ['perl -pi.bak "$SCRIPT" -e first.txt -E second.txt', 'first.txt', 'second.txt'],
+    ['perl -pi.bak script.pl --expression n.sh', 'n.sh'], ['perl -pi.bak script.pl --file n.sh', 'n.sh']]) for (const f of files) { assert.ok(editOf(l).includes(f), `${l}: ${f}`); assert.ok(bakOf(l).includes(`${f}.bak`), `${l}: ${f}.bak`); }
+  // the same after a program and a `$VAR` (failure: n.sh is edited and backed up with no record)
+  for (const [f, got] of [['n.sh', editOf], ['n.sh.bak', bakOf]]) assert.ok(got(`perl -pi.bak -e 's/a/b/' "$F" -e n.sh`).includes(f), f);
+  // a -C after the script may be the script's own argument
   assert.ok(editOf('ruby -i script.rb -C x data').includes('data'));
+  // a run-time directory adds a reading per word: past 32 the edit may be anywhere (failure: a line of a thousand took over five seconds, so the hook could run out of time)
+  const many = `ruby ${'-C "$D" '.repeat(1000)}-pi.bak -e x n.sh`;
+  assert.equal(writesOf(simpleCommands(many)).unmodelled.has(0), true);
+  assert.ok(editOf(many).length <= 200, `${editOf(many).length} records`);
 });
 
 test('h: a write that only MAY be the script never makes it "built from pieces": its content is the unknown-content signal', () => {
