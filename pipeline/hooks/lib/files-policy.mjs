@@ -4823,7 +4823,8 @@ function baseDirsOf(argv) {
 
 // cp #1873: the folder words an extraction by tar / unzip writes into, in every spelling of the option -> { folders (none given: it writes into the folder it runs in), maybe }; null = it only creates, lists or prints. A mode that
 // cannot be told is extraction. `maybe`: an old-style tar bundle with `C` hands the words after it to its value letters in order, and `s`, `W` and `L` take one in bsdtar or GNU tar but not here, so each word they may
-// have reached is also judged as a folder of its own (the archive name among them: refused in this rare form where a folder of that name would be). Not read: members named with an absolute path (-P), --one-top-level=DIR, a -C that applies only to the members written after it, and other unpackers (cpio, pax, 7z, ditto).
+// have reached is also judged as a folder of its own (the archive name among them: refused in this rare form where a folder of that name would be).
+// Not read: members named with an absolute path (-P), --one-top-level=DIR, a -C that applies only to the members written after it, and other unpackers (cpio, pax, 7z, ditto).
 const UNPACKERS = new Set(['tar', 'bsdtar', 'gtar', 'unzip']);
 const TAR_ONLY_READS = new Set(['create', 'list', 'append', 'update', 'catenate', 'concatenate', 'diff', 'compare', 'delete', 'test-label', 'help', 'version']);
 function unpackFolders(argv) {
