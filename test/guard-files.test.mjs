@@ -2581,6 +2581,8 @@ test('#1720 #1706 #1714 an rsync word bash may split makes no preview, an empty 
 // cp #1755: failure caught = a merge into home read as a preview though it can be real: a quoted LIST expansion (`"a$@"`) is several words and one can be an option that takes the -n; a -n from a name that
 // is only sometimes set (`[ -n "$D" ] && N=-n`) may not be there at run time; an unquoted glob taken as an option's value vanishes when nothing matches (nullglob), and the option then takes the -n. Allow side:
 // a quoted word that stays one word, a sure -n name, a literal -n before a run-time source, a quoted or attached glob, a -n before the glob, a glob that is an operand.
+// cp #1800 #1799: failure caught = a word the shell turns into an option that takes the next word (`[-]e`, `-{e..e}`, `-{e}`) let the `-n` after it pass as a preview, so a real merge into home ran.
+// cp #1794: failure caught = a preview refused although its `-n` stays one whether the one glob value matches or not (`--exclude *.tmp -v -n`). Deny side: the option can then still take the -n, or two globs can vanish.
 test('#1755 a quoted list expansion or a -n that is only sometimes set makes no preview of a merge into home', () => {
   const home = (cmd, cwd) => bash(cmd, { readDir: () => null, cwd });
   const run = (ex) => `rsync -a --exclude ${ex} -n /tmp/x/ ~/`;
@@ -2597,10 +2599,18 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
       ...['*.tmp', 'x?', '[ab]', '"a"*', '"$X"*'].map(run), 'P=\'*.tmp\'; rsync -a --exclude $P -n /tmp/x/ ~/', 'rsync -a -f *.rules -n /tmp/x/ ~/', 'rsync -a --frob *.tmp -n /tmp/x/ ~/',
       'rsync -a --delete --exclude *.tmp -n /tmp/x ~/', 'rsync -a --delete --exclude *.tmp --dry-run /tmp/x ~/',
       'rsync -a -[e] -n /tmp/x/ ~/', 'rsync -a -n* /tmp/x/ ~/', // (a glob-spelled option word can be another option, or take the -n)
+      'rsync -a -{e..e} -n /tmp/x/ ~/', 'rsync -a [-]e -n /tmp/x/ ~/', 'rsync -a --delete -{e..e} -n /tmp/x ~/', 'rsync -a --delete [-]e -n /tmp/x ~/', // (#1800 #1799)
+      'rsync -a -{e} -n /tmp/x/ ~/', 'rsync -a --exclude -{d..e} -n /tmp/x/ ~/', 'rsync -a "-"{e..e} -n /tmp/x/ ~/',
+      'rsync -a --exclude *.tmp --exclude --exclude -n /tmp/x/ ~/', 'rsync -a --exclude * -v -n /tmp/x/ ~/', 'rsync -a --exclude *.a --exclude *.b -v -n /tmp/x/ ~/', // (#1794)
+      'rsync -a **/-e -n /tmp/x/ ~/', 'rsync -a **/* -n /tmp/x/ ~/', 'rsync -a --exclude **/* -v -n /tmp/x/ ~/', 'rsync -a --exclude **/-e -v -n /tmp/x/ ~/', // (`**` can match no folder: the word may become `-e`)
+      'rsync -a --delay-updates /tmp/backup/subdir/.. ~/', 'rsync -a /tmp/backup/subdir/.. ~/', // (a `..` source is the parent folder's contents)
     ]) assert.equal(home(cmd, cwd), 'deny', `${cmd} (${cwd})`);
     for (const cmd of [
       ...['\'*.tmp\'', '"*.tmp"', '\\*.tmp', '"$D/*.tmp"'].map(run), 'rsync -a --exclude=\'*.tmp\' -n /tmp/x/ ~/', 'rsync -a --exclude=*.tmp -n /tmp/x/ ~/', 'rsync -a -n --exclude *.tmp /tmp/x/ ~/',
-      'rsync -a /tmp/*/ -n ~/', 'rsync -a --backup-dir ~/old -n /tmp/x/ ~/', 'rsync -a --delete --exclude \'*.tmp\' -n /tmp/x ~/',
+      'rsync -a /tmp/*/ -n ~/', 'rsync -a */ -n ~/', 'rsync -a **/*.txt -n ~/', 'rsync -a --backup-dir ~/old -n /tmp/x/ ~/', 'rsync -a --delete --exclude \'*.tmp\' -n /tmp/x ~/',
+      'rsync -a /tmp/{a..c}/ -n ~/', 'rsync -a *.txt -n ~/', 'S=/tmp/x; rsync -a --exclude \'*.{a,b}\' -n "${S}/" ~/', 'rsync -a -n -{e..e} /tmp/x/ ~/', // (#1800: no option that takes the -n)
+      'rsync -a --delete ~/notes/*.md -n ~/', 'rsync -a ~/x/{1..3} -n ~/', 'rsync -a --exclude={1..3} -n /tmp/x/ ~/',
+      'rsync -a --exclude-from /tmp/filters/*.lst -v -n /tmp/src/ ~/', 'rsync -a --exclude *.tmp -v -n /tmp/x/ ~/', 'rsync -a --delete --exclude *.tmp -v -n /tmp/x ~/', // (#1794)
     ]) assert.equal(home(cmd, cwd), 'allow', `${cmd} (${cwd})`);
   }
 });
@@ -2608,6 +2618,7 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
 // cp #1744: failure caught = `rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/` from home refused because the empty option value was read as the current folder. Deny side: an empty word that is an operand, or
 // that only may be a value (the option before it is itself a value, unknown, or only known at run time), is still the current folder. An unknown option can shift every later pair, so no word after one is a sure value.
 // A value that no name follows is no destination either: the word before it still is.
+// cp #1799: failure caught = `-{e}` (zsh BRACE_CCL) or a word xargs fills with `-e` took `--out-format` as its value, so the empty word that was passed over was the destination.
 test('#1744 an empty rsync word that is surely an option value names no folder; an empty operand is still the current folder', () => {
   const S = '/home/u/.claude/scripts';
   const M = '/home/u/claude-memory';
@@ -2617,12 +2628,15 @@ test('#1744 an empty rsync word that is surely an option value names no folder; 
     "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/", "rsync -a --delete -f '' /tmp/src/ /tmp/dst/", "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/ -v",
     "rsync -a --delete /tmp/src/ /tmp/dst/ --out-format ''", "rsync -a --delete --log-format '' /tmp/src/ /tmp/dst/",
     "rsync -a --delete --exclude '*.tmp' --out-format '' /tmp/src/ /tmp/dst/",
+    "timeout 60 rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/", // (#1799: a wrapper that changes no word)
   ]) assert.equal(at(cmd, '/home/u'), 'allow', cmd);
   // (an earlier word the shell may change can take the option before the empty word, which is then the destination)
-  for (const word of ['-[e]', '-?', '-{e,v}', '-{e..e}', '--exclude *.tmp', '[-]e']) {
+  for (const word of ['-[e]', '-?', '-{e,v}', '-{e..e}', '--exclude *.tmp', '[-]e', '-{e}']) {
     const cmd = `rsync -a --delete /tmp/empty/ ${word} --out-format ''`;
     assert.equal(at(cmd, '/home/u'), 'deny', cmd);
   }
+  const filled = "echo x | xargs -I X rsync -a --delete /tmp/empty/ X --out-format ''"; // (#1799: X may be `-e`)
+  assert.equal(at(filled, '/home/u'), 'deny', filled);
   for (const [cwd, setup] of [['/home/u', 'claude-memory/.setup/'], [M, '.setup/']]) {
     for (const cmd of [
       "rsync -a --delete /tmp/src/ ~/ --out-format ''", `rsync -a --delete /tmp/src/ ${setup} --out-format ''`, `rsync -a /tmp/memory-sync.sh ${setup} --out-format ''`,
@@ -2991,6 +3005,8 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a --delete .setup/ /tmp/backup/', // the holder is only read
     'rsync -a /tmp/notes.md .setup/', // one plain file that is not the protected name
     'rsync -a /tmp/backup .setup/', // lands as .setup/backup
+    // #1665: failure caught = --delay-updates read as a deletion: a plain copy into the holder or into home was refused
+    'rsync -a --delay-updates /tmp/notes.md .setup/', 'rsync -a --delay-updates /tmp/backup .setup/', 'rsync -a --delay-updates /tmp/x ~/',
     'rsync -rt /tmp/src/ /tmp/other/', // (to rsync, -t keeps the times: no target directory)
     'rsync -a .setup/ /tmp/out/', 'rsync -a /tmp/src/ /tmp/other/', `rsync -a /tmp/src/ ${M}/home/`, // the holder is only read, or not the destination
     'rsync -an /tmp/src/ .setup/', 'rsync -a --dry-run /tmp/src/ .setup/', 'rsync -a /tmp/src/ .setup/ -n', // previews
@@ -3041,10 +3057,17 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'HOME=/tmp/h; rsync -a --list-only $HOME/x/ .setup/', 'rsync -a --list-only $X /tmp/src/ .setup/', 'rsync -ae /tmp/x.sh --list-only host:/src/ .setup/', 'rsync -aM--log-file=x --list-only /tmp/src/ .setup/',
     'cd ~/.claude && rsync -a --list-only /tmp/src/ . > settings.json', 'rsync -a --list-only /tmp/settings.json ~/.claude/ && rsync -a /tmp/settings.json ~/.claude/',
     'RSYNC_RSH=/tmp/x.sh rsync -a --list-only host:/src/ .setup/', // (the variable names a program the listing runs)
-    // (R1-B1, R2-B1, R2-B2, R2-F1 of #1693: --delay-updates deletes nothing, but failure caught = without its --del… reading a source that holds a file (or a dangling link) named like the link target, one that an
-    // earlier command fills, or a folder synced into home, replaced the protected script. Allowing the harmless ones is #1665.)
+    // (R1-B1, R2-B1, R2-B2, R2-F1 of #1693: a contents sync or a folder synced into home with --delay-updates replaces a file (or a dangling link) named like the link target, one an earlier command may fill. The
+    // flag deletes nothing (#1665), and the same sync without it is refused too, #1696.)
     'rsync -a --delay-updates /tmp/src/ .setup/', 'tar -xf b.tar -C /tmp/stage && rsync -a --delay-updates /tmp/stage/ .setup/', 'rsync -a --delay-updates /tmp/claude-memory ~/',
+    // #1665: failure caught = the flag read as harmless next to a word that does remove files (--partial-dir stages in DIR and clears it) or on a copy that writes the protected name
+    'rsync -a --delay-updates --partial-dir=.setup /tmp/memory-sync.sh .', 'rsync -a --delay-updates --delete /tmp/empty/ .setup/', 'rsync -a --delay-updates /tmp/memory-sync.sh .setup/',
+    // cp #1822: failure caught = a zsh glob qualifier adds words (`(^P:-e:)`) or drops the folder part (`(:t)`), so an option can take the -n after it and the sync runs
+    'rsync -a /tmp/*(^P:-e:) -n /tmp/src/ .setup/', 'rsync -a /tmp/[-]e(:t) -n /tmp/src/ .setup/', 'rsync -a --exclude /tmp/*(^P:-e:) -v -n /tmp/src/ .setup/',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // failure caught = --delay-updates read as harmless while a link target lives in rsync's own staging folder, where the staged file is written and then renamed away
+  const staged = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.~tmp~/report.txt` : null) };
+  assert.equal(bash('rsync -a --delay-updates /tmp/report.txt .', staged), 'deny');
   // R1-B2 of #1726: failure caught = a source on another machine kept its host in the landing name (`backup:memory-sync.sh`), so the copy that writes memory-sync.sh was allowed
   for (const cmd of [
     'rsync -a backup:memory-sync.sh .setup/', 'rsync -a u@h:memory-sync.sh .setup/', 'rsync -a rsync://h/memory-sync.sh .setup/', 'rsync -a h::mod/memory-sync.sh .setup/',
