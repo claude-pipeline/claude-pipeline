@@ -1565,7 +1565,9 @@ test('#902: each wrapper output keeps the directory change that came BEFORE its 
   const at = (line) => simpleCommands(line)[0].wrapperOuts.map((o) => [o.target, o.chdir]);
   assert.deepEqual(at('env -C sub script -q x.log ls'), [['x.log', 'sub']]);
   assert.deepEqual(at('script -q x.log env -C sub ls'), [['x.log', undefined]]);
-  assert.deepEqual(at('env -C a env -C b time -o x.log ls'), [['x.log', null]], 'two changes of directory: unknown');
+  assert.deepEqual(at('env -C a env -C b time -o x.log ls'), [['x.log', 'a/b']], 'two changes of directory: one below the other (#1760)');
+  assert.deepEqual(at('env -C a env -C "$X" time -o x.log ls'), [['x.log', null]], 'the second only known at run time: unknown');
+  for (const d of ['D:/build', "'D:\\build'", 'D:build', "'sub\\dir'"]) assert.deepEqual(at(`env -C one env -C ${d} time -o x.log ls`), [['x.log', null]], `${d}: no folder below the first`);
   assert.deepEqual(at('time -o x.log env -C sub ls'), [['x.log', undefined]]);
 });
 
