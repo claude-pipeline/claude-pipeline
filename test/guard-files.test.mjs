@@ -2495,7 +2495,7 @@ const arithRefused = (command) => {
   return r.decision === 'deny' && /arithmetic context/.test(r.reason);
 };
 
-// Failure caught = such a line refused as "holds an arithmetic context" although the word is JavaScript / Python in a quoted heredoc or an inline program, a commit or pipeline message or a search pattern.
+// Failure caught = such a line refused as "holds an arithmetic context" although the word is JavaScript / Python in a quoted heredoc or an inline program, a pipeline message or a search pattern.
 test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic', () => {
   const R = READ_359;
   const refused = [
@@ -2504,17 +2504,6 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
     `${R}${heredoc359('node -', 'let a = ((1))')}`,
     `echo $?; ${R}node -e 'console.log((a||b).c)'`,
     `${R}python3 -c "print((1))"`,
-    `${R}git commit -q -m "fix: let the reader retry"`,
-    // a quoted message holding a character an unquoted word would split on
-    ...[`'why?' -m '- let it retry'`, `'Fix [#359]' -m '- let it retry'`, `"keep * and ~" -m '- let it retry'`, `'$x {a,b}' -m '- let it retry'`].map((args) => `${R}git commit -q -m ${args}`),
-    `${R}git status > /tmp/status.txt; git commit -q -m 'why?' -m ${message359()}`,
-    `${R}git status > /tmp/status.txt; git commit -q -m ${message359()} -m 'why [x]?'`,
-    // the `-C` folder stands before `commit` and cannot split
-    `${R}git status > /tmp/status.txt; git -C "$WT" commit -q -m ${message359()}`,
-    `${R}git status > /tmp/status.txt; git -C ~/repo commit -q -m ${message359()}`,
-    `${R}git -C ~/repo commit -q -m 'why?' -m '- let it retry'`,
-    `${R}git commit -q -m "$(cat <<'E'\nfix: let it be\nE\n)"`,
-    `${R}${heredoc359('git commit -q -F -', 'fix: let it be')}`,
     `${R}${CLI_359} agent-log publish --line 'kept the -lt case'`,
     `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\n${CLI_359} job start t -- npx vitest run x`,
     `${R}rg -n '((x))' notes.md`,
@@ -2530,28 +2519,14 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
     `${R}${heredoc359('python3 -', 'import json, re as r\nfrom pathlib import Path\nprint((1))')}`,
     `${R}node -e 'const fs = require("node:fs"); require("./a.json"); let a = ((1))'`,
     `${R}${heredoc359('cat > /tmp/f.test.ts', 'import { test } from "vitest";\nimport { a } from "../a";\nlet b = ((1))')}\nnpx vitest run /tmp/f.test.ts`,
-    `${R}git commit -q -m "fix: let the reader retry" 2>&1 | tail -3`,
     `${R}rg -n '((x))' notes.md | head -5`,
     // a system bin spelling of a read-only command stays trusted
-    `${R}/usr/bin/git log -1; git commit -q -m "fix: let the reader retry"`,
-    // an option's value that starts with a dash is a message, not an option cluster
-    `${R}git commit -q -m '- let the exit code through'`, `${R}git commit -qm '- let the exit code through'`, `${R}git commit -q --message '- let the exit code through'`,
-    `${R}git commit --amend --no-verify -S -m one -m '- let the exit code through'`,
-    // a commit message body is never program text, so it may name one of the spawn words
-    ...['let the system retry', 'let it spawn once', 'let the constructor run'].map((body) => `${R}${heredoc359('git commit -q -F -', body)}`),
-    // a substitution proven to be one commit's message, whatever else the line runs or writes
-    `${R}node --check app.js && git commit -q -m ${message359()}`, `${R}git status --short > /tmp/status.txt && git commit -q -m ${message359()}`,
-    `${R}git status --short > /tmp/status.txt; git commit -q --message ${message359('let "reviewers" retry (#1) [a]* ~x')} 2>&1 | tail -3 || true`,
-    `${R}node --check app.js; git commit -qam ${message359()} -m 'and more' && git status --short`,
-    // a body read in a substitution that stays one word, on a line where nothing reads words as arithmetic
+    `${R}/usr/bin/git log -1; ${heredoc359('cat > /tmp/a.md', 'let x')}`,
+    // a heredoc written to a file stays hidden with a plain commit on the same line (the commit's own words are never hidden)
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\nnode /tmp/f.mjs; git commit -q -m "plain words"`,
+    `${R}${heredoc359('cat > /tmp/a.md', 'let x')}\ngit add /tmp/a.md && git commit -q -m "plain words"`,
+    // a body read in a substitution: only the whole value of one assignment, or one quoted word of `echo`
     `${R}x=${message359()}`, `${R}x=${message359().slice(1, -1)}`, `${R}echo ${message359()}`,
-    // a test elsewhere on the line cannot receive the message: the line makes no other value at run time
-    `${R}[ -f app.js ] && git commit -q -m ${message359()} || exit 1`,
-    // ... and a `$` or backtick inside a commit's single-quoted word is text, not such a value
-    `${R}[ -f README.md ] && git commit -m 'Document $HOME in config((value))'`,
-    `${R}[ -f README.md ] && git commit -q -m 'keep \`x\` ((as is))' -m '$(y) let it be'`,
-    // a whole quote attached to a long option is a quoted word, so a later message is still found
-    ...[`--author="A B <a@example.org>"`, `--author='$A (B) <a@example.org>'`].map((author) => `${R}git status > /tmp/status.txt; git commit ${author} -m ${message359()}`),
   ].filter((cmd) => bash(cmd) !== 'allow');
   assert.deepEqual(refused, []);
 });
@@ -2627,7 +2602,7 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     // a `cat` body that goes down a pipe or into a program's argument, with that program on the line
     ...['node /tmp/x.mjs', 'python3 /tmp/tool.py', 'npm run build'].map((to) => `${R}${heredoc359('cat', '(( x ))').replace('\n', ` | ${to}\n`)}`),
     `${R}node /tmp/x.mjs "$(cat <<'E'\n(( x ))\nE\n)"`, `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))').replace('\n', ' | node /tmp/x.mjs\n')}`,
-    // a substituted message whose command's output leaves the terminal, directly or through a variable
+    // a commit beside a substituted body, its output leaving the terminal directly or through a variable
     `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" > /tmp/summary.log`, `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" | npx vitest run x`,
     `${R}x=$(cat <<'E'\nlet reviewers know\nE\n); git commit -q -m "$x" > /tmp/summary.log`,
     // a real editor or prompt option, after or beside a message
@@ -2640,12 +2615,12 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
       // ... also beside a quoted twin of the same text, before or after it
       `-m '$x' -m $x -m -e`, `-m $x -m -e -m '$x'`, '-m "$x" -m -e', `-m 'why?' $x -m -t/tmp/f.txt`].map((args) => `${data()}\ngit commit ${args}`),
     `${R}${CLI_359} job start x -- git commit -m *.none -m -e; rg -n '((x))' notes.md`,
-    // not proven to be one commit's message (here with another command's output in a file): the commit's own output leaves, by redirect or pipe
+    // a substituted message with another command's output in a file, the commit's own output leaving by redirect or pipe
     ...[
       ...['> /tmp/summary.log', '| npx vitest run x', '| cat > /tmp/f.md', '| tail -3 | tr a b', '| { cat; tr a b; }', '| (cat; tr a b)', '> >(tr a b)'].map((to) => `git commit -q -m ${message359()} ${to}`),
       ...['{ @; git status; } | tr a b', '{ @; git status; } 2>&1 | tr a b', '(@; git status) | tr a b', 'for f in a; do @; done | tr a b', 'if true; then @; fi | tr a b'].map((group) => group.replace('@', () => `git commit -q -m ${message359()}`)),
       `git commit -q -m ${message359()} \\\n| tr a b`, `{ git commit -q -m ${message359()}; git status; } \\\n| tr a b`,
-      // the word is not exactly the value of -m
+      // other spellings of the message word
       ...[`-F <(cat <<'E'\nlet reviewers retry\nE\n)`, `-m "x $(cat <<'E'\nlet reviewers retry\nE\n)"`, `-m "$(cat <<'E'\nlet reviewers retry\nE\n) y"`, `-m ${message359()}y`, `--message=${message359()}`,
         `-m ${message359().slice(1, -1)}`, `-m "$(cat <<'E'\nlet reviewers retry\nE\n)$(cat <<'E'\nlet it be\nE\n)"`, `--author ${message359()} -m x`, `-F ${message359()}`, `$x -m ${message359()}`, `-- -m ${message359()}`,
         // the quotes around the substitution close before it (it splits), or the whole is inside another quote
@@ -2671,15 +2646,25 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
       'x=$(cat /tmp/a.md); echo ${b[$x]}', 'SECONDS=$(cat /tmp/a.md)'].map((use) => `${data('/tmp/a.md', 'x -eq 1')}\n${use}`),
     // a depth-0 command's own quoted words, and another substitution's
     `${R}[ 'x -eq 1' ]`, `${R}printf %d '1 -lt 2'`, `${R}test "$(jq -rn '"x -eq 1"')"`,
-    // beside a test, a `$` still makes a run-time value everywhere but in a commit's single-quoted word that stays on the terminal
+    // beside a test, a `$` anywhere makes a run-time value
     ...[`git log "--grep=$y"`, 'ls $y', 'ls `y`', `printf %d 'a[$(cmd)]'`, `[ 'x[$(cmd)]' -eq 1 ]`, `x='a[$(cmd)]'; [ $x -eq 1 ]`, `x='a[$(cmd)]'; printf %d x`,
       `x='a[$(cmd)]' ls`, `for x in 'a[$(cmd)]'; do printf %d x; done`].map((use) => `${R}[ -f a ] && ${use}; git commit -q -m '((x))'`),
     ...['> /tmp/f', '| tr a b'].map((to) => `${R}[ -f a ] && git commit -q -m 'keep $HOME ((x))' ${to}`),
     `${R}[ -f a ] && x=$(git commit -q -m 'keep $HOME ((x))')`, `${R}[ -f a ] && git commit -q -m "keep $HOME" -m '((x))'`,
-    // an attached quote hides no unquoted word, and only a whole one on another option is taken as quoted
+    // a quote attached to a long option
     `${R}git status > /tmp/status.txt; git commit --author=$x -m ${message359()} -m -e`,
     `${data()}\ngit commit --author="a" -t /tmp/f.txt -m 'let y'`,
     ...['--author=x"a b"', '--author="a"b', '--template="a b"', '--message="a b"', '--author="$(x) y"', '--author="`x` y"'].map((arg) => `${R}git status > /tmp/status.txt; git commit ${arg} -m ${message359()}`),
+    // text that is part of a `git` command is never hidden: a commit message keeps the refusal however it is passed
+    ...[`git commit -q -m "fix: let the reader retry"`, `git commit -q -m '- let reviewers know'`, `git commit -m '- let reviewers retry?'`,
+      heredoc359('git commit -q -F -', 'let the system retry'), `git commit -q -m "$(cat <<'E'\nfix: let it be\nE\n)"`,
+      `git commit -q -m "$(echo ${message359()})"`,
+      `node --check app.js && git commit -q -m ${message359()}`, `git status --short > /tmp/status.txt && git commit -q -m ${message359()}`,
+      `[ -f README.md ] && git commit -m 'Document $HOME in config((value))'`,
+      `git status > /tmp/status.txt; git commit --author="A B <a@example.org>" -m ${message359()}`,
+      `[ -f README.md ] && git commit --author="A B <a@example.org>" -m 'Document $HOME in config((value))'`,
+      `[ -f README.md ] && git commit -m 'Document $HOME' -m ${message359()}`]
+      .map((line) => `${R}${line}`),
   ].filter((cmd) => !arithRefused(cmd));
   assert.deepEqual(allowed, []);
   // (refused by an earlier rule as well: pinned so that hiding never opens them)

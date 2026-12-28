@@ -2784,9 +2784,10 @@ function arithView(line, cmds, ctx) {
     return `${head}"${double.replace(/\((?=\()/g, '( ').replace(/(?<!\w)let(?=\s)/g, 'lXt')}"`; // (R1-B2 #1621: the same `let` mask as the single-quoted program; this branch already has no `$`, backtick or backslash)
   });
 }
-// #359 PR B: the arithmetic gate reads a view of the line in which `((`, the let / integer words and the numeric operator words are hidden (same length) ONLY inside text proven to be data: JavaScript in a quoted heredoc or `node -e`, a commit or
-// pipeline message, a search pattern. All of it is needed: a complete parse, nothing shadowed, EVERY command at every depth running no text as shell (noShellText), literal text with a proven owner (a quoted heredoc body, or a whole-word literal
-// quote in a command tiled onto the line) and a consumer that only reads it. Any doubt hides nothing. `$((`, `$[` and a lone `_` stay visible everywhere.
+// #359 PR B: the arithmetic gate reads a view of the line in which `((`, the let / integer words and the numeric operator words are hidden (same length) ONLY inside text proven to be data: JavaScript in a quoted heredoc or `node -e`, a
+// pipeline, `gh` or `jq` argument, a search pattern. All of it is needed: a complete parse, nothing shadowed, EVERY command at every depth running no text as shell (noShellText), literal text with a proven owner (a quoted heredoc body, or a
+// whole-word literal quote in a command tiled onto the line) and a consumer that only reads it. Any doubt hides nothing. `$((`, `$[` and a lone `_` stay visible everywhere. Text that is part of a `git` command (`-m`, `-F -`, a
+// `"$(cat <<'E' … )"` message) is never hidden, on purpose: those keep the refusal.
 const DATA_FILE = /\.(?:[cm]?[jt]sx?|py|md|txt|sql|css|html|jsonl?|csv|patch|diff|log)$/i; // (no extensionless name, no .sh: nothing a shell runs)
 const PACKAGE_JSON = /(?:^|[/\\])package\.json$/i; // (npm runs its scripts in a shell)
 const SPAWNS = /child_process|execSync|execFile|spawn|subprocess|popen|\bos\.exec|\bpty\b|\bsystem\b/i;
@@ -2835,21 +2836,8 @@ const programTextOk = (text, python, written) => {
 const ASSIGNING_EXPANSION = /\$\{[($]|\$\{(?:[^}={\n]{0,200}[={]|[^}={\n]{200})/;
 // The word after a pipe
 const PIPED_TO = /\s*([^\s;&|<>()]*)/y;
-// What may follow a command that keeps its output: an end of command, or its own pipe to the next stage. A pipe after a closing group or loop takes the output of the commands inside it.
-const COMMAND_END = /[ \t]*(?:$|[;\n)}]|&|\|\|)/y;
-const OWN_PIPE = /[ \t]*\|&?[ \t\n]*/y;
-const GROUP_PIPED = /(?:[})]|(?<![\w-])(?:done|fi|esac))(?:\s*\d*[<>]&[\d-])*\s*\|(?!\|)/;
-// The text before the body of a `"$(cat <<'E' … )"` word (this only finds it: whether the quotes make one whole word is catWordClose's, through gitOpensOrWrites)
-const CAT_WORD_OPEN = /"(\$\(cat <<'([A-Za-z_]\w*)'\n)$/;
-// The closing quote of the `"$(cat <<'E' … E )"` text that opens at `i`, or -1. The body ends at the first line that is the delimiter alone, and only the `)` may follow it.
-const catWordClose = (s, i) => {
-  const head = matchAt(/"\$\(cat <<'([A-Za-z_]\w*)'(?=\n)/y, s, i);
-  if (!head) return -1;
-  const last = new RegExp(`\\n${head[1]}(?=\\n)`, 'g');
-  if (!matchAt(last, s, i + head[0].length)) return -1;
-  const tail = /\n[ \t]*\)"/y;
-  return matchAt(tail, s, last.lastIndex) ? tail.lastIndex - 1 : -1;
-};
+// The only substitution whose quoted body is hidden: the whole value of one assignment, or one quoted word of `echo` (tested on the command's text with the body cut out)
+const CAT_IN_PLACE = /^(?:[A-Za-z_]\w*=("?)|echo ("))\$\(cat <<'([A-Za-z_]\w*)'\n\n?\3\n[ \t]*\)\1\2$/;
 const PROGRAM_SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
 // Names whose value makes a program run or load something, or steers the shell itself (with PROGRAM_ENV and EDITOR_ENV)
 const LOADER_ENV = /^(?:BASH_ENV|ENV|ZDOTDIR|SHELL|SHELLOPTS|BASHOPTS|IFS|PATH|path|FPATH|fpath|CDPATH|cdpath|MODULE_PATH|module_path|HOME|XDG_\w*|PROMPT_COMMAND|PS4|NULLCMD|READNULLCMD|TMPPREFIX|BROWSER|LESSOPEN|LESSCLOSE|PERL5\w*|RUBY\w*|JAVA_TOOL_OPTIONS|RIPGREP_\w*|(?:npm_|NPM_|PYTHON|NODE_|GIT_|GH_|LD_|DYLD_)\w*|\w*(?:PAGER|EDITOR|VISUAL))$/;
@@ -2881,42 +2869,11 @@ const jsToolWrites = (tool, args) => {
 // A git subcommand in a form that opens an editor or a prompt, or writes a named file: long options by any prefix, short letters read up to the first that takes a value
 const GIT_OPENS = ['template', 'edit', 'patch', 'interactive', 'reedit-message', 'output'];
 const GIT_OPENING_LETTERS = { add: ['epi', ''], commit: ['etpc', 'mFCSu'], checkout: ['p', 'bB'], restore: ['p', 's'], stash: ['p', 'm'], switch: ['p', 'cC'] }; // [refused, takes a value]
-// A commit word whose reading is certain: an operand, a cluster of flags (a letter with a value may end it), or a long option spelled in full. After any other word, the next one may be its value, so no later word is skipped.
-const COMMIT_CERTAIN = /^(?:[^-]|-[aqvsnioz]*(?:$|[mFCSu])|--(?:quiet|verbose|all|amend|no-edit|no-verify|signoff|allow-empty|no-gpg-sign)$|--(?:message|file|reuse-message|author|date|trailer|cleanup|fixup|squash)(?:$|=))/;
-// ... and one whose value is the next word (`-S` / `-u` take theirs attached only)
-const COMMIT_TAKES_NEXT = /^(?:-[aqvsnioz]*[mFC]|--(?:message|file|reuse-message|author|date|trailer|cleanup|fixup|squash))$/;
-// An unquoted word with one of these can vanish or split, which shifts every option after it (`-m $unset -m -e`)
-const MAY_SPLIT = /[$`*?[{~]/;
-const MESSAGE_OPTION = /^(?:-[aqvsnioz]*m|--message)$/;
-// `git [-C DIR]… commit` with a folder that cannot split (`~/x`, `"$WT"`): the words before `commit` shift none of its words, so they are not judged
-const BEFORE_COMMIT = /^(?:\s|[({!]|(?:then|do|else)\s)*git(?:\s+-C\s+(?:~?[\w./-]+|"(?:[^"$`\\]|\$(?=[A-Za-z_]|\{\w+\}))*"))*\s+commit(?=\s)/;
-// A character that can split or substitute stands after it, outside the whole quoted words: then no word holding one is surely quoted (an unquoted twin of a quoted text cannot borrow its quotes)
-const splitsUnquoted = (command) => {
-  const text = command.slice(BEFORE_COMMIT.exec(command)?.[0].length ?? 0);
-  let bare = '';
-  let at = 0;
-  for (const [x, y] of literalSpans(text, true)) { bare += `${text.slice(at, x - 1)} `; at = y + 1; }
-  return MAY_SPLIT.test(bare + text.slice(at));
-};
-// `messages` collects the words that are for certain the value of a commit's `-m` / `--message`. `sourceText` is the command as written, where `raw` is rebuilt from its words.
-const gitOpensOrWrites = ({ argv, raw, sourceText = raw }, messages = []) => {
+const gitOpensOrWrites = ({ argv }) => {
   const sub = gitSub(argv);
-  const splits = splitsUnquoted(sourceText);
   const long = GIT_PLAIN.has(sub) ? GIT_OPENS : ['output'];
   const [refused, valued] = Object.hasOwn(GIT_OPENING_LETTERS, sub ?? '') ? GIT_OPENING_LETTERS[sub] : ['', ''];
-  let certain = sub === 'commit'; // (every word so far is read for certain)
-  let option = ''; // the option whose value this word is (`-m '- let it be'`: the message, not a cluster of options)
   return argv.slice(argv.indexOf(sub) + 1).some((w) => {
-    // (argv does not show the quoting, so such a word is doubt unless the text shows every such character inside a whole quoted word)
-    certain &&= !MAY_SPLIT.test(w) || !splits;
-    const taking = option;
-    option = '';
-    if (taking && certain) {
-      if (MESSAGE_OPTION.test(taking)) messages.push(w);
-      return false;
-    }
-    certain &&= COMMIT_CERTAIN.test(w);
-    if (certain && COMMIT_TAKES_NEXT.test(w)) option = w;
     if (w.startsWith('--')) {
       const name = w.slice(2).split('=')[0];
       return name !== '' && long.some((o) => o.startsWith(name));
@@ -2952,7 +2909,7 @@ const noShellText = (c, ctx) => {
     const k = words.indexOf('--');
     if (k < 0) return true;
     const argv = words.slice(k + 1); // (`job start NAME -- CMD…` runs CMD: judged like a command of the line)
-    return words[0] === 'job' && words[1] === 'start' && argv.length > 0 && noShellText({ ...c, argv, raw: argv.map(shellQuote).join(' '), sourceText: c.sourceText ?? c.raw, redirects: [] }, ctx);
+    return words[0] === 'job' && words[1] === 'start' && argv.length > 0 && noShellText({ ...c, argv, raw: argv.map(shellQuote).join(' '), redirects: [] }, ctx);
   }
   if (baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && c.argv.includes('--')) return false; // (a copy the guard does not trust runs its words too)
   if (baseOf(c.argv[0]) === 'pipeline.mjs' && c.argv.some((w) => w === '--' || w.startsWith('--test-cmd'))) return false; // (the CLI run by its own path runs them as well)
@@ -2981,14 +2938,6 @@ const ZSH_INTEGER = /^(?:ARGC|BAUD|COLUMNS|DIRSTACKSIZE|EGID|ERRNO|EUID|FUNCNEST
 const ARITH_EXPANSION = /[\w}@*#?!$-]\[|\$\{(?:[^}$:]*:(?![-=?+])|[#=~^+]*[($])/;
 const evaluatesArithmetic = (c) => ARITH_WORDS.has(baseOf(c.argv[0] ?? '')) || [...Object.keys(c.env ?? {}), ...(c.argv[0] === 'for' ? c.argv.slice(1) : [])].some((name) => ZSH_INTEGER.test(name));
 const RUNTIME_VALUE = /`|\$(?!\?)/; // (a substitution or a variable; `$?` is a number)
-// The command is one assignment whose whole value is a `$(cat <<'E' … )`, quoted or not
-const assignsCatWord = (c) => {
-  const head = /^[A-Za-z_]\w*=(?="?\$\(cat <<')/.exec(c.raw);
-  if (!head) return false;
-  const value = c.raw.slice(head[0].length);
-  const quoted = value.startsWith('"') ? value : `"${value}"`;
-  return catWordClose(quoted, 0) === quoted.length - 1;
-};
 // A zsh glob qualifier (`*(e:'…':)`, `*(+f)`) or `$~v` runs code from a word of a listed command: an unquoted `(` (not `$(`) or that flag in any command is doubt.
 const ZSH_WORD_CODE = /(?<![$\\])\(|\$\{?~/;
 // the text with its quoted spans blanked (keepDouble: only the single-quoted ones), or null when the quotes do not pair up
@@ -3008,20 +2957,16 @@ const zshRunsInWord = (s) => ZSH_WORD_CODE.test(blankQuoted(s) ?? '(');
 // Same length, one linear pass each: a `((…` run not after `$` keeps its first `(` (so a lone `_` before it stays lone) and the rest become `.`, which starts no gate word.
 const hideWords = (t) => t.replace(/(?<![$(])\((\(+)/g, (_, rest) => `(${'.'.repeat(rest.length)}`).replace(QUOTED_WORD, (w) => MASKED_WORD[w]).replace(/(\s-)(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)/g, '$1XX');
 // The inside of each whole-word literal quote (single-quoted, or double-quoted with no `$`, backtick or backslash) in one command's raw text, up to the first doubt. Not quoteSpans (every pair, no doubt rules) nor loopHeadersLiteral's scan
-// (it stops at the last bad header and allows an unquoted `(`; here that is doubt). `catWords` (a commit's word scan) also takes a whole `"$(cat <<'E' … )"` word as one.
-function literalSpans(s, catWords = false) {
+// (it stops at the last bad header and allows an unquoted `(`; here that is doubt).
+function literalSpans(s) {
   const out = [];
   const start = (k) => k === 0 || ' \t\n;|&'.includes(s[k - 1]);
   const end = (k) => k >= s.length || ' \t\n;|&<>'.includes(s[k]);
-  // (the word scan also takes a quote attached to a long option, `--author="A B"`, under the same rules; `--message=` is a message, so not that one)
-  const attached = (k) => catWords && /(?:^|[ \t\n;|&])--(?!message=)[A-Za-z][\w-]{0,30}=$/.test(s.slice(Math.max(0, k - 40), k));
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (ch === "'" || ch === '"') {
-      const cat = catWords && ch === '"' && start(i) ? catWordClose(s, i) : -1;
-      if (cat >= 0 && (end(cat + 1) || s[cat + 1] === ')')) { out.push([i + 1, cat]); i = cat; continue; }
       const close = s.indexOf(ch, i + 1);
-      if (close < 0 || !(start(i) || attached(i)) || !end(close + 1)) return out;
+      if (close < 0 || !start(i) || !end(close + 1)) return out;
       const inner = s.slice(i + 1, close);
       if (ch === '"' && /[\\`]|\$[({]/.test(inner)) return out;
       if (ch === "'" || !inner.includes('$')) out.push([i + 1, close]);
@@ -3075,7 +3020,7 @@ function maskData(raw, cmds, ctx) {
   const outside = outsideOf(raw);
   const expanding = blankQuoted(outside, true); // (single-quoted text and a quoted body do not expand)
   if (expanding === null || [expanding, ...spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b))].some((t) => ASSIGNING_EXPANSION.test(t))) return null;
-  // Where a command or an expansion on the line reads words as arithmetic, a value made at run time could reach it (by a variable, a file, git), so nothing is hidden: the commit message rule below alone allows its own substitution
+  // Where a command or an expansion on the line reads words as arithmetic, a value made at run time could reach it (by a variable, a file, git), so nothing is hidden
   const unquoted = spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b));
   const arith = cmds.some(evaluatesArithmetic) || [expanding, ...unquoted].some((t) => ARITH_EXPANSION.test(t));
   const reaches = (text) => arith && [text, ...unquoted].some((t) => RUNTIME_VALUE.test(t));
@@ -3090,15 +3035,12 @@ function maskData(raw, cmds, ctx) {
   const leaves = (c) => onward || writeTargetsOf(c).some(fileTarget);
   const edits = [];
   const readers = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<').map(() => c));
-  const commits = (c) => bareName(c.argv[0]) === 'git' && gitSub(c.argv) === 'commit';
-  const okReader = (c) => (bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-')) || programArg(c) === 0 || (commits(c) && !leaves(c)); // (git prints the subject back)
+  const okReader = (c) => (bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-')) || programArg(c) === 0;
   // With a program on the line, a body `cat` writes out is data only as that same `cat`'s own program source, sent down no pipe (zsh writes both): a .md or .txt file can be handed to a shell by a name the text check
   // does not see, and a `cat` that names no file hands its body to whatever takes its output. A program's own output file is its business.
   const sourceOnly = (c) => writeTargetsOf(c).filter(fileTarget).every((t) => PROGRAM_SOURCE.test(t.target));
   const restSource = cmds.every((c) => runsProgram(c, ctx) || sourceOnly(c));
   const bodySafe = (c) => !programs || bareName(c.argv[0]) !== 'cat' || (restSource && !onward && writeTargetsOf(c).some(fileTarget));
-  // A reader in a substitution hands its output to the command around it, or to a variable a later one reads: then no command on the line may send output away.
-  const outputStays = (c) => (c.depth ?? 0) === 0 || !cmds.some(leaves);
   // Tile the depth-0 commands onto the line: each starts exactly where the one before ended, plus separators and heredoc bodies.
   const bodies = new Map(spans.map(([a, b]) => [a, b]));
   const tiles = new Map();
@@ -3120,51 +3062,22 @@ function maskData(raw, cmds, ctx) {
     at += c.raw.length;
   }
   skip();
-  // For the hiding below (not the message rule), a `$` or backtick in a commit's whole single-quoted word is text, not a run-time value: on a line tiled to its end, where the commit keeps its own output
-  let told = '';
-  let taken = 0;
-  for (const [c, [a]] of arith && at === raw.length ? tiles : []) {
-    if (!commits(c) || leaves(c)) continue;
-    for (const [x, y] of literalSpans(c.raw)) if (c.raw[x - 1] === "'") { told += raw.slice(taken, a + x) + ' '.repeat(y - x); taken = a + y; }
-  }
-  const exposed = reaches(outsideOf(told + raw.slice(taken)));
-  // A body read in a substitution becomes words, or a value, of the command around it: data only where that cannot split or glob, as a whole double-quoted word or the whole value of one assignment
-  const staysOneWord = (c, [a, b]) => (c.depth ?? 0) === 0 || (at === raw.length && [...tiles].some(([t, [from, to]]) => from <= a && b <= to && (assignsCatWord(t) || literalSpans(t.raw, true).some(([p, q]) => from + p <= a && b <= from + q))));
+  const exposed = reaches(outside);
+  // A body read in a substitution becomes a value, or a word, of the command around it: hidden only in the CAT_IN_PLACE forms, and where no command on the line sends output away
+  const inPlace = (c, [a, b]) => (c.depth ?? 0) === 0 || (at === raw.length && !cmds.some(leaves) && [...tiles.values()].some(([from, to]) => from <= a && b <= to && CAT_IN_PLACE.test(raw.slice(from, a) + raw.slice(b, to))));
   // (a body is hidden only when every body has its reader: a `<<` missing from the commands, or one other reader, hides no body)
-  // (a commit message is never program text, so it may name a spawn word: its reader sends nothing away, and a program on the line already returned above)
-  if (!exposed && readers.length === spans.length && readers.every((c, i) => okReader(c) && bodySafe(c) && outputStays(c) && staysOneWord(c, spans[i]))) spans.forEach(([a, b, quoted], i) => { if (quoted && (commits(readers[i]) || !reachesSpawn(raw.slice(a, b)))) edits.push([a, b]); });
+  if (!exposed && readers.length === spans.length && readers.every((c, i) => okReader(c) && bodySafe(c) && inPlace(c, spans[i]))) spans.forEach(([a, b, quoted]) => { if (quoted && !reachesSpawn(raw.slice(a, b))) edits.push([a, b]); });
   // (quoted words only on a line tiled to its end: a comment or any text no command owns is doubt)
   for (const [c, [a]] of at === raw.length && !exposed ? tiles : []) {
     const program = programArg(c) === 2;
     const name = bareName(c.argv[0]);
     // (the words after a `--` are a command, not a message; echo's words are its output, which the line may hand on: not hidden. Nor are another command's once its output leaves the terminal: `jq -n`, `gh -q` and `rg -r` print their words)
-    const message = pipelineCall(c, ctx) ? !c.argv.includes('--') && !leaves(c) : ((LISTERS.has(name) && name !== 'echo') || name === 'jq' || name === 'gh' || (name === 'git' && gitSub(c.argv) === 'commit')) && !leaves(c);
+    const message = pipelineCall(c, ctx) ? !c.argv.includes('--') && !leaves(c) : ((LISTERS.has(name) && name !== 'echo') || name === 'jq' || name === 'gh') && !leaves(c);
     if (!program && !message) continue;
     // (a comment, a here-document or an expansion or escape outside single quotes: none of a message command's words is hidden, as maskQuotedLet reads it)
     if (message && ((c.redirects ?? []).some((r) => r.op === '<<') || (blankQuoted(c.raw) ?? '#').includes('#'))) continue;
     if (message && /[$`\\]/.test(noHome(blankQuoted(c.raw, true) ?? '$'))) continue;
     for (const [x, y] of literalSpans(c.raw)) if (message || c.raw.slice(x, y) === c.argv[2]) edits.push([a + x, a + y]);
-  }
-  // Whatever else the line writes or runs, the body of a `cat` in a substitution is data when it is proven to be one commit's message: the whole value of its `-m`, in a commit tiled onto the line that keeps its own output.
-  if (at === raw.length && spans.length === 1 && (here[0].depth ?? 0) > 0 && !reaches(outside.replace('$(cat <<', ''))) {
-    const [x, y, quoted] = spans[0];
-    const starts = new Map([...tiles].map(([c, [a]]) => [a, c]));
-    const keepsOutput = (from) => {
-      for (let k = from; !matchAt(COMMAND_END, raw, k);) {
-        const pipe = matchAt(OWN_PIPE, raw, k);
-        const next = pipe && starts.get(k + pipe[0].length);
-        if (!next || !LISTERS.has(bareName(next.argv[0])) || !next.raw.startsWith(next.argv[0]) || writeTargetsOf(next).some(fileTarget)) return false; // (a group's raw starts with its brace; a subshell's starts later than the pipe)
-        k += pipe[0].length + next.raw.length;
-      }
-      return true;
-    };
-    for (const [c, [a, end]] of tiles) {
-      if (!quoted || a > x || end < y || !commits(c) || writeTargetsOf(c).some(fileTarget) || code === null || code.includes('\\\n') || GROUP_PIPED.test(code) || !keepsOutput(end)) continue; // (a continued line can put a pipe after the newline that seems to end the command)
-      const open = CAT_WORD_OPEN.exec(raw.slice(a, x));
-      const close = open && new RegExp(`^\\n?${open[2]}\\n[ \\t]*\\)(?=")`).exec(raw.slice(y, end));
-      const messages = [];
-      if (close && !gitOpensOrWrites(c, messages) && messages.includes(raw.slice(x - open[1].length, y + close[0].length)) && !reachesSpawn(raw.slice(x, y))) edits.push([x, y]);
-    }
   }
   if (!edits.length) return null;
   let text = '';
