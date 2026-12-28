@@ -2525,8 +2525,6 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
     // a heredoc written to a file stays hidden with a plain commit on the same line (the commit's own words are never hidden)
     `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\nnode /tmp/f.mjs; git commit -q -m "plain words"`,
     `${R}${heredoc359('cat > /tmp/a.md', 'let x')}\ngit add /tmp/a.md && git commit -q -m "plain words"`,
-    // a body read in a substitution: only the whole value of one assignment, or one quoted word of `echo`
-    `${R}x=${message359()}`, `${R}x=${message359().slice(1, -1)}`, `${R}echo ${message359()}`,
   ].filter((cmd) => bash(cmd) !== 'allow');
   assert.deepEqual(refused, []);
 });
@@ -2628,7 +2626,7 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
       // or not a commit's argument at all
       `x=$(cat <<'E'\nlet reviewers retry\nE\n); git commit -q -m "$x"`, `npx vitest run ${message359()}`, `echo ${message359()} > /tmp/f.md`, `x=$(git commit -q -m ${message359()})`,
     ].map((line) => `${R}git status > /tmp/status.txt; ${line}`),
-    // a body that becomes words or a value: never where a command or an expansion reads them as arithmetic, or where the word splits
+    // a body that becomes words or a value, then read as arithmetic or split
     ...(() => {
       const quoted = message359('x -eq 1'); // `"$(cat …)"`
       const bare = quoted.slice(1, -1);
@@ -2655,6 +2653,8 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     `${R}git status > /tmp/status.txt; git commit --author=$x -m ${message359()} -m -e`,
     `${data()}\ngit commit --author="a" -t /tmp/f.txt -m 'let y'`,
     ...['--author=x"a b"', '--author="a"b', '--template="a b"', '--message="a b"', '--author="$(x) y"', '--author="`x` y"'].map((arg) => `${R}git status > /tmp/status.txt; git commit ${arg} -m ${message359()}`),
+    // a body read in a substitution is never hidden, whatever takes it
+    ...[`x=${message359()}`, `x=${message359().slice(1, -1)}`, `echo ${message359()}`].map((line) => `${R}${line}`),
     // text that is part of a `git` command is never hidden: a commit message keeps the refusal however it is passed
     ...[`git commit -q -m "fix: let the reader retry"`, `git commit -q -m '- let reviewers know'`, `git commit -m '- let reviewers retry?'`,
       heredoc359('git commit -q -F -', 'let the system retry'), `git commit -q -m "$(cat <<'E'\nfix: let it be\nE\n)"`,

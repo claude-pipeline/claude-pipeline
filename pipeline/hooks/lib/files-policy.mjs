@@ -2785,7 +2785,7 @@ function arithView(line, cmds, ctx) {
   });
 }
 // #359 PR B: the arithmetic gate reads a view of the line in which `((`, the let / integer words and the numeric operator words are hidden (same length) ONLY inside text proven to be data: JavaScript in a quoted heredoc or `node -e`, a
-// pipeline, `gh` or `jq` argument, a search pattern. All of it is needed: a complete parse, nothing shadowed, EVERY command at every depth running no text as shell (noShellText), literal text with a proven owner (a quoted heredoc body, or a
+// pipeline, `gh` or `jq` argument, a search pattern. All of it is needed: a complete parse, nothing shadowed, EVERY command at every depth running no text as shell (noShellText), literal text with a proven owner (a quoted heredoc body outside every substitution, or a
 // whole-word literal quote in a command tiled onto the line) and a consumer that only reads it. Any doubt hides nothing. `$((`, `$[` and a lone `_` stay visible everywhere. Text that is part of a `git` command (`-m`, `-F -`, a
 // `"$(cat <<'E' … )"` message) is never hidden, on purpose: those keep the refusal.
 const DATA_FILE = /\.(?:[cm]?[jt]sx?|py|md|txt|sql|css|html|jsonl?|csv|patch|diff|log)$/i; // (no extensionless name, no .sh: nothing a shell runs)
@@ -2836,8 +2836,6 @@ const programTextOk = (text, python, written) => {
 const ASSIGNING_EXPANSION = /\$\{[($]|\$\{(?:[^}={\n]{0,200}[={]|[^}={\n]{200})/;
 // The word after a pipe
 const PIPED_TO = /\s*([^\s;&|<>()]*)/y;
-// The only substitution whose quoted body is hidden: the whole value of one assignment, or one quoted word of `echo` (tested on the command's text with the body cut out)
-const CAT_IN_PLACE = /^(?:[A-Za-z_]\w*=("?)|echo ("))\$\(cat <<'([A-Za-z_]\w*)'\n\n?\3\n[ \t]*\)\1\2$/;
 const PROGRAM_SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
 // Names whose value makes a program run or load something, or steers the shell itself (with PROGRAM_ENV and EDITOR_ENV)
 const LOADER_ENV = /^(?:BASH_ENV|ENV|ZDOTDIR|SHELL|SHELLOPTS|BASHOPTS|IFS|PATH|path|FPATH|fpath|CDPATH|cdpath|MODULE_PATH|module_path|HOME|XDG_\w*|PROMPT_COMMAND|PS4|NULLCMD|READNULLCMD|TMPPREFIX|BROWSER|LESSOPEN|LESSCLOSE|PERL5\w*|RUBY\w*|JAVA_TOOL_OPTIONS|RIPGREP_\w*|(?:npm_|NPM_|PYTHON|NODE_|GIT_|GH_|LD_|DYLD_)\w*|\w*(?:PAGER|EDITOR|VISUAL))$/;
@@ -3023,7 +3021,6 @@ function maskData(raw, cmds, ctx) {
   // Where a command or an expansion on the line reads words as arithmetic, a value made at run time could reach it (by a variable, a file, git), so nothing is hidden
   const unquoted = spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b));
   const arith = cmds.some(evaluatesArithmetic) || [expanding, ...unquoted].some((t) => ARITH_EXPANSION.test(t));
-  const reaches = (text) => arith && [text, ...unquoted].some((t) => RUNTIME_VALUE.test(t));
   // (the bodies are matched to their readers by order, which holds for one body or for bodies all at the top level)
   const here = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<' || r.op === '<<-').map(() => c));
   if (here.length !== spans.length || (spans.length > 1 && here.some((c) => (c.depth ?? 0) !== 0))) return null;
@@ -3062,11 +3059,9 @@ function maskData(raw, cmds, ctx) {
     at += c.raw.length;
   }
   skip();
-  const exposed = reaches(outside);
-  // A body read in a substitution becomes a value, or a word, of the command around it: hidden only in the CAT_IN_PLACE forms, and where no command on the line sends output away
-  const inPlace = (c, [a, b]) => (c.depth ?? 0) === 0 || (at === raw.length && !cmds.some(leaves) && [...tiles.values()].some(([from, to]) => from <= a && b <= to && CAT_IN_PLACE.test(raw.slice(from, a) + raw.slice(b, to))));
-  // (a body is hidden only when every body has its reader: a `<<` missing from the commands, or one other reader, hides no body)
-  if (!exposed && readers.length === spans.length && readers.every((c, i) => okReader(c) && bodySafe(c) && inPlace(c, spans[i]))) spans.forEach(([a, b, quoted]) => { if (quoted && !reachesSpawn(raw.slice(a, b))) edits.push([a, b]); });
+  const exposed = arith && [outside, ...unquoted].some((t) => RUNTIME_VALUE.test(t));
+  // (a body is hidden only when every body has its reader: a `<<` missing from the commands, one other reader, or one inside a substitution, hides no body)
+  if (!exposed && readers.length === spans.length && readers.every((c) => (c.depth ?? 0) === 0 && okReader(c) && bodySafe(c))) spans.forEach(([a, b, quoted]) => { if (quoted && !reachesSpawn(raw.slice(a, b))) edits.push([a, b]); });
   // (quoted words only on a line tiled to its end: a comment or any text no command owns is doubt)
   for (const [c, [a]] of at === raw.length && !exposed ? tiles : []) {
     const program = programArg(c) === 2;
