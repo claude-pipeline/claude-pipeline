@@ -3748,6 +3748,10 @@ test("#1796 git rm and git mv read their paths in the work tree the repository's
     // #1852: the line's own harmless option (or a word only known at run time) before `config` / `init` hides neither
     [`O=--no-pager; git "$O" config core.worktree ${M}; `, 'git "$O"'], [`O=--no-pager; git "$O" --work-tree=${M} init; `, 'git "$O"'],
     [`O=--no-pager; git $X config core.worktree ${M}; `, 'git "$O"'], [`git \${CI:+--no-pager} config core.worktree ${M}; `, 'git ${CI:+--no-pager}'],
+    // an earlier command may move the tree in a way the text does not show: an `init` behind a run-time word, and, with the line's own option or `${V:+--noglob-pathspecs}`, any other command at all
+    ['git --git-dir=.git "$X" init; ', 'git'], ['O=--no-pager; git --git-dir=.git "$X" init; ', 'git "$O"'], ['O=--no-pager; git --git-dir=.git $ARGS; ', 'git "$O"'],
+    [`O=--no-pager; git $SUB core.worktree ${M}; `, 'git "$O"'], ['git $ARGS; ', 'git ${V:+--noglob-pathspecs}'], ['O=--no-pager; sh setup.sh; ', 'git "$O"'],
+    [`O=--no-pager; Z=$(git $SUB core.worktree ${M}); `, 'git "$O"'],
   ]) check(set, meta, [`${set}${run} rm -r .setup`, `${set}${run} mv .setup x`], [`${set}${run} rm notes.md`]);
   check('loop', meta, [`for i in 1 2; do ${rm}; git config core.worktree ${M}; done`], [`for i in 1 2; do ${still}; git config core.worktree ${M}; done`]);
   // no other tree: nothing named, an include (git ignores it here), the user's own config, a tree that is not a holder; a read or another key sets nothing

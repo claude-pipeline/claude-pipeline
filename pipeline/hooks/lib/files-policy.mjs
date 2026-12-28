@@ -8561,7 +8561,8 @@ function evaluateBashForFilesFrame(command, opts) {
     const args = wordsOf(d).slice(1);
     // (#1852: the subcommand is looked for as for git rm / git mv, at every place it may stand: `$O` or a word only known at run time before it hides no `config` / `init`)
     return gitSubPlaces(d, args).some((at) => {
-      if (args[at] === 'init') return namedTrees(d, args.slice(0, at)).named.some((v) => v !== undefined);
+      // (a global only known at run time before `init` may itself be --work-tree=DIR)
+      if (args[at] === 'init') return gitGlobalsRead(d, args.slice(0, at)).lost || namedTrees(d, args.slice(0, at)).named.some((v) => v !== undefined);
       if (args[at] !== 'config') return false;
       // (the key is written only when a value follows it; an option or word that reads or unsets counts only before the key)
       const rest = args.slice(at + 1);
@@ -8622,12 +8623,22 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1853: --noglob-pathspecs only makes names match less (they are judged as if globs work). #1852: `$O` is such an option when the line surely gives O that one value before this command
   // (the value is checked too: rsyncNamesSure passes a name the line never gives).
   const NOTHING_OPTS = new Set([...HARMLESS_GIT_OPTS, '--noglob-pathspecs']);
+  // Why: an earlier command may point the repository at another work tree in a way this text does not show, so `$O` and `${V:+--noglob-pathspecs}` are trusted only where c is the one command of the typed line
+  // that runs anything (every other entry assigns, with no redirect)
+  let runners = null;
+  const onlyRunner = (c) => {
+    if (opts._depth) return false; // (inside a nested text the outer line is not seen)
+    runners ??= cmds.filter((d) => d.redirects?.length || (d.argv.length && !SURE_BINDERS.has(baseOf(d.argv[0]))));
+    return runners.length === 1 && runners[0] === c;
+  };
   const harmlessOrNothing = (w, c) => {
     if (ctx.shell === 'powershell') return false;
-    if (NOTHING_OPTS.has(/^\$\{[A-Za-z_]\w*:?\+(-[\w-]+)\}$/.exec(w)?.[1])) return true;
+    const alt = /^\$\{[A-Za-z_]\w*:?\+(-[\w-]+)\}$/.exec(w)?.[1];
+    if (HARMLESS_GIT_OPTS.has(alt)) return true;
+    if (!onlyRunner(c)) return false;
+    if (NOTHING_OPTS.has(alt)) return true;
     if (!/^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})$/.test(w) || !NOTHING_OPTS.has(expandRefs(w, ctx))) return false;
-    const idx = cmds.indexOf(c);
-    return idx >= 0 && rsyncNamesSure(cmds, idx, ctx, [w]);
+    return rsyncNamesSure(cmds, cmds.indexOf(c), ctx, [w]);
   };
   const opaqueGlobal = (w, c) => RUNTIME_PART.test(w.startsWith('-') ? w.split('=')[0] : w) && !harmlessOrNothing(w, c);
   // #1851: long options of `git grep` that git itself does not have, their `--no-…` spellings included. A listed set, not "any long option git lacks": a global missing from that would fail open, an entry missing here only stays refused.
