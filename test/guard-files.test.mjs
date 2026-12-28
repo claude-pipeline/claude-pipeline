@@ -2856,6 +2856,11 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   const shut = { readDir: (d) => locked[d] ?? dirs[d] ?? null, lexists: (p) => p === '/home/u/locked/team/service/current', readlink: (p) => (p === '/home/u/locked/team/service/current' ? `${M}/.setup` : fake.readlink(p)) };
   for (const cmd of ['rm /home/u/locked/**/current/*.sh', 'rm /home/u/locked/**/current/memory-sync.sh']) assert.equal(bash(cmd, shut), 'deny', cmd);
   assert.equal(bash('rm /home/u/locked/**/current/*.sh', { ...shut, readlink: fake.readlink }), 'allow', 'the same folder with no link');
+  // security scan: failure caught = a dot wildcard as the LAST name of a destination can be `..`, and the copy then writes into the parent folder, which was not judged
+  const up = { ...fake, readDir: (d) => (d === '/home/u/.claude/todos' || d === '/home/u/proj' ? [] : dirs[d] ?? null) };
+  for (const cmd of ['cp -R /tmp/x/. /home/u/.claude/todos/.?', 'cp -R /tmp/x/. /home/u/.claude/todos/.?/', 'cp -t /home/u/.claude/todos/.? /tmp/x/a']) assert.equal(bash(cmd, up), 'deny', cmd);
+  // ... a `.*` SOURCE is no destination: decided as before (`rm .*` and `mv .* dest` were refused before this rule and still are, so they show nothing here)
+  for (const cmd of ['cp -R .* /tmp/dest/', 'cp -R /home/u/proj/.* /tmp/dest/', 'cp -R /home/u/.claude/todos/.* /tmp/dest/']) assert.equal(bash(cmd, { ...up, cwd: '/home/u/proj' }), 'allow', cmd);
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code

@@ -1869,17 +1869,19 @@ function makeMatchers(ctx) {
   };
   // #1743: a wildcard may itself match a link (`lin*/.setup/x`, `scrip?-link`), so each entry on disk that a wildcard segment matches is read as the exact path would be. `raw` is absolute and NOT
   // normalised: `..` after a matched link is the physical parent. -> [reading, viaLink] for the readings that went through a link (they differ from the lexical path) or through a wildcard that matched `.` / `..` on the way
-  // (`viaLink` false: judged as the folder spelled out), or null past a cap / for an unreadable pattern
+  // (`viaLink` false: judged as the folder spelled out; a `..` matched as the LAST name counts only for a word written `into`, a copy or move destination), or null past a cap / for an unreadable pattern
   // (the caller fails closed). Caps as hitReviewGlob, except inside a `**` descent: past MAX_DEEP_GLOB entries it stops and what it collected is judged, so a link deeper (breadth-first) than that is not seen.
   // `**` is read as `*` (that first listing keeps the cap) and as any depth of folders (below). Residuals: a link met by `**` itself is matched as by `*` but not descended (bash globstar and zsh `**` do not
-  // follow it; zsh `***` does, and is refused); a dot folder is descended only when the line can switch dot matching on; a `..` written after a wildcard is applied only along entries that exist; zsh forms globToRe does not
+  // follow it; zsh `***` does, and is refused); a dot folder is descended only when the line can switch dot matching on; a `..` written after a wildcard is applied only along entries that exist; below a folder
+  // that cannot be listed only a written name next is followed; zsh forms globToRe does not
   // model (`(a|b)`, a qualifier before the last name).
   const MAX_LINK_GLOB = 4000;
   const MAX_DEEP_GLOB = 8000;
   const linkGlobMemo = new Map();
   const listings = new Map(); // (a folder is listed once: a descent's walk into it, and each further `**` word of the command, ask again)
-  const linkGlobReadings = (raw) => {
-    if (linkGlobMemo.has(raw)) return linkGlobMemo.get(raw);
+  const linkGlobReadings = (raw, into) => {
+    const memoKey = `${into ? '>' : ''}${raw}`;
+    if (linkGlobMemo.has(memoKey)) return linkGlobMemo.get(memoKey);
     const P = pathsFor();
     const readings = new Map(); // reading -> it came through a link
     const note = (p, viaLink) => readings.set(p, viaLink && (readings.get(p) ?? true));
@@ -1947,7 +1949,7 @@ function makeMatchers(ctx) {
           if (e !== s && !re.test(e)) continue; // (a folder may really be named `a[1]`)
           if (spent()) return !inDeep;
           const dot = e === '.' || e === '..';
-          const onTheWay = dot && after.some((x) => x !== '' && x !== '.'); // (a last name `..` is no file: rm and cp refuse it)
+          const onTheWay = dot && ((into && e === '..') || after.some((x) => x !== '' && x !== '.')); // (a last name `..` is no file to remove or copy FROM, but a destination written `into` is that parent folder)
           if (inDeep && !dot && at === real) { const hit = P.join(at, e); if (!isLink(hit)) realMemoPath.set(hit, hit); } // (no lookup per matched file of a big tree)
           if (walk(dot ? at : P.join(at, e), dot ? lex : P.join(lex, e), dot ? [e, ...after] : after, depth + 1, dotted || onTheWay)) return true;
         }
@@ -1960,10 +1962,10 @@ function makeMatchers(ctx) {
     const root = ((drivePaths && /^\/\/[^/*?[]+\/[^/*?[]+\//.exec(raw)) || /^(?:[A-Za-z]:)?\//.exec(raw))?.[0]; // (Windows: a `//server/share/` root is one piece, as drivePosix reads it)
     const over = root !== undefined && withoutQualifier(raw).some((q) => walk(root, root, q.slice(root.length).split('/'), 0));
     const got = over ? null : [...readings];
-    linkGlobMemo.set(raw, got);
+    linkGlobMemo.set(memoKey, got);
     return got;
   };
-  const pathHit = (tok, dirs, withAncestors = true, plausible = null) => {
+  const pathHit = (tok, dirs, withAncestors = true, plausible = null, into = false) => {
     let parts = [tok];
     if (tok.startsWith('-')) {
       const eq = tok.indexOf('=');
@@ -2000,7 +2002,7 @@ function makeMatchers(ctx) {
           // #1743: the entries the wildcards really match, only when nothing above refused the word (the hook runs on every tool call)
           const raw = isAbs(e) ? e : `${trimSlashes(d)}/${e}`;
           if (!/[*?[]/.test(raw)) continue;
-          const matched = linkGlobReadings(raw);
+          const matched = linkGlobReadings(raw, into);
           if (matched === null || matched.some(([fl, viaLink]) => !fulls.includes(fl) && judge(fl, viaLink))) return true;
         }
       }
@@ -8043,6 +8045,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const plausible = opts._writesOnly === true ? (full, e) => ctx.api.existsSync(full) || (e.includes('/') && ctx.api.existsSync(pathsFor().dirname(full))) || leaves.has(posix.basename(full)) || /^\.{1,2}\/?$|\/$/.test(e) : null;
   const tokenHit = (t, anc = true) => m.rawHit(t, dirs) || m.pathHit(t, dirs, anc, plausible);
   const tokenHitAll = (t) => m.rawHit(t, dirs) || m.pathHit(t, dirs, true);
+  const destHit = (t) => m.rawHit(t, dirs) || m.pathHit(t, dirs, true, null, true); // (a word the command writes into)
   // does the command name a protected file anywhere (source or destination)?
   // (anc 'pipeline': a repo's .review folder does not count as a holder, see mentions)
   // T1.7 (b): `$_` is the last word of the previous command, a name only known at run time (`echo S; tee $_`, `cat TR; node x.mjs $_`): when the line names a protected file at all, a command that
@@ -8191,7 +8194,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (usesLast(c)) return true; // (T1.7 b)
       if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
-      if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
+      if (destsOf(wordsOf(c), name).some(destHit)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync' && rsyncFillsHolder(c)) return true; // (#1696)
       if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c.raw); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
@@ -8201,7 +8204,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || (name === 'mv' && landsInHolder(c, name)) || (name === 'git' && gitMovesHolder(c));
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(destHit)) || movesHolder(c, name) || (name === 'mv' && landsInHolder(c, name)) || (name === 'git' && gitMovesHolder(c));
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
