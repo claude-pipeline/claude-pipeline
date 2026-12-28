@@ -3732,6 +3732,36 @@ test('#1792 a command folder only known at run time may be any folder above a li
   ]), []);
 });
 
+const protectedFake = () => holderFake(Object.fromEntries(['settings.json', 'pipeline', 'skills', 'pipeline/hooks/guard-git.mjs'].map((f) => [`/home/u/.claude/${f}`, ''])));
+const inUnknownDir = (cmds) => cmds.map((cmd) => `env -C "$X" ${cmd}`);
+
+// #1844 #1829 #1830 #1832: failure caught = under an unknown folder `cp -r /tmp/t/. skills` or `rsync -a --files-from=l /tmp/a skills` writes the protected folders, while `rsync -aR /tmp/ship skills/` or `--exclude '*'` is refused
+test('#1844 #1829 #1832 under an unknown command folder a copy is judged by where each source lands', () => {
+  assert.deepEqual(wrongRows(protectedFake(), inUnknownDir([
+    'rsync -a /tmp/build/skills .', 'cp -r /tmp/build/skills .', 'rsync -a /tmp/t/ skills/', 'cp -r /tmp/t/. skills', 'rsync -a --files-from=l /tmp/a skills',
+    'rsync -aR /tmp/./review skills/', 'rsync -a /tmp/ship skills/', 'rsync -a --[d]elete pipeline/ /tmp/backup/', 'rsync -a --remove-source-files pipeline/ /tmp/backup/',
+    // (-R replaces the plain reading only when surely in force: a later option, a brace or an appended word can switch it off)
+    'rsync -aR --no-R /tmp/ship skills/', 'rsync -aR --no-rel /tmp/ship skills/', 'rsync -aR {--no-R,-v} /tmp/ship skills/',
+  ]), inUnknownDir([
+    'rsync -a --exclude \'*\' pipeline/ /tmp/backup/', 'rsync -a --include "-*" pipeline/ /tmp/backup/', 'rsync -aR /tmp/ship skills/', 'rsync -a --relative /tmp/ship skills/',
+    'rsync -a --list-only /tmp/pipeline .', 'rsync -a /tmp/home .', 'rsync -a /tmp/build/skills out', 'cp /tmp/build/skills .', 'mv /tmp/build/skills .', 'rsync -aR pipeline out',
+  ])), []);
+});
+
+// #1840: failure caught = under an unknown folder `tee settings.json`, `sed -i … settings.json` or `find pipeline -delete` edits the installed files: only rm / mv / cp / install / ln / rsync were read from above
+test('#1840 under an unknown command folder the other writers are read from the folders above the protected roots too', () => {
+  assert.deepEqual(wrongRows(protectedFake(), [
+    ...inUnknownDir([
+      'tee settings.json', 'sed -i s/a/b/ settings.json', 'touch pipeline/hooks/x.mjs', 'chmod -R a+w pipeline', 'chmod -R a+w skills', 'truncate -s 0 settings.json',
+      'dd if=/tmp/x of=settings.json', 'perl -i -pe s/a/b/ settings.json', 'shred settings.json', 'find pipeline -delete', 'sh -c \'tee settings.json\'',
+    ]),
+    'sudo -D "$X" tee settings.json',
+  ], inUnknownDir([
+    'tee out.log', 'sed s/a/b/ settings.json', 'sed -i s/a/b/ hooks/useThing.ts', 'chmod +x scripts/build.sh', 'chmod a+w skills', 'dd if=settings.json of=/tmp/x',
+    'perl -Mstrict -ne print settings.json', 'find pipeline -name x', 'node scripts/build.mjs', 'npm run pipeline', 'touch README.md',
+  ])), []);
+});
+
 // #1795: failure caught = `env -C sub env -C C:/Users/u/.claude rm -rf pipeline` passes on Windows: the parser read the drive path as a folder it cannot know
 test('#1795 a Windows drive path in a nested wrapper replaces the outer folder', () => {
   assert.deepEqual(wrongRows({ ...WIN, cwd: 'C:\\repo' }, ['env -C sub env -C C:/Users/u/.claude rm -rf pipeline'], ['env -C sub env -C D:/build ls', 'env -C sub env -C D:/build rm -r out']), []);
@@ -3803,6 +3833,34 @@ test('#1771 an option value after the destination of cp or install is no destina
   assert.deepEqual(wrongRows(fake, [
     `install ${src} -m 755`, `install ${src} -g staff`, `install ${src} --mode 755`, `cp ${src} -S .bak`, `cp ${src} --suffix .bak`, `cp ${src} -vS .bak`, `cp ${src} --sparse always`, 'cp -a /tmp/t/. deploy/ -S .bak',
   ], ['install /tmp/x/a.sh deploy/ -m 755', 'cp /tmp/x/a.sh deploy/ -S .bak', 'install /tmp/x/job.sh out/ -m 755', 'cp deploy/job.sh out/ -S .bak']), []);
+});
+
+// #1772 / #1816: failure caught = GNU's backup suffix before the first operand was read as a source (`cd .setup && ln -sf -S .bak ../staging/memory-sync.sh` replaces the script) or as an option (`-S --target-directory`), so what is written or linked was not judged
+test('#1772 #1816 a backup suffix before the first operand is no operand and no option', () => {
+  const M = '/home/u/claude-memory';
+  const inRepo = { ...holderFake(), cwd: M };
+  const ln = (s) => `cd .setup && ln -sf ${s} .bak ../staging/memory-sync.sh`;
+  assert.deepEqual(wrongRows(inRepo, [
+    ln('-S'), ln('-bS'), ln('--suffix'),
+    'cp -b -S --target-directory /tmp/x/notes.md .setup/memory-sync.sh',
+    'ln -s -S --target-directory ~ /tmp/h', 'ln -s -S .bak ~',
+  ], [
+    'mv -S .bak a.txt b.txt', 'cp -b -S .bak notes.md /tmp/x/notes.md', 'ln -sf -S .bak /tmp/x/a /tmp/x/b',
+    'mv -b -S .bak notes.md .', // `.` holds the link target and only receives: the same destination must not make it count as moved
+  ]), []);
+  assert.deepEqual(wrongRows({ ...inRepo, cwd: '/tmp/w' }, [], ['ln -s -S .bak /tmp/x/a']), []);
+  // the file replaced is first renamed to DEST + suffix (or DIR/basename(SRC) + suffix), so that path is written too
+  const bk = (s) => `cp ${s} notes.md .setup/memory-sync`;
+  assert.deepEqual(wrongRows(inRepo, [
+    bk('--backup=simple -S .sh'), bk('--backup=simple --suffix=.sh'), bk('--suff .sh'), bk('-bS.sh'), bk('-bS .sh'), bk('-S.sh'),
+    'cp notes.md .setup/memory-sync -S .sh', 'cp notes.md .setup/memory-sync --su=.sh', 'cp -b /tmp/x/memory-sync .setup/ -S.sh', 'cp -b -S .sh -t .setup /tmp/x/memory-sync', 'cp -b -S sh /tmp/x/memory-syn? .setup/memory-sync.',
+    'mv -b -S .sh notes.md .setup/memory-sync', 'ln -f -S .sh notes.md .setup/memory-sync', 'install -S .sh notes.md .setup/memory-sync', 'install -b -B .sh notes.md .setup/memory-sync',
+    'install -b -B .sh -S notes.md .setup/memory-sync', bk('-S "$X"'),
+    // the reading without the suffix differs only in -T or in a wildcard source, which write no new path
+    'cp -r -S -- -T /tmp/x/t .setup', 'cp -r -S -- -T /tmp/x ~', 'install -S -d /tmp/x/* .setup',
+  ], [
+    'cp -b -S .bak notes.md .setup/notes.md', 'cp -S .sh notes.md /tmp/x/job', 'cp notes.md /tmp/x/job --suffix=.sh', 'cp -b -S "$X" notes.md /tmp/x/job', 'cp -b -S .bak /tmp/x/*.md /tmp/y/', 'install -b -B .sh notes.md /tmp/x/job', 'cp -b -S "$X" /tmp/x/notes.md .', // `.` is never renamed
+  ]), []);
 });
 
 // #1791: failure caught = `cd ~/.claude; pwd` is refused as a write in the protected tree, so a session cannot ask where it is; or `pwd` passes where a function may stand in for it

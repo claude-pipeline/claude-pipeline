@@ -3918,13 +3918,46 @@ const onlyDest = (argv, name) => { const [r, other] = operandReadings(argv, name
 function operandReadings(argv, name) {
   const readings = (words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name)); return r.clustered ? [r, splitOperands(words, name)] : [r]; };
   const moved = withoutLateValues(argv, name);
-  return moved ? [...readings(argv), ...readings(moved)] : readings(argv);
+  const out = moved ? [...readings(argv), ...readings(moved)] : readings(argv);
+  // #1772 / #1816: before the first operand GNU's backup suffix is no source or option either (BSD's -S is a flag, so the readings above stay); a reading another one covers is dropped, so onlyDest keeps its answer
+  const bare = withoutLateValues(argv, name, true);
+  if (bare) {
+    const covers = out.map((o) => [o, new Set(o.sources)]);
+    out.push(...readings(bare).filter((r) => !covers.some(([o, has]) => o.noTarget === r.noTarget && o.dests.length === r.dests.length && o.dests.every((d, i) => d === r.dests[i]) && r.sources.every((s) => has.has(s)))));
+  }
+  // R1-B1 (#1854): with a backup suffix the file replaced is first renamed to its own name + suffix, so that path is written too (a suffix only known at run time may be any: `*`, as landsOnTarget reads such a name; GNU ignores one with a `/`)
+  const sufs = LATE_VALUES[name] ? (name === 'install' ? ['S', 'B'] : ['S']).map((letter) => backupSuffix(argv, name, letter)).map((s) => (RUN_TIME.test(s) ? '*' : s)).filter((s) => s && !s.includes('/')) : [];
+  if (!sufs.length) return out;
+  return out.map((r) => {
+    const names = r.sources.map((s) => posix.basename(trimSlashes(toPosix(s)))).filter((b) => b && b !== '.' && b !== '..'); // (a wildcard stays: the backup name is then a pattern)
+    const olds = r.dests.flatMap((d) => [trimSlashes(d), ...names.map((b) => `${trimSlashes(d)}/${b}`)]).filter((old) => !['.', '..'].includes(posix.basename(old))); // (GNU never renames `.` or `..`: `.` + `*` would read as every dot name)
+    return { ...r, written: [...r.written, ...sufs.flatMap((suf) => olds.map((old) => `${old}${suf}`))] };
+  });
+}
+// the backup suffix a cp / mv / ln / install call gives: GNU's `-S X` / `-SX` / `-bSX` / `--suffix[=]X`, or BSD install's `-B X`; the last one wins
+function backupSuffix(argv, name, letter) {
+  const valued = `t${name === 'install' ? 'mog' : ''}${letter}`;
+  let suffix = '';
+  for (let i = 1; i < argv.length && argv[i] !== '--'; i++) {
+    const a = argv[i];
+    if (a.length < 2 || a[0] !== '-') continue;
+    if (a[1] === '-') {
+      const eq = a.indexOf('=');
+      const key = eq < 0 ? a : a.slice(0, eq);
+      if (letter === 'S' && key.length >= 4 && '--suffix'.startsWith(key)) suffix = eq < 0 ? argv[++i] ?? '' : a.slice(eq + 1);
+      continue;
+    }
+    let j = 1;
+    while (j < a.length && !valued.includes(a[j])) j++;
+    if (a[j] === letter) suffix = a.slice(j + 1) || (argv[++i] ?? '');
+  }
+  return suffix;
 }
 // #1771: GNU cp / mv / ln / install permute their options, so the value of one that stands after an operand (`install SRC DIR -m 755`) is no destination, though splitOperands takes it for one. The options that
 // take the next word as their value: short letters (alone or ending a cluster) and long names (or an abbreviation of at least 3 letters). -t / --target-directory is splitOperands's own.
 const LATE_VALUES = { cp: ['S', ['suffix', 'sparse', 'no-preserve']], mv: ['S', ['suffix']], ln: ['S', ['suffix']], install: ['mogS', ['mode', 'owner', 'group', 'suffix', 'strip-program']] };
-// the words without every such option and value after the first operand; null when there is none
-function withoutLateValues(argv, name) {
+// the words without every such option and value after the first operand (`anySuffix`: the backup suffix and its value wherever they stand, the cluster's other flags kept); null when there is none
+function withoutLateValues(argv, name, anySuffix = false) {
   if (!LATE_VALUES[name]) return null;
   const [letters, longs] = LATE_VALUES[name];
   const takesNext = (a) => {
@@ -3932,13 +3965,14 @@ function withoutLateValues(argv, name) {
     const at = [...a].findIndex((ch, k) => k > 0 && (ch === 't' || letters.includes(ch)));
     return at === a.length - 1 && a[at] !== 't';
   };
+  const isSuffix = (a) => (a.startsWith('--') ? a.length >= 4 && '--suffix'.startsWith(a) : a.endsWith('S') && takesNext(a));
   const out = argv.slice(0, 1);
   let operand = false;
   let dropped = false;
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--') { out.push(...argv.slice(i)); break; }
-    if (a.length < 2 || a[0] !== '-') { operand = true; out.push(a); } else if (!takesNext(a)) out.push(a); else if (operand) { i++; dropped = true; } else out.push(...argv.slice(i, ++i + 1));
+    if (a.length < 2 || a[0] !== '-') { operand = true; out.push(a); } else if (anySuffix && isSuffix(a)) { if (a[1] !== '-' && a.length > 2) out.push(a.slice(0, -1)); i++; dropped = true; } else if (!takesNext(a)) out.push(a); else if (operand) { i++; dropped = true; } else out.push(...argv.slice(i, ++i + 1));
   }
   return dropped ? out : null;
 }
@@ -6556,6 +6590,12 @@ function setsSeamForPipeline(cmds) {
 // `ln -s ~ /tmp/h`: a second name for home (or a protected root, or a directory above one) lets later commands reach
 // the protected files through a path that names none of them. Judged by what is LINKED TO, never by the link name.
 function linkTargets(argv) {
+  // #1772 / #1816: judged as written, and with GNU's backup suffix and its value dropped
+  const bare = withoutLateValues(argv, baseOf(argv[0] ?? ''), true);
+  return bare ? unique([...linkOperands(argv), ...linkOperands(bare)]) : linkOperands(argv);
+}
+
+function linkOperands(argv) {
   const pos = [];
   let dirMode = false;
   for (let i = 1; i < argv.length; i++) {
@@ -8394,22 +8434,37 @@ function evaluateBashForFilesFrame(command, opts) {
   // (rsync by its own reading of its operands: the destination and where a named source lands in it, and every operand when it removes sources or may; a sure preview writes nothing)
   // (git's own `-C` is no wrapper; a folder that is itself protected is left out, or any new name below it would count)
   let aboveRoots = null;
+  const rootParents = () => (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
+  // #1826 #1829: what a source lands as below DEST: '' = DEST itself (a contents copy, or a path that cannot be told), none for a basename that may be any name.
+  // With -R it keeps its own path (after a `/./`); that reading stands alone only when -R is surely in force, else both are judged.
+  const rsyncLands = (src, { relative, filesFrom }, sure) => {
+    if (filesFrom) return [''];
+    const s = remoteSource(toPosix(src));
+    const b = posix.basename(s);
+    const plain = s.endsWith('/') || b === '.' || b === '..' ? [''] : GLOB_CHARS.test(b) || RUN_TIME.test(b) ? [] : [b];
+    if (!relative) return plain;
+    const cut = s.indexOf('/./');
+    const p = cut < 0 ? s.replace(/^(?:[A-Za-z]:)?\/*(?:\.\/+)*/, '') : s.slice(cut + 3);
+    const kept = /(?:^|\/)\.\.(?:\/|$)/.test(p) || GLOB_CHARS.test(p) || RUN_TIME.test(p) ? '' : p;
+    return sure ? [kept] : [kept, ...plain];
+  };
   const hitsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln', 'rsync'].includes(name) || !dirsOf(c).unknown) return false;
-    const from = (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
+    const from = rootParents();
     if (name === 'rsync') {
       if (rsyncWritten(wordsOf(c), ctx, c).some((w) => m.pathHit(w, from, false))) return true; // (#1871: before the preview exit, a preview writes its log too)
       if (rsyncDryRun(c)) return false;
-      const f = rsyncFlags(c.argv, ctx, c.raw);
+      const f = rsyncFlags(c.argv, ctx, c);
+      // (an R in a short cluster is read as the harmless `a`; a brace or an appended word can bring a --no-R)
+      const sure = !c.fanWords && !mayHoldBraces(c.raw) && wordsOf(c).every((w) => !w.startsWith('-') || w === '--relative' || PLAIN_RSYNC.test(w.replace(/^-[^-]+$/, (o) => o.replaceAll('R', 'a'))));
       return [true, false].some((split) => {
-        const { pos, expanded, maybe } = rsyncOperands(wordsOf(c), ctx, c, split);
+        const r = rsyncOperands(wordsOf(c), ctx, c, split);
+        const { pos, expanded, maybe } = r;
         if (f.rm || f.unknown) return pos.some((w) => m.pathHit(w, from));
         for (let i = pos.length - 1; i >= 1; i--) {
-          // #1826: a source lands as DEST/basename(SRC) (a wildcard or run-time name may be any name: not read)
-          const lands = expanded.slice(0, i).map((s) => remoteSource(toPosix(s))).filter((s) => !s.endsWith('/')).map((s) => posix.basename(s))
-            .filter((b) => b && b !== '.' && b !== '..' && !GLOB_CHARS.test(b) && !RUN_TIME.test(b)).map((b) => `${trimSlashes(pos[i])}/${b}`);
-          // (#1823: --delete clears the destination, so there a folder above a root counts too)
-          if (lands.some((w) => m.pathHit(w, from, false)) || m.pathHit(pos[i], from, f.del)) return true;
+          const lands = expanded.slice(0, i).flatMap((s) => rsyncLands(s, r, sure)).map((p) => (p ? `${trimSlashes(pos[i])}/${trimSlashes(p)}` : pos[i]));
+          // (#1832: where a source lands, a folder above a root counts; #1823: for the destination word only when --delete clears it)
+          if (lands.some((w) => m.pathHit(w, from)) || m.pathHit(pos[i], from, f.del)) return true;
           if (!maybe.has(i)) break;
         }
         return false;
@@ -8418,7 +8473,29 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = name === 'mv' ? onlyDest(wordsOf(c), name) : undefined;
     const removed = ['rm', 'rmdir', 'mv'].includes(name) ? operandsOf(c).filter((w) => w !== dest) : [];
     const written = name === 'rm' || name === 'rmdir' ? [] : destsOf(wordsOf(c), name);
+    // (#1832: a recursive cp merges folders, so what lands and a contents copy count a folder above a root too)
+    if (name === 'cp' && cpRecurses(c) && (operandReadings(wordsOf(c), name).some((r) => r.written.slice(r.dests.length).some((w) => m.pathHit(w, from))) || mergesContents(c, name, (w) => m.pathHit(w, from)))) return true;
     return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, false));
+  };
+  // #1840: the other writers, read from the same folders: a creator by its operands, an editor only by a file that is there (a folder above a root counts for find and a recursive ch…).
+  // Not read here: an output named by an option (`sort -o`, `curl -o`), an archive extractor, a redirect inside `sh -c`.
+  const editsFromAbove = (c, name) => {
+    if (tooMany || opts._writesOnly === true || !dirsOf(c).unknown) return false;
+    const words = operandsOf(c).filter((w) => !w.startsWith('-'));
+    if (['tee', 'touch', 'truncate'].includes(name)) return words.some((w) => m.pathHit(w, rootParents(), false));
+    if (name === 'dd') return words.some((w) => w.startsWith('of=') && m.pathHit(w.slice(3), rootParents(), false));
+    const args = wordsOf(c).slice(1);
+    const find = name === 'find' && args.some((a) => FIND_UNSAFE.test(a));
+    if (!(find || ['chmod', 'chown', 'chgrp', 'chflags', 'shred', 'unlink'].includes(name) || (['sed', 'gsed'].includes(name) && args.some(inPlaceFlag))
+      || (['perl', 'ruby'].includes(name) && args.some((a) => /^-[acFlnpsSwW0-9]*i/.test(a))))) return false;
+    let targets = words;
+    if (find) { // (only its start folders, after a leading -H / -L / -P)
+      const rest = args.slice(args.findIndex((a) => !/^-[HLP]+$/.test(a)));
+      const end = rest.findIndex((a) => /^[-(!]/.test(a));
+      targets = end < 0 ? rest : rest.slice(0, end);
+    }
+    const above = find || (name.startsWith('ch') && args.some((a) => /^-[A-Za-z]*R|^--rec/.test(a)));
+    return targets.some((w) => m.pathHit(w, rootParents(), above, (full) => ctx.api.existsSync(full)));
   };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
   // and a destination folder is no holder to the check of what is written, so it is judged here: a source `.` / `…/.` / `…/..` (the folder's contents), a trailing slash on macOS (BSD cp copies the contents), or -T (the source IS the
@@ -8817,7 +8894,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name);
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name) || editsFromAbove(c, name);
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
