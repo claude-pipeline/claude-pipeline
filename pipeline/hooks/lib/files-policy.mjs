@@ -2089,12 +2089,13 @@ function dropTrailingComment(written) {
   return tail && !tail.includes('\n') && written.endsWith(tail) ? written.slice(0, -tail.length) : written;
 }
 // #1745: which words of this rsync command stand in its text as one double-quoted word in EVERY occurrence, however a name in them is written elsewhere (`--exclude "$N" /tmp/$N/`). Every doubt answers no.
-function quotedInPlace(c, ctx) {
+// (a plain literal start: no expansion, glob or quoting, and no `NAME=`, which before the command name is no argument)
+const plainLead = (l) => /^[\w./:=@,+-]*$/.test(l) && !/^[A-Za-z_]\w*\+?=/.test(l);
+function quotedInPlace(c, ctx, lead = plainLead) {
   const no = () => false;
   if (ctx.shell === 'powershell' || c.wrapped || c.spawn || c.viaRunner || c.fanWords || ctx.shadowed?.has(c)) return no;
   const raw = dropTrailingComment(String(c.raw ?? '')).replace(/(?<!\\)((?:\\\\)*)\\\n/g, '$1'); // (a continued line is one line)
-  // (a plain literal start: no expansion, glob or quoting, and no `NAME=`, which before the command name is no argument)
-  const read = wholeQuoted(raw, '"', (l) => /^[\w./:=@,+-]*$/.test(l) && !/^[A-Za-z_]\w*\+?=/.test(l));
+  const read = wholeQuoted(raw, '"', lead);
   // (outside the quotes: an escape can join a blank to a word; a substitution, a subshell, a heredoc or another `{ }` group holds text that is no word of this command)
   if (!read || /[\\`()]|<<|(?:^|[ \t\n])[{}](?:[ \t\n]|$)/.test(read.bare)) return no;
   // (inside them: the shell takes an escape out, so the text written is not the argument, and may be the text of another one: `"a\$X"` beside `"a\\"$X`)
@@ -8599,6 +8600,10 @@ function evaluateBashForFilesFrame(command, opts) {
     const literal = (w) => { const t = bare(w).replace(/^~(?=\/|$)/, ''); return !/[$`{]/.test(t) && (!/[*?[(^#~]/.test(t) || (c.quotedWords?.has(w) === true && c.litWords?.has(w) === true)); };
     // (R3-B1, R4-B1: every match of a glob behind a literal folder, `docs/*.md` or `"My Notes"/*.md`, starts as that folder does, not with `-`, so it is no option; no qualifier or extended glob)
     const underDir = (w) => /^[^-*?[][^*?[]*(?=[*?[])/.exec(w)?.[0].includes('/') === true && !/[$`{}(^#]/.test(w);
+    // #1734: `"staging/$F"`, wholly in double quotes wherever it stands, is one word and, behind a literal folder that does not start with `-`, no option. Only plain `$NAME` / `${NAME}` after the folder, and no other kind of
+    // `$` in the whole command: quotes inside a `$(…)` or `${…:-…}` would mislead the reading of which words are quoted. (`(?!\w)`: a name is read in one way only, so a long one is scanned once)
+    const inPlace = /\$(?![A-Za-z_]|\{[A-Za-z_]\w*\})/.test(c.raw) ? () => false : quotedInPlace(c, ctx, (l) => l === '');
+    const oneWord = (w) => /^(?!-)[\w.@%+,= -]+\/(?:[\w./@%+,= -]|\$(?:[A-Za-z_]\w*(?!\w)|\{[A-Za-z_]\w*\}))*$/.test(w) && inPlace(w);
     for (let k = 0; k < sub; k++) {
       if (args[k] === '-C' && literal(args[k + 1] ?? '')) k++;
       else if (!/^--(?:no-pager|(?:literal|glob|noglob|icase)-pathspecs)$/.test(args[k])) return false; // (R3-B2: these only change how git reads names)
@@ -8607,7 +8612,7 @@ function evaluateBashForFilesFrame(command, opts) {
     for (let k = sub + 1; k < args.length; k++) {
       const a = args[k];
       if (a === '--' || a === '--end-of-options') break;
-      if (!literal(a) && !underDir(a)) return false;
+      if (!literal(a) && !underDir(a) && !oneWord(a)) return false;
       if (/^--pathspec-fr[a-z-]*$/.test(a)) { if (!literal(args[++k] ?? '')) return false; }
       else if (a.startsWith('--')) { if ('--no-dry-run'.startsWith(a)) dry = false; else if (a.length > 2 && '--dry-run'.startsWith(a)) dry = true; }
       else if (/^-[A-Za-z]+$/.test(a) && a.includes('n')) dry = true;

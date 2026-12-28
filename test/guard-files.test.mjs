@@ -3656,8 +3656,20 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     // R3-B2: the switches that only change how git reads names
     'git --literal-pathspecs rm --dry-run -r -- .setup', 'git --glob-pathspecs rm -n -r .setup', 'git --noglob-pathspecs rm -n -r .setup', 'git --icase-pathspecs rm -n -r .setup', 'git --no-pager --literal-pathspecs -C . rm -n -r .setup',
     'git rm -n -r .setup | head', 'git rm -n -r .setup | grep x', 'git rm -n -r .setup && echo ok', 'git rm -n -r .setup; git status', 'git rm -n -r .setup 2>&1 | head', 'git rm -n -r .setup > /dev/null',
+    // #1734: a word wholly in double quotes that starts with a literal folder, with plain `$NAME` / `${NAME}` after it, is one word and no option
+    'git mv -n "staging/$F" .setup/', 'git mv --dry-run "staging/${F}" .setup/', 'git rm -n -r .setup "docs/$F"', 'git rm -n -r .setup "My Notes/$A-${B}.md"',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   for (const cmd of [
+    // #1734: without -n it is the move itself, and the last of -n / --no-dry-run still decides
+    'git mv "staging/$F" .setup/', 'git mv -n --no-dry-run "staging/$F" .setup/',
+    // ... may be several words, or an option: unquoted or partly quoted, no literal folder first, a list, an operator or a substitution
+    'git mv -n staging/$F .setup/', 'git mv -n "staging/"$F .setup/', 'git mv -n staging/"$F" .setup/', 'git mv -n ""$X .setup/', 'git rm -n -r .setup "$F"', 'git rm -n -r .setup "-x/$F"', 'git rm -n -r .setup "$D/x"', 'git rm -n -r .setup "docs$F"',
+    'git rm -n -r .setup "docs/$@"', 'git rm -n -r .setup "docs/$*"', 'git rm -n -r .setup "docs/${a[@]}"', 'git rm -n -r .setup "docs/${a[*]}"', 'git rm -n -r .setup "docs/$a[@]"', 'git rm -n -r .setup "docs/${F:-x}"', 'git rm -n -r .setup "docs/${!F}"', 'git rm -n -r .setup "docs/$=F"',
+    'git rm -n -r .setup "docs/$(cat f)"', 'git rm -n -r .setup "docs/`cat f`"',
+    // ... the same text must be quoted in every place it stands, and no substitution in another word may make it look quoted
+    'git rm -n -r .setup "docs/$F" docs/$F', 'git rm -n -r .setup docs/$F -- "$( " "docs/$F" " )"',
+    // ... not a value of --pathspec-from-file, nor of -C
+    'git rm -n -r --pathspec-from-file "docs/$F" .setup', 'git rm -n -r --pathspec-from-file="docs/$F" .setup', 'git -C "docs/$F" rm -n -r .setup',
     // the last of the three decides
     'git rm -n --no-dry-run -r .setup', 'git rm --dry-run --no-d -r .setup', 'git mv -n --no-dry-run .setup x', 'git rm -n --no -r .setup',
     // not an option: a path after `--`, the list file
