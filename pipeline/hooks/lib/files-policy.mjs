@@ -1637,6 +1637,11 @@ function balancedOpeners(w) {
 }
 // `$PWD` / `${PWD}` at the head of a word: the folder the command runs in (one the line sets is filled in before this is asked)
 const PWD_HEAD = /^\$(?:PWD|\{PWD\})(?=\/|$)/;
+// #1865: its other spellings at the head of a word. PWD is always set, so `${PWD:-x}` / `${PWD-x}` is its value, and `${PWD%/}` names the same folder; a plain `$(pwd)` / backtick pwd is the shell's folder whatever PWD holds
+const PWD_PARAM = /^\$\{PWD(?::?-[^{}]*|%\/)\}/;
+const PWD_COMMAND = /^(?:\$\(\s*pwd(?:\s+-[LP])?\s*\)|`\s*pwd(?:\s+-[LP])?\s*`)/;
+// expandRefs of the word, with any of those spellings at its head written `$PWD` for PWD_HEAD (`e`: expandRefs(w), where the caller has it)
+const pwdSpelled = (w, ctx, e = expandRefs(w, ctx)) => (PWD_PARAM.test(w) ? expandRefs(w.replace(PWD_PARAM, () => '${PWD}'), ctx) : e.replace(PWD_COMMAND, () => '$PWD'));
 
 function makeMatchers(ctx) {
   // The readings of a word to look for a protected path in: its own defaults / alternatives (paramReadings: too many of them is a hit) and the words a name it reads may hold (readingsOf). A word an
@@ -1888,7 +1893,8 @@ function makeMatchers(ctx) {
       // #1775: a word that still starts with `$PWD` is judged as that path under each folder too, beside the word as written
       const words = rs.flatMap((reading) => {
         const e = expandRefs(reading, ctx);
-        return PWD_HEAD.test(e) ? [e, ...dirs.map((d) => e.replace(PWD_HEAD, () => d))] : [e];
+        const at = pwdSpelled(reading, ctx, e);
+        return PWD_HEAD.test(at) ? [e, ...dirs.map((d) => at.replace(PWD_HEAD, () => d))] : [e];
       });
       for (const e of words) {
         const bases = isAbs(e) ? [''] : dirs;
@@ -8137,8 +8143,8 @@ function evaluateBashForFilesFrame(command, opts) {
     if (['git', 'make', 'gmake', 'tar', 'bsdtar', 'gtar'].includes(baseOf(c.argv[0] ?? ''))) for (const v of gitDirWords ?? baseDirsOf(c.argv)) apply(v, baseOf(c.argv[0]));
     return { ds: cur, unknown, shell };
   };
-  // #1775 #1848: the paths a word that still starts with `$PWD` names; none for any other word
-  const pwdPaths = (w, shell) => { const e = expandRefs(w, ctx); return PWD_HEAD.test(e) ? shell.map((d) => e.replace(PWD_HEAD, () => d)) : []; };
+  // #1775 #1848: the paths a word that still starts with `$PWD`, in any of its spellings, names; none for any other word
+  const pwdPaths = (w, shell) => { const e = pwdSpelled(w, ctx); return PWD_HEAD.test(e) ? shell.map((d) => e.replace(PWD_HEAD, () => d)) : []; };
   const NON_PATH_OPTIONS = new Set(['base', 'base-href', 'public-path', 'basename', 'deploy-url']); // (a URL prefix, not a path: `vite build --base=/`)
   const SLASH_NOT_A_PATH = new Set(['expr', 'ssh', 'docker', 'podman', 'kubectl', 'oc', 'scp', 'mosh', 'bc', 'dc', 'curl', 'wget', 'gh']); // (a lone `/` is division, or a path on another machine / in a container)
   // R4-F2: ~u (and ~$USER) is home, ~+ is each directory the command may be in, ~- and any other ~NAME are only known at run time (a hit: this is asked of commands that are not read-only)

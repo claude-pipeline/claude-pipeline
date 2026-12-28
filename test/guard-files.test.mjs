@@ -2916,6 +2916,9 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   for (const cmd of ['rm -rf "$PWD/node_modules"', 'git rm -r "$PWD/docs"', 'cat "$PWD/.setup/memory-sync.sh"', 'cp "$PWD/notes.md" /tmp/out/', 'PWD=/tmp/x; rm -rf "$PWD/.setup"']) {
     assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
   }
+  // #1865: failure caught = the folder `.setup` names could be removed or moved with the shell's folder written another way
+  for (const cmd of ['git rm -r "$(pwd)/.setup"', 'rm -rf "${PWD%/}/.setup"', 'mv "`pwd`/.setup" /tmp/x', 'git -C home rm -r "$(pwd -P)/.setup"']) assert.equal(bash(cmd, inRepo), 'deny', `in ${M}: ${cmd}`);
+  for (const cmd of ['rm -rf "$(pwd)/node_modules"', 'cat "$(pwd)/.setup/memory-sync.sh"', 'PWD=/tmp/x; rm -rf "${PWD%/}/.setup"']) assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
   // R3-B1: the same folder taken away by a filesystem MCP tool; a plain write into the repo stays open
   assert.equal(file('mcp__filesystem__move_file', { source: `${M}/.setup`, destination: `${M}/.setup-old` }, fake), 'deny', 'MCP move_file of the holder');
   assert.equal(file('mcp__filesystem__move_file', { source: '/tmp/a', destination: `${M}/home/a.md` }, fake), 'allow', 'MCP move_file into the repo');
@@ -3225,6 +3228,18 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'git status "$PWD"', 'find "$PWD" -name x', 'rsync -a "$PWD/" h:/b/', 'rsync -an --delete /tmp/x/ "$PWD"', // (home is only read, or nothing is written)
   ]) assert.equal(bash(cmd, atHome), 'allow', cmd);
   for (const cmd of ['cp -a /tmp/x/. "$PWD"', 'cp -a /tmp/x/. "${PWD}/"', 'rsync -a /tmp/x/ "$PWD"', 'rm -rf "$PWD/dist"']) assert.equal(bash(cmd), 'allow', `in a project: ${cmd}`);
+  // #1865: failure caught = the same copy into home was allowed with the destination written as `${PWD:-.}`, `${PWD%/}` or `$(pwd)`, other spellings of the folder the shell stands in
+  for (const dest of ['"${PWD:-.}"', '"${PWD-/tmp/y}"', '"${PWD%/}"', '"$(pwd)"', '"$(pwd)/"', '"`pwd`"', '"$( pwd -P )"', '"$(pwd -L)"']) {
+    assert.equal(bash(`cp -a /tmp/x/. ${dest}`, atHome), 'deny', `home: ${dest}`);
+    assert.equal(bash(`cd ~ && cp -a /tmp/x/. ${dest}`), 'deny', `cd ~: ${dest}`);
+    assert.equal(bash(`cp -a /tmp/x/. ${dest}`), 'allow', `in a project: ${dest}`);
+  }
+  for (const cmd of [
+    'ls "$(pwd)"', 'git status "$(pwd)"', 'find "${PWD%/}" -name x', 'rsync -a "$(pwd)/" h:/b/', 'cp -a /tmp/x/. "$(pwd)/project"', 'rsync -an --delete /tmp/x/ "$(pwd)"',
+    // (a PWD the line sets fills the variable's spellings; a substitution that does more than pwd is not read)
+    'PWD=/tmp/y; cp -a /tmp/x/. "${PWD%/}"', 'PWD=/tmp/y; cp -a /tmp/x/. "${PWD:-.}"', 'cp -a /tmp/x/. "$(cd /tmp/y; pwd)"',
+  ]) assert.equal(bash(cmd, atHome), 'allow', cmd);
+  assert.equal(bash('PWD=/tmp/y; cp -a /tmp/x/. "$(pwd)"', atHome), 'deny'); // (pwd names the shell's folder whatever the variable holds)
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
   const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };
   for (const cmd of [
