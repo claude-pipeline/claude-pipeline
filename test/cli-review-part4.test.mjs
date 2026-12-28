@@ -439,6 +439,23 @@ for (const [kind, main, resolve] of [
     assert.equal(w.state().rounds.length, 1, 'no round recorded');
   });
 }
+// Failure caught (PR #1911 R1-B2): another checkout published its round 2 between the save's history read and its decisions read; an empty round 2 adds nothing to the decision comparison, so our free round 2 was saved beside it.
+test('codex-review: a round 2 published between the reads of the free test-only save check is refused (stale-history), nothing recorded', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf()), 0);
+  const ours = w.state();
+  const theirs = { ...ours, rounds: [...ours.rounds, { ...ours.rounds[0], n: 2, fableRequired: true }] };
+  const reads = () => w.fake.lines().filter((l) => /issues\/7\/comments --paginate/.test(l)).length;
+  const before = reads();
+  // (the run reads the comment twice at admission, once before the lock and once for the history under it: their round 2 appears after those four)
+  w.setGh([...GH, { match: commentsEntry([]).match, stdoutJsonSeq: [...Array(before + 4).fill([triageNote(ours)]), [triageNote(theirs)]] }]);
+  w.repo.write('src/x.test.js', testLines(2, 'a'));
+  const r = w.codex(2, findingsOf(), { from: w.head, to: w.repo.commit('add tests') });
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'stale-history');
+  assert.equal(reads() - before, 6, 'the decisions read and the last history read saw their round 2');
+  assert.equal(w.state().rounds.length, 1, 'no round recorded');
+});
 test('codex-review: a base-merge mark made while the resolution-only reviewer runs is refused under the lock (resolution-changed), nothing recorded', (t) => {
   const resolution = worldIgnoringReview(t, { yml: MAX1 });
   assertExit(resolution.codex(1, findingsOf([finding()])), 0);

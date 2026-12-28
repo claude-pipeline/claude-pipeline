@@ -776,6 +776,8 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
         throw new Fail(EXIT.USAGE, { ok: false, error: 'test-only-changed', message: 'the round no longer qualifies as the free test-only round (the state, the range or the base branch changed while Codex was reviewing); run the round again' });
       }
     }
+    // The two waivers above read the triage comment again: the history is read LAST, as at admission, so a round another checkout published in between is refused (PR #1911 R1-B2).
+    if (adm.catchUp || adm.testOnly) checkPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh, flags });
     if (!fresh && adm.slug === undefined) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'state-changed', message: '.review/state.json disappeared while Codex was reviewing; run the round again' });
     }
