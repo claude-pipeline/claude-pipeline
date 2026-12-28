@@ -2936,6 +2936,14 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
     const cmd = `${wrap} sh -c 'rsync -a --delete /tmp/src \${PWD%/} -n ~/'`;
     assert.equal(bash(cmd), 'deny', cmd);
   }
+  // failure caught = a wrapper folder known only at run time was forgotten once the command in the script had a -C of its own, so a copy written into `$PWD` passed
+  const script = (outer, body) => `${outer} bash <<'EOF'\n${body}\nEOF`;
+  for (const outer of ['env -C "$X"', 'env -C ~-', 'env -C /home/u/a env -C ..']) {
+    for (const body of ['env -C /tmp cp -a /tmp/x/. "$PWD/.setup"', 'env -C /tmp rsync -a /tmp/x/ "$PWD/.setup/"', 'env -C /tmp ditto /tmp/x "$PWD/.setup"', 'D=$(pwd); env -C /tmp cp -a /tmp/x/. "$D/.setup"']) {
+      assert.equal(bash(script(outer, body), fake), 'deny', script(outer, body));
+    }
+  }
+  for (const cmd of [script('env -C /repo', 'env -C /tmp cp -a /tmp/x/. "$PWD/out"'), script('env -C "$X"', 'env -C /tmp cp -a /tmp/x/. /tmp/y')]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // #1775 #1865: failure caught = an rsync that only reads the shell's folder (or previews into it) was refused where a linked script lives, the folder's word taken for a possible --delete
   for (const cwd of [M, `${M}/.setup`]) {
     for (const pwd of ['$PWD', '$(pwd)', '${PWD%/}']) {
@@ -3273,6 +3281,11 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     `sudo -D /home/u sh -c 'env -C /tmp cp -a /tmp/x/. "$PWD"'`, `cd /tmp && env -C /home/u sh -c 'env -C /tmp cp -a /tmp/x/. "$PWD"'`,
     `env -C /home/u sh <<'EOF'\nenv -C /tmp cp -a /tmp/x/. "$PWD"\nEOF`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
+  // failure caught = the same with the outer folder known only at run time
+  for (const outer of ['env -C "$X"', 'env -C ~-', 'env -C /home/u/a env -C ..']) {
+    const cmd = `${outer} bash <<'EOF'\nenv -C /tmp cp -a /tmp/x/. "$PWD"\nEOF`;
+    assert.equal(bash(cmd), 'deny', cmd);
+  }
   // #1865: failure caught = the same copy into home was allowed with the destination written as `${PWD:-.}`, `${PWD%/}` or `$(pwd)`, other spellings of the folder the shell stands in
   for (const dest of ['"${PWD:-.}"', '"${PWD-/tmp/y}"', '"${PWD%/}"', '"$(pwd)"', '"$(pwd)/"', '"`pwd`"', '"$( pwd -P )"', '"$(pwd -L)"']) {
     assert.equal(bash(`cp -a /tmp/x/. ${dest}`, atHome), 'deny', `home: ${dest}`);

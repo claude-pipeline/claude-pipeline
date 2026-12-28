@@ -8128,6 +8128,20 @@ function evaluateBashForFilesFrame(command, opts) {
   // (shell: the folders the shell itself may stand in, before the command moves with -C or --chdir: what `$PWD` names. A wrapper's `-C` folder and the folders of options are none of them, save for a
   // command inside a wrapper's script, whose shell the wrapper started there: marked inWrapperScript, since a -C of its own replaces the chdir null that says so)
   // (gitDirWords: the -C values of a git command already read by the caller, instead of the ones baseDirsOf finds)
+  // (inside a wrapper's script, a command whose words name the shell's folder is also read from every directory, as not known, like one without a -C of its own, when a wrapper's folder on the line is known only at run
+  // time: a value not worked out, `~-`, a glob, or two wrappers, chdir null)
+  let wrapperUnsure;
+  const wrapperFolderUnsure = () => (wrapperUnsure ??= cmds.some((x) => {
+    if (typeof x.chdir !== 'string') return x.chdir === null && !x.inWrapperScript;
+    const e = expandRefs(x.chdir, ctx);
+    return /[$`(){}*?[\\]/.test(e) || (e.startsWith('~') && !isAbs(e));
+  }));
+  const SHELL_FOLDER = /\$\{?PWD(?![A-Za-z0-9_])|(?:\$\(|`)\s*pwd\b/;
+  const folderNamed = new Map(); // (dirsOf is asked per word of a very long command)
+  const namesShellFolder = (c) => {
+    if (!folderNamed.has(c)) folderNamed.set(c, [...c.argv, ...(c.redirects ?? []).map((r) => r.target ?? '')].some((w) => SHELL_FOLDER.test(w) || SHELL_FOLDER.test(expandRefs(w, ctx))));
+    return folderNamed.get(c);
+  };
   const dirsOf = (c, gitDirWords = null) => {
     const shell = withReal(narrowDirs.get(c) ?? (c.inWrapperScript || c.chdir === null ? dirs : cwdDirs));
     let cur = withReal(narrowDirs.get(c) ?? dirs);
@@ -8146,6 +8160,7 @@ function evaluateBashForFilesFrame(command, opts) {
     };
     if (c.chdir === null) unknown = true; else if (typeof c.chdir === 'string') apply(c.chdir);
     if (['git', 'make', 'gmake', 'tar', 'bsdtar', 'gtar'].includes(baseOf(c.argv[0] ?? ''))) for (const v of gitDirWords ?? baseDirsOf(c.argv)) apply(v, baseOf(c.argv[0]));
+    if (c.inWrapperScript && wrapperFolderUnsure() && namesShellFolder(c)) { unknown = true; cur = unique([...cur, ...withReal(dirs)]); }
     return { ds: cur, unknown, shell };
   };
   // #1775 #1848: the paths a word that still starts with `$PWD`, in any of its spellings, names; none for any other word
