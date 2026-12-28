@@ -3424,6 +3424,32 @@ test('#1837 #1836 #1835 the folder and the subcommand of a git command are read 
   for (const cmd of ['git $X rm -r build', 'git $X rm -r src/old', 'git $X mv a.md b.md', 'git -$X . status']) assert.equal(bash(cmd, outside), 'allow', cmd);
 });
 
+test('#1852 #1851 #1853 a git option the line itself gives, a git grep long option and ${V:+--noglob-pathspecs} are not refused as an unknown git command', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  const outside = { ...fake, cwd: '/tmp/work' };
+  for (const cmd of [
+    'GIT_OPTS=--no-pager; git "$GIT_OPTS" -C /tmp/scratch rm -r .setup', // #1852: a removal elsewhere is refused although the line gives the variable one harmless option
+    'export O=-P; git $O -C /tmp/scratch mv .setup x', // #1852: the same for an exported value and a move
+    'git $GIT_OPTS grep --line-number rm -- .', // #1851: a search for the text `rm` is refused as a removal
+    'git $X grep --color=never rm .', // #1851: the same for a long option that holds its value
+    'git $GIT_OPTS grep --no-line-number rm -- .', // #1851: the same for the negated spelling of a long option
+    'git ${V:+--noglob-pathspecs} -C /tmp/scratch rm -r .setup', // #1853: an option that only makes names match less is refused
+  ]) assert.equal(bash(cmd, outside), 'allow', cmd);
+  assert.equal(bash('O=--no-pager; git "$O" rm -r .setup', fake), 'deny', 'the proven option hides the removal in the repository');
+  for (const cmd of [
+    '[ -n "$Q" ] && O=--no-pager; git "$O" -C ../scratch rm -r .setup', // the assignment may not run: O may be --work-tree=REPO
+    'O=--no-pager git $O -C ../scratch rm -r .setup', // a prefix assignment: the shell expands the word before it
+    'O=--no-pager; O=$Z; git "$O" -C ../scratch rm -r .setup', // a second value nobody knows
+    `O=--work-tree=${M}; git "$O" -C ../scratch rm -r .setup`, // a proven value that is no harmless option
+    'git "$O" -C ../scratch rm -r .setup; O=--no-pager', // given only after the use
+    'git $X --line-number rm -r .setup', 'git $X . $Y --line-number rm -r .setup', // the run-time word may take the grep option as its value: `rm` is then the subcommand
+    'git ${V:+--icase-pathspecs} -C ../scratch rm -r .setup', // an option that widens what a name matches is not harmless
+    'git ${V:+--noglob-pathspecs} rm -r .setup', // the harmless option hides the removal in the repository
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+});
+
 // #1709: failure caught = `git mv staging/*.sh .setup/` is refused although git without -f never overwrites an existing file. Only a whole typed line that is one plain `git mv`, with the script on disk in DEST, is let through:
 // any way to force it, a word that may become an option, another command on the line or a missing script would let the move replace (or create) the script.
 test('#1709 a plain unforced git mv of a wildcard into the folder of an existing linked script is allowed; a move that could force or create it is refused', () => {
@@ -3820,7 +3846,16 @@ test("#1796 git rm and git mv read their paths in the work tree the repository's
   const meta = holderFake({ '/repos/meta.git/config': '' });
   for (const [set, run] of [[`git config core.worktree ${M}; `, 'git'], [`git config Core.WorkTree ${M}; `, 'git'], [`git config "$K" ${M}; `, 'git'],
     [`git --git-dir=/repos/meta.git config core.worktree ${M}; `, 'git --git-dir=/repos/meta.git'], [`git --git-dir=.git --work-tree=${M} init; `, 'git'], [`GIT_WORK_TREE=${M} git init; `, 'git'],
-    [`printf '[core] worktree=${M}' >> .git/config; `, 'git']]) check(set, meta, [`${set}${run} rm -r .setup`, `${set}${run} mv .setup x`], [`${set}${run} rm notes.md`]);
+    [`printf '[core] worktree=${M}' >> .git/config; `, 'git'],
+    // #1852: the line's own harmless option (or a word only known at run time) before `config` / `init` hides neither
+    [`O=--no-pager; git "$O" config core.worktree ${M}; `, 'git "$O"'], [`O=--no-pager; git "$O" --work-tree=${M} init; `, 'git "$O"'],
+    [`O=--no-pager; git $X config core.worktree ${M}; `, 'git "$O"'], [`git \${CI:+--no-pager} config core.worktree ${M}; `, 'git ${CI:+--no-pager}'],
+    // an earlier command may move the tree in a way the text does not show: an `init` behind a run-time word, and, with the line's own option or `${V:+--noglob-pathspecs}`, any other command at all
+    ['git --git-dir=.git "$X" init; ', 'git'], ['O=--no-pager; git --git-dir=.git "$X" init; ', 'git "$O"'], ['O=--no-pager; git --git-dir=.git $ARGS; ', 'git "$O"'],
+    [`O=--no-pager; git $SUB core.worktree ${M}; `, 'git "$O"'], ['git $ARGS; ', 'git ${V:+--noglob-pathspecs}'], ['O=--no-pager; sh setup.sh; ', 'git "$O"'],
+    [`O=--no-pager; Z=$(git $SUB core.worktree ${M}); `, 'git "$O"'],
+    ['O=--no-pager; ./export; ', 'git "$O"'], // a script with the name of the shell's own command
+  ]) check(set, meta, [`${set}${run} rm -r .setup`, `${set}${run} mv .setup x`], [`${set}${run} rm notes.md`]);
   check('loop', meta, [`for i in 1 2; do ${rm}; git config core.worktree ${M}; done`], [`for i in 1 2; do ${still}; git config core.worktree ${M}; done`]);
   // no other tree: nothing named, an include (git ignores it here), the user's own config, a tree that is not a holder; a read or another key sets nothing
   check('nothing set', holderFake(), [], [rm, still, `git config user.name x; ${rm}`, `git config user.name "$N"; ${rm}`, `git config --get core.worktree; ${rm}`]);
