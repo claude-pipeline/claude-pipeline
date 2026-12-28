@@ -13,6 +13,7 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { SHARED_FLOOR_DIR, floorEnv } from './helpers/floor-env.mjs';
 import { createFakeGh, NO_COMMENTS, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { reviewEligibilityProblems, rulingsInventory } from '../pipeline/lib/triage.mjs';
+import { triageComment } from '../pipeline/lib/render.mjs';
 import { buildReviewPrompt, buildSecondReviewPrompt } from '../pipeline/lib/codex.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -227,7 +228,7 @@ test('Codex prompt: the Regression-only bar block is present only when globs are
   assert.doesNotMatch(prompt(off), /Regression-only bar/);
 });
 
-test('second review prompt: the bar block only with regressionOnly, the decision instructions unchanged; byte-identical otherwise', () => {
+test('second review prompt: the bar block and the scope / effect questions only with regressionOnly, the decision instructions unchanged; byte-identical otherwise', () => {
   const args = { pr: 7, title: 't', risk: 'high', head: 'b'.repeat(40), items: [{ id: 'R1-B1', bucket: 'BLOCKING', category: 'security', title: 'x', file: 'src/a.js', line: 1, detail: 'd' }] };
   const plain = buildSecondReviewPrompt(args);
   assert.equal(buildSecondReviewPrompt({ ...args, regressionOnly: null }), plain);
@@ -235,5 +236,68 @@ test('second review prompt: the bar block only with regressionOnly, the decision
   const p = buildSecondReviewPrompt({ ...args, regressionOnly: { globs: ['src/**'], forkPoint: 'c'.repeat(40) } });
   assert.ok(p.indexOf('## Regression-only bar') > p.indexOf('## Findings to verify') && p.indexOf('## Regression-only bar') < p.indexOf('## How to answer'));
   assert.match(p, /Do NOT change the bucket or category/);
-  assert.ok(p.endsWith(plain.slice(plain.indexOf('## How to answer') - 1)), 'the answer instructions are untouched');
+  // #1815: the two fields settleSecondReview reads are asked for here and only here; every plain instruction line but the closing JSON shape stays
+  const answerLines = plain.slice(plain.indexOf('## How to answer')).trim().split('\n');
+  for (const l of answerLines.slice(0, -1)) assert.ok(p.includes(`\n${l}\n`), l);
+  assert.match(p, /\n- scope: same-on-base .*regression .*unsure .*did not compare with the merge base yourself/);
+  assert.match(p, /\n- effect: false-refusal .*newly-allowed .*other/);
+  // Failure caught: scope / effect judged from the checked-out file, which another process can set back to the base version while Codex runs and restore before the verdict is recorded.
+  for (const sha of ['c', 'b']) assert.ok(p.includes(`\`git show ${sha.repeat(40)}:<path>\``), `the committed side ${sha} is named`);
+  assert.match(p, /never from the checked-out file[^\n]*answer unsure/);
+  assert.ok(p.endsWith('(items: [{id, decision, confidence, reasoning, scope, effect}]).\n'));
+  assert.doesNotMatch(plain, /\n- (scope|effect):|false-refusal/);
 });
+
+// A round-1 finding parked by a near-line contradiction, then `second-review` answered ACCEPT + same-on-base + false-refusal. `before` changes the checkout before the call; `during` is a shell command
+// run while "Codex is thinking".
+function secondOnNearLine(t, { before, during } = {}) {
+  const w = world(t, { baseYml: `${yml()}owner_approval: chat\n` });
+  assertExit(w.apply(w.round1(), { rulings: [], findings: [finding({ bucket: 'SUGGESTION', category: 'bug', line: 14 })] }), 0);
+  const parkedFinal = w.state().rounds[0].items[0].final;
+  assert.deepEqual([parkedFinal.needsHuman, parkedFinal.contradictedNearLine], [true, true]);
+  const scratch = dirname(w.repo.dir);
+  const out = join(scratch, `${w.head}-sr.json`);
+  const capture = join(scratch, `${w.head}-capture.jsonl`);
+  t.after(() => { rmSync(out, { force: true }); rmSync(capture, { force: true }); });
+  writeFileSync(out, JSON.stringify({ items: [{ id: 'R1-F1', decision: 'ACCEPT', confidence: 'high', reasoning: 'the base refuses it too', scope: 'same-on-base', effect: 'false-refusal' }] }));
+  before?.(w);
+  const r = w.cli(['triage', 'second-review', '--round', '1', '--ids', 'R1-F1', '--pr', '7'], { FAKE_CODEX_OUTPUT: out, FAKE_CODEX_CAPTURE: capture, ...(during ? { FAKE_CODEX_DURING: during(w) } : {}) });
+  assertExit(r, 0, r.stdout + r.stderr);
+  return { w, r, parkedFinal, capture };
+}
+
+// Failure caught: the Codex path asking without the scoped schema, or dropping the two answers on the way to the state, so a refusal the base already has is forced to a must-fix every round (#1815).
+test('second-review: a finding parked because its line is near a change, answered ACCEPT + same-on-base + false-refusal, is not forced; claude-ruling records FOLLOW-UP', (t) => {
+  const { w, r, parkedFinal, capture } = secondOnNearLine(t);
+  const call = JSON.parse(readFileSync(capture, 'utf8').trim());
+  assert.match(call.argv[call.argv.indexOf('--output-schema') + 1], /second-review-scoped\.schema\.json$/);
+  assert.deepEqual(r.json.forcedAccept, []);
+  assert.equal(r.json.verdicts[0].answered, 'ACCEPT');
+  assert.match(r.json.next, /R1-F1: Codex says it is real but the same on base/);
+  assert.doesNotMatch(r.json.next, /Codex dismisses it/);
+  const item = w.state().rounds[0].items[0];
+  assert.deepEqual(item.final, parkedFinal);
+  assert.deepEqual([item.secondReview.decision, item.secondReview.scope, item.secondReview.effect], ['FOLLOW-UP', 'same-on-base', 'false-refusal']);
+  const ruled = w.cli(['triage', 'claude-ruling', '--round', '1', '--id', 'R1-F1', '--decision', 'FOLLOW-UP', '--reason', 'the base has it', '--pr', '7']);
+  assertExit(ruled, 0, ruled.stdout);
+  assert.equal(ruled.json.final.decision, 'FOLLOW-UP');
+  assert.match(triageComment(w.state()), /ACCEPT, same on base, counted as FOLLOW-UP, high/, 'the comment says what the second review answered');
+});
+
+// Failure caught: "same on base" read off a tree that is not the reviewed content (the guard put back to the base version without a commit, or another commit checked out), deferring a finding about the PR's code.
+const UNREVIEWED_TREE = {
+  'an uncommitted edit of the cited file': { before: (w) => w.repo.write('src/a.js', aFile(false)) },
+  'HEAD is not the round\'s reviewed head': { before: (w) => { w.repo.write('src/later.js', 'export const later = 1;\n'); w.repo.commit('later'); } },
+  'an edit undone while Codex runs (dirty when asked)': { before: (w) => w.repo.write('src/a.js', aFile(false)), during: (w) => `git -C "${w.repo.dir}" checkout -- src/a.js` },
+  'an edit made while Codex runs (dirty when recorded)': { during: (w) => `echo // edited>> "${join(w.repo.dir, 'src', 'a.js')}"` },
+};
+for (const [name, change] of Object.entries(UNREVIEWED_TREE)) {
+  test(`second-review: no relief when the second reviewer did not read the reviewed content (${name}): the ACCEPT is forced`, (t) => {
+    const { w, r } = secondOnNearLine(t, change);
+    assert.deepEqual(r.json.forcedAccept, ['R1-F1']);
+    // (and the forced ACCEPT is not silent: one second review per item, so the call cannot be repeated on a clean tree)
+    assert.match(r.json.next, /R1-F1: the same-on-base relief was withheld because the checkout was not clean at the round's reviewed head/);
+    const item = w.state().rounds[0].items[0];
+    assert.deepEqual([item.final.decision, item.final.forcedBy, item.secondReview.decision, item.secondReview.answered], ['ACCEPT', 'second-review', 'ACCEPT', undefined]);
+  });
+}

@@ -214,6 +214,27 @@ test('codex-review: a small change under src/TESTS/ (not a test path to the inte
   assert.equal(refusedSub.json.error, 'round-cap');
 });
 
+// Failure caught (#1645, #1653): a submodule pointer bump hidden by diff.ignoreSubmodules=all (or `ignore = all` in a .gitmodules a PR commits) left the diff empty, so a clean
+// default-branch merge plus only the bump was recorded as a base-only round (the bump never reviewed, Codex not run).
+for (const [label, hide] of [
+  ['diff.ignoreSubmodules=all', (w) => w.repo.git(['config', 'diff.ignoreSubmodules', 'all'])],
+  ['ignore = all in a committed .gitmodules', (w) => w.repo.write('.gitmodules', '[submodule "vendor/lib"]\n\tpath = vendor/lib\n\turl = ../lib.git\n\tignore = all\n')],
+]) {
+  test(`codex-review: a clean main merge plus only a submodule pointer bump hidden by ${label} is a reviewed round, not baseOnly`, (t) => {
+    const w = worldIgnoringReview(t);
+    assertExit(w.codex(1, findingsOf()), 0);
+    mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
+    hide(w);
+    w.repo.git(['add', '-A']);
+    w.repo.git(['update-index', '--add', '--cacheinfo', `160000,${w.head},vendor/lib`]);
+    w.repo.git(['commit', '-q', '--allow-empty', '-m', 'bump submodule']);
+    const r = w.codex(2, findingsOf(), { from: w.head, to: w.repo.git(['rev-parse', 'HEAD']).trim() });
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.equal(r.json.baseOnly, undefined, 'the bump is a change to review');
+    assert.match(patchOf(w, 2), /\+Subproject commit/);
+  });
+}
+
 // Failure caught (#728): a clean "Update branch" in the range silently turned the free test-only round into a counted one (its own changes are the commits after the merge only); and a merge that CONFLICTED
 // in a non-test file must not ride along free (the resolution touches a non-test file). The prediction (--plan) must say what admission does.
 test('codex-review: a clean merge of the default branch plus a small test-only commit is still the free round (plan agrees); a conflicted merge resolved in a non-test file stays counted', (t) => {
@@ -355,6 +376,46 @@ test('codex-review: an item accepted while the catch-up reviewer runs is refused
   assert.equal(r.json.error, 'catch-up-changed');
   assert.equal(w.state().rounds.length, 1, 'no round recorded');
   assert.equal(w.item('R1-B1').final.decision, 'ACCEPT', 'the ruling made meanwhile is kept');
+});
+
+// Failure caught (#1650): the save-time re-check of a free round read the fresh state without the base-merge confirmations it owes, so an item marked fixed by a default-branch merge while the reviewer
+// ran left the round free (uncounted) although admission would have counted it as the confirm round.
+const markedDuring = (w, merge) => `node "${join(here, 'helpers', 'base-merge-mark-during.mjs')}" "${join(w.repo.dir, '.review', 'state.json')}" ${merge}`;
+test('codex-review: a base-merge mark made while the catch-up reviewer runs is refused under the lock (catch-up-changed), nothing recorded', (t) => {
+  const catchUp = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(catchUp.codex(1, findingsOf([finding()])), 0);
+  deferRound1(catchUp);
+  const merged = typedMerge(catchUp);
+  const c = catchUp.codex(2, findingsOf(), { from: catchUp.head, to: merged, env: { FAKE_CODEX_DURING: markedDuring(catchUp, merged) } });
+  assertExit(c, 2, c.stdout + c.stderr);
+  assert.equal(c.json.error, 'catch-up-changed');
+  assert.equal(catchUp.state().rounds.length, 1, 'no round recorded');
+});
+test('codex-review: a base-merge mark made while the free test-only reviewer runs is refused under the lock (test-only-changed), nothing recorded', (t) => {
+  const testOnly = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(testOnly.codex(1, findingsOf([finding()])), 0);
+  deferRound1(testOnly);
+  const m1 = mergeMainInto(testOnly, { 'src/from-main.js': 'export const other = 1;\n' });
+  testOnly.repo.write('src/x.test.js', testLines(2, 'a'));
+  const head2 = testOnly.repo.commit('add tests');
+  const planned = testOnly.cli(['codex-review', '--pr', '7', '--round', '2', '--base', testOnly.head, '--head', head2, '--plan']);
+  assert.equal(planned.json.plan.testOnly, true, 'precondition: the round is the free test-only one');
+  const t2 = testOnly.codex(2, findingsOf(), { from: testOnly.head, to: head2, env: { FAKE_CODEX_DURING: markedDuring(testOnly, m1) } });
+  assertExit(t2, 2, t2.stdout + t2.stderr);
+  assert.equal(t2.json.error, 'test-only-changed');
+  assert.equal(testOnly.state().rounds.length, 1, 'no round recorded');
+});
+test('codex-review: a base-merge mark made while the resolution-only reviewer runs is refused under the lock (resolution-changed), nothing recorded', (t) => {
+  const resolution = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(resolution.codex(1, findingsOf([finding()])), 0);
+  deferRound1(resolution);
+  const kept = conflictKeepingOurs(resolution);
+  const planned3 = resolution.cli(['codex-review', '--pr', '7', '--round', '2', '--base', resolution.head, '--head', kept, '--plan']);
+  assert.equal(planned3.json.plan.resolutionOnly, true, 'precondition: the round is the free resolution-only one');
+  const r = resolution.codex(2, findingsOf(), { from: resolution.head, to: kept, env: { FAKE_CODEX_DURING: markedDuring(resolution, kept) } });
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'resolution-changed');
+  assert.equal(resolution.state().rounds.length, 1, 'no round recorded');
 });
 
 // Failure caught (#716 R1-B6): the waiver skipped the published-history check, so a checkout missing a published round ran a full review and saved a round 2 the PR's history refuses.

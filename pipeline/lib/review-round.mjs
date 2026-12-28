@@ -26,7 +26,7 @@ import { createGitHub } from './github.mjs';
 import { assertPublishedHistory, decisionsArePublished } from './review-publish.mjs';
 import { isRateLimited } from './gh-retry.mjs';
 import { GhError } from './proc.mjs';
-import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase } from './risk.mjs';
+import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase, trustedDefaultBranch } from './risk.mjs';
 import { matchAny } from './glob.mjs';
 import { DEFAULTS, EFFORTS, EFFORT_LANES, baseConfigAt } from './config.mjs';
 import { addRound, emptyState, higherRisk, loadState, lowerCapTo, maxRiskOf, saveState } from './state.mjs';
@@ -79,19 +79,51 @@ export const decisionsPublished = ({ gh, pr, state }) => {
   }
 };
 
-// Is the next round's catch-up prediction the one admission would make (#716)? The prediction (round-status.mjs#predictNextRound) models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
-// assumes, for a free test round only (`testOnly`: admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
-// unreadable is false (the ask then stays, worded as conditional). Reads git and GitHub, writes nothing.
-export async function catchUpIsCertain({ root, config, gh, pr, state, head, testOnly = false }) {
+// Is the next round certainly a free one, the way admission would see it (#716, #1646, #1708)? -> 'catch-up' | 'test-only' | null. `predicted` (the same values) is what round-status.mjs#predictNextRound said: it models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
+// assumes, for a free test round only (admission's roundConfigs needs it, a catch-up reads no config), that the trusted default-branch config is readable and agrees with the working tree (rateBranch's baseConfig.ok) and reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. On a PR that targets the default branch the prediction stands only when all of those agree, with the same inputs admission uses.
+// On a PR that targets another branch (a stack) admission leaves nothing out of the range (classifyReview trusted: false) and admits the free test-only round only, so that range is measured here from git, whatever was predicted (a base-only or conflict prediction included). Anything unreadable is null (the ask then stays, worded as conditional).
+// With nothing predicted and the trusted default branch (risk.mjs#trustedDefaultBranch, as admission reads it) as the PR's base nothing is fetched or rated: only an unneeded prompt can follow from that shortcut, never an unneeded waiver.
+// A round admission would refuse as `empty-range` is not free. Last, a free round is promised only from the published history (admission's checkPublished): a mismatch THROWS that Fail (stale-history, unpublished-history, history-unreadable, each with its remedy), never a silent null that would send an ask from a stale checkout. Reads git and GitHub, writes nothing.
+export async function certainFreeRound({ root, config, gh, pr, state, head, predicted }) {
+  let free = predicted;
   try {
     const view = gh.prView(pr, ['baseRefName']);
+    if (predicted === null && view.baseRefName === trustedDefaultBranch(root, config).branch) return null;
     const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
     const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
+    const stacked = prBase !== rated.defaultBranch;
     const escalated = state.rounds.length > 0 && state.reviewer === 'judge' && rated.reviewer === 'fable';
-    return prBase === rated.defaultBranch && rated.untrusted === null && (!testOnly || rated.baseConfig?.ok === true) && !escalated && decisionsArePublished({ gh, pr, state });
+    const same = rated.untrusted === null && (!(stacked || predicted === 'test-only') || rated.baseConfig?.ok === true) && !escalated && decisionsArePublished({ gh, pr, state });
+    if (!same) return null;
+    const wholePr = state.rounds.length > 0 && wholePrOwed(state);
+    const base = requiredBase(state, forkPoint);
+    let baseMergeOwed = []; // (on the default branch: a predicted free kind never has one)
+    if (stacked) {
+      const o = { cwd: root };
+      const range = classifyReview({ state, wholePr, base, forkPoint, trusted: false, head }, o);
+      const { review, conflict } = range;
+      baseMergeOwed = range.baseMergeOwed;
+      free = isFreeTestRound({ state, review, conflict, largeBinaries: reviewPatch(review.base, head, o).skipped, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o) ? 'test-only' : null;
+    }
+    // (neither free kind is a base-only round, and an escalated one has returned above)
+    if (free === null || reviewsNothing({ root, config, state, base, head, baseOnly: false, wholePr, escalated, baseMergeOwed })) return null;
   } catch {
-    return false;
+    return null;
   }
+  try {
+    assertPublishedHistory({ gh, pr, state });
+  } catch (err) {
+    if (err instanceof GhError) return null;
+    throw err;
+  }
+  return free;
+}
+
+// Would this round review nothing (admission's `empty-range`; the why is at its use in admitRound)? Shared with certainFreeRound, so a free round is never promised for a range admission refuses.
+function reviewsNothing({ root, config, state, base, head, baseOnly, wholePr, escalated, baseMergeOwed }) {
+  if (!state || !allItems(state).some((i) => i.final?.decision === 'ACCEPT')) return false;
+  if (baseOnly || wholePr || (escalated && roundOutcome(state).newAccepted.length === 0) || baseMergeOwed.length > 0) return false;
+  return base === head || currentContentHash(root, config) === state.rounds.at(-1)?.contentHashAtToHead;
 }
 
 export const headMoved = () => new Fail(EXIT.USAGE, { ok: false, error: 'head-moved', message: 'HEAD moved while Codex was reviewing; run the round again' });
@@ -311,7 +343,7 @@ export const CATCH_UP_MAX_LINES = 20;
 function removedOutsideBlocks(from, to, file, removed, spans, o) {
   if (spans === undefined || spans.length === 0) return removed;
   let outside = 0;
-  const diff = git(['diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `${from}..${to}`, '--', `:(literal)${file}`], o);
+  const diff = git(['diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', `${from}..${to}`, '--', `:(literal)${file}`], o);
   for (const rec of diff.split('\n')) {
     const m = /^@@ -(\d+)(?:,(\d+))? \+/.exec(rec);
     if (m === null) continue;
@@ -326,7 +358,7 @@ function removedOutsideBlocks(from, to, file, removed, spans, o) {
 // `spans`: path -> its conflict block spans (a conflicted file with none charges all its removals).
 export function catchUpLines(from, to, spans, o) {
   let lines = 0;
-  for (const rec of git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`], o).split('\0').filter(Boolean)) {
+  for (const rec of git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '-z', `${from}..${to}`], o).split('\0').filter(Boolean)) {
     const [added, removed, ...rest] = rec.split('\t');
     if (added === '-' || removed === '-') return Number.POSITIVE_INFINITY;
     const file = rest.join('\t');
@@ -459,11 +491,10 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   // count; an accepted, unfixed item stays unimplemented through it: roundOutcome / reviewValidFor skip baseOnly rounds). A clean
   // merge that leaves the content hash alone is exactly that case, so refusing it as empty-range (#1658) was wrong. Still before
   // checkCap and before anything is written. base == head is kind 'previous' with an empty patch, so never baseOnly.
-  const hasAccepted = allItems(state ?? { rounds: [] }).some((i) => i.final?.decision === 'ACCEPT');
   // An escalated round (judge to Fable) reviews the whole PR whatever changed since the last round, so with no accepted item waiting for its fix it is
   // never empty: review-complete needs that Fable round and nothing else can produce it (a config change merged in from main moves no content).
   const waiting = state ? roundOutcome(state).newAccepted : [];
-  if (state && hasAccepted && !baseOnly && !wholePr && !(escalated && waiting.length === 0) && baseMergeOwed.length === 0 && (base === head || currentContentHash(root, config) === state.rounds.at(-1)?.contentHashAtToHead)) {
+  if (reviewsNothing({ root, config, state, base, head, baseOnly, wholePr, escalated, baseMergeOwed })) {
     const last = state.rounds.at(-1).n;
     throw new Fail(EXIT.USAGE, {
       ok: false, error: 'empty-range',
@@ -537,7 +568,7 @@ export const roundPrompt = (adm) => buildReviewPrompt({
 // config cannot answer for is "not small" (fail toward the normal effort and Codex). Renames count as delete + add.
 export function rangeFacts(from, to, config, o) {
   const configs = Array.isArray(config) ? config : [config];
-  const flags = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`];
+  const flags = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '-z', `${from}..${to}`];
   try {
     const stat = git(['diff', '--numstat', ...flags], o).split('\0').filter(Boolean);
     const status = git(['diff', '--name-status', ...flags], o).split('\0').filter(Boolean);
@@ -717,21 +748,23 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
     if (headSha(o) !== head) throw headMoved();
     // The cap waiver rests on the proof above. from (checkBase), head and forkPoint are pinned, but origin/<default> may have moved
     // while the reviewer ran, and it is one of the proof's inputs: prove it again, and only accept the very range it was shown.
-    if (adm.resolutionOnly && adm.tryResolution().base !== adm.review.base) {
+    // An item marked fixed by a base merge while the reviewer ran is a confirmation the fresh state owes (classifyReview refuses the free proof for it): the free rounds below are re-judged with it.
+    const baseMergeOwed = baseMergeConfirmItems(fresh, head, o);
+    if (adm.resolutionOnly && (adm.tryResolution().base !== adm.review.base || baseMergeOwed.length > 0)) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'resolution-changed', message: 'the conflict resolution can no longer be proven while Codex was reviewing; run the round again' });
     }
     // The catch-up waiver rests on facts of the local state (no accepted item waits for its fix) and on the conflict proof: both are read again on the fresh state and the fresh base branch, and the very range it was shown must still qualify.
     if (adm.catchUp) {
       const proven = adm.tryConflict();
       const again = proven.unavailable === undefined && proven.base === adm.review.base
-        && isCatchUp({ state: fresh, review: adm.review, conflict: proven, largeBinaries: adm.largeBinaries, head }, o)
+        && isCatchUp({ state: fresh, review: adm.review, conflict: proven, largeBinaries: adm.largeBinaries, head, baseMergeOwed }, o)
         && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh });
       if (!again) {
         throw new Fail(EXIT.USAGE, { ok: false, error: 'catch-up-changed', message: 'the round no longer qualifies as a catch-up round (a ruling or the base branch changed while Codex was reviewing); run the round again' });
       }
     }
     // The free test-only waiver rests on git (the round's own changes) and on the fresh state (at most one per PR): both are measured again here, on the very range it was shown.
-    if (adm.testOnly && !(isFreeTestRound({ state: fresh, review: adm.review, conflict: adm.conflict, largeBinaries: adm.largeBinaries, head, configs: roundConfigs(config, adm.rated, root) }, o)
+    if (adm.testOnly && !(isFreeTestRound({ state: fresh, review: adm.review, conflict: adm.conflict, largeBinaries: adm.largeBinaries, baseMergeOwed, head, configs: roundConfigs(config, adm.rated, root) }, o)
       && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh }))) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'test-only-changed', message: 'the round no longer qualifies as the free test-only round (the state or the range changed while Codex was reviewing); run the round again' });
     }

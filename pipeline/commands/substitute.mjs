@@ -248,7 +248,7 @@ function buildPacket(adm, route, root, maxBytes) {
     '',
     'You cannot run commands: you have Read, Grep and Glob only. The instructions above were written for a reviewer who can run git. Everything they tell you to fetch with git is exported to a file; read the file instead:',
     '',
-    `- \`git diff ${adm.review.base}..${adm.head}\` (the diff to review) => ${at('diff.patch')}`,
+    `- \`git diff --ignore-submodules=none --submodule=short ${adm.review.base}..${adm.head}\` (the diff to review) => ${at('diff.patch')}`,
     `- \`git show ${adm.forkPoint}:AGENTS.md\` and \`git show ${adm.forkPoint}:CLAUDE.md\` (the project rules, from the BASE commit) => ${at('rules/AGENTS.md')} and ${at('rules/CLAUDE.md')}; a rules file that is not in the list below does not exist at the base commit.`,
     ...(adm.resolutionOnly
       ? [`- \`git show ${adm.base}:<path>\` (the reviewed branch's side of a conflicted file) => ${at('sides/ours/<path>')}; \`git show ${adm.forkPoint}:<path>\` (the base branch's side) => ${at('sides/base/<path>')}; a side that is not listed does not exist there.`]

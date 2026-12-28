@@ -35,17 +35,20 @@ export class GitError extends Error {
 
 // interHunkContext/algorithm/indentHeuristic decide where git cuts hunks and which of several equal diffs it prints, so
 // leaving them to user config would let the same change hash differently on two machines. log.showSignature=false keeps
-// a signature verdict out of `git log` / `git show` output we parse.
+// a signature verdict out of `git log` / `git show` output we parse. diff.submodule=short keeps a pointer bump a normal `diff --git`
+// record: `log` / `diff` print a `Submodule …` summary that the diff parser drops.
 const FORCED_CONFIG = [
   '-c', 'core.quotePath=true', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false',
   '-c', 'diff.renames=true', '-c', 'color.ui=false',
   '-c', 'diff.interHunkContext=0', '-c', 'diff.algorithm=myers', '-c', 'diff.indentHeuristic=true',
-  '-c', 'log.showSignature=false',
+  '-c', 'log.showSignature=false', '-c', 'diff.submodule=short',
 ];
 // core.autocrlf is deliberately NOT forced for status / working-tree reads / `diff HEAD`: with Git for Windows' default
 // (autocrlf=true) a CRLF working file is the same content as its LF blob, and forcing false would make isClean() false
 // and move treeFingerprint after merely touching such a file. Commit-to-commit diffs read blobs only, but pin it there
 // anyway so their bytes cannot depend on a user's setting.
+// Every commit-to-commit diff here also passes --ignore-submodules=none: diff.ignoreSubmodules=all or a submodule's `ignore = all` (a PR can add it) would
+// otherwise drop a pointer bump from the patch, the file list and the hash, and only the flag beats a per-submodule setting (a -c here would not).
 const STABLE_CONFIG = ['-c', 'core.autocrlf=false'];
 // GIT_OPTIONAL_LOCKS=0: these are reads; they must never fight a concurrent git for the index lock.
 // GIT_NO_REPLACE_OBJECTS=1: a refs/replace/* ref swaps one object for another everywhere git reads it, so a diff, a hash or a hard-stop
@@ -792,7 +795,7 @@ const PLAIN_MODES = new Set(['000000', '100644', '100755']);
 // git cannot size) leaves the change in the diff: today's behaviour, never a hidden file.
 function largeBinaryChanges(from, to, o) {
   const numstat = git([
-    ...STABLE_CONFIG, 'diff', '-M', '--numstat', '-z', '--no-color', '--no-ext-diff', '--no-textconv',
+    ...STABLE_CONFIG, 'diff', '-M', '--numstat', '-z', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none',
     `${from}..${assertRef(to, ['diff', to])}`,
   ], o).split('\0');
   const binary = new Set();
@@ -876,7 +879,7 @@ export function diffFiles(base, head, o, { treeBase = false } = {}) {
   const { skipped, order, binary } = largeBinaryChanges(mb, head, o);
   const exclude = excludeSpecs(skipped);
   const text = git([
-    ...STABLE_CONFIG, 'diff', '-M', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--text', '--src-prefix=a/', '--dst-prefix=b/',
+    ...STABLE_CONFIG, 'diff', '-M', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--text', '--src-prefix=a/', '--dst-prefix=b/',
     range, ...(exclude.length > 0 ? ['--', ':/', ...exclude] : []),
   ], o);
   const files = parseUnifiedDiff(text);
@@ -900,7 +903,7 @@ export function diffFiles(base, head, o, { treeBase = false } = {}) {
 // score is a rename's similarity, null for the rest).
 function rawChanges(from, to, o) {
   const text = git([
-    ...STABLE_CONFIG, 'diff', '-M', '--raw', '-z', '--no-abbrev', '--no-color', '--no-ext-diff', '--no-textconv',
+    ...STABLE_CONFIG, 'diff', '-M', '--raw', '-z', '--no-abbrev', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none',
     `${from}..${assertRef(to, ['diff', to])}`,
   ], o);
   const parts = text.split('\0');
@@ -1012,7 +1015,7 @@ export function contentHash(base, head, { exclude = [], maxBuffer = DIFF_MAX_BYT
   const mb = mergeBase(base, head, o);
   const { skipped } = largeBinaryChanges(mb, head, o);
   const text = git([
-    ...STABLE_CONFIG, 'diff', '--unified=3', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/',
+    ...STABLE_CONFIG, 'diff', '--unified=3', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--src-prefix=a/', '--dst-prefix=b/',
     `${mb}..${assertRef(head, ['diff', head])}`, '--', ':/', ...exclude.map((p) => `:(top,exclude,literal)${p}`), ...excludeSpecs(skipped),
   ], { ...o, maxBuffer });
   const diff = normaliseDiff(text);
@@ -1031,7 +1034,7 @@ export function contentHash(base, head, { exclude = [], maxBuffer = DIFF_MAX_BYT
 export function reviewPatch(from, to, o) {
   const { skipped } = largeBinaryChanges(from, to, o);
   const patch = git([
-    'diff', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', `${from}..${assertRef(to, ['diff', to])}`,
+    'diff', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', `${from}..${assertRef(to, ['diff', to])}`,
     ...(skipped.length > 0 ? ['--', ':/', ...excludeSpecs(skipped)] : []),
   ], o);
   const names = skipped.map(({ status, oldPath, newPath, size }) => ({ status, oldPath, newPath, size }));

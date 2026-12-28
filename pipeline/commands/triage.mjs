@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { EXIT, UnavailableError, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
 import { Fail, guarded, requireConfig, resolveRepo, untrustedAnchorRefusal } from '../lib/cmd-common.mjs';
-import { CATEGORIES, SECOND_REVIEW_SCHEMA_PATH, buildCodexArgs, buildSecondReviewPrompt } from '../lib/codex.mjs';
+import { CATEGORIES, SECOND_REVIEW_SCHEMA_PATH, SECOND_REVIEW_SCOPED_SCHEMA_PATH, buildCodexArgs, buildSecondReviewPrompt } from '../lib/codex.mjs';
 import { execCodex, readCodexAnswer } from '../lib/codex-exec.mjs';
 import { GitError, diffFiles, git, headSha, isAncestor, isClean, mergeBase, revParse, reviewContentHash, showFile } from '../lib/git.mjs';
 import { hashBranch, regressionOnlyFor } from '../lib/risk.mjs';
@@ -38,7 +38,7 @@ import {
   currentContentHash, ensureRoundDir, findItem, findRound, readFileOrFail, refreshBaseRef, refreshTrustedDefault, requireState, reviewBaseRef, roundDir, setAsideRemedy, sha256, withRouteLock, withStateLock, writeFileAtomic, writeJson,
 } from '../lib/review-context.mjs';
 import { assertCurrentAttempt, finishAttempt, modelRefusalMessage, readRoute, startAttempt, substituteEligibility, superseded, writeFinalRoute } from '../lib/route-record.mjs';
-import { catchUpIsCertain, headMoved, modelNoteFor, routeConfigFor } from '../lib/review-round.mjs';
+import { certainFreeRound, headMoved, modelNoteFor, routeConfigFor } from '../lib/review-round.mjs';
 import { noteCodexAnswered, noteQuotaStop, recordCodexRun } from '../lib/codex-usage.mjs';
 import { floorOutput, judgeAndPublish } from '../lib/floor-proof.mjs';
 import { effortRan, proofEfforts, proveSubstituteRun,refuseTestOnlyFlags } from '../lib/substitute-proof.mjs';
@@ -114,11 +114,13 @@ export const meta = {
     '     malfunction (re-run the judge/arbiter, or ACCEPT), a loosened ACCEPT (only the owner\'s typed ruling loosens), an implemented item, and anything settled by a test, the judge, the arbiter or the owner',
     '  -> the ruling is published at once, under the review lock (published: true): the triage comment is updated as a compare-and-swap on the state\'s content (lib/review-publish.mjs). When GitHub cannot be reached the ruling stands locally (published: false, next = the retry, `pipeline comment --kind triage`); when the PR holds a state this copy did not publish or restore it is published: false, publishError: \'stale-publication\' (run `pipeline state show --pr N`, then redo); when the PR\'s triage comment was written by a newer pipeline it is published: false, publishError: \'newer-format\' (run `pipeline update`, then `pipeline comment --kind triage`). It writes review state format version 2 (a state already at a higher version keeps it)',
     'pipeline triage second-review --round R --ids ID[,ID…] --pr N [--repo DIR]',
-    '  -> {ok, round, verdicts:[{id, decision, confidence, reasoning, final}], forcedAccept:[ids], published, publishError?, next}; runs ONE Codex call (the trusted review.codex_model: the config at the fork point of the default branch, else the built-in default; effort high, read-only, fresh session) over a BLIND packet of the named items',
+    '  -> {ok, round, verdicts:[{id, decision, answered?, confidence, reasoning, final}], forcedAccept:[ids], published, publishError?, next}; runs ONE Codex call (the trusted review.codex_model: the config at the fork point of the default branch, else the built-in default; effort high, read-only, fresh session) over a BLIND packet of the named items',
     '     and stores its verdict in each item (item.secondReview), for claude-ruling to read. The packet is built from the review state and git alone: the original finding (id, bucket, category, title, file, line, detail, the reviewer\'s reasoning),',
     '     the test evidence the CLI recorded, the pinned head, the PR title and risk, fenced as untrusted text; never the judge\'s, the arbiter\'s or Claude\'s reason or decision. Codex is told to verify the claims in the code, read-only',
     '  -> only with owner_approval: chat; each id must be an item of round R that waits for a human (final.needsHuman) with a cause that is not a judge/arbiter malfunction, is not implemented, is not a round-limit deferral and has no second review yet: anything else refuses the whole call naming the id (exit 1, state untouched)',
     '     (ONE second review per item: a second call refuses). Codex ACCEPT sets the final ACCEPT at once (final.forcedBy second-review; fix it); a dismissal leaves the final as it was: at high confidence claude-ruling may dismiss it (the stricter of the two stands), below high only ACCEPT (or the owner\'s typed ruling) is possible',
+    '     One exception, Codex only (its packet with the regression-only bar also asks scope and effect; a substitute cannot read the merge base, so it is not asked and its answer may not hold them): the arbiter ruled FOLLOW-UP same-on-base at high confidence, only a change near the cited line contradicted it, the category is not security / data, and the second review says ACCEPT, high, same-on-base, false-refusal:',
+    '     nothing is forced, the verdict is stored as FOLLOW-UP (answered: ACCEPT), the item still waits and claude-ruling may record FOLLOW-UP. Only when the checkout is clean at the round\'s reviewed head, both when asked and when recorded (run it before the round\'s fixes are built); else ACCEPT is forced',
     '  -> the check runs under the review lock, Codex runs outside it, then the state is read again under the lock: nothing is recorded (exit 1) when HEAD moved, an item\'s final or finding text changed, or a verdict appeared meanwhile',
     '  -> exit 1 {ok:false, reason} for an answer that is not exactly one valid verdict per requested id (or no usable answer after Codex exited 0): nothing is stored, so run it again. exit 3 {ok:false, unavailable:true, reason: quota|auth|unavailable|error|github} when Codex or GitHub could not deliver: state untouched, the PR waits (review-loop.md rule 2)',
     '  -> the prompt and the raw answer are kept as .review/round-R/second-review-<first id>.md and .json; the result is published like a Claude ruling (published / publishError / next as for claude-ruling); it writes review state format version 2 (a state already at a higher version keeps it); env PIPELINE_CODEX_TIMEOUT_MS as for codex-review',
@@ -281,7 +283,7 @@ function settleHeadMoved(root, config, round, id, pr) {
   const code = (args) => changedPaths(args, root).filter((p) => !matchAny(p, globs));
   try {
     if (typeof round.toHead === 'string' && headSha({ cwd: root }) !== round.toHead) {
-      const moved = code([revParse(round.toHead, { cwd: root }), 'HEAD', '--']);
+      const moved = code(['--ignore-submodules=none', revParse(round.toHead, { cwd: root }), 'HEAD', '--']);
       if (moved.length > 0) return refusedSettle(id, round, pr, `production code changed after round ${round.n}'s reviewed head ${round.toHead.slice(0, 12)} (${moved.slice(0, 3).join(', ')})`);
     }
     const dirty = code(['HEAD', '--']);
@@ -628,12 +630,18 @@ function substituteNextStep({ substitute, pr }) {
     : `call ${substitute.agent} once on the prepared packet (${substitute.inputPath}), then ${apply}. ${call}`;
 }
 
+// The two structured fields of a scoped answer, as far as they were given (settleSecondReview reads them).
+const scopeFields = (e) => ({ ...(e.scope === undefined ? {} : { scope: e.scope }), ...(e.effect === undefined ? {} : { effect: e.effect }) });
+
 function secondReviewNext(verdicts) {
   const forced = verdicts.filter((v) => v.decision === 'ACCEPT').map((v) => v.id);
-  const high = verdicts.filter((v) => v.decision !== 'ACCEPT' && v.confidence === 'high').map((v) => v.id);
-  const low = verdicts.filter((v) => v.decision !== 'ACCEPT' && v.confidence !== 'high').map((v) => v.id);
+  const sameOnBase = verdicts.filter((v) => v.answered === 'ACCEPT').map((v) => v.id);
+  const dismissed = verdicts.filter((v) => v.decision !== 'ACCEPT' && v.answered === undefined);
+  const high = dismissed.filter((v) => v.confidence === 'high').map((v) => v.id);
+  const low = dismissed.filter((v) => v.confidence !== 'high').map((v) => v.id);
   return [
     forced.length > 0 ? `${forced.join(', ')}: Codex says ACCEPT, so it is ACCEPT now (Claude cannot loosen it): fix it` : null,
+    sameOnBase.length > 0 ? `${sameOnBase.join(', ')}: Codex says it is real but the same on base and only a false refusal, so it is not forced: claude-ruling may now record FOLLOW-UP` : null,
     high.length > 0 ? `${high.join(', ')}: Codex dismisses it at high confidence, so claude-ruling may now dismiss it (the stricter of the two decisions stands)` : null,
     low.length > 0 ? `${low.join(', ')}: Codex dismisses it only below high confidence, so claude-ruling can only ACCEPT it (or the owner's typed ruling decides)` : null,
   ].filter(Boolean).join('; ');
@@ -647,13 +655,18 @@ const substituteVerdictFields = ({ agent, route, proof, transcript }) => ({
 });
 
 // The output of a recorded second review, the same for Codex and for a substitute.
-function secondReviewOutput({ n, settled, published, publishNext, extra = {} }) {
-  const verdicts = settled.map((i) => ({ id: i.id, decision: i.secondReview.decision, confidence: i.secondReview.confidence, reasoning: i.secondReview.reasoning, final: i.final }));
+// `withheld`: ids whose same-on-base relief was lost because the checkout was not the reviewed one (one second review per item, so it is said, not retried).
+function secondReviewOutput({ n, settled, published, publishNext, withheld = [], extra = {} }) {
+  const verdicts = settled.map((i) => ({ id: i.id, decision: i.secondReview.decision, ...(i.secondReview.answered === undefined ? {} : { answered: i.secondReview.answered }), confidence: i.secondReview.confidence, reasoning: i.secondReview.reasoning, final: i.final }));
   return {
     exitCode: EXIT.OK,
     output: {
       ok: true, round: n, verdicts, forcedAccept: verdicts.filter((v) => v.decision === 'ACCEPT').map((v) => v.id), ...extra, ...published,
-      next: [secondReviewNext(verdicts), publishNext].filter(Boolean).join('. '),
+      next: [
+        secondReviewNext(verdicts),
+        withheld.length > 0 ? `${withheld.join(', ')}: the same-on-base relief was withheld because the checkout was not clean at the round's reviewed head (when asked or when recorded), so the ACCEPT is forced and must be fixed` : null,
+        publishNext,
+      ].filter(Boolean).join('. '),
     },
   };
 }
@@ -677,6 +690,15 @@ async function secondReview(rest, ctx) {
     return refuse('a second review is run only with owner_approval: chat in pipeline.yml; in label mode the owner clears needs-human by label');
   }
   const o = { cwd: root };
+  // #1815: the relief takes "same on base" from what the second reviewer read, so it counts only when that is the reviewed content: a clean checkout at the round's reviewed head, when the question
+  // is asked AND when the verdict is recorded. Otherwise (a git failure too) the verdict is recorded without `scope` / `effect`: an ACCEPT is forced. Nothing else about the second review changes.
+  const atReviewedHead = (round) => {
+    try {
+      return typeof round.toHead === 'string' && isClean(o, round.toHead);
+    } catch {
+      return false;
+    }
+  };
   refreshTrustedDefault(root, config); // the trusted model is read at the fork point from origin/<the remote's default branch>: best effort, a failed fetch keeps the cached ref
   const sub = routeConfigFor(root, config); // the stricter of the working tree's and the trusted base config's review.substitute
   const model = sub.codexModel; // the trusted model (the base config's, else the built-in default), never the working tree's (#389)
@@ -698,7 +720,7 @@ async function secondReview(rest, ctx) {
     const maxRisk = maxRiskOf(state);
     return {
       head: headSha(o), repo: state.repo, risk: state.risk, maxRisk, agent: secondReviewAgentFor(state, round), items: items.map(packetItem), snapshot: askedSnapshot(items),
-      fableRound: round.fableRequired === true && round.baseOnly !== true, trustedConfigSha: round.trustedConfigSha, forkPoint: round.forkPoint,
+      fableRound: round.fableRequired === true && round.baseOnly !== true, trustedConfigSha: round.trustedConfigSha, forkPoint: round.forkPoint, askedReviewed: atReviewedHead(round),
     };
   }, pr);
   if (asked.exitCode !== undefined) return asked;
@@ -712,7 +734,7 @@ async function secondReview(rest, ctx) {
     throw err;
   }
   // review.regression_only_paths of the round's pinned TRUSTED config (a Fable-lane round only), for the files the findings name: the second reviewer is told to say "same on base" or "regression"
-  // in its reasoning (its decision is unchanged). Anything unreadable: no section, the packet is byte-identical.
+  // in its reasoning and in two fields, `scope` and `effect` (its decision is unchanged). Anything unreadable: no section, the packet is byte-identical.
   let regressionOnly = null;
   if (asked.fableRound && typeof asked.trustedConfigSha === 'string' && typeof asked.forkPoint === 'string') {
     try {
@@ -721,14 +743,15 @@ async function secondReview(rest, ctx) {
       if (globs.length > 0) regressionOnly = { globs, forkPoint: asked.forkPoint };
     } catch { /* no section */ }
   }
-  const prompt = buildSecondReviewPrompt({ pr, title, risk: asked.risk, head: asked.head, items: asked.items, ...(regressionOnly === null ? {} : { regressionOnly }) });
+  const packet = { pr, title, risk: asked.risk, head: asked.head, items: asked.items };
+  const prompt = buildSecondReviewPrompt({ ...packet, regressionOnly });
   const promptBytes = Buffer.from(prompt, 'utf8');
   const inputDigest = createHash('sha256').update(promptBytes).digest('hex');
   const dir = ensureRoundDir(root, n);
   const outPath = path.join(dir, `second-review-${ids[0]}.json`);
   let args;
   try {
-    args = buildCodexArgs({ cwd: root, model, effort: SECOND_REVIEW_EFFORT, schemaPath: SECOND_REVIEW_SCHEMA_PATH, outPath });
+    args = buildCodexArgs({ cwd: root, model, effort: SECOND_REVIEW_EFFORT, schemaPath: regressionOnly === null ? SECOND_REVIEW_SCHEMA_PATH : SECOND_REVIEW_SCOPED_SCHEMA_PATH, outPath });
   } catch (err) {
     throw new UsageError(`${err.message}; the model comes from review.codex_model of the pipeline.yml at ${dflt}'s fork point: fix it on ${dflt}, then bring that fix into this branch`);
   }
@@ -785,7 +808,8 @@ async function secondReview(rest, ctx) {
     let substitute = verdict;
     if (verdict.eligible) {
       const prepared = await withStateLock(root, ctx, () => prepareSecondAttempt({
-        root, round: n, packetId, ids, agent: asked.agent, prompt, head: asked.head, minWaitMinutes: sub.minWaitMinutes, env: ctx.env ?? process.env,
+        // (no Regression-only bar: the substitute cannot read the merge base, so it is asked for no comparison and its route never gets that relief, #1815)
+        root, round: n, packetId, ids, agent: asked.agent, prompt: buildSecondReviewPrompt(packet), head: asked.head, minWaitMinutes: sub.minWaitMinutes, env: ctx.env ?? process.env,
         ...(modelStopProven ? { evidence: 'model', model } : { evidence: 'quota', resetText: ran.quota.resetText, resetAt: ran.quota.resetAt }),
       }), pr);
       substitute = prepared.ok
@@ -811,7 +835,7 @@ async function secondReview(rest, ctx) {
     await failAttempt({ evidence: 'none', outcome: 'failed', reason: 'malformed', detail: err.message });
     return refuse(`no usable Codex answer: ${err.message}; nothing was recorded, run second-review again`);
   }
-  const checked = validateSecondReview(answer, ids);
+  const checked = validateSecondReview(answer, ids, { scoped: regressionOnly !== null });
   if (!checked.ok) {
     await failAttempt({ evidence: 'none', outcome: 'failed', reason: 'malformed', detail: checked.errors.join('; ') });
     return refuse(`the Codex answer is not one valid verdict per item: ${checked.errors.join('; ')}; nothing was recorded, run second-review again`, { errors: checked.errors });
@@ -833,14 +857,20 @@ async function secondReview(rest, ctx) {
     if (now.digest !== asked.snapshot.digest) return refuse('a finding changed while Codex was reviewing; nothing was recorded, run second-review again');
     if (now.finals !== asked.snapshot.finals) return refuse('an item\'s final changed while Codex was reviewing; nothing was recorded, run second-review again');
     // Still this attempt (a newer one for the same packet replaced it: exit 2, nothing written)? The compare and the final write hold the route lock together (review, then route; R1-B2).
+    const withheld = [];
     const { saved, settled } = await withRouteLock(root, pr, ctx, () => {
       const pending = assertCurrentAttempt(root, n, attempt.attemptId, routeFile);
       seedBaseline({ ctx, root, pr, state });
       const ranAt = new Date().toISOString();
       const byId = new Map(answer.items.map((e) => [e.id, e]));
+      const readReviewed = asked.head === round.toHead && asked.askedReviewed && atReviewedHead(round); // (asked.head: the commit the prompt pinned, so the comparison was about the reviewed one whatever HEAD did meanwhile)
       const settled = items.map((item) => {
         const e = byId.get(item.id);
-        return settleSecondReview(item, { decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), model, effort: SECOND_REVIEW_EFFORT, inputDigest, ranAt });
+        const settle = (scope) => settleSecondReview(item, { decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), ...scope, model, effort: SECOND_REVIEW_EFFORT, inputDigest, ranAt });
+        const relieved = settle(scopeFields(e));
+        if (readReviewed) return relieved;
+        if (relieved.secondReview.answered === 'ACCEPT') withheld.push(item.id);
+        return settle({});
       });
       // Format version 2 at least: an older pipeline must not read a state that holds a second-review verdict (state.mjs SUPPORTED_STATE_VERSION); a higher version stays.
       const saved = withStateVersion(updateItems(state, n, settled), STATE_VERSION_CLAUDE);
@@ -849,7 +879,7 @@ async function secondReview(rest, ctx) {
       return { saved, settled };
     });
     const { next: publishNext, ...published } = publishRuling({ ctx, root, pr, state: saved });
-    return secondReviewOutput({ n, settled, published, publishNext, ...(modelNote === undefined ? {} : { extra: { modelNote } }) });
+    return secondReviewOutput({ n, settled, published, publishNext, withheld, ...(modelNote === undefined ? {} : { extra: { modelNote } }) });
   }, pr);
   // Codex answered: the PR is no longer waiting for it and its last outage is over (best effort, as after a first review).
   if (recorded.exitCode !== EXIT.OK) return recorded;
@@ -1016,7 +1046,9 @@ const contentOfState = (state) => (ids) => {
 const known = (list, x, fallback) => (list.includes(x) ? x : fallback);
 function summaryRow(i) {
   const waits = i.final?.needsHuman === true ? ` · waits: ${needsHumanCause(i)}` : '';
-  const second = i.secondReview !== null && typeof i.secondReview === 'object' ? ` · second review: ${known(DECISIONS, i.secondReview.decision, 'unknown')} (${known(CONFIDENCES, i.secondReview.confidence, 'unknown')})` : '';
+  // (#1815: an ACCEPT counted as a deferral says so: a plain FOLLOW-UP would contradict the dialog's "the second review said ACCEPT" warning)
+  const said = (sr) => (sr.answered === 'ACCEPT' ? 'ACCEPT, same on base, counted as FOLLOW-UP' : known(DECISIONS, sr.decision, 'unknown'));
+  const second = i.secondReview !== null && typeof i.secondReview === 'object' ? ` · second review: ${said(i.secondReview)} (${known(CONFIDENCES, i.secondReview.confidence, 'unknown')})` : '';
   return `${i.id} · ${known(BUCKETS, i.bucket, 'other')} · ${known(CATEGORIES, i.category, 'other')} · ${oneLine(i.title)}${i.file ? ` · ${oneLine(i.file)}${i.line ? `:${i.line}` : ''}` : ''}${isDeferrableAccept(i) || isOwnerDeferral(i) ? ` · ${deferNote(i, { id: false })}` : ''}${waits}${second}`;
 }
 const oneLine = (x) => String(x ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
@@ -1228,7 +1260,10 @@ async function roundRequest(rest, ctx) {
       warnings.push(`the next-round prediction could not be computed (${asciiLine(err?.message, 160)})`);
     }
     // Only when admission would see it the same way (the real base branch, no escalation, the published decisions): otherwise the round may be a counted one, and the ask stays (its prediction line is worded as conditional).
-    if ((nextRound?.catchUp === true || nextRound?.testOnly === true) && await catchUpIsCertain({ root, config, gh, pr, state, head, testOnly: nextRound.catchUp !== true })) return refuse(`round ${n} is a ${nextRound.catchUp === true ? 'catch-up' : 'free test-only'} round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
+    // Asked whatever was predicted, a failed prediction included (#1708): on a PR that targets another branch admission may give the free test-only round where the prediction saw none.
+    const predicted = nextRound?.catchUp === true ? 'catch-up' : nextRound?.testOnly === true ? 'test-only' : null;
+    const free = await certainFreeRound({ root, config, gh, pr, state, head, predicted });
+    if (free !== null) return refuse(`round ${n} is a ${free === 'catch-up' ? 'catch-up' : 'free test-only'} round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
     const line = `🔁 Extra review round needed #${pr}: round ${k} · head ${head.slice(0, 12)} · repo ${slug}`;
     let shown = {};
     let longReview = null; // counted round 6 or later: the last rounds' findings and the blocking-loop flag (round-ask.mjs#longReviewOf)

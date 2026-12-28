@@ -64,7 +64,7 @@ export function withFlag(command, flag, steps) {
 // Paths of `git diff -M --name-status -z from..to`, a rename counted on BOTH sides (moving a file out of a mapped
 // directory is as relevant as moving one in). In first-seen order, no repeats.
 export function changedPaths(from, to, o) {
-  const out = git(['diff', '-M', '--name-status', '-z', '--no-color', '--no-ext-diff', `${from}..${to}`], o);
+  const out = git(['diff', '-M', '--name-status', '-z', '--no-color', '--no-ext-diff', '--ignore-submodules=none', `${from}..${to}`], o);
   const parts = out.split('\0');
   const paths = new Set();
   for (let i = 0; i < parts.length; ) {
