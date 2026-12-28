@@ -3445,7 +3445,11 @@ test('#1792 a command folder only known at run time may be any folder above a li
     'env -C "$X" mv /tmp/x/memory-sync.sh .setup/', 'env -C "$X" cp -a /tmp/t/. .setup/', 'env -C "$X" cp /tmp/x/memory-sync.sh .setup/', 'env -C "$X" cp -r /tmp/x/.setup .',
     'env -C "$X" rsync -a /tmp/t/ .setup/', 'env -C "$X" rsync -a --delete /tmp/t/ .setup/', 'env -C "$X" rm -rf pipeline', 'env -C "$X" cp /tmp/x.mjs pipeline/hooks/guard-git.mjs',
     'git -C "$X" rm "$F"', 'git -C "$X" rm memory-sync.sh', 'git -C "$X" mv memory-sync.sh x', 'env -C "$X" rsync -a /tmp/t/ pipeline/', 'env -C "$X" rsync -a --delete /tmp/t/ pipeline',
+    'X=; env -C "$D" rsync -a --exclude "$X" /tmp/src pipeline', 'env -C "$X" rsync -a --remove-source-files pipeline/ /tmp/backup/',
+    'env -C "$X" rsync -a /tmp/pipeline .', 'env -C "$X" rsync -a host:/tmp/pipeline .',
   ], [
+    // #1823: --delete alone clears only the destination. #1826: a named source lands as DEST/basename, a trailing slash or a preview lands none
+    'env -C "$X" rsync -a --delete pipeline/ /tmp/backup/', 'env -C "$X" rsync -a /tmp/t .', 'env -C "$X" rsync -a /tmp/pipeline/ out', 'env -C "$X" rsync -an /tmp/pipeline .',
     'git -C "$X" status', 'git -C "$X" rm notes.md', 'git -C "$X" rm -r scripts', 'git -C "$X" mv a b', 'git -C "$X" rm -r --cached .setup', 'git -C "$X" add .setup',
     'env -C "$X" rm -r dist', 'env -C "$X" cp a b', 'env -C "$X" mv a b', 'env -C "$X" ls .setup', 'env -C "$X" rsync -a --delete /tmp/t/ out/', 'env -C "$X" node scripts/build.mjs', 'env -C "$X" npm run pipeline',
     'env -C "$X" rsync -a /tmp/t/ out/', 'env -C "$X" rsync -an /tmp/t/ out/',
@@ -3495,6 +3499,8 @@ test("#1796 git rm and git mv read their paths in the work tree the repository's
     [`git config core.worktree && ${rm}`, `git config --get core.worktree; ${rm}`, `git config --unset core.worktree; ${rm}`, `git config user.name x; ${rm}`]);
   // a sure preview is not read in the trees only this reading adds
   check('preview', own(tree(M)), ['git rm -n --no-dry-run -r .setup', rm, 'git rm -r "$F" .setup', `git --work-tree=${M} rm -n -r .setup`, 'git -C "$X" rm -n -r .setup'], ['git rm -n -r .setup', 'git rm -rn .setup', 'git mv --dry-run .setup x', 'git -C "$X" status']);
+  // #1824: words after `--` are paths, so none of them switches a preview off (or on)
+  check('preview paths', own(tree(M)), ['DIR=.setup; git rm -n -r "$DIR"', 'git rm -r -- .setup', 'git rm -r -- -n .setup'], ['DIR=.setup; git rm -n -r -- "$DIR"']);
   // a long run of blanks in the value is judged at once (one warm-up call first)
   bash(rm, own(tree(M)));
   const blanks = own(tree(`${' '.repeat(200000)}x\\`));
