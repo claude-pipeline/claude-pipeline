@@ -291,9 +291,9 @@ export function xxdOperands(args) {
   }
   return args.slice(i);
 }
-// Whether an argument is certainly ONE word of the run command: no `{` (the parser leaves a range like `{1..2}` as it is), and either written literally or with nothing that expands (a plain `~/x` is not in
-// litWords). Quoting proves nothing: `""$F`, "${(f)F}" and "$@" may be several words. An exact operand reading stands only when every word passes; else a cruder count must pass too.
-export const oneWord = (cmd, w) => !w.includes('{') && (cmd.litWords?.has(w) === true || !/[$`*?[(^<]|.[#~]/.test(w));
+// Whether an argument is plain text (a leading `~/` is), so certainly ONE word of the run command. Anything else, quoted or not, may be several (`""$F`, "$@", `{1..2}`, a wildcard beside a quoted folder):
+// xxd and json.tool, whose second operand is the output, are read-only only when every word passes.
+export const plainWord = (w) => !/[$`*?[(^<{]|.[#~]/.test(w);
 // `file` as read from inside `dir`; an absolute, `~`, drive or run-time-led name may be a place of its own and is left as it is
 const underDir = (dir, file) => (dir && !/^(?:[/\\~$`]|[A-Za-z]:)/.test(file) ? `${dir.replace(/\/+$/, '')}/${file}` : file);
 // `name` as read from each of `froms`: a run-time-led name may be relative to one or a place of its own, so both readings are kept (one more per name, never double)
@@ -1175,10 +1175,7 @@ function isPure(cmd, name, lineEnv = {}, io = {}) {
   if (name === 'sed' || name === 'gsed') return !args.some((a) => sedInPlaceArg(a) || OUTPUT_LONG.test(a)) && !sedArgsUnsafe(args);
   if (AWK_NAMES.has(name)) return awkArgsPure(args, { ...cmd.env, ...lineEnv }, io.readProgram);
   if (name === 'find') return !args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(a));
-  if (name === 'xxd') { // (a word that may be several: every word that is no option counts as a file too, and one with no quoting at all is never read-only)
-    const ops = xxdOperands(args), open = args.filter((w) => !oneWord(cmd, w));
-    return !args.includes('-r') && (ops.length <= 1 || ops[1] === '-') && (!open.length || (args.filter((a) => !a.startsWith('-')).length <= 1 && open.every((w) => cmd.quotedWords?.has(w))));
-  }
+  if (name === 'xxd') { const ops = xxdOperands(args); return !args.includes('-r') && args.every(plainWord) && (ops.length <= 1 || ops[1] === '-'); }
   if (name === 'uniq') { const { pos, bad } = getoptStrict(args, UNIQ_OPTIONS); return !bad && pos.length <= 1; }
   if (name === 'sort') return sortArgsPure(args);
   if (name === 'rg') return !args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a)) && !args.some((a) => OUTPUT_LONG.test(a));
