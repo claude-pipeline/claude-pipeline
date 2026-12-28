@@ -2602,11 +2602,12 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
       'rsync -a -{e..e} -n /tmp/x/ ~/', 'rsync -a [-]e -n /tmp/x/ ~/', 'rsync -a --delete -{e..e} -n /tmp/x ~/', 'rsync -a --delete [-]e -n /tmp/x ~/', // (#1800 #1799)
       'rsync -a -{e} -n /tmp/x/ ~/', 'rsync -a --exclude -{d..e} -n /tmp/x/ ~/', 'rsync -a "-"{e..e} -n /tmp/x/ ~/',
       'rsync -a --exclude *.tmp --exclude --exclude -n /tmp/x/ ~/', 'rsync -a --exclude * -v -n /tmp/x/ ~/', 'rsync -a --exclude *.a --exclude *.b -v -n /tmp/x/ ~/', // (#1794)
+      'rsync -a **/-e -n /tmp/x/ ~/', 'rsync -a **/* -n /tmp/x/ ~/', 'rsync -a --exclude **/* -v -n /tmp/x/ ~/', 'rsync -a --exclude **/-e -v -n /tmp/x/ ~/', // (`**` can match no folder: the word may become `-e`)
       'rsync -a --delay-updates /tmp/backup/subdir/.. ~/', 'rsync -a /tmp/backup/subdir/.. ~/', // (a `..` source is the parent folder's contents)
     ]) assert.equal(home(cmd, cwd), 'deny', `${cmd} (${cwd})`);
     for (const cmd of [
       ...['\'*.tmp\'', '"*.tmp"', '\\*.tmp', '"$D/*.tmp"'].map(run), 'rsync -a --exclude=\'*.tmp\' -n /tmp/x/ ~/', 'rsync -a --exclude=*.tmp -n /tmp/x/ ~/', 'rsync -a -n --exclude *.tmp /tmp/x/ ~/',
-      'rsync -a /tmp/*/ -n ~/', 'rsync -a */ -n ~/', 'rsync -a --backup-dir ~/old -n /tmp/x/ ~/', 'rsync -a --delete --exclude \'*.tmp\' -n /tmp/x ~/',
+      'rsync -a /tmp/*/ -n ~/', 'rsync -a */ -n ~/', 'rsync -a **/*.txt -n ~/', 'rsync -a --backup-dir ~/old -n /tmp/x/ ~/', 'rsync -a --delete --exclude \'*.tmp\' -n /tmp/x ~/',
       'rsync -a /tmp/{a..c}/ -n ~/', 'rsync -a *.txt -n ~/', 'S=/tmp/x; rsync -a --exclude \'*.{a,b}\' -n "${S}/" ~/', 'rsync -a -n -{e..e} /tmp/x/ ~/', // (#1800: no option that takes the -n)
       'rsync -a --delete ~/notes/*.md -n ~/', 'rsync -a ~/x/{1..3} -n ~/', 'rsync -a --exclude={1..3} -n /tmp/x/ ~/',
       'rsync -a --exclude-from /tmp/filters/*.lst -v -n /tmp/src/ ~/', 'rsync -a --exclude *.tmp -v -n /tmp/x/ ~/', 'rsync -a --delete --exclude *.tmp -v -n /tmp/x ~/', // (#1794)

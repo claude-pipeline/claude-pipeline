@@ -3964,10 +3964,10 @@ const mayHoldBraces = (raw) => {
   return at >= 0 && /,|\.\./.test(text.slice(at));
 };
 // #1800: every expansion of a word that starts with a plain character stays no option (`/tmp/*/`, `/tmp/{a..c}/`, `~/x/*`), and one that starts with `--name=` takes no next word; nor does a glob of plain characters with a literal `.` (`*.txt`: a match that starts
-// with a dash holds the `.`, so it is an attached value or a usage error and takes no next word) or `/` (#1822: `*/`, a match keeps the slash). A word with a `(` is never one of these: a zsh qualifier
+// with a dash holds the `.`, so it is an attached value or a usage error and takes no next word) or `/` (#1822: `*/`, a match keeps the slash; not with `**`, which can match no folder: `**/-e` may become `-e`). A word with a `(` is never one of these: a zsh qualifier
 // adds words (`(^P:-e:)`) or drops the folder part (`(:t)`)
 const SURE_START = /^(?!.*\()(?:~\/|--[\w-]+=|[\w./](?!#))/s;
-const DOTTED_GLOB = /^(?!-)(?=[^./]*[./])[\w./*?-]+$/;
+const DOTTED_GLOB = /^(?!-)(?:(?=[^.]*\.)|(?!.*\*\*)(?=[^/]*\/))[\w./*?-]+$/;
 const harmlessGlob = (t) => SURE_START.test(t) || DOTTED_GLOB.test(t);
 // #1799: a brace sequence or one-item brace (`{e..e}`; zsh's BRACE_CCL `{e}`). A comma list is already expanded by the parser, a bare `{}` is a placeholder, `${NAME}` is no brace.
 const BRACE_GROUP = /\{[^,{}]+\}/;
