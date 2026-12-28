@@ -691,3 +691,4 @@ full record.
 - 2026-12-28 · #1855 · Guard: six fixes for hidden copy targets, linked folders, dry-run syncs and issue commands with two repositories (#1839 #1838 #1812 #1597 #1807) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 321 runs (124 high)
 - 2026-12-28 · #1883 · Merge list: a set-aside finding on a sensitive file that Claude files for later is shown to the owner (#1842) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 329 runs (125 high)
 - 2026-12-28 · #1855 · Guard: six fixes for hidden copy targets, linked folders, dry-run syncs and issue commands with two repositories (#1839 #1838 #1812 #1597 #1807) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 331 runs (125 high)
+- 2026-12-28 · #1876 · Guard: three harmless Git commands are no longer refused (#1851 #1852 #1853) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 342 runs (128 high)
