@@ -7,7 +7,7 @@ import {
   applyClaudeRuling, applyRulings, claudeRulingRows, fableFindingItems, reviewEligibilityProblems, roundOutcome, rulingRecommendationRefusal, rulingsBlock, SCOPE_CONTRADICTED_REASON, rulingsDigest, rulingsInventory, sameOnBaseRows, settleSecondReview, validateRulings,
   validateSecondReview,
 } from '../pipeline/lib/triage.mjs';
-import { requiredStateVersion, STATE_VERSION_SAME_ON_BASE } from '../pipeline/lib/state.mjs';
+import { requiredStateVersion, STATE_VERSION_SAME_ON_BASE, STATE_VERSION_SAME_ON_BASE_OPEN } from '../pipeline/lib/state.mjs';
 import { rulingsBlockDigest } from '../pipeline/hooks/lib/owner-go.mjs';
 
 const GLOBS = ['pipeline/hooks/**', 'docs/**'];
@@ -409,8 +409,10 @@ test('#1842 parked on low confidence: not listed or held while it waits for a hu
     assert.equal(parkedItem.final.needsHuman, true, what);
     assert.deepEqual(listed(parkedItem), [], `${what}: still waiting`);
     assert.doesNotMatch(unfiled(parkedItem), /without a filed issue/, what);
-    assert.equal(requiredStateVersion(stateOf([parkedItem])), STATE_VERSION_SAME_ON_BASE, `${what}: an older pipeline must not read the mark`);
-    assert.deepEqual(listed(claudeRules(parkedItem, 'FOLLOW-UP')), ['by claude'], what);
+    assert.equal(requiredStateVersion(stateOf([parkedItem])), STATE_VERSION_SAME_ON_BASE_OPEN, `${what}: an older pipeline must not rule it and drop the mark`);
+    const ruled = claudeRules(parkedItem, 'FOLLOW-UP');
+    assert.deepEqual(listed(ruled), ['by claude'], what);
+    assert.equal(requiredStateVersion(stateOf([ruled])), STATE_VERSION_SAME_ON_BASE_OPEN, `${what}: an older pipeline must not re-rule it and drop the mark`);
   }
   const outside = claudeRules(low({ file: 'src/outside.mjs' }), 'FOLLOW-UP');
   assert.equal(outside.final.sameOnBase, undefined);

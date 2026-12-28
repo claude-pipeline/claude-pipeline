@@ -170,13 +170,13 @@ test('apply: a same-on-base ruling on a line the PR itself adds is never waived;
 });
 
 // F4. Failure caught: new code in a file the PR adds, ruled "same as base" (the base never held it), merged without a human.
-test('F4 apply: the same ruling on a file the PR ADDS, without the scope, or on a file outside the globs still waits for a human; a parked one on a listed file holds the mark, so the state is version 9', (t) => {
+test('F4 apply: the same ruling on a file the PR ADDS, without the scope, or on a file outside the globs still waits for a human; a parked one on a listed file holds the mark, so the state is version 18', (t) => {
   const w = world(t, { baseYml: yml('[src/**]', '[src/**]') });
   const needed = w.round1();
   assertExit(w.apply(needed, { rulings: [], findings: [finding({ file: 'src/new.js', line: 1 }), finding({ scope: undefined }), finding({ file: 'lib/x.js' })] }), 0);
   const s = w.state();
   assert.deepEqual(s.rounds[0].items.map((i) => [i.final.needsHuman, i.final.cause, i.final.sameOnBase]), [[true, 'security-dismissal', 'src/**'], [true, 'security-dismissal', 'src/**'], [true, 'security-dismissal', undefined]]);
-  assert.equal(s.version, 9);
+  assert.equal(s.version, 18);
 });
 
 // R6-F1. Failure caught: the arbiter's own finding, filed as SUGGESTION as the bar section instructs, ruled "same on base" on a line the PR adds or in a file it adds, stored as same-on-base with no human.
@@ -283,7 +283,7 @@ test('second-review: a finding parked because its line is near a change, answere
   assert.equal(ruled.json.final.decision, 'FOLLOW-UP');
   // #1842: Claude's dismissal of a parked finding on a listed path reaches the owner's merge inventory and is held until filed
   const after = w.state();
-  assert.equal(after.version, 9);
+  assert.equal(after.version, 18);
   assert.deepEqual(rulingsInventory(after).rows.map((row) => row.split(' · ')[4]), ['by claude+codex']);
   assert.match(reviewEligibilityProblems(after).join(';'), /same-on-base follow-up\(s\) without a filed issue: R1-F1/);
   assert.match(triageComment(w.state()), /ACCEPT, same on base, counted as FOLLOW-UP, high/, 'the comment says what the second review answered');

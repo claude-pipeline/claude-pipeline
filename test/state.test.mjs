@@ -24,6 +24,7 @@ import {
   STATE_VERSION_OPUS_REVIEWER,
   STATE_VERSION_BASE_MERGE,
   STATE_VERSION_TEST_ONLY,
+  STATE_VERSION_SAME_ON_BASE_OPEN,
   STATE_VERSION_CATCH_UP,
   stateNeedsConflictVersion,
   STATE_VERSION_POST_MAX,
@@ -590,7 +591,7 @@ test('N1/F4: stateNeedsOutOfModelVersion is true only when a final carries outOf
   assert.equal(stateNeedsOutOfModelVersion(marked), true);
   const bumped = withStateVersion(marked, STATE_VERSION_OUT_OF_MODEL);
   assert.equal(bumped.version, STATE_VERSION_OUT_OF_MODEL);
-  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_TEST_ONLY);
+  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_SAME_ON_BASE_OPEN);
   assert.ok(STATE_VERSION_OUT_OF_MODEL > STATE_VERSION_SUBSTITUTE, 'above the substitute version an installation from before this change supports');
   assert.equal(stateNeedsOutOfModelVersion({ rounds: [{ items: [{ final: { outOfModel: '' } }] }] }), false, 'an empty marker is no marker');
   assert.equal(stateNeedsOutOfModelVersion(null), false);
@@ -807,6 +808,28 @@ test('A2 (regression-only): version 9 ONLY when a final carries sameOnBase (also
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Failure caught (#1842): a pipeline of version 17 loads a marked final it may still rule (parked for a human, or Claude's own), its claude-ruling rebuilds `final` without sameOnBase, and the dismissal drops off the owner's merge list.
+test('open same-on-base mark (#1842): version 18 ONLY when the marked final is parked or Claude-ruled (a cached copy too); a settled arbiter mark stays at 9; a CLI supporting 17 refuses 18', () => {
+  const plain = sampleState();
+  const marked = (extra) => updateItems(plain, 1, [it('R1-S1', { bucket: 'SUGGESTION', final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: false, reason: 'r', sameOnBase: 'src/**', ...extra } })]);
+  const claude = { ruledAt: 't', cause: 'low-confidence', critical: false };
+  const open = { parked: marked({ needsHuman: true }), 'by claude': marked({ by: 'claude', claude }), cached: marked({ by: 'cache', claude }) };
+  // A fixture of the reader before this change: state.mjs#newerThanSupported with SUPPORTED_STATE_VERSION 17.
+  const refusesAt17 = (state) => Number.isFinite(state.version) && state.version > 17;
+  for (const [what, state] of Object.entries(open)) {
+    assert.equal(state.version, 18, what);
+    assert.equal(refusesAt17(state), true, what);
+    assert.equal(decodeFromComment(encodeForComment({ ...state, version: 1 })).version, 18, `${what}: a stale writer is lifted back`);
+  }
+  assert.equal(marked({}).version, STATE_VERSION_SAME_ON_BASE, 'a settled arbiter mark stays at 9');
+  assert.equal(refusesAt17(marked({})), false);
+  assert.equal(marked({ by: 'claude', claude, sameOnBase: undefined }).version, 1, 'a Claude ruling without the mark is not lifted by it');
+  assert.equal(marked({ needsHuman: true, sameOnBase: '' }).version, 1, 'an empty mark is no mark');
+  assert.ok(STATE_VERSION_SAME_ON_BASE_OPEN > STATE_VERSION_TEST_ONLY);
+  const testOnly = { ...open.parked, rounds: open.parked.rounds.map((r) => ({ ...r, testOnly: true })) };
+  assert.equal(requiredStateVersion(testOnly), 18, '18 wins over 17');
 });
 
 // Failure caught: a round that carries the new `resolutionIneligible` key (or an older one without it) fails to load or loses the key when the state is saved again.
