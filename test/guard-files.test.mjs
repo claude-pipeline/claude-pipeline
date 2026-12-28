@@ -3103,6 +3103,13 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a "h:my\\ notes.txt" ~/', // an escaped blank in an everyday copy into home
     'cp "a:report.txt memory-sync.sh" .setup/', // (to cp, one file name)
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1813: failure caught = the other machine's shell drops quotes and escapes, splits and expands nested braces, so a protected folder's name spelled with them landed in home
+  for (const cmd of [
+    `rsync -a "h:'.claude'" ~/`, `rsync -a "h:.cl''aude" ~/`, "rsync -a 'h:.cl\\aude' ~/", "rsync -a 'h:a\\\\ .claude' ~/", 'X="notes .claude"; rsync -a "h:$X" ~/',
+    'rsync -a "h:{notes,{x,.claude}}" ~/', "rsync -a 'h:{my\\ notes,.claude}' ~/",
+    `rsync -a "h:'.claude" ~/`, 'rsync -a "h:{1..100}.txt" ~/', "rsync -a 'h:$D/notes' ~/", // (an unbalanced quote, more names than are read, a name only the other side knows)
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [`rsync -a "h:'my notes.txt'" ~/`, 'rsync -a h:report.txt ~/', 'rsync -a "h:{a,b}.txt" ~/', 'X="report.txt"; rsync -a "h:$X" ~/']) assert.equal(bash(cmd, fake), 'allow', cmd);
   // the same name in the plain protected-path check: a link target directly in home has no holder folder
   const inHome = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? '/home/u/memory-sync.sh' : null) };
   assert.equal(bash('rsync -a backup:memory-sync.sh ~/', inHome), 'deny');
