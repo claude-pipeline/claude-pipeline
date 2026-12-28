@@ -2543,34 +2543,51 @@ function gitDirConfigs(gitdir, mayBeLinked, ctx) {
 }
 // (a worktree key anywhere, with or without a value and past any whitespace git skips (isspace: also \f \v \r), an include of another file, or a file that cannot be read: the root may be elsewhere)
 const mayMoveRoot = (texts) => texts.some((x) => typeof x !== 'string') || texts.some((x) => /(?:^|\])\s*worktree(?:config)?\s*(?:=|$)/mi.test(x) || /^\s*\[\s*include/mi.test(x));
-// The repo root a `.git` walk finds from `start` (a directory or a file): a directory; undefined when none is found; null when the repository's own configuration may move the root (core.worktree, an include)
-function gitRootFrom(start, ctx) {
-  const sub = (x) => x ?? '';
+// The walk git does from `start` for its repository: { root, gitdir, linked }; { gitdir, linked } for a folder that is itself a git directory; null for a `.git` file that names none; undefined when there is none
+function findRepo(start, ctx) {
   for (let d = start, n = 0; n < 64; n++) {
     const dotgit = pathsFor().join(d, '.git');
     if (ctx.api.existsSync(dotgit)) {
       const text = ctx.readText(dotgit);
-      let gitdir = dotgit; // (a directory)
-      if (typeof text === 'string') {
-        const g = /^gitdir:\s*(.+?)\s*$/m.exec(text);
-        if (!g) return null;
-        gitdir = posix.resolve(d, toPosix(g[1]));
-      }
-      const texts = gitDirConfigs(gitdir, typeof text === 'string', ctx);
-      // (the user's and the XDG config count too)
-      const xdg = ctx.env.XDG_CONFIG_HOME && isAbs(toPosix(ctx.env.XDG_CONFIG_HOME)) ? toPosix(ctx.env.XDG_CONFIG_HOME) : pathsFor().join(ctx.homePosix, '.config');
-      const users = [pathsFor().join(ctx.homePosix, '.gitconfig'), pathsFor().join(xdg, 'git/config')];
-      for (const q of users) if (ctx.api.existsSync(q)) texts.push(ctx.readText(q));
-      if (mayMoveRoot(texts)) return null;
-      return d;
+      if (typeof text !== 'string') return { root: d, gitdir: dotgit, linked: false }; // (a directory)
+      const g = /^gitdir:\s*(.+?)\s*$/m.exec(text);
+      return g ? { root: d, gitdir: posix.resolve(d, toPosix(g[1])), linked: true } : null;
     }
-    // (R1-F3: git also finds a repository when the directory is itself a git directory, and honours its core.worktree: a walk that meets one reads the root as unknown)
-    if (['HEAD', 'objects', 'refs'].every((n) => ctx.api.existsSync(pathsFor().join(d, n)))) return null; // (#373: all three, as git's own check: a case-insensitive disk finds `head` for HEAD, which alone would make an ordinary folder read as a git directory)
+    if (['HEAD', 'objects', 'refs'].every((n) => ctx.api.existsSync(pathsFor().join(d, n)))) return { gitdir: d, linked: true }; // (#373: all three, as git's own check: a case-insensitive disk finds `head` for HEAD, which alone would make an ordinary folder read as a git directory)
     const up = pathsFor().dirname(d);
     if (up === d) break;
     d = up;
   }
   return undefined;
+}
+// The repo root a `.git` walk finds from `start` (a directory or a file): a directory; undefined when none is found; null when the repository's own configuration may move the root (core.worktree, an include)
+function gitRootFrom(start, ctx) {
+  const repo = findRepo(start, ctx);
+  if (repo === undefined) return undefined;
+  // (R1-F3: git also finds a repository when the directory is itself a git directory, and honours its core.worktree: a walk that meets one reads the root as unknown)
+  if (!repo?.root) return null;
+  const texts = gitDirConfigs(repo.gitdir, repo.linked, ctx);
+  // (the user's and the XDG config count too)
+  const xdg = ctx.env.XDG_CONFIG_HOME && isAbs(toPosix(ctx.env.XDG_CONFIG_HOME)) ? toPosix(ctx.env.XDG_CONFIG_HOME) : pathsFor().join(ctx.homePosix, '.config');
+  const users = [pathsFor().join(ctx.homePosix, '.gitconfig'), pathsFor().join(xdg, 'git/config')];
+  for (const q of users) if (ctx.api.existsSync(q)) texts.push(ctx.readText(q));
+  return mayMoveRoot(texts) ? null : repo.root;
+}
+// #1796: with no git directory or work tree named, git still takes the tree from the repository's own config (core.worktree, relative to the git directory; an include or the user's config moves nothing).
+// The folders its values name; null when one is no plain literal. A config that cannot be read names none: every plain `git rm` comes here.
+function configWorkTrees(start, ctx) {
+  const repo = findRepo(start, ctx);
+  if (!repo) return [];
+  const out = [];
+  for (const line of gitDirConfigs(repo.gitdir, repo.linked, ctx).flatMap((t) => (typeof t === 'string' ? t.split('\n') : []))) {
+    const kv = /(?:^|\])\s*worktree\s*(?:=(.*))?$/is.exec(line);
+    if (!kv) continue;
+    const plain = /^\s*(?:"([^"\\]*)"|([^"\\#;]*?))\s*$/.exec(kv[1] ?? '');
+    const value = plain?.[1] ?? plain?.[2];
+    if (!value || value.startsWith('~')) return null;
+    out.push(isAbs(value) ? pathsFor().normalize(value) : pathsFor().join(repo.gitdir, value));
+  }
+  return out;
 }
 function modelledCd(t, cmds, idx, ctx) {
   if (/(?:^|\/)\.\.(?:\/|$)/.test(t)) return null; // (a suffix that climbs is not modelled)
@@ -8205,8 +8222,8 @@ function evaluateBashForFilesFrame(command, opts) {
     return m.pathHit(p, from, 'holder') || m.pathHit(p, from, false) || m.rawHit(p, from)
       || (!magic.has('glob') && wholeReaches(p, from));
   };
-  // #1762: git pointed at another work tree may read its paths there too, so those folders are ADDED to the command's own; a git directory alone makes the command's folder the top. unknown: a tree only known at run time
-  const gitWorkTrees = (c, globals, ds, lost) => {
+  // the work trees and the git directory that a git command's environment and global options name (undefined: not named)
+  const namedTrees = (c, globals) => {
     // (a variable the line does not set comes from the hook's own environment; on Windows its backslashes are separators)
     const inherited = (n) => (ctx.platform === 'win32' && ctx.env[n] ? toPosix(ctx.env[n]) : ctx.env[n]);
     const bound = (n) => (envUnset(c.env, n) === true ? undefined : c.env?.[n] ?? (Object.hasOwn(ctx.vars, n) || ctx.unknownVars.has(n) || ctx.pickUnknown.has(n) || ctx.srcChanged.has(n) ? `$${n}` : inherited(n))); // (`env -u NAME` / `env -i`: git does not get it)
@@ -8217,8 +8234,38 @@ function evaluateBashForFilesFrame(command, opts) {
       if (opt === '--git-dir') gitDir = glued ?? globals[k + 1] ?? '';
       else if (opt === '--work-tree') named.push(glued ?? globals[k + 1] ?? '');
     }
+    return { named, gitDir };
+  };
+  // #1796: an earlier command of the line (any command of a loop c is in) may point a repository at another tree: `git config core.worktree`, `git --work-tree=DIR init`, or a line written to a git config
+  const repoints = (d, i) => {
+    const name = baseOf(d.argv[0] ?? '');
+    const written = [...writeTargetsOf(d, cmds[i + 1]).map((r) => r.target), ...(DEST_ONLY.has(name) || MOVERS.has(name) ? destsOf(wordsOf(d), name) : [])];
+    if (written.some((t) => /(?:^|\/)config(?:\.worktree)?$/.test(t ?? ''))) return true;
+    if (name !== 'git') return false;
+    const args = wordsOf(d).slice(1);
+    let at = 0;
+    while (at < args.length && args[at].startsWith('-')) at += GIT_VALUE_GLOBALS.has(args[at]) ? 2 : 1;
+    if (args[at] === 'init') return namedTrees(d, args.slice(0, at)).named.some((v) => v !== undefined);
+    const rest = args.slice(at + 1);
+    if (args[at] !== 'config' || rest.some((w) => /^(?:--get(?:-all|-regexp|-urlmatch)?|--unset(?:-all)?|--list|-l)$/.test(w))) return false;
+    // (the key is the first word that is no option or option value, past a `set`)
+    const words = rest.filter((w, k) => !w.startsWith('-') && !/^(?:-f|--file|--blob|--type|--default|--comment|--value)$/.test(rest[k - 1] ?? ''));
+    if (['get', 'unset', 'list'].includes(words[0])) return false;
+    const key = words[words[0] === 'set' ? 1 : 0];
+    return rest.some((w) => /^core\.worktree$/i.test(w)) || (key !== undefined && RUN_TIME.test(expandRefs(key, ctx)));
+  };
+  let repointers = null;
+  const repointedBefore = (c) => {
+    repointers ??= cmds.flatMap((d, i) => (repoints(d, i) ? [{ d, i }] : []));
+    if (!repointers.length) return false;
+    const at = cmds.indexOf(c);
+    return repointers.some(({ d, i }) => d !== c && (i < at || d.loops?.some((l) => c.loops?.includes(l))));
+  };
+  // #1762: git pointed at another work tree may read its paths there too, so those folders are ADDED to the command's own; a git directory alone makes the command's folder the top. unknown: a tree only known at run time
+  const gitWorkTrees = (c, globals, ds, lost) => {
+    const { named, gitDir } = namedTrees(c, globals);
     const trees = [];
-    let unknown = lost; // (#1792: a command folder only known at run time is read like such a work tree)
+    let unknown = lost || repointedBefore(c); // (#1792: a command folder only known at run time is read like such a work tree; #1796: so is a tree the line may have moved)
     // the folders a value names, seen from the command's own; null when it is only known at run time
     const folders = (v) => {
       const e = expandRefs(v, ctx);
@@ -8234,6 +8281,12 @@ function evaluateBashForFilesFrame(command, opts) {
     if (gitDir !== undefined && named.every((v) => v === undefined)) {
       const at = folders(gitDir);
       if (at === null || unique(at).some((g) => mayMoveRoot(gitDirConfigs(g, true, ctx)))) unknown = true;
+    }
+    if (gitDir === undefined && named.every((v) => v === undefined)) {
+      for (const d of ds) {
+        const to = configWorkTrees(d, ctx);
+        if (to === null) unknown = true; else trees.push(...to);
+      }
     }
     if (gitDir !== undefined && !trees.length) trees.push(...ds);
     // (a tree only known at run time may be any folder above a link target's)
