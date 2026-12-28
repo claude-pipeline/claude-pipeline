@@ -19,7 +19,7 @@
 import fs from 'node:fs';
 import { frontmatterHooksValue } from './frontmatter.mjs';
 import { SQL_UNKNOWN_VAR, SQL_CLIENT_NAMES, sqlFamilyOf } from './sql-clients.mjs';
-import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, fullTargetOpt } from './package-scripts.mjs';
+import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, targetReadings } from './package-scripts.mjs';
 import os from 'node:os';
 import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, loopHeadWords, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
 import { readDbRefs } from './db-refs.mjs';
@@ -114,7 +114,9 @@ const zshDotQualifier = (s) => String(s).split(/\s/).some((tok) => tok.split(')'
   const open = seg.indexOf('(');
   return open >= 0 && seg.indexOf('D', open + 1) > open;
 }));
-const DOT_OPTION = /dotglob|glob_?dots|GLOBIGNORE/i; // (the option names, which switch it on for every wildcard of the line)
+// (the option names, which switch it on for every wildcard of the line. #1812: zsh ignores case and every underscore in a name, has the alias DOT_GLOB, and spells GLOB_DOTS `-4` in `set` / `setopt`; the words
+// before that cluster stop at the next `set`, so a long run of them is scanned once)
+const DOT_OPTION = /d_*o_*t_*g_*l_*o_*b|g_*l_*o_*b_*d_*o_*t_*s|GLOBIGNORE|(?<![\w-])set(?:opt)?(?:[ \t]+(?![^\s;&|]*(?<![\w-])set(?:opt)?[ \t])[^\s;&|]+)*?[ \t]+["']?-[A-Za-z0-9]*4/i;
 const DOT_GLOB = { test: (s) => DOT_OPTION.test(s) || zshDotQualifier(s) };
 // The same names in command or program text, wherever they sit (a literal path, or one built from pieces: '.review', 'state.json').
 const reviewTextBody = (sep) => `(?<![\\w.\\-])\\.review${sep}(?:state\\.json|round-\\d+(?![\\w.\\-])|final-gate\\.json|substitute-attempts\\.json|[\\w.\\-]*-smoke\\.json|prod-before\\.json|published-baseline\\.json)`;
@@ -249,13 +251,15 @@ function readLinkIfAny(p) {
 // intermediate link files, at their real location, so they cannot be retargeted) and the final resolved target. Never the target's
 // parent folder: its siblings stay writable. Bounded, because the hook runs on every tool call: at most WALK_DEPTH levels below a root
 // and WALK_ENTRIES entries in all, the roots that hold the owner's own scripts / hooks first (a big install tree comes last, so it cannot
-// use up the allowance). A link is never followed while walking (its target is a root already, and a folder link could loop).
+// use up the allowance). A link is never descended into where it stands. #1597: a folder that a link ends in is walked too, after all the roots, its links followed the same way (the script that runs may sit
+// behind one); those folders share one more allowance of WALK_ENTRIES, and each starts one walk of its own, to the full depth, so a link loop ends.
 const WALK_DEPTH = 3;
 const WALK_ENTRIES = 512;
 const WALK_FIRST = new Set(['scripts', 'hooks', 'pipeline-local', 'settings.json', 'settings.local.json']);
 const MAX_LINK_HOPS = 8; // (as realResolve)
 function linkTargetRoots(lexRoots, api, readDir, budget) {
   const out = [];
+  const ends = []; // (#1597: where each followed chain ends; a folder among them is walked after the roots)
   let left = WALK_ENTRIES;
   // (#1598: the evaluation's deadline is read before each lookup of the disk, so a slow disk ends the walk with the usual GuardLimit denial instead of running past the hook timeout; the throw is never swallowed by the catch below)
   const readLink = (p) => { checkDeadline(budget); try { const l = api.readlink(p); return typeof l === 'string' && l ? l : null; } catch { return null; } };
@@ -270,11 +274,11 @@ function linkTargetRoots(lexRoots, api, readDir, budget) {
       const target = pathsFor().normalize(isAbs(l) ? l : pathsFor().join(realResolve(pathsFor().dirname(cur), api, 0, budget), l));
       // the spelling as written; where the link file really sits (its folder resolved, the name kept: a hop is a file that must not be retargeted); and, at the end of the chain, the resolved target
       out.push(target, pathsFor().join(realResolve(pathsFor().dirname(target), api, 0, budget), posix.basename(target)));
-      if (readLink(target) === null) { out.push(realResolve(target, api, 0, budget)); return; }
+      if (readLink(target) === null) { const end = realResolve(target, api, 0, budget); out.push(end); ends.push(end); return; }
       cur = target;
     }
   };
-  for (const root of ordered) {
+  const walk = (root) => {
     checkDeadline(budget); // (#1598 R1-B1: the clock is read before each folder read, a missing root or an ordinary file included: each is a disk call)
     let level = Array.isArray(readDir(root)) ? [root] : [];
     for (let depth = 0; depth < WALK_DEPTH && level.length && left > 0; depth++) {
@@ -293,8 +297,14 @@ function linkTargetRoots(lexRoots, api, readDir, budget) {
       }
       level = next;
     }
+  };
+  for (const root of ordered) {
+    walk(root);
     if (left <= 0) break;
   }
+  left = WALK_ENTRIES;
+  const started = new Set(); // (each end starts its own walk once, whatever an earlier walk passed through: that one may have stopped at its depth limit there)
+  for (let i = 0; i < ends.length && left > 0; i++) if (!started.has(ends[i])) { started.add(ends[i]); walk(ends[i]); } // (`ends` grows as these walks follow further links)
   return out;
 }
 
@@ -3904,7 +3914,8 @@ const CLUSTER_TARGET = new Set(['cp', 'mv', 'install', 'ln']);
 // the word a mover only receives into, which no check of what it moves reads: none when the two readings differ
 const onlyDest = (argv, name) => { const [r, other] = operandReadings(argv, name); return other ? undefined : r.written[0]; };
 function operandReadings(argv, name) {
-  const readings = (words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name)); return r.clustered ? [r, splitOperands(words, name)] : [r]; };
+  // (#1838: splitOperands reads the words as each of targetReadings gives them)
+  const readings = (given) => targetReadings(given, name).flatMap((words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name)); return r.clustered ? [r, splitOperands(words, name)] : [r]; });
   const moved = withoutLateValues(argv, name);
   const out = moved ? [...readings(argv), ...readings(moved)] : readings(argv);
   // #1772 / #1816: before the first operand GNU's backup suffix is no source or option either (BSD's -S is a flag, so the readings above stay); a reading another one covers is dropped, so onlyDest keeps its answer
@@ -3997,7 +4008,7 @@ function splitOperands(argv, name, clusterTarget = false) {
   let sure = name === 'install'; // (#1702: every word so far is surely one of install's options)
   const values = [];
   for (let i = 0; i < args.length; i++) {
-    const a = fullTargetOpt(args[i], name, args[i - 1]);
+    const a = args[i];
     if (a === '--') { pos.push(...args.slice(i + 1)); break; }
     if (sure) {
       const kind = installOption(a, args[i + 1]);
@@ -6571,17 +6582,19 @@ function linkTargets(argv) {
 }
 
 function linkOperands(argv) {
-  const pos = [];
-  let dirMode = false;
-  for (let i = 1; i < argv.length; i++) {
-    const a = fullTargetOpt(argv[i], baseOf(argv[0] ?? ''), argv[i - 1]);
-    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
-    if (a === '-t' || a === '--target-directory') { dirMode = true; i++; continue; }
-    if (a.startsWith('--target-directory=') || (/^-t./.test(a) && !a.startsWith('--'))) { dirMode = true; continue; }
-    if (a.length > 1 && a.startsWith('-')) continue;
-    pos.push(a);
-  }
-  return dirMode || pos.length < 2 ? pos : pos.slice(0, -1);
+  return unique(targetReadings(argv, baseOf(argv[0] ?? '')).flatMap((words) => { // (#1838: the targets of every reading)
+    const pos = [];
+    let dirMode = false;
+    for (let i = 1; i < words.length; i++) {
+      const a = words[i];
+      if (a === '--') { pos.push(...words.slice(i + 1)); break; }
+      if (a === '-t' || a === '--target-directory') { dirMode = true; i++; continue; }
+      if (a.startsWith('--target-directory=') || (/^-t./.test(a) && !a.startsWith('--'))) { dirMode = true; continue; }
+      if (a.length > 1 && a.startsWith('-')) continue;
+      pos.push(a);
+    }
+    return dirMode || pos.length < 2 ? pos : pos.slice(0, -1);
+  }));
 }
 
 function linkReachesProtected(cmds, dirs, ctx) {
@@ -8200,19 +8213,22 @@ function evaluateBashForFilesFrame(command, opts) {
     return r.dry && !rsyncFlags([c.argv[0], ...r.own], ctx, c).unknown;
   }) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx);
   const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHSWX]+|-(?:archive|recursive|verbose|quiet|progress|stats|human-readable|itemize-changes|compress|checksum|dry-run|times|perms|links|update|del|delete(?:-before|-during|-delay|-after|-excluded)?|(?:ex|in)clude(?:-from)?(?:=.*)?))$/s;
-  // #1733: an rsync that surely only lists and writes nothing anywhere: every other option a known plain one (a log, batch or remote-shell option is not), no word made at run time but an untouched `$HOME/`, no RSYNC_… variable
-  // (R2-B1 of #1801: in a listing no flag writes: a cluster with no letter that takes a value, a known flag but the daemon's, a `--no-…`, a limit that is a plain number)
+  // #1733: an rsync that surely only lists (#1807: or is a dry run) and writes nothing anywhere: every other option a known plain one (a log, batch or remote-shell option is not), no word made at run time but an untouched `$HOME/`, no RSYNC_… variable
+  // (R2-B1 of #1801: in a preview no flag writes: a cluster with no letter that takes a value, a known flag but the daemon's, a `--no-…`, a limit that is a plain number)
   const RSYNC_LIMIT = /^--(?:timeout|contimeout|bwlimit|max-size|min-size|max-delete|modify-window|port)(?:=[\w.]+)?$/;
   const plainListing = (a) => PLAIN_RSYNC.test(a) || /^-(?:(?![efBTM])[A-Za-z0-9])+$/.test(a) || /^--no-[a-z-]+$/.test(a) || RSYNC_LIMIT.test(a) || (a.startsWith('--') && RSYNC_FLAG_LONG.includes(a.slice(2)) && !/^--(?:daemon|detach)$/.test(a));
-  const rsyncListsOnly = (c) => {
-    if (!c.argv.includes('--list-only')) return false;
+  const rsyncWritesNothing = (c) => {
+    // (#1807: `-n` / `--dry-run` count unless `--no-n` or `--no-dry-run`, shortened down to `--no-d`, could switch the dry run off again; a cluster with a letter that takes a value is no plain word, refused below)
+    const dryStays = !c.argv.some((a) => a === '--no-n' || (a.length >= '--no-d'.length && '--no-dry-run'.startsWith(a)));
+    const previews = (a) => a === '--list-only' || (dryStays && /^(?:--dry-run|-[A-Za-z0-9]*n[A-Za-z0-9]*)$/.test(a));
+    if (!c.argv.some(previews)) return false;
     const oddHome = homeNamed(raw);
     const bare = (s) => (oddHome ? s : noHome(s));
     if (c.fanWords || ctx.shadowed?.has(c) || /RSYNC_/.test(raw) || unquotedGlob(bare(c.raw)) || /[{}]/.test(withoutQuotes(bare(c.raw))) || c.argv.some((a) => /[{}]/.test(bare(a)) || RUNTIME_PART.test(bare(a)) || (a.startsWith('-') && a !== '--' && !plainListing(a)))) return false;
     for (let i = 1; i < c.argv.length && c.argv[i] !== '--'; i++) {
-      if (c.argv[i] === '--list-only') return true;
+      if (previews(c.argv[i])) return true;
       if (/^--(?:ex|in)clude(?:-from)?$/.test(c.argv[i])) i++; // (its value)
-      else if (RSYNC_LIMIT.test(c.argv[i]) && !c.argv[i].includes('=') && !/^\d[\w.]*$/.test(c.argv[++i] ?? '')) return false; // (R3-B2: a limit's separate value is a number; anything else may be the --list-only itself)
+      else if (RSYNC_LIMIT.test(c.argv[i]) && !c.argv[i].includes('=') && !/^\d[\w.]*$/.test(c.argv[++i] ?? '')) return false; // (R3-B2: a limit's separate value is a number; anything else may be the preview flag itself)
     }
     return false;
   };
@@ -8333,7 +8349,7 @@ function evaluateBashForFilesFrame(command, opts) {
       const wd = dirsOf(c);
       const hit = (w) => homeWord(w, wd.ds, name, wd.unknown);
       if (DEST_ONLY.has(name)) {
-        if (name === 'rsync' && rsyncListsOnly(c)) return false; // (#1733)
+        if (name === 'rsync' && rsyncWritesNothing(c)) return false; // (#1733, #1807)
         if (mergesContents(c, name, hit)) return true;
         if (name !== 'rsync') return false;
         const f = rsyncFlags(c.argv, ctx, c);
@@ -8404,7 +8420,27 @@ function evaluateBashForFilesFrame(command, opts) {
     const from = holderDirs(c, dirs);
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, from, 'holder'));
   };
-  // #1792: under a wrapper folder only known at run time (`env -C "$X" rm -rf pipeline`), what rm / mv removes and cp / install / mv / ln / rsync writes is also read from the folders above the protected roots
+  // every word that may be ditto's destination, each with the words before it as its sources; `plain`: that reading has no option but the harmless ones
+  const DITTO_FILE_OPT = /^(?:-[vVX]+|--(?:no)?(?:rsrc|extattr|qtn|acl))$/;
+  const dittoDests = (c) => {
+    const args = wordsOf(c).slice(1);
+    const dash = args.indexOf('--');
+    // (#1766: after an option word `--` may be its value (`--bom --`), so the words are then read both ways, with that terminator and with none)
+    const before = args[dash - 1] ?? '';
+    const ends = dash >= 0 && /^-./.test(before) && !before.includes('=') && !DITTO_FILE_OPT.test(before) ? [dash, -1] : [dash];
+    return ends.flatMap((end) => {
+      const isOption = (k) => k >= 0 && args[k].length > 1 && args[k][0] === '-' && (end < 0 || k < end);
+      const pos = args.flatMap((a, k) => (isOption(k) || k === end ? [] : [k]));
+      const plain = args.every((a, k) => !isOption(k) || DITTO_FILE_OPT.test(a));
+      const found = [];
+      for (let j = pos.length - 1; j >= 1; j--) {
+        found.push({ dest: args[pos[j]], sources: pos.slice(0, j).map((k) => args[k]), plain });
+        if (!isOption(pos[j] - 1) || args[pos[j] - 1].includes('=')) break;
+      }
+      return found;
+    });
+  };
+  // #1792: under a wrapper folder only known at run time (`env -C "$X" rm -rf pipeline`), what rm / mv removes and cp / install / mv / ln / rsync / ditto writes is also read from the folders above the protected roots
   // (rsync by its own reading of its operands: the destination and where a named source lands in it, and every operand when it removes sources or may; a sure preview writes nothing)
   // (git's own `-C` is no wrapper; a folder that is itself protected is left out, or any new name below it would count)
   let aboveRoots = null;
@@ -8423,7 +8459,7 @@ function evaluateBashForFilesFrame(command, opts) {
     return sure ? [kept] : [kept, ...plain];
   };
   const hitsFromAbove = (c, name) => {
-    if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln', 'rsync'].includes(name) || !dirsOf(c).unknown) return false;
+    if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln', 'rsync', 'ditto'].includes(name) || !dirsOf(c).unknown) return false;
     const from = rootParents();
     if (name === 'rsync') {
       if (rsyncDryRun(c)) return false;
@@ -8445,10 +8481,11 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     const dest = name === 'mv' ? onlyDest(wordsOf(c), name) : undefined;
     const removed = ['rm', 'rmdir', 'mv'].includes(name) ? operandsOf(c).filter((w) => w !== dest) : [];
-    const written = name === 'rm' || name === 'rmdir' ? [] : destsOf(wordsOf(c), name);
+    // (#1839: ditto merges a folder's contents into DEST, so no source lands there by name and a DEST above a root counts too)
+    const written = name === 'rm' || name === 'rmdir' ? [] : name === 'ditto' ? dittoDests(c).map((d) => d.dest) : destsOf(wordsOf(c), name);
     // (#1832: a recursive cp merges folders, so what lands and a contents copy count a folder above a root too)
     if (name === 'cp' && cpRecurses(c) && (operandReadings(wordsOf(c), name).some((r) => r.written.slice(r.dests.length).some((w) => m.pathHit(w, from))) || mergesContents(c, name, (w) => m.pathHit(w, from)))) return true;
-    return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, false));
+    return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, name === 'ditto'));
   };
   // #1840: the other writers, read from the same folders: a creator by its operands, an editor only by a file that is there (a folder above a root counts for find and a recursive ch…).
   // Not read here: an output named by an option (`sort -o`, `curl -o`), an archive extractor, a redirect inside `sh -c`.
@@ -8490,28 +8527,13 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1703: macOS ditto always merges the CONTENTS of a source folder into DEST (`ditto /tmp/backup .setup` replaces the script; `-x` unpacks into it), so a DEST that is a holder, or a folder above one (home and up included),
   // is refused. It reads options anywhere, long ones abbreviated or with one dash, so none is known to take no value: a last operand that follows an option word may be its value, and then the operand before it is judged too.
   // Open there: a plain copy of files only, each PROVEN one by reading it (the source as written, so a `..` is read as the kernel does), with no option but the harmless ones and nothing else on the line that could change it.
-  const DITTO_FILE_OPT = /^(?:-[vVX]+|--(?:no)?(?:rsrc|extattr|qtn|acl))$/;
   const dittoFillsHolder = (c) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
     const { ds, unknown } = dirsOf(c);
-    const args = wordsOf(c).slice(1);
-    const dash = args.indexOf('--');
-    // (#1766: after an option word `--` may be its value (`--bom --`), so the words are then read both ways, with that terminator and with none)
-    const before = args[dash - 1] ?? '';
-    const ends = dash >= 0 && /^-./.test(before) && !before.includes('=') && !DITTO_FILE_OPT.test(before) ? [dash, -1] : [dash];
-    return ends.some((end) => {
-      const isOption = (k) => k >= 0 && args[k].length > 1 && args[k][0] === '-' && (end < 0 || k < end);
-      const pos = args.flatMap((a, k) => (isOption(k) || k === end ? [] : [k]));
-      const filesOnly = (sources) => !unknown && !c.fanWords && args.every((a, k) => !isOption(k) || DITTO_FILE_OPT.test(a))
-        && cmds.every((x) => x === c || !x.argv.length || NOT_WRITERS.has(baseOf(x.argv[0])) || isReadOnly(x, ctx))
-        && sources.every((k) => { const e = expandRefs(args[k], ctx); return !RUNTIME_NAME.test(args[k]) && ds.every((d) => ctx.readText(isAbs(e) ? e : `${trimSlashes(d)}/${e}`) !== null); });
-      for (let j = pos.length - 1; j >= 1; j--) {
-        const dest = args[pos[j]];
-        if ((m.pathHit(dest, ds, 'holder') || homeWord(dest, ds, 'ditto', unknown)) && !filesOnly(pos.slice(0, j))) return true;
-        if (!isOption(pos[j] - 1) || args[pos[j] - 1].includes('=')) break;
-      }
-      return false;
-    });
+    const filesOnly = (sources) => !unknown && !c.fanWords
+      && cmds.every((x) => x === c || !x.argv.length || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0]))) || isReadOnly(x, ctx)) // (#1839: `source` / `.` run what they read)
+      && sources.every((a) => { const e = expandRefs(a, ctx); return !RUNTIME_NAME.test(a) && ds.every((d) => ctx.readText(isAbs(e) ? e : `${trimSlashes(d)}/${e}`) !== null); });
+    return dittoDests(c).some(({ dest, sources, plain }) => (m.pathHit(dest, holderDirs(c), 'holder') || homeWord(dest, ds, 'ditto', unknown)) && !(plain && filesOnly(sources)));
   };
   // #1697: `git rm` also reads magic at the head of a pathspec, long (`:(top,icase)x`) or short (`:/x`, `:!x`): top = from the repository's top folder, exclude = selects nothing, icase = any case. A list read from a file is
   // not read: it may name anything in the repository, as `:/` does. -> { magic: Set | null (a plain path), rest }
@@ -8846,7 +8868,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {
     const name = baseOf(c.argv[0] ?? '');
-    if (name === 'rsync' && rsyncListsOnly(c)) return false; // (#1733: it writes no file, wherever it runs (its destination counts as a directory of the line, so insideRoot); its redirects are judged on their own)
+    if (name === 'rsync' && rsyncWritesNothing(c)) return false; // (#1733, #1807: it writes no file, wherever it runs (its destination counts as a directory of the line, so insideRoot); its redirects are judged on their own)
     if (insideRoot) return true;
     // (inline interpreter code that writes can build any name there)
     if (opts._writesOnly === true && (impliesCwdWrite(c, ctx) || (runsInlineCode(c, ctx) && WRITE_HINT.test(c.raw ?? c.argv.join(' '))))) return true;

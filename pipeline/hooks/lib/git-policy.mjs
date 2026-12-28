@@ -1706,6 +1706,8 @@ function checkGh(argv, env, dir, ctx, raw, level = 0) {
 
   if (group === 'issue' && ['close', 'delete', 'transfer'].includes(verb)) {
     const { flags, positionals } = parseOpts(rest, { longValue: ['repo', 'comment', 'reason'], shortValue: 'Rcr' });
+    // (gh uses the LAST -R / --repo, repoArgsOf reads the first: with two, the labels could be read in another repository than the one acted on)
+    if (flagValues(flags, ['repo'], 'R').length > 1) return deny(`\`gh issue ${verb}\` names more than one repository. Name it once with -R OWNER/REPO.`);
     // `transfer N DEST` has the destination second; close/delete take every number given
     const numbers = verb === 'transfer' ? positionals.slice(0, 1) : positionals;
     if (numbers.length === 0) {
