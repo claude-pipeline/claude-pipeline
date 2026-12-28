@@ -3838,6 +3838,11 @@ function operandReadings(argv, name) {
 const RSYNC_REMOTE = /^(?:rsync:\/\/[^/]*\/?|(?:[^/:[]*\[[^\]/]*\]|[^/:]*):(?::(?:[^/]*\/)?)?)/; // (an empty host: rsync lets a later source leave it out, `h:a :b`)
 const RSYNC_BARE_MODULE = /^(?:rsync:\/\/[^/]*\/|(?:[^/:[]*\[[^\]/]*\]|[^/:[]*)::)[^/]+$/i;
 const remoteSource = (s) => (RSYNC_REMOTE.test(s) ? `${s.replace(RSYNC_REMOTE, '') || './'}${RSYNC_BARE_MODULE.test(s) ? '/' : ''}` : s);
+// #1749: the other side may split a remote path on blanks (not an escaped one) and expand its braces: each name that gives is a source too (written out, so `h:{notes,x}` into home still names x). It may also
+// expand variables and quotes: such a path, or one with braces (remoteRunTime), can name what only run time tells.
+const bracePieces = (x) => { const b = braceExpand(x, {}); return b === x ? [x] : b.split(' '); }; // (unexpanded stays whole: an escaped blank is in it)
+const remoteReadings = (s) => { const p = remoteSource(s); return p === s ? [s] : [p, ...p.split(/(?<!\\)[ \t\n]+/).flatMap(bracePieces).filter(Boolean)]; };
+const remoteRunTime = (s) => { const p = remoteSource(s); return p !== s && /[{}$`\\'"]/.test(p); };
 // (R4 #288: the same split, with the sources too: rsync --remove-source-files deletes them)
 function splitOperands(argv, name, clusterTarget = false) {
   const args = argv.slice(1);
@@ -3866,7 +3871,7 @@ function splitOperands(argv, name, clusterTarget = false) {
   // (R1-B2 of #1764: `ln SRC`, one operand, links it in the command's own directory, as ./basename(SRC))
   if (target) { dests = [target]; sources = pos; } else if (dirMode) { dests = pos; sources = []; } else if (name === 'ln' && pos.length === 1) { dests = ['.']; sources = pos; } else if (pos.length >= 2) { dests = [pos[pos.length - 1]]; sources = pos.slice(0, -1); } else { dests = []; sources = []; }
   const written = [...dests];
-  for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), name === 'rsync' ? remoteSource(toPosix(src)) : toPosix(src)])) {
+  for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), ...(name === 'rsync' ? [remoteSource(toPosix(src)), ...remoteReadings(src).map(toPosix)] : [])])) {
     const b = posix.basename(trimSlashes(s));
     if (b && b !== '.' && b !== '..' && !/[*?[]/.test(b)) written.push(`${trimSlashes(d)}/${b}`);
   }
@@ -8031,9 +8036,10 @@ function evaluateBashForFilesFrame(command, opts) {
       for (let ci = r.pos.length - 1; ci >= 1; ci--) {
         if ((r.filesFrom || r.relative) && hit(r.pos[ci])) return true;
         const from = r.expanded.slice(0, ci);
-        const sources = [...from, ...from.map(remoteSource)]; // (R1-B2 of #1726)
+        const sources = [...from, ...from.flatMap(remoteReadings)]; // (R1-B2 of #1726, #1749)
         if (contents([r.pos[ci]], sources)) return true;
-        if (ds !== null && landsOnTarget(r.pos[ci], sources, ds, true)) return true;
+        // (#1749: the run-time name, `$( )`, is judged as a landing only, so only a holder refuses it: `h:my\ notes.txt` into home is no contents merge)
+        if (ds !== null && landsOnTarget(r.pos[ci], from.some(remoteRunTime) ? [...sources, '$(remote)'] : sources, ds, true)) return true;
         if (!r.maybe.has(ci)) break;
       }
       return false;

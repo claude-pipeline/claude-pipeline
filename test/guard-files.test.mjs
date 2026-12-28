@@ -2940,6 +2940,18 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a backup:report.txt .setup/', 'rsync -a .setup/memory-sync.sh backup:', // another name; the script is only read
     'cp a:memory-sync.sh .setup/', // (to cp, `a:memory-sync.sh` is a file name)
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1749: failure caught = the other machine may split a path on blanks or expand braces, variables and quotes, so a name that lands was read as part of one long file name
+  for (const cmd of [
+    'rsync -a "h:report.txt memory-sync.sh" .setup/', 'rsync -a "h:report.txt notes/" .setup/',
+    'rsync -a "h:{report.txt,memory-sync.sh}" .setup/', "rsync -a 'h:$F' .setup/", "rsync -a 'h:`cat n`' .setup/", 'rsync -a "h:memory\\-sync.sh" .setup/', `rsync -a "h:'memory-sync.sh'" .setup/`,
+    'rsync -a "h:notes .claude" ~/', 'rsync -a "h:{notes,.claude}" ~/',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'rsync -a h:report.txt .setup/', 'rsync -a "h:report.txt notes.md" .setup/', 'rsync -a "h:{a,b}.txt" /tmp/out/',
+    'rsync -a "report.txt memory-sync.sh" .setup/', // local: one file name
+    'rsync -a "h:my\\ notes.txt" ~/', // an escaped blank in an everyday copy into home
+    'cp "a:report.txt memory-sync.sh" .setup/', // (to cp, one file name)
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // the same name in the plain protected-path check: a link target directly in home has no holder folder
   const inHome = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? '/home/u/memory-sync.sh' : null) };
   assert.equal(bash('rsync -a backup:memory-sync.sh ~/', inHome), 'deny');
