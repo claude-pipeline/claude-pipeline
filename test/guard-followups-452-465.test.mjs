@@ -63,6 +63,8 @@ describe('#457: cp -T / -rT / --no-target-directory into home or a parent of a p
     ['cp -Tr /tmp/x /home/u', 'cp -Tr /tmp/x /home/u'],
     ['cp -r -T /tmp/x ~', 'cp -r -T /tmp/x ~'],
     ['cp --no-target-directory -r /tmp/x ~', 'cp --no-target-directory -r /tmp/x ~'],
+    ['#1763: GNU reads a shortened --no-target-directory', 'cp --no-target-dir -r /tmp/x ~'],
+    ['#1763: install has no other --n option, so --n is -T', 'install --n /tmp/x ~'],
     ['cp -rT after a cd out of home', 'cd /tmp && cp -rT stage ~'],
     ['install -T /tmp/x ~', 'install -T /tmp/x ~'],
     ['sudo cp -rT /tmp/x ~', 'sudo cp -rT /tmp/x ~'],

@@ -424,6 +424,10 @@ export const PACKAGE_MARKERS = new Set(['node_modules', 'package.json', 'server.
 const FS_CHANGERS = new Set(['mkdir', 'touch', 'rm', 'rmdir', 'unlink', 'mv', 'cp', 'ln', 'install', 'truncate', 'dd', 'mkfifo', 'shred', 'rename', 'ditto']);
 // (options that take the next word, by command: `ln -s` and `cp -r` are flags, `install -d` creates directories, `touch -r REF` and `truncate -s SIZE` take a value)
 const FS_VALUE_OPTS = { cp: ['-S', '--suffix'], mv: ['-S', '--suffix'], ln: ['-S', '--suffix'], install: ['-S', '--suffix', '-m', '--mode', '-o', '-g'], mkdir: ['-m', '--mode'], mkfifo: ['-m', '--mode'], touch: ['-d', '--date', '-r', '--reference', '-t'], truncate: ['-s', '--size', '-r', '--reference'], dd: [] };
+// #1763: GNU cp / mv / ln / install take any unambiguous prefix of these long options (`--t`, `--target-dir=D`, `--no-t`; install has no other `--n…`): the word with the name written in full. Other commands' words stay as written (to rsync `--t…` is another option).
+// A word `prev` takes as its value (the backup suffix, install's strip program) is no option: it stays as written.
+const takesNextWord = (prev, name) => /^-[^-]*S$/.test(prev) || (prev.length >= 4 && '--suffix'.startsWith(prev)) || (name === 'install' && prev.length >= 9 && '--strip-program'.startsWith(prev));
+export const fullTargetOpt = (word, name, prev = '') => (!['cp', 'mv', 'ln', 'install'].includes(name) || takesNextWord(prev, name) ? word : word.replace(/^--[a-z-]+(?==|$)/, (o) => ('--target-directory'.startsWith(o) ? '--target-directory' : o.length >= (name === 'install' ? 3 : 6) && '--no-target-directory'.startsWith(o) ? '--no-target-directory' : o)));
 // string[] of the paths (a glob stays in the text; UNKNOWN_HEAD + the literal tail when only the directory is unknown), with a `null` for each one only known at run time; undefined when the command is none of these.
 // The array's `gone` is the set of those the command removes or moves away (rm, rmdir, unlink, the source of mv): a node_modules folder only matters when it goes (one that appears hides the package.json above it, which was judged anyway).
 function markerPaths(words, site) {
@@ -436,7 +440,7 @@ function markerPaths(words, site) {
   const out = [];
   const gone = new Set();
   for (let i = 1; i < words.length; i++) {
-    const w = words[i];
+    const w = fullTargetOpt(words[i], name, words[i - 1]);
     if (w === '--') { pos.push(...words.slice(i + 1)); break; }
     if (name === 'dd') { if (w.startsWith('of=')) pos.push(w.slice(3)); continue; }
     if (w === '-t' || w === '--target-directory') { target = words[++i] ?? ''; continue; }

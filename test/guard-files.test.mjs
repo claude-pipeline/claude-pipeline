@@ -3017,6 +3017,13 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'N=-n; rsync -a --delete $N /tmp/empty/ .setup/',
     // (R1-B2 of #1693: a quoted option value only known at run time cannot undo the preview)
     'rsync -an --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -an --delete --exclude="$PATTERN" /tmp/empty/ .setup/', 'rsync -a --delete --exclude "$PATTERN" -n /tmp/empty/ .setup/',
+    // #1733: failure caught = `--list-only`, which only lists, was refused as the write it names
+    'rsync -a --list-only /tmp/src/ .setup/', 'rsync -a --delete --list-only /tmp/empty/ .setup/',
+    'rsync -a --list-only /tmp/settings.json ~/.claude/', 'rsync -a --list-only --exclude node_modules /tmp/src/ .setup/',
+    // (R2-B1, R2-B2 of #1801: failure caught = a flag that writes nothing in a listing, or `$HOME/` for `~/`, brought the refusal back)
+    'rsync -a --list-only --numeric-ids /tmp/src/ .setup/', 'rsync -avP --list-only --no-perms --timeout=30 /tmp/src/ .setup/',
+    'rsync -avP --timeout 30 --list-only /tmp/src/ .setup/', // (R3-B2)
+    'rsync -a --list-only /tmp/settings.json "$HOME/.claude/"', 'rsync -a --list-only /tmp/settings.json ${HOME}/.claude/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // cp #1668: a source with no trailing slash is synced into DEST/basename(SRC), and --delete clears only inside it, so `rsync -a --delete /tmp/assets .` leaves .setup/ alone
   for (const cmd of [
@@ -3042,6 +3049,14 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -an --delete /tmp/empty/ .setup/ && rsync -a --delete /tmp/empty/ .setup/', // the preview, then the real run
     'rsync -a --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -a --delete --exclude $PATTERN -n /tmp/empty/ .setup/', // (no preview; an unquoted value may be no word, so --exclude takes the -n)
     'rsync -a --delete --exclude --exclude "$X" -n /tmp/empty/ .setup/', // (the second --exclude is the value of the first, so "$X" is a word of its own)
+    // (#1733: a --list-only that is a value or stands after --, and a listing followed by the real run, are no preview)
+    'rsync -a --delete --exclude --list-only /tmp/empty/ .setup/', 'rsync -a --delete -- --list-only /tmp/empty/ .setup/', 'rsync -a --list-only /tmp/src/ .setup/ && rsync -a /tmp/src/ .setup/',
+    // (R1-B2 of #1801: failure caught = a listing still writes its log file, and a redirect still writes its target)
+    'rsync -a --list-only --log-file=.setup/memory-sync.sh /tmp/src/ .setup/', 'rsync -a --list-only --log-file .setup/memory-sync.sh /tmp/src/ .setup/', 'rsync -a --list-only /tmp/src/ .setup/ > .setup/memory-sync.sh',
+    'rsync -aupdate --list-only /tmp/src/ .setup/', 'rsync -a --timeout --list-only /tmp/src/ .setup/', // (R3-B1 of #1801: a cluster that ends in -e, or a valued option, takes --list-only as its value: a real sync)
+    'HOME=/tmp/h; rsync -a --list-only $HOME/x/ .setup/', 'rsync -a --list-only $X /tmp/src/ .setup/', 'rsync -ae /tmp/x.sh --list-only host:/src/ .setup/', 'rsync -aM--log-file=x --list-only /tmp/src/ .setup/',
+    'cd ~/.claude && rsync -a --list-only /tmp/src/ . > settings.json', 'rsync -a --list-only /tmp/settings.json ~/.claude/ && rsync -a /tmp/settings.json ~/.claude/',
+    'RSYNC_RSH=/tmp/x.sh rsync -a --list-only host:/src/ .setup/', // (the variable names a program the listing runs)
     // (R1-B1, R2-B1, R2-B2, R2-F1 of #1693: a contents sync or a folder synced into home with --delay-updates replaces a file (or a dangling link) named like the link target, one an earlier command may fill. The
     // flag deletes nothing (#1665), and the same sync without it is refused too, #1696.)
     'rsync -a --delay-updates /tmp/src/ .setup/', 'tar -xf b.tar -C /tmp/stage && rsync -a --delay-updates /tmp/stage/ .setup/', 'rsync -a --delay-updates /tmp/claude-memory ~/',
@@ -3099,8 +3114,15 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp /tmp/backup/* .setup/', 'cp -r /tmp/backup/* .setup/', 'cp staging/memory-*.sh .setup/', 'mv -f staging/* .setup/', 'install -m 755 staging/* .setup/', 'cp -t .setup/ staging/*',
     'cp "staging/$F" .setup/', 'mv -f "staging/$F" .setup/', 'cp "$(ls -t staging/x)" .setup/', 'cp "$f" .setup/',
     'cp -r /tmp/x/.* .', `cp -r /tmp/x/.set* ${M}/`, // a dot wildcard can land as the holder
+    // #1763: failure caught = GNU takes any unambiguous prefix of --target-directory, so the destination was dropped and the script overwritten
+    'cp --target-dir=.setup /tmp/x/memory-sync.sh', 'cp --target-dir .setup /tmp/x/memory-sync.sh', 'mv --target=.setup /tmp/x/memory-sync.sh','install --t=.setup /tmp/x/memory-sync.sh',
+    // (R1-B1 of #1801: failure caught = an option name used as the backup suffix was read as the target option, so the real destination was not judged)
+    'cp -b -S --target-dir /tmp/x/notes.md .setup/memory-sync.sh', 'cp --suffix --t /tmp/x/notes.md .setup/memory-sync.sh', 'cp -S .b --target-dir=.setup /tmp/x/memory-sync.sh',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // (R1-B3 of #1801: cp moves no shell, so a later redirect is not read in its shortened target folder)
+  assert.equal(bash(`cp --target-dir ${M} /tmp/notes.md; echo x > .setup/memory-sync.sh`, { ...fake, cwd: '/tmp/w' }), 'allow');
   for (const cmd of [
+    'cp --target-dir {/tmp/out,.setup/memory-sync.sh} /tmp/x/notes.md', // (R1-B4 of #1801: the first brace word is the target, the script is only read)
     'cp /tmp/notes.md .setup/', // one plain file that is not the protected name
     'cp -a /tmp/backup/. /tmp/other/', // a contents copy elsewhere
     `cp -a /tmp/backup/. ${M}/home/`,
@@ -3113,6 +3135,8 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp "$f" ~/', // the everyday copy of one file into home
     'cp -r notes/* .', 'rsync -a notes/* .', // a wildcard that starts with `*` never matches the dot-named holder
     'cp "$a" "$b" ~/', 'cp -r "$F" ~/', 'cp -r "$F" .', 'cp -r "${files[@]}" ~/', // a run-time name is no wildcard
+    // #1763: a shortened target folder elsewhere only reads the script; rsync's --t… words are its own options
+    'cp --target-dir=/tmp/out .setup/memory-sync.sh', 'rsync -a --timeout=30 /tmp/notes.md .setup/', 'rsync -a --times /tmp/notes.md .setup/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // #1735 (ln), #1736 (glob qualifiers, dot matching)
   for (const cmd of [
@@ -3158,6 +3182,33 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   // a trailing slash on the source is a contents copy on macOS only (BSD cp), as for the home check
   assert.equal(bash('cp -R /tmp/backup/ .setup/', { ...MAC, ...fake }), 'deny', 'macOS: trailing slash');
   assert.equal(bash('cp -R /tmp/backup/ .setup/', fake), 'allow', 'Linux: trailing slash');
+});
+
+// #1702: failure caught = `install -g deploy README.md .` is refused when `deploy/` holds a linked script: the value of -g was kept as a source, which invented the landing ./deploy. The value is dropped only where it
+// surely is one; a word that is, or may be, a source stays judged.
+test('#1702 the value of install -g / -o / -m is no source; a word that may be one is still judged', () => {
+  const S = '/home/u/.claude/scripts';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['job.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/job.sh` ? '/home/u/repo/deploy/job.sh' : null), cwd: '/home/u/repo' };
+  for (const cmd of [
+    'install -g deploy README.md .', 'install -m 644 -g deploy README.md .', 'install -o deploy README.md .', 'install -m deploy README.md .',
+    'install --group deploy README.md .', 'install --owner deploy --mode 644 README.md .', 'install -Dm 644 -g deploy README.md .', 'install -pg deploy README.md .',
+    'install -g deploy -t . README.md', 'install -m755 --group=staff --backup -g deploy README.md .', 'install --target-directory . -g deploy README.md', 'install -d -g deploy dir',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    'install -g staff x/deploy .', // a real source named like the holder
+    'install README.md -g deploy .', // BSD stops at the first operand: `deploy` is a source there
+    'install -S -g deploy README.md .', 'install --suffix -g deploy README.md .', 'install --strip-program -g deploy README.md .', 'install -B -g deploy README.md .', // the option before may take `-g`
+    'install $OPTS -g deploy README.md .', 'install -t ~/repo -g deploy README.md', 'install -m$M -g deploy README.md .',
+    'install -g deploy /tmp/x/job.sh deploy/', 'install -m 644 -g deploy /tmp/x/job.sh deploy/', // the script itself is still overwritten
+    'install -g $G deploy/', // a run-time value may hold more words
+    'cp -g deploy README.md .', // cp has no -g that takes a word
+    'install -g deploy deploy/*', 'install -g deploy deploy/j*', // one wildcard operand expands to sources and a destination
+    // R1-B1 (#1770): -T in a cluster that ends in an option with a value still makes `deploy` the file to write, not a folder to write into
+    'install -T -m 644 README.md deploy', 'install -Tm 644 README.md deploy', 'install -Tg staff README.md deploy', 'install -To root README.md deploy',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // BSD install's -D and -T take a value (-D destdir, -T tags), so after one `-g` may be that value and `deploy` a source
+  for (const cmd of ['install -D -g deploy README.md .', 'install -T -g deploy README.md .', 'install -Dm 644 -g deploy README.md .']) assert.equal(bash(cmd, { ...MAC, ...fake }), 'deny', `macOS: ${cmd}`);
+  assert.equal(bash('install -m 644 -g deploy README.md .', { ...MAC, ...fake }), 'allow', 'macOS');
 });
 
 // #1667: failure caught = `cd /tmp/staging && rsync -a --delete /tmp/assets/ .`, an ordinary deploy into a staging folder, refused because the deleting rsync was judged in the folder the session started in; and, the
@@ -3235,6 +3286,37 @@ test('#1605 git mv (and git rm) of the folder of a link target is refused; git a
     'git mv notes/*.md .setup/', 'git mv notes/* .', 'git mv notes/* archive/', // a glob that cannot name the script, or lands elsewhere
     'git add .', 'git add .setup', 'git status', 'git diff -- .setup', 'git rm notes.md', 'git rm -r --cached .setup', 'git rm -r --no-cached --cached .setup', // --cached leaves the files on disk
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
+// #1709: failure caught = `git mv staging/*.sh .setup/` is refused although git without -f never overwrites an existing file. Only a whole typed line that is one plain `git mv`, with the script on disk in DEST, is let through:
+// any way to force it, a word that may become an option, another command on the line or a missing script would let the move replace (or create) the script.
+test('#1709 a plain unforced git mv of a wildcard into the folder of an existing linked script is allowed; a move that could force or create it is refused', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const script = `${M}/.setup/memory-sync.sh`;
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? script : null), cwd: M, existsSync: (p) => p === script, typedLine: true };
+  for (const cmd of [
+    'git mv staging/*.sh .setup/', 'git mv -k staging/*.sh .setup', 'git mv staging/a.sh staging/*.sh .setup/', 'git mv -v -n --verbose --dry-run -- staging/memory-* .setup/',
+    'git mv staging/*.sh ~/claude-memory/.setup/', `git mv staging/?.sh ${M}/.setup/`,
+    'git mv -- *.sh .setup/', 'git mv -k -- ?.sh .setup/', // R1-B5 (#1770): after `--` git reads every word as a path, so a leading wildcard is no option
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    'git mv -f staging/*.sh .setup/', 'git mv -kf staging/*.sh .setup/', 'git mv --force staging/*.sh .setup/', 'git mv --forc staging/*.sh .setup/', 'git mv staging/*.sh .setup/ -f',
+    'git mv $OPTS staging/*.sh .setup/', 'git mv *.sh .setup/', 'git mv ?f staging/*.sh .setup/', 'git mv "staging/$F" .setup/', // a word that may be -f
+    'git mv staging/memory-sync.sh .setup/', 'git mv staging/*.sh staging/memory-sync.sh .setup/', // a name written out stays refused
+    'git mv *.sh -- .setup/', 'git mv -f -- *.sh .setup/', 'git mv -- *.sh .setup/ && true',
+    'git mv staging/*.sh .setup/ && true', './x.sh; git mv staging/*.sh .setup/', 'git mv staging/*.sh .setup/\ntrue', 'git -C . mv staging/*.sh .setup/', // not one plain git mv alone on the line
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  const plain = 'git mv staging/*.sh .setup/';
+  assert.equal(bash(plain, { ...MAC, ...fake }), 'allow', 'macOS');
+  const alias = { ...fake, existsSync: (p) => p === script || p === `${M}/alias`, realpath: (p) => (p === `${M}/alias` ? `${M}/.setup` : p) };
+  assert.equal(bash('git mv staging/*.sh alias/', alias), 'deny', 'DEST reached through a link');
+  assert.equal(bash(plain, { ...fake, existsSync: () => false }), 'deny', 'the script is missing: the move would create it');
+  assert.equal(bash(plain, { ...fake, typedLine: false }), 'deny', 'not the typed line: a script may do more around it');
+  const two = { ...fake, readDir: (d) => (d === S ? ['memory-sync.sh', 'other.sh'] : fake.readDir(d)), readlink: (p) => (p === `${S}/other.sh` ? `${M}/.setup/other.sh` : fake.readlink(p)) };
+  assert.equal(bash(plain, two), 'deny', 'a second linked script in DEST is missing');
+  const folder = { ...fake, readDir: (d) => (d === script ? [] : fake.readDir(d)) };
+  assert.equal(bash(plain, folder), 'deny', 'the link target is a folder, not a plain file');
 });
 
 // #1715: failure caught = the list of folders a line may be in holds 32 and dropped the rest without a word, so a line with enough `cd`s (five relative ones double the list past 32)

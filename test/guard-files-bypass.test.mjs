@@ -995,6 +995,8 @@ table('bare cd / links / base dirs', [
   'ln -s ~/.. /tmp/up',
   'ln -s ~/.claude/pipeline /tmp/p',
   'ln -t /tmp ~',
+  'ln --target-dir /tmp ~', // #1763: a shortened --target-directory: home was taken for the link's name
+  'ln -s -S --t ~ /tmp/h', // (R1-B1 of #1801: --t is the backup suffix here, so home is what is linked)
   'git -C ~ checkout -- .claude/settings.json',
   'git -C ~ restore .claude/skills/ship/SKILL.md',
   'git -C ~/.claude restore settings.json',
