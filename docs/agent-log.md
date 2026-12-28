@@ -688,3 +688,4 @@ full record.
 - 2026-12-28 · #1850 · Guard: writes into a folder only known at run time can no longer hide a protected file; harmless syncs there are allowed again (#1844 #1829 #1830 #1832 #1840) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 281 runs (109 high)
 - 2026-12-28 · #1854 · Guard: a backup suffix before the file names can no longer hide what a copy or link replaces (#1772 #1816) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 303 runs (117 high)
 - 2026-12-28 · #1854 · Guard: a backup suffix before the file names can no longer hide what a copy or link replaces (#1772 #1816) · risk high · rounds 2 · arbiter 2 · merged · Codex 7d: 315 runs (122 high)
+- 2026-12-28 · #1855 · Guard: six fixes for hidden copy targets, linked folders, dry-run syncs and issue commands with two repositories (#1839 #1838 #1812 #1597 #1807) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 321 runs (124 high)
