@@ -3964,9 +3964,10 @@ const mayHoldBraces = (raw) => {
   return at >= 0 && /,|\.\./.test(text.slice(at));
 };
 // #1800: every expansion of a word that starts with a plain character stays no option (`/tmp/*/`, `/tmp/{a..c}/`, `~/x/*`), and one that starts with `--name=` takes no next word; nor does a glob of plain characters with a literal `.` (`*.txt`: a match that starts
-// with a dash holds the `.`, so it is an attached value or a usage error and takes no next word)
-const SURE_START = /^(?:~\/|--[\w-]+=|[\w./](?![(#]))/;
-const DOTTED_GLOB = /^(?!-)(?=[^.]*\.)[\w./*?-]+$/;
+// with a dash holds the `.`, so it is an attached value or a usage error and takes no next word) or `/` (#1822: `*/`, a match keeps the slash). A word with a `(` is never one of these: a zsh qualifier
+// adds words (`(^P:-e:)`) or drops the folder part (`(:t)`)
+const SURE_START = /^(?!.*\()(?:~\/|--[\w-]+=|[\w./](?!#))/s;
+const DOTTED_GLOB = /^(?!-)(?=[^./]*[./])[\w./*?-]+$/;
 const harmlessGlob = (t) => SURE_START.test(t) || DOTTED_GLOB.test(t);
 // #1799: a brace sequence or one-item brace (`{e..e}`; zsh's BRACE_CCL `{e}`). A comma list is already expanded by the parser, a bare `{}` is a placeholder, `${NAME}` is no brace.
 const BRACE_GROUP = /\{[^,{}]+\}/;
@@ -4108,13 +4109,14 @@ const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHSWX]+|-(?:archive|recursive|verbo
 // can still be an option (it starts with `-`, `$` or a backtick) and holds a part only known at run time is a possible --delete / --remove-source-files, like a value the shell may split on other
 // characters (IFS). { del: deletes at the destination, rm: deletes its sources, unknown: either, as far as can be told }
 // #1665: `--delay-updates` deletes nothing, though it starts like --delete: with only plain words around it, the command is judged as the same one without it. Any other word keeps it a deletion (with
-// `--partial-dir=DIR` it stages in DIR and removes files there).
+// `--partial-dir=DIR` it stages in DIR and removes files there). So does a link target below `.~tmp~`, the folder it stages in by default.
 function rsyncFlags(argv, ctx, { raw, fanWords }) {
   const out = { del: false, rm: false, unknown: false };
   const ifs = ifsMayBeSet(ctx);
   let prev = ''; // the word before, as rsync gets it
   const globs = unquotedGlob(raw); // (R5-B3: a word with an unquoted glob character is matched against the files of the directory: `--[d]elete`, `*delete`)
   const delaysOnly = argv.includes('--delay-updates') && !fanWords && !globs && !/[{}]/.test(withoutQuotes(raw))
+    && !ctx.holders?.some((h) => /(?:^|\/)\.~tmp~(?:\/|$)/i.test(h))
     && argv.slice(1).every((a) => !RUNTIME_PART.test(a) && !/[{}]/.test(a) && (!a.startsWith('-') || a === '--' || a === '--delay-updates' || PLAIN_RSYNC.test(a)));
   for (const a of argv.slice(1)) {
     if (ctx.budget) checkDeadline(ctx.budget);
@@ -8133,10 +8135,10 @@ function evaluateBashForFilesFrame(command, opts) {
     return operandReadings(wordsOf(c), name).some((r) => r.dests.some((d) => landsOnTarget(d, r.sources, ds, merges)));
   };
   // #300: a CONTENTS merge into home or a parent of it (`rsync -a /tmp/x/ ~/`, `cp -a /tmp/x/. ~/`, `cp /tmp/x/.* ~/`) writes what the source holds (a `.claude/settings.json` staged there included) straight into the protected tree, and
-  // destsOf cannot see it: it writes DIR/basename(SRC) and skips a basename of `.` or a glob. The sources that are a contents form: an rsync source with a trailing slash, a source whose basename is `.` or a glob that starts with a dot
+  // destsOf cannot see it: it writes DIR/basename(SRC) and skips a basename of `.` or a glob. The sources that are a contents form: an rsync source with a trailing slash, a source whose basename is `.` (or, for rsync, `..`) or a glob that starts with a dot
   // (`.*`: a visible-file glob never matches a dot folder), and a cp / install source with a trailing slash on macOS (BSD cp copies its contents). A dry run (rsync -n / --dry-run) writes nothing.
-  // #1696: the same reading for a holder (rsync only: `hit` asks for a holder, `ds` = the command's own directories): there only a sure preview writes nothing (rsyncDryRun), a `..` source is a folder's contents too (as for cp,
-  // #1607), and what lands as DEST/basename(SRC) is judged as well (a wildcard that can name the script, a named folder that lands as the holder).
+  // #1696: the same reading for a holder (rsync only: `hit` asks for a holder, `ds` = the command's own directories): there only a sure preview writes nothing (rsyncDryRun), for cp a `..` source is a folder's contents too
+  // (#1607), and what lands as DEST/basename(SRC) is judged as well (a wildcard that can name the script, a named folder that lands as the holder).
   const mergesContents = (c, name, hit, ds = null) => {
     const words = wordsOf(c);
     // R1-B3 / R1-B2: rsync reads its own options (rsyncOperands: a value is no operand and no dry-run flag, `-t` is no target directory)
@@ -8146,7 +8148,7 @@ function evaluateBashForFilesFrame(command, opts) {
       // R1-B4: a source only known at run time may be a folder with a trailing slash (an rsync call only: `cp "$f" ~/` is an everyday copy of one file)
       if (name === 'rsync' && RUN_TIME.test(s) && (/[`]|\$\(/.test(s) || RUN_TIME.test(s.slice(s.lastIndexOf('/') + 1)))) return true;
       const b = posix.basename(trimSlashes(s));
-      return b === '.' || (ds !== null && b === '..') || /^\.[^/]*[*?[]/.test(b);
+      return b === '.' || ((name === 'rsync' || ds !== null) && b === '..') || /^\.[^/]*[*?[]/.test(b);
     });
     if (name !== 'rsync') {
       return operandReadings(words, name).some((r) => {

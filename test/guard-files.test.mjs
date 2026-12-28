@@ -2602,10 +2602,11 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
       'rsync -a -{e..e} -n /tmp/x/ ~/', 'rsync -a [-]e -n /tmp/x/ ~/', 'rsync -a --delete -{e..e} -n /tmp/x ~/', 'rsync -a --delete [-]e -n /tmp/x ~/', // (#1800 #1799)
       'rsync -a -{e} -n /tmp/x/ ~/', 'rsync -a --exclude -{d..e} -n /tmp/x/ ~/', 'rsync -a "-"{e..e} -n /tmp/x/ ~/',
       'rsync -a --exclude *.tmp --exclude --exclude -n /tmp/x/ ~/', 'rsync -a --exclude * -v -n /tmp/x/ ~/', 'rsync -a --exclude *.a --exclude *.b -v -n /tmp/x/ ~/', // (#1794)
+      'rsync -a --delay-updates /tmp/backup/subdir/.. ~/', 'rsync -a /tmp/backup/subdir/.. ~/', // (a `..` source is the parent folder's contents)
     ]) assert.equal(home(cmd, cwd), 'deny', `${cmd} (${cwd})`);
     for (const cmd of [
       ...['\'*.tmp\'', '"*.tmp"', '\\*.tmp', '"$D/*.tmp"'].map(run), 'rsync -a --exclude=\'*.tmp\' -n /tmp/x/ ~/', 'rsync -a --exclude=*.tmp -n /tmp/x/ ~/', 'rsync -a -n --exclude *.tmp /tmp/x/ ~/',
-      'rsync -a /tmp/*/ -n ~/', 'rsync -a --backup-dir ~/old -n /tmp/x/ ~/', 'rsync -a --delete --exclude \'*.tmp\' -n /tmp/x ~/',
+      'rsync -a /tmp/*/ -n ~/', 'rsync -a */ -n ~/', 'rsync -a --backup-dir ~/old -n /tmp/x/ ~/', 'rsync -a --delete --exclude \'*.tmp\' -n /tmp/x ~/',
       'rsync -a /tmp/{a..c}/ -n ~/', 'rsync -a *.txt -n ~/', 'S=/tmp/x; rsync -a --exclude \'*.{a,b}\' -n "${S}/" ~/', 'rsync -a -n -{e..e} /tmp/x/ ~/', // (#1800: no option that takes the -n)
       'rsync -a --delete ~/notes/*.md -n ~/', 'rsync -a ~/x/{1..3} -n ~/', 'rsync -a --exclude={1..3} -n /tmp/x/ ~/',
       'rsync -a --exclude-from /tmp/filters/*.lst -v -n /tmp/src/ ~/', 'rsync -a --exclude *.tmp -v -n /tmp/x/ ~/', 'rsync -a --delete --exclude *.tmp -v -n /tmp/x ~/', // (#1794)
@@ -3045,7 +3046,12 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a --delay-updates /tmp/src/ .setup/', 'tar -xf b.tar -C /tmp/stage && rsync -a --delay-updates /tmp/stage/ .setup/', 'rsync -a --delay-updates /tmp/claude-memory ~/',
     // #1665: failure caught = the flag read as harmless next to a word that does remove files (--partial-dir stages in DIR and clears it) or on a copy that writes the protected name
     'rsync -a --delay-updates --partial-dir=.setup /tmp/memory-sync.sh .', 'rsync -a --delay-updates --delete /tmp/empty/ .setup/', 'rsync -a --delay-updates /tmp/memory-sync.sh .setup/',
+    // cp #1822: failure caught = a zsh glob qualifier adds words (`(^P:-e:)`) or drops the folder part (`(:t)`), so an option can take the -n after it and the sync runs
+    'rsync -a /tmp/*(^P:-e:) -n /tmp/src/ .setup/', 'rsync -a /tmp/[-]e(:t) -n /tmp/src/ .setup/', 'rsync -a --exclude /tmp/*(^P:-e:) -v -n /tmp/src/ .setup/',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // failure caught = --delay-updates read as harmless while a link target lives in rsync's own staging folder, where the staged file is written and then renamed away
+  const staged = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.~tmp~/report.txt` : null) };
+  assert.equal(bash('rsync -a --delay-updates /tmp/report.txt .', staged), 'deny');
   // R1-B2 of #1726: failure caught = a source on another machine kept its host in the landing name (`backup:memory-sync.sh`), so the copy that writes memory-sync.sh was allowed
   for (const cmd of [
     'rsync -a backup:memory-sync.sh .setup/', 'rsync -a u@h:memory-sync.sh .setup/', 'rsync -a rsync://h/memory-sync.sh .setup/', 'rsync -a h::mod/memory-sync.sh .setup/',
