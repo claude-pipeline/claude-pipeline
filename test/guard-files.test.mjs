@@ -2897,6 +2897,9 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     // #1733: failure caught = `--list-only`, which only lists, was refused as the write it names
     'rsync -a --list-only /tmp/src/ .setup/', 'rsync -a --delete --list-only /tmp/empty/ .setup/',
     'rsync -a --list-only /tmp/settings.json ~/.claude/', 'rsync -a --list-only --exclude node_modules /tmp/src/ .setup/',
+    // (R2-B1, R2-B2 of #1801: failure caught = a flag that writes nothing in a listing, or `$HOME/` for `~/`, brought the refusal back)
+    'rsync -a --list-only --numeric-ids /tmp/src/ .setup/', 'rsync -avP --list-only --no-perms --timeout=30 /tmp/src/ .setup/',
+    'rsync -a --list-only /tmp/settings.json "$HOME/.claude/"', 'rsync -a --list-only /tmp/settings.json ${HOME}/.claude/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // cp #1668: a source with no trailing slash is synced into DEST/basename(SRC), and --delete clears only inside it, so `rsync -a --delete /tmp/assets .` leaves .setup/ alone
   for (const cmd of [
@@ -2926,6 +2929,7 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a --delete --exclude --list-only /tmp/empty/ .setup/', 'rsync -a --delete -- --list-only /tmp/empty/ .setup/', 'rsync -a --list-only /tmp/src/ .setup/ && rsync -a /tmp/src/ .setup/',
     // (R1-B2 of #1801: failure caught = a listing still writes its log file, and a redirect still writes its target)
     'rsync -a --list-only --log-file=.setup/memory-sync.sh /tmp/src/ .setup/', 'rsync -a --list-only --log-file .setup/memory-sync.sh /tmp/src/ .setup/', 'rsync -a --list-only /tmp/src/ .setup/ > .setup/memory-sync.sh',
+    'HOME=/tmp/h; rsync -a --list-only $HOME/x/ .setup/', 'rsync -a --list-only $X /tmp/src/ .setup/', 'rsync -ae /tmp/x.sh --list-only host:/src/ .setup/', 'rsync -aM--log-file=x --list-only /tmp/src/ .setup/',
     'cd ~/.claude && rsync -a --list-only /tmp/src/ . > settings.json', 'rsync -a --list-only /tmp/settings.json ~/.claude/ && rsync -a /tmp/settings.json ~/.claude/',
     'RSYNC_RSH=/tmp/x.sh rsync -a --list-only host:/src/ .setup/', // (the variable names a program the listing runs)
     // (R1-B1, R2-B1, R2-B2, R2-F1 of #1693: --delay-updates deletes nothing, but failure caught = without its --del… reading a source that holds a file (or a dangling link) named like the link target, one that an
