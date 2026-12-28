@@ -174,14 +174,16 @@ const nearChange = (entry, line) => {
 // pre-existing one, and a guard it deleted next to the spot is the PR's own change; an entry without readable added/removed lines is never waived, #669)), old and new path are the one clean repo path, and it
 // matches a glob; and the item cites a real line (an integer > 0: a file-level finding with no line cannot be checked against the PR's added lines, so it is never waived, #631).
 // Anything else: no waiver, today's rule.
+// `nearLine`: the plain modification was fine and ONLY a readable change near the cited line refused the waiver (no file-level fact): the one contradiction a second review may answer (settleSecondReview).
 function sameOnBaseOf(item, { globs, files } = {}) {
   if (!Array.isArray(globs) || globs.length === 0 || typeof item.file !== 'string' || item.file === '') return null;
   const hit = regressionAmong(globs, [item.file])[0];
   if (hit === undefined) return null;
   const entries = Array.isArray(files) && locationProblem(item.file) === null ? files.filter((f) => entryPaths(f).includes(item.file)) : [];
   const only = entries.length === 1 ? entries[0] : null;
-  const waive = Number.isInteger(item.line) && item.line > 0 && only !== null && only.status === 'M' && only.binary !== true && only.gitBinary !== true && only.symlink !== true && only.gitlink !== true && nearChange(only, item.line) === false && only.oldPath === item.file && only.newPath === item.file && regressionAmong(globs, entryPaths(only)).length > 0;
-  return { name: hit, waive };
+  const plain = Number.isInteger(item.line) && item.line > 0 && only !== null && only.status === 'M' && only.binary !== true && only.gitBinary !== true && only.symlink !== true && only.gitlink !== true && only.oldPath === item.file && only.newPath === item.file && regressionAmong(globs, entryPaths(only)).length > 0;
+  const near = plain && nearChange(only, item.line);
+  return { name: hit, waive: plain && !near, nearLine: near && changeSpans(only) !== null };
 }
 
 // What Fable may raise on its own. A finding it raises is something to do, so it is ACCEPT (fix it here) or FOLLOW-UP (an
@@ -239,7 +241,7 @@ export function fableFindingItems(findings, round, { transcript = null, fingerpr
     else {
       const oom = f.scope === OUT_OF_MODEL && f.ruling === 'FOLLOW-UP' ? outOfModelOf(f, { models, files: diffFiles }) : null;
       const waived = oom?.waive === true || (sob?.waive === true && f.scope === SAME_ON_BASE);
-      if ((defersBlockingSecurity && !waived) || contradicted) final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: defersBlockingSecurity ? 'would defer a blocking security/data finding' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted };
+      if ((defersBlockingSecurity && !waived) || contradicted) final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: defersBlockingSecurity ? 'would defer a blocking security/data finding' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted, ...(contradicted && sob.nearLine ? { contradictedNearLine: true } : {}) };
       else final = { ...final, ...(oom === null ? {} : { outOfModel: oom.name }), ...(sob === null ? {} : { sameOnBase: sob.name, ...(f.scope === SAME_ON_BASE ? { scope: SAME_ON_BASE } : {}) }) };
     }
     const item = {
@@ -587,7 +589,7 @@ export function applyRulings(items, rulings, { proofOk, transcript, proofCause, 
       const oom = r.scope === OUT_OF_MODEL && r.ruling === 'FOLLOW-UP' ? outOfModelOf(item, { models, files: diffFiles }) : null;
       const waived = oom?.waive === true || (sob?.waive === true && r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP');
       if ((dismissesBlockingSecurity && !waived) || contradicted) {
-        next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: dismissesBlockingSecurity ? 'would dismiss a blocking security/data item' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted };
+        next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: dismissesBlockingSecurity ? 'would dismiss a blocking security/data item' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted, ...(contradicted && sob.nearLine ? { contradictedNearLine: true } : {}) };
       } else {
         next.final = { decision: r.ruling, by: 'arbiter', needsHuman: false, reason: r.reasoning, ...(oom === null ? {} : { outOfModel: oom.name }), ...(sob === null ? {} : { sameOnBase: sob.name, ...(r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP' ? { scope: SAME_ON_BASE } : {}) }) };
       }
@@ -761,6 +763,9 @@ export function deferItemsInState(state, ids, params) {
 
 // Codex's answer to the second-review packet: {items:[{id, decision, confidence, reasoning}]}, strict like second-review.schema.json (no extra keys; every
 // requested id exactly once; a real decision and confidence; a non-empty reasoning). Nothing is recorded unless this passes.
+// `scope` and `effect` are asked only of a packet with the Regression-only bar (second-review-scoped.schema.json): optional here, a present value must be a listed one.
+export const SECOND_REVIEW_SCOPES = [SAME_ON_BASE, 'regression', 'unsure'];
+export const SECOND_REVIEW_EFFECTS = ['false-refusal', 'newly-allowed', 'other'];
 export function validateSecondReview(json, itemIds) {
   const errors = [];
   if (!isObject(json) || !Array.isArray(json.items)) return { ok: false, errors: ['second review output must be an object {"items": [...]}'] };
@@ -768,7 +773,9 @@ export function validateSecondReview(json, itemIds) {
   checkIds(json.items, itemIds, 'items', errors);
   for (const e of json.items) {
     if (!isObject(e) || typeof e.id !== 'string') continue; // already reported by checkIds
-    for (const k of Object.keys(e)) if (!['id', 'decision', 'confidence', 'reasoning'].includes(k)) errors.push(`${e.id}: unexpected key "${k}"`);
+    for (const k of Object.keys(e)) if (!['id', 'decision', 'confidence', 'reasoning', 'scope', 'effect'].includes(k)) errors.push(`${e.id}: unexpected key "${k}"`);
+    if (e.scope !== undefined && !SECOND_REVIEW_SCOPES.includes(e.scope)) errors.push(`${e.id}: scope must be one of ${SECOND_REVIEW_SCOPES.join('|')}`);
+    if (e.effect !== undefined && !SECOND_REVIEW_EFFECTS.includes(e.effect)) errors.push(`${e.id}: effect must be one of ${SECOND_REVIEW_EFFECTS.join('|')}`);
     if (!oneOf(e.decision, DECISIONS)) errors.push(`${e.id}: decision must be one of ${DECISIONS.join('|')}`);
     if (!oneOf(e.confidence, CONFIDENCES)) errors.push(`${e.id}: confidence must be one of ${CONFIDENCES.join('|')}`);
     if (typeof e.reasoning !== 'string' || e.reasoning.trim() === '') errors.push(`${e.id}: reasoning must be a non-empty string`);
@@ -776,16 +783,28 @@ export function validateSecondReview(json, itemIds) {
   return { ok: errors.length === 0, errors };
 }
 
-// Stores the second review's verdict ({decision, confidence, reasoning, model, effort, inputDigest, ranAt}). A Codex ACCEPT forces the final ACCEPT at
-// once (it only ever asks for more work); a dismissal leaves the final as it was: the item still waits for Claude's ruling or a human.
+// #1815: true when an ACCEPT ("it is real") also shows that the arbiter's "same on base" was right and nothing gets worse: then it is a deferral, not a forced fix. ALL must hold, and anything absent
+// is no relief: the arbiter's own high-confidence FOLLOW-UP, parked because a change near the cited line contradicted the scope (not a file-level fact); no security / data category; and the second
+// review says at high confidence that the base has the same weakness and that it only refuses something harmless.
+function isSameOnBaseDeferral(item, verdict) {
+  const f = item.final;
+  return f?.by === 'arbiter' && f.decision === 'FOLLOW-UP' && f.needsHuman === true && f.cause === 'security-dismissal' && f.scopeContradicted === true && f.contradictedNearLine === true
+    && item.arbiter?.confidence === 'high' && !SECURITY_CATEGORIES.includes(item.category)
+    && verdict.confidence === 'high' && verdict.scope === SAME_ON_BASE && verdict.effect === 'false-refusal';
+}
+
+// Stores the second review's verdict ({decision, confidence, reasoning, scope?, effect?, model, effort, inputDigest, ranAt}). A Codex ACCEPT forces the final ACCEPT at
+// once (it only ever asks for more work), except the deferral above: that is stored as FOLLOW-UP with `answered: 'ACCEPT'`. A dismissal leaves the final as it was: the item still waits for
+// Claude's ruling or a human.
 export function settleSecondReview(item, verdict) {
   const refusal = secondReviewRefusal(item);
   if (refusal) throw new Error(refusal);
   if (!isObject(verdict) || !DECISIONS.includes(verdict.decision)) throw new Error(`second review decision must be one of ${DECISIONS.join('|')}`);
   if (!CONFIDENCES.includes(verdict.confidence)) throw new Error(`second review confidence must be one of ${CONFIDENCES.join('|')}`);
   const next = structuredClone(item);
-  next.secondReview = structuredClone(verdict);
-  if (verdict.decision === 'ACCEPT') {
+  const deferred = verdict.decision === 'ACCEPT' && isSameOnBaseDeferral(item, verdict);
+  next.secondReview = { ...structuredClone(verdict), ...(deferred ? { decision: 'FOLLOW-UP', answered: 'ACCEPT' } : {}) };
+  if (verdict.decision === 'ACCEPT' && !deferred) {
     next.final = {
       decision: 'ACCEPT',
       by: 'claude',
@@ -940,7 +959,7 @@ export function rulingRecommendationVerdict(items, decision, ctx = {}, code = un
           note('severity-unknown', `severity could not be judged (${asciiLine(err?.message, 120)})`);
         }
       }
-      if (!forced && item.secondReview?.decision === 'ACCEPT') { note('second-review-accept', `${item.id}: the second review says ACCEPT, so Claude does not recommend dismissing it`); } // (no `continue`: R1-F1, the scope checks below may add a second, different cause for the same item)
+      if (!forced && (item.secondReview?.decision === 'ACCEPT' || (decision === 'REJECT' && item.secondReview?.answered === 'ACCEPT'))) { note('second-review-accept', `${item.id}: the second review says ACCEPT, so Claude does not recommend dismissing it`); } // (no `continue`: R1-F1, the scope checks below may add a second, different cause for the same item)
       // R2-B4 (#954): the writer before the marker stored only the generic security reason when BOTH the blocking-security and the contradicted-scope conditions held, so an arbiter security-dismissal final
       // without a boolean marker cannot be told apart from a contradicted one: fail closed (every current writer stores the boolean, true or false)
       const unmarked = waits && item.final.by === 'arbiter' && ['security-dismissal', 'low-confidence'].includes(needsHumanCause(item)) && typeof item.final.scopeContradicted !== 'boolean'; // (R3-F1: the released writer checked confidence first, so a contradicted scope left no trace on a low-confidence final either)

@@ -4,7 +4,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  applyRulings, fableFindingItems, reviewEligibilityProblems, roundOutcome, rulingRecommendationRefusal, rulingsBlock, SCOPE_CONTRADICTED_REASON, rulingsDigest, rulingsInventory, sameOnBaseRows, validateRulings,
+  applyClaudeRuling, applyRulings, fableFindingItems, reviewEligibilityProblems, roundOutcome, rulingRecommendationRefusal, rulingsBlock, SCOPE_CONTRADICTED_REASON, rulingsDigest, rulingsInventory, sameOnBaseRows, settleSecondReview, validateRulings,
+  validateSecondReview,
 } from '../pipeline/lib/triage.mjs';
 import { rulingsBlockDigest } from '../pipeline/hooks/lib/owner-go.mjs';
 
@@ -313,4 +314,66 @@ test('old-writer final: a low-confidence arbiter final with no scopeContradicted
   assert.equal(rulingRecommendationRefusal([old], 'REJECT', {}, undefined), null, 'reject has no scope rule');
   const clean = { ...written, final: { ...rest, scopeContradicted: false } };
   assert.equal(rulingRecommendationRefusal([clean], 'FOLLOW-UP', {}, 'fix-separately'), null);
+});
+
+// ---- the second review of a contradicted scope (#1815) -----------------------------------------------------------------------------------------------------
+// The arbiter's "same on base" parks when the cited line is near a change. The second review then says "real" (ACCEPT) and, in two fields, that the base has it too and that it only refuses something harmless.
+
+const NEAR = { globs: GLOBS, files: [entry('pipeline/hooks/a.mjs', { added: [{ line: 6, text: 'x' }] })] };
+const second = (over = {}) => ({ decision: 'ACCEPT', confidence: 'high', reasoning: 'the base refuses it too', ranAt: '2026-12-28T00:00:00.000Z', scope: 'same-on-base', effect: 'false-refusal', ...over });
+// a parked item as each of the two writers leaves it
+const parkedBy = (over = {}, ruled = {}, regression = NEAR) => {
+  const it = item({ category: 'bug', ...over });
+  return apply([it], [rule(it, ruled)], { regression })[0];
+};
+const parkedFinding = () => findingItems([finding({ category: 'bug', line: 4 })], { regression: NEAR })[0];
+
+// Failure caught: a harmless refusal the base already has, forced to a must-fix in every round because the second review's "same on base" was only prose that nothing read.
+test('#1815 settleSecondReview: ACCEPT + same-on-base + false-refusal at high on a near-line contradiction is not forced; claude-ruling records FOLLOW-UP, and a REJECT ends as FOLLOW-UP', () => {
+  for (const [what, parkedItem] of [['applyRulings', parkedBy()], ['fableFindingItems', parkedFinding()]]) {
+    const out = settleSecondReview(parkedItem, second());
+    assert.deepEqual(out.final, parkedItem.final, `${what}: still waiting, nothing forced`);
+    assert.deepEqual([out.secondReview.decision, out.secondReview.answered, out.secondReview.scope, out.secondReview.effect], ['FOLLOW-UP', 'ACCEPT', 'same-on-base', 'false-refusal'], what);
+    for (const decision of ['FOLLOW-UP', 'REJECT']) {
+      assert.equal(applyClaudeRuling(out, { decision, reason: 'r', ruledAt: 't' }).final.decision, 'FOLLOW-UP', `${what}: ${decision}`);
+    }
+    assert.equal(applyClaudeRuling(out, { decision: 'ACCEPT', reason: 'r', ruledAt: 't' }).final.decision, 'ACCEPT', what);
+    assert.match(rulingRecommendationRefusal([out], 'REJECT', {}, undefined) ?? '', /the second review says ACCEPT/, `${what}: the second review called it real, so a Reject pick is warned`);
+  }
+});
+
+// Failure caught: the relief widening into a way to dismiss a real problem: anything short of every condition must still force the ACCEPT.
+test('#1815 settleSecondReview: every missing condition still forces ACCEPT', () => {
+  const good = parkedBy();
+  const without = (key) => { const v = second(); delete v[key]; return v; };
+  const cases = {
+    'second scope unsure': [good, second({ scope: 'unsure' })],
+    'second scope regression': [good, second({ scope: 'regression' })],
+    'second scope missing': [good, without('scope')],
+    'effect newly-allowed': [good, second({ effect: 'newly-allowed' })],
+    'effect other': [good, second({ effect: 'other' })],
+    'effect missing': [good, without('effect')],
+    'second confidence medium': [good, second({ confidence: 'medium' })],
+    'arbiter confidence medium': [parkedBy({}, { confidence: 'medium' }), second()],
+    ...Object.fromEntries(['security', 'auth', 'permissions', 'data-integrity', 'data-loss'].map((category) => [`category ${category}`, [parkedBy({ category }), second()]])),
+    'file-level: added file': [parkedBy({}, {}, { globs: GLOBS, files: [entry('pipeline/hooks/a.mjs', { oldPath: null, status: 'A' })] }), second()],
+    'file-level: no readable changed lines': [parkedBy({}, {}, { globs: GLOBS, files: [entry('pipeline/hooks/a.mjs', { removed: undefined })] }), second()],
+    'file-level: no real line': [parkedBy({ line: 0 }), second()],
+    'final not scopeContradicted': [{ ...good, final: { ...good.final, scopeContradicted: false } }, second()],
+    'final written before the near-line marker': [{ ...good, final: (({ contradictedNearLine, ...rest }) => rest)(good.final) }, second()],
+  };
+  for (const [name, [parkedItem, verdict]] of Object.entries(cases)) {
+    assert.equal(parkedItem.final.needsHuman, true, name);
+    const out = settleSecondReview(parkedItem, verdict);
+    assert.deepEqual([out.final.decision, out.final.forcedBy, out.secondReview.decision, out.secondReview.answered], ['ACCEPT', 'second-review', 'ACCEPT', undefined], name);
+  }
+});
+
+// Failure caught: a misspelt value from the second reviewer accepted and stored, or an answer without the two fields (every packet without the bar) refused.
+test('#1815 validateSecondReview: scope and effect are optional; a present value must be a listed one', () => {
+  const answer = (over) => ({ items: [{ id: 'R1-B1', decision: 'ACCEPT', confidence: 'high', reasoning: 'r', ...over }] });
+  assert.equal(validateSecondReview(answer({}), ['R1-B1']).ok, true);
+  assert.equal(validateSecondReview(answer({ scope: 'same-on-base', effect: 'false-refusal' }), ['R1-B1']).ok, true);
+  assert.match(validateSecondReview(answer({ scope: 'same on base' }), ['R1-B1']).errors.join(';'), /R1-B1: scope must be one of same-on-base\|regression\|unsure/);
+  assert.match(validateSecondReview(answer({ effect: 'harmless' }), ['R1-B1']).errors.join(';'), /R1-B1: effect must be one of false-refusal\|newly-allowed\|other/);
 });
