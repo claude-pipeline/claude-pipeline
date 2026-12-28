@@ -363,13 +363,14 @@ export const SECOND_REVIEW_SCOPED_SCHEMA_PATH = fileURLToPath(new URL('../schema
 // (a test it ran), nothing a judge, the arbiter or Claude concluded about it: the caller passes only those fields, and the item's `final`, `judge`,
 // `arbiter` and `secondReview` never reach this function. Every text the finding or the PR author wrote is fenced as untrusted data.
 // regressionOnly: { globs, forkPoint } for a Fable-lane round with a finding on a matched file (see regressionOnlyLines), else null: the packet is then byte-identical.
-// With it the reviewer also answers `scope` and `effect` (#1815: settleSecondReview reads these two fields, never the prose).
-export function buildSecondReviewPrompt({ pr, title, risk, head, items, regressionOnly = null }) {
+// With it the reviewer also answers `scope` and `effect` (#1815: settleSecondReview reads these two fields, never the prose). scopeQuestions: false leaves those two
+// questions out (the bar section stays): the Claude substitute's packet, because it cannot read the merge base and so gets no relief.
+export function buildSecondReviewPrompt({ pr, title, risk, head, items, regressionOnly = null, scopeQuestions = true }) {
   assertRev('head', head);
   if (!isPositiveInt(pr)) throw new Error(`invalid pr ${JSON.stringify(pr)}: expected a positive integer`);
   if (!Array.isArray(items) || items.length === 0) throw new Error('items: expected at least one finding');
   const bar = regressionOnlyLines(regressionOnly);
-  const scoped = bar.length > 0;
+  const scoped = scopeQuestions && bar.length > 0;
   const lines = [
     'You are an independent second reviewer. Another reviewer raised the findings below about a pull request; you did not write the change and have no stake in it.',
     'Decide for each finding whether it is real, by checking its claims in the code yourself.',

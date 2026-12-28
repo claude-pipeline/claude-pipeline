@@ -370,10 +370,13 @@ test('#1815 settleSecondReview: every missing condition still forces ACCEPT', ()
 });
 
 // Failure caught: a misspelt value from the second reviewer accepted and stored, or an answer without the two fields (every packet without the bar) refused.
-test('#1815 validateSecondReview: scope and effect are optional; a present value must be a listed one', () => {
+test('#1815 validateSecondReview: scope and effect only in an answer to a scoped packet, optional there; a present value must be a listed one', () => {
   const answer = (over) => ({ items: [{ id: 'R1-B1', decision: 'ACCEPT', confidence: 'high', reasoning: 'r', ...over }] });
+  const scoped = (over) => validateSecondReview(answer(over), ['R1-B1'], { scoped: true });
   assert.equal(validateSecondReview(answer({}), ['R1-B1']).ok, true);
-  assert.equal(validateSecondReview(answer({ scope: 'same-on-base', effect: 'false-refusal' }), ['R1-B1']).ok, true);
-  assert.match(validateSecondReview(answer({ scope: 'same on base' }), ['R1-B1']).errors.join(';'), /R1-B1: scope must be one of same-on-base\|regression\|unsure/);
-  assert.match(validateSecondReview(answer({ effect: 'harmless' }), ['R1-B1']).errors.join(';'), /R1-B1: effect must be one of false-refusal\|newly-allowed\|other/);
+  assert.equal(scoped({}).ok, true);
+  assert.equal(scoped({ scope: 'same-on-base', effect: 'false-refusal' }).ok, true);
+  assert.match(validateSecondReview(answer({ scope: 'same-on-base', effect: 'false-refusal' }), ['R1-B1']).errors.join(';'), /unexpected key "scope"[^]*unexpected key "effect"/);
+  assert.match(scoped({ scope: 'same on base' }).errors.join(';'), /R1-B1: scope must be one of same-on-base\|regression\|unsure/);
+  assert.match(scoped({ effect: 'harmless' }).errors.join(';'), /R1-B1: effect must be one of false-refusal\|newly-allowed\|other/);
 });

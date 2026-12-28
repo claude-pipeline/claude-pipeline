@@ -119,7 +119,7 @@ export const meta = {
     '     the test evidence the CLI recorded, the pinned head, the PR title and risk, fenced as untrusted text; never the judge\'s, the arbiter\'s or Claude\'s reason or decision. Codex is told to verify the claims in the code, read-only',
     '  -> only with owner_approval: chat; each id must be an item of round R that waits for a human (final.needsHuman) with a cause that is not a judge/arbiter malfunction, is not implemented, is not a round-limit deferral and has no second review yet: anything else refuses the whole call naming the id (exit 1, state untouched)',
     '     (ONE second review per item: a second call refuses). Codex ACCEPT sets the final ACCEPT at once (final.forcedBy second-review; fix it); a dismissal leaves the final as it was: at high confidence claude-ruling may dismiss it (the stricter of the two stands), below high only ACCEPT (or the owner\'s typed ruling) is possible',
-    '     One exception (a packet with the regression-only bar also asks scope and effect): the arbiter ruled FOLLOW-UP same-on-base at high confidence, only a change near the cited line contradicted it, the category is not security / data, and the second review says ACCEPT, high, same-on-base, false-refusal:',
+    '     One exception, Codex only (its packet with the regression-only bar also asks scope and effect; a substitute cannot read the merge base, so it is not asked and its answer may not hold them): the arbiter ruled FOLLOW-UP same-on-base at high confidence, only a change near the cited line contradicted it, the category is not security / data, and the second review says ACCEPT, high, same-on-base, false-refusal:',
     '     nothing is forced, the verdict is stored as FOLLOW-UP (answered: ACCEPT), the item still waits and claude-ruling may record FOLLOW-UP',
     '  -> the check runs under the review lock, Codex runs outside it, then the state is read again under the lock: nothing is recorded (exit 1) when HEAD moved, an item\'s final or finding text changed, or a verdict appeared meanwhile',
     '  -> exit 1 {ok:false, reason} for an answer that is not exactly one valid verdict per requested id (or no usable answer after Codex exited 0): nothing is stored, so run it again. exit 3 {ok:false, unavailable:true, reason: quota|auth|unavailable|error|github} when Codex or GitHub could not deliver: state untouched, the PR waits (review-loop.md rule 2)',
@@ -729,7 +729,8 @@ async function secondReview(rest, ctx) {
       if (globs.length > 0) regressionOnly = { globs, forkPoint: asked.forkPoint };
     } catch { /* no section */ }
   }
-  const prompt = buildSecondReviewPrompt({ pr, title, risk: asked.risk, head: asked.head, items: asked.items, ...(regressionOnly === null ? {} : { regressionOnly }) });
+  const packet = { pr, title, risk: asked.risk, head: asked.head, items: asked.items, ...(regressionOnly === null ? {} : { regressionOnly }) };
+  const prompt = buildSecondReviewPrompt(packet);
   const promptBytes = Buffer.from(prompt, 'utf8');
   const inputDigest = createHash('sha256').update(promptBytes).digest('hex');
   const dir = ensureRoundDir(root, n);
@@ -793,7 +794,8 @@ async function secondReview(rest, ctx) {
     let substitute = verdict;
     if (verdict.eligible) {
       const prepared = await withStateLock(root, ctx, () => prepareSecondAttempt({
-        root, round: n, packetId, ids, agent: asked.agent, prompt, head: asked.head, minWaitMinutes: sub.minWaitMinutes, env: ctx.env ?? process.env,
+        // (no scope / effect questions: the substitute cannot read the merge base, so its route never gets that relief, #1815)
+        root, round: n, packetId, ids, agent: asked.agent, prompt: buildSecondReviewPrompt({ ...packet, scopeQuestions: false }), head: asked.head, minWaitMinutes: sub.minWaitMinutes, env: ctx.env ?? process.env,
         ...(modelStopProven ? { evidence: 'model', model } : { evidence: 'quota', resetText: ran.quota.resetText, resetAt: ran.quota.resetAt }),
       }), pr);
       substitute = prepared.ok
@@ -819,7 +821,7 @@ async function secondReview(rest, ctx) {
     await failAttempt({ evidence: 'none', outcome: 'failed', reason: 'malformed', detail: err.message });
     return refuse(`no usable Codex answer: ${err.message}; nothing was recorded, run second-review again`);
   }
-  const checked = validateSecondReview(answer, ids);
+  const checked = validateSecondReview(answer, ids, { scoped: regressionOnly !== null });
   if (!checked.ok) {
     await failAttempt({ evidence: 'none', outcome: 'failed', reason: 'malformed', detail: checked.errors.join('; ') });
     return refuse(`the Codex answer is not one valid verdict per item: ${checked.errors.join('; ')}; nothing was recorded, run second-review again`, { errors: checked.errors });
@@ -979,7 +981,7 @@ async function secondReviewApply(values, ctx) {
         const settled = items.map((item) => {
           const e = byId.get(item.id);
           return settleSecondReview(item, {
-            decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), ...scopeFields(e), model: Object.keys(proof.models ?? {}).join(', '),
+            decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), model: Object.keys(proof.models ?? {}).join(', '),
             effort: effortRan(proof), inputDigest: open.digest, ranAt, ...fields,
           });
         });

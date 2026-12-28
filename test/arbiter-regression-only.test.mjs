@@ -13,6 +13,7 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { SHARED_FLOOR_DIR, floorEnv } from './helpers/floor-env.mjs';
 import { createFakeGh, NO_COMMENTS, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { reviewEligibilityProblems, rulingsInventory } from '../pipeline/lib/triage.mjs';
+import { triageComment } from '../pipeline/lib/render.mjs';
 import { buildReviewPrompt, buildSecondReviewPrompt } from '../pipeline/lib/codex.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -269,4 +270,5 @@ test('second-review: a finding parked because its line is near a change, answere
   const ruled = w.cli(['triage', 'claude-ruling', '--round', '1', '--id', 'R1-F1', '--decision', 'FOLLOW-UP', '--reason', 'the base has it', '--pr', '7']);
   assertExit(ruled, 0, ruled.stdout);
   assert.equal(ruled.json.final.decision, 'FOLLOW-UP');
+  assert.match(triageComment(w.state()), /ACCEPT, same on base, counted as FOLLOW-UP, high/, 'the comment says what the second review answered');
 });

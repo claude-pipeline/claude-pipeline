@@ -763,17 +763,18 @@ export function deferItemsInState(state, ids, params) {
 
 // Codex's answer to the second-review packet: {items:[{id, decision, confidence, reasoning}]}, strict like second-review.schema.json (no extra keys; every
 // requested id exactly once; a real decision and confidence; a non-empty reasoning). Nothing is recorded unless this passes.
-// `scope` and `effect` are asked only of a packet with the Regression-only bar (second-review-scoped.schema.json): optional here, a present value must be a listed one.
+// `scope` and `effect` are asked only of Codex, for a packet with the Regression-only bar (second-review-scoped.schema.json): `scoped` says the answer is to such a packet. Only then are the two keys
+// allowed (optional; a present value must be a listed one); any other answer, a substitute's included, may not hold them.
 export const SECOND_REVIEW_SCOPES = [SAME_ON_BASE, 'regression', 'unsure'];
 export const SECOND_REVIEW_EFFECTS = ['false-refusal', 'newly-allowed', 'other'];
-export function validateSecondReview(json, itemIds) {
+export function validateSecondReview(json, itemIds, { scoped = false } = {}) {
   const errors = [];
   if (!isObject(json) || !Array.isArray(json.items)) return { ok: false, errors: ['second review output must be an object {"items": [...]}'] };
   for (const k of Object.keys(json)) if (k !== 'items') errors.push(`unexpected key "${k}"`);
   checkIds(json.items, itemIds, 'items', errors);
   for (const e of json.items) {
     if (!isObject(e) || typeof e.id !== 'string') continue; // already reported by checkIds
-    for (const k of Object.keys(e)) if (!['id', 'decision', 'confidence', 'reasoning', 'scope', 'effect'].includes(k)) errors.push(`${e.id}: unexpected key "${k}"`);
+    for (const k of Object.keys(e)) if (!['id', 'decision', 'confidence', 'reasoning', ...(scoped ? ['scope', 'effect'] : [])].includes(k)) errors.push(`${e.id}: unexpected key "${k}"`);
     if (e.scope !== undefined && !SECOND_REVIEW_SCOPES.includes(e.scope)) errors.push(`${e.id}: scope must be one of ${SECOND_REVIEW_SCOPES.join('|')}`);
     if (e.effect !== undefined && !SECOND_REVIEW_EFFECTS.includes(e.effect)) errors.push(`${e.id}: effect must be one of ${SECOND_REVIEW_EFFECTS.join('|')}`);
     if (!oneOf(e.decision, DECISIONS)) errors.push(`${e.id}: decision must be one of ${DECISIONS.join('|')}`);

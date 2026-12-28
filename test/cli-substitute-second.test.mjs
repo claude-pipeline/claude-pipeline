@@ -165,23 +165,27 @@ test('quota stop: exit 3 with the substitute packet (tag, header, input path), a
   assert.deepEqual(substituteInventory(w.state()).map((e) => [e.item, e.agent, e.evidence]), [['R1-B1', 'substitute-opus', 'quota'], ['R1-B2', 'substitute-opus', 'quota']]);
 });
 
-// Failure caught: the --apply path dropping `scope` / `effect`, so the substitute's "same on base" refusal is forced to a must-fix (#1815).
-test('apply: a substitute ACCEPT + same-on-base + false-refusal on a near-line contradiction is stored as FOLLOW-UP, not forced, and the comment says what it answered', (t) => {
+// Failure caught: a substitute, which has Read / Grep / Glob only and so never saw the merge base, turning its own ACCEPT into a deferral by answering "same on base" (#1815).
+test('apply: a substitute is not asked for scope / effect and cannot get the relief: the two keys are refused, a four-key ACCEPT for an eligible finding is forced', (t) => {
   const w = world(t, { yml: `${CHAT_YML}review:\n  arbiter_always_paths: [src/a.js]\n  regression_only_paths: [src/a.js]\n`, items: 1 });
   const parked = { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause: 'security-dismissal', scopeContradicted: true, contradictedNearLine: true, reason: 'x' };
   w.edit((s) => Object.assign(s.rounds[0].items[0], { final: parked, arbiter: { ruling: 'FOLLOW-UP', confidence: 'high', reasoning: 'r', transcript: null } }));
+  const first = w.ready('R1-B1');
+  const input = readFileSync(first.inputPath, 'utf8');
+  assert.match(input, /## Regression-only bar[^]*\(items: \[\{id, decision, confidence, reasoning\}\]\)/);
+  assert.doesNotMatch(input, /\n- (scope|effect): /);
+  const extra = { items: [{ id: 'R1-B1', decision: 'ACCEPT', confidence: 'high', reasoning: 'the base refuses it too', scope: 'same-on-base', effect: 'false-refusal' }] };
+  const model = first.agent === 'substitute-fable' ? { models: [FABLE] } : {};
+  const refused = w.apply(first.tag, install(w, first, ['R1-B1'], { answer: extra, ...model }));
+  assertExit(refused, 1, refused.stdout + refused.stderr);
+  assert.match(refused.json.errors.join(';'), /unexpected key "scope"[^]*unexpected key "effect"/);
+  assert.deepEqual(w.item('R1-B1').final, parked, 'nothing recorded');
   const sub = w.ready('R1-B1');
-  assert.match(readFileSync(sub.inputPath, 'utf8'), /\n- effect: false-refusal /);
-  const answer = { items: [{ id: 'R1-B1', decision: 'ACCEPT', confidence: 'high', reasoning: 'the base refuses it too', scope: 'same-on-base', effect: 'false-refusal' }] };
-  const r = w.apply(sub.tag, install(w, sub, ['R1-B1'], { answer, ...(sub.agent === 'substitute-fable' ? { models: [FABLE] } : {}) }));
+  const r = w.apply(sub.tag, install(w, sub, ['R1-B1'], { answer: answerOf(['R1-B1', 'ACCEPT', 'high']), agentId: 'a2', ...model }));
   assertExit(r, 0, r.stdout + r.stderr);
-  assert.deepEqual(r.json.forcedAccept, []);
+  assert.deepEqual(r.json.forcedAccept, ['R1-B1']);
   const item = w.item('R1-B1');
-  assert.deepEqual(item.final, parked);
-  assert.deepEqual([item.secondReview.decision, item.secondReview.answered, item.secondReview.scope, item.secondReview.effect], ['FOLLOW-UP', 'ACCEPT', 'same-on-base', 'false-refusal']);
-  assertExit(w.cli(['triage', 'claude-ruling', '--round', '1', '--id', 'R1-B1', '--decision', 'REJECT', '--reason', 'the base has it', '--pr', '7']), 0);
-  assert.equal(w.item('R1-B1').final.decision, 'FOLLOW-UP', 'never REJECT: the second review called it real');
-  assert.match(triageComment(w.state()), /ACCEPT, same on base, counted as FOLLOW-UP, high/);
+  assert.deepEqual([item.final.decision, item.final.forcedBy, item.secondReview.decision, item.secondReview.answered], ['ACCEPT', 'second-review', 'ACCEPT', undefined]);
 });
 
 test('R1-B4: --ids in any order (not the sorted one) gives the same packet, and applying the substitute answer still matches the stored state', (t) => {
