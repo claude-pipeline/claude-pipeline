@@ -579,9 +579,8 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
     // numbered `.~N~`) and so holds DEST's OLD text (`cp -b -S .sh ok.txt n; bash n.sh` runs n's old text); a suffix only known at run time may be anything
     const backups = (dests, srcs) => {
       if (name === 'rsync' || name === 'ditto') return [];
-      const envOf = (k) => (cmd.env && Object.hasOwn(cmd.env, k) ? cmd.env[k] : Object.hasOwn(lineEnv, k) ? null : undefined); // (undefined: not set, null: set, value not known)
-      const sufEnv = envOf('SIMPLE_BACKUP_SUFFIX');
-      const ctlEnv = envOf('VERSION_CONTROL');
+      const sufEnv = envSetting(cmd, 'SIMPLE_BACKUP_SUFFIX', lineEnv);
+      const ctlEnv = envSetting(cmd, 'VERSION_CONTROL', lineEnv);
       if (!hasOpt(opts, 'b', 'backup', 'S', 'suffix', 'B') && sufEnv === undefined && ctlEnv === undefined) return [];
       const ctlOpt = optValue(opts, 'backup');
       const control = ctlOpt !== null && ctlOpt !== '' ? ctlOpt : ctlEnv === undefined ? '' : ctlEnv;
@@ -1293,16 +1292,23 @@ function namesScript(f, rec, P) {
   return false;
 }
 
-// The writes of a line: { recs, unmodelled }. `unmodelled` is the set of command indexes that may have created any file.
-export function writesOf(cmds, io = {}) {
-  const recs = [];
-  const unmodelled = new Set();
-  // Why: `export WGETRC=w.rc; wget URL`, `CURL_HOME=d; export CURL_HOME; curl URL`, `declare -x HOME=d; ...`, `export AWKPATH=d; awk -i inplace ...`: a variable set or exported by ANY command of the line may be in a later command's environment
+// Why: `export WGETRC=w.rc; wget URL`, `CURL_HOME=d; export CURL_HOME; curl URL`, `declare -x HOME=d; ...`, `export AWKPATH=d; awk -i inplace ...`: a variable set or exported by ANY command of the line may be in a later command's environment
+export function lineEnvOf(cmds) {
   const lineEnv = {};
   for (const c of cmds) {
     for (const k of Object.keys(c.env ?? {})) lineEnv[k] = '';
     if (['export', 'declare', 'typeset', 'readonly', 'local'].includes(commandName(c.argv[0] ?? ''))) for (const a of c.argv.slice(1)) { const m = /^([A-Za-z_]\w*)(?:=|$)/.exec(a); if (m) lineEnv[m[1]] = ''; }
   }
+  return lineEnv;
+}
+// what a command's environment holds for a name: its own prefix (or `env` wrapper) value, else null when the line sets it (value not known), else undefined
+export const envSetting = (cmd, k, lineEnv) => (cmd.env && Object.hasOwn(cmd.env, k) ? cmd.env[k] : Object.hasOwn(lineEnv, k) ? null : undefined);
+
+// The writes of a line: { recs, unmodelled }. `unmodelled` is the set of command indexes that may have created any file.
+export function writesOf(cmds, io = {}) {
+  const recs = [];
+  const unmodelled = new Set();
+  const lineEnv = lineEnvOf(cmds);
   // Why: a git read (status, diff, log) runs core.fsmonitor / diff.external / textconv / core.pager from the repository or user config: when the line may write one (a path under .git/, .gitattributes, a git config file, a target
   // known only at run time, a write to any file) or changes it (git config / init / clone / remote / submodule), no git command on it is a pure read
   const CFG_PATH = /(?:^|[\\/])\.git(?:[\\/]|$)|(?:^|[\\/])\.git(?:attributes|config|modules)$|(?:^|[\\/])git[\\/](?:config|attributes)$|[$`*?[{]/;

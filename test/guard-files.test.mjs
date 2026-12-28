@@ -3861,6 +3861,18 @@ test('#1772 #1816 a backup suffix before the first operand is no operand and no 
   ], [
     'cp -b -S .bak notes.md .setup/notes.md', 'cp -S .sh notes.md /tmp/x/job', 'cp notes.md /tmp/x/job --suffix=.sh', 'cp -b -S "$X" notes.md /tmp/x/job', 'cp -b -S .bak /tmp/x/*.md /tmp/y/', 'install -b -B .sh notes.md /tmp/x/job', 'cp -b -S "$X" /tmp/x/notes.md .', // `.` is never renamed
   ]), []);
+  // #1869: the ending comes from the environment, the option is in a variable, or the destination ends in an unbraced `$NAME` that the ending would join
+  const env = 'SIMPLE_BACKUP_SUFFIX';
+  const to = 'notes.md .setup/memory-sync';
+  assert.deepEqual(wrongRows(inRepo, [
+    `${env}=.sh cp -b ${to}`, `export ${env}=.sh; cp -b ${to}`, `${env}=.sh; cp --backup ${to}`, `env ${env}=.sh cp -b ${to}`, `${env}="$X" cp -b ${to}`,
+    `${env}=.sh mv -vb ${to}`, `${env}=.sh ln -f --back=simple ${to}`, `${env}=.sh install -b ${to}`,
+    `O=-S; cp -b $O .sh ${to}`,
+    'D=.setup/memory-sync.; cp -b -S sh notes.md $D',
+  ], [
+    `${env}=.bak cp -b a.txt b.txt`, `${env}=.sh cp ${to}`, 'cp -b $F /tmp/out/', 'cp -b -S .bak a.txt b.txt', `${env}=.sh cp -b -S .bak ${to}`, `${env}=a/.sh cp -b ${to}`,
+  ]), []);
+  assert.deepEqual(wrongRows({ ...inRepo, env: { [env]: '.sh' } }, [`cp -b ${to}`], [`cp ${to}`, `cp -b -S .bak ${to}`, `${env}=.bak cp -b ${to}`]), [], 'the hook environment');
 });
 
 // #1791: failure caught = `cd ~/.claude; pwd` is refused as a write in the protected tree, so a session cannot ask where it is; or `pwd` passes where a function may stand in for it

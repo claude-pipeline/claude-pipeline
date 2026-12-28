@@ -26,7 +26,7 @@ import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
 import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, envUnset, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED, unwrapWords } from './shell-parse.mjs';
-import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
+import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun, lineEnvOf, envSetting } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
 
@@ -905,7 +905,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       let words = [];
       if (writer && !DELETERS.has(name) && !(name === 'git' && GIT_NO_CONTENT.has(gitSubcommand(c.argv)))) {
         const own = isInterpreterCmd(c.argv) ? [...c.argv, ...Object.values(c.env ?? {})] : io.wordsOf(c); // (R9-F3: an interpreter's `-t VALUE` is a word that can be a target, not prose)
-        words = DEST_ONLY.has(name) || MOVERS.has(name) ? destsOf(own, name) : own.slice(1);
+        words = DEST_ONLY.has(name) || MOVERS.has(name) ? destsOf(own, name, io.suffixEnv(c)) : own.slice(1);
       } else if (writer && name === 'git' && GIT_NO_CONTENT.has(gitSubcommand(c.argv))) {
         // (R3-F1) log / show / diff ... write nothing into the tree except through --output: its value is a target
         const own = io.wordsOf(c);
@@ -3908,14 +3908,15 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
 // The words of cp / rsync / install that name what is written: -t DIR, else the last word (`install -d`: all of them).
 // `sources` are the other words; copying SRC into a directory writes DIR/basename(SRC), which matters when that
 // lands on a protected path (cp -a /tmp/backup/.claude ~/).
-function destsOf(argv, name) {
-  return operandReadings(argv, name).flatMap((r) => r.written);
+// `envSuffix`: SIMPLE_BACKUP_SUFFIX as the command gets it (undefined: not set, null: set, value not known)
+function destsOf(argv, name, envSuffix) {
+  return operandReadings(argv, name, envSuffix).flatMap((r) => r.written);
 }
 // R2-B1 (#1726): GNU cp / mv / install / ln read a `t` inside a cluster (`cp -rt DIR`, `-rtDIR`) as the target directory; BSD / macOS has no -t. Where the two differ, BOTH readings are judged. (To rsync, -t is --times.)
 const CLUSTER_TARGET = new Set(['cp', 'mv', 'install', 'ln']);
 // the word a mover only receives into, which no check of what it moves reads: none when the two readings differ
 const onlyDest = (argv, name) => { const [r, other] = operandReadings(argv, name); return other ? undefined : r.written[0]; };
-function operandReadings(argv, name) {
+function operandReadings(argv, name, envSuffix) { // (envSuffix only changes `written`)
   const readings = (words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name)); return r.clustered ? [r, splitOperands(words, name)] : [r]; };
   const moved = withoutLateValues(argv, name);
   const out = moved ? [...readings(argv), ...readings(moved)] : readings(argv);
@@ -3926,13 +3927,38 @@ function operandReadings(argv, name) {
     out.push(...readings(bare).filter((r) => !covers.some(([o, has]) => o.noTarget === r.noTarget && o.dests.length === r.dests.length && o.dests.every((d, i) => d === r.dests[i]) && r.sources.every((s) => has.has(s)))));
   }
   // R1-B1 (#1854): with a backup suffix the file replaced is first renamed to its own name + suffix, so that path is written too (a suffix only known at run time may be any: `*`, as landsOnTarget reads such a name; GNU ignores one with a `/`)
-  const sufs = LATE_VALUES[name] ? (name === 'install' ? ['S', 'B'] : ['S']).map((letter) => backupSuffix(argv, name, letter)).map((s) => (RUN_TIME.test(s) ? '*' : s)).filter((s) => s && !s.includes('/')) : [];
+  const given = LATE_VALUES[name] ? (name === 'install' ? ['S', 'B'] : ['S']).map((letter) => backupSuffix(argv, name, letter)).filter(Boolean) : [];
+  // #1869: a backup asked for with no ending in the words takes the environment's; and a word that may be an option at run time (`$O .sh`) may bring any
+  if (LATE_VALUES[name] && asksBackup(argv, name)) {
+    const end = argv.indexOf('--');
+    if (argv.slice(1, end < 0 ? argv.length : end).some((a) => /^[-$`]/.test(a) && RUN_TIME.test(a))) given.push('*');
+    else if (!given.length && envSuffix !== undefined) given.push(envSuffix ?? '*');
+  }
+  const sufs = given.map((s) => (RUN_TIME.test(s) ? '*' : s)).filter((s) => s && !s.includes('/'));
   if (!sufs.length) return out;
   return out.map((r) => {
     const names = r.sources.map((s) => posix.basename(trimSlashes(toPosix(s)))).filter((b) => b && b !== '.' && b !== '..'); // (a wildcard stays: the backup name is then a pattern)
     const olds = r.dests.flatMap((d) => [trimSlashes(d), ...names.map((b) => `${trimSlashes(d)}/${b}`)]).filter((old) => !['.', '..'].includes(posix.basename(old))); // (GNU never renames `.` or `..`: `.` + `*` would read as every dot name)
-    return { ...r, written: [...r.written, ...sufs.flatMap((suf) => olds.map((old) => `${old}${suf}`))] };
+    const closed = olds.map((old) => old.replace(/\$([A-Za-z_]\w*)$/, '$${$1}')); // (#1869: `$D` + `sh` must not read as `$Dsh`)
+    return { ...r, written: [...r.written, ...sufs.flatMap((suf) => closed.map((old) => `${old}${suf}`))] };
   });
+}
+// does a cp / mv / ln / install call ask for a backup: `-b`, alone or in a cluster, or `--backup[=CONTROL]` (or an abbreviation)
+function asksBackup(argv, name) {
+  const valued = `t${name === 'install' ? 'mogB' : ''}S`;
+  for (let i = 1; i < argv.length && argv[i] !== '--'; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const key = a.split('=', 1)[0];
+      if (key.length >= 3 && '--backup'.startsWith(key)) return true;
+    } else if (a[0] === '-') {
+      for (let j = 1; j < a.length; j++) {
+        if (a[j] === 'b') return true;
+        if (valued.includes(a[j])) break;
+      }
+    }
+  }
+  return false;
 }
 // the backup suffix a cp / mv / ln / install call gives: GNU's `-S X` / `-SX` / `-bSX` / `--suffix[=]X`, or BSD install's `-B X`; the last one wins
 function backupSuffix(argv, name, letter) {
@@ -7120,6 +7146,12 @@ function evaluateBashForFilesFrame(command, opts) {
     const readings = [true, false].map((split) => rsyncOperands(ws, ctx, c, split).emptyValues);
     return ws.map((w, i) => w || (readings.every((values) => values.has(i - 1)) ? '' : '.'));
   };
+  // #1869: the backup ending a command gets from its environment: its own prefix or `env` value, one set anywhere on the line, or the hook's own
+  let lineEnv = null;
+  const suffixEnv = (c) => {
+    const set = envSetting(c, 'SIMPLE_BACKUP_SUFFIX', (lineEnv ??= lineEnvOf(cmds)));
+    return set === undefined ? ctx.env.SIMPLE_BACKUP_SUFFIX : set;
+  };
   // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands), nor cp's (cpRecurses, #1777). Two sets: they are keyed by word text, so a cp's mark must never change how an rsync is read
   ctx.partQuoted = new Set();
   ctx.cpPartQuoted = new Set();
@@ -7221,7 +7253,7 @@ function evaluateBashForFilesFrame(command, opts) {
   });
   ctx.frames.push(frame);
   {
-    const why = hookSurfaceBashReason(cmds, frame, ctx, { wordsOf, dirs });
+    const why = hookSurfaceBashReason(cmds, frame, ctx, { wordsOf, dirs, suffixEnv });
     if (why !== null) return deny((ctx.shell === 'powershell' ? psWriteRefusal(cmds, raw, ctx) : null) ?? `${why} (${HOOKS_MSG})`);
   }
   // BASH_ENV / ENV / ZDOTDIR / HOME values this line (and the scripts that run it) assign: shells started by the scripts it runs see them
@@ -8472,9 +8504,9 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     const dest = name === 'mv' ? onlyDest(wordsOf(c), name) : undefined;
     const removed = ['rm', 'rmdir', 'mv'].includes(name) ? operandsOf(c).filter((w) => w !== dest) : [];
-    const written = name === 'rm' || name === 'rmdir' ? [] : destsOf(wordsOf(c), name);
+    const written = name === 'rm' || name === 'rmdir' ? [] : destsOf(wordsOf(c), name, suffixEnv(c));
     // (#1832: a recursive cp merges folders, so what lands and a contents copy count a folder above a root too)
-    if (name === 'cp' && cpRecurses(c) && (operandReadings(wordsOf(c), name).some((r) => r.written.slice(r.dests.length).some((w) => m.pathHit(w, from))) || mergesContents(c, name, (w) => m.pathHit(w, from)))) return true;
+    if (name === 'cp' && cpRecurses(c) && (operandReadings(wordsOf(c), name, suffixEnv(c)).some((r) => r.written.slice(r.dests.length).some((w) => m.pathHit(w, from))) || mergesContents(c, name, (w) => m.pathHit(w, from)))) return true;
     return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, false));
   };
   // #1840: the other writers, read from the same folders: a creator by its operands, an editor only by a file that is there (a folder above a root counts for find and a recursive ch…).
@@ -8504,7 +8536,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const copiesContentsIntoHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || name === 'rsync' || !ctx.holders.length) return false; // (#951: with no link target there is no holder, and reading each path would still spend the expansion budget)
     const ds = holderDirs(c);
-    return operandReadings(wordsOf(c), name).some((r) => {
+    return operandReadings(wordsOf(c), name, suffixEnv(c)).some((r) => {
       if (r.written.slice(r.dests.length).some((l) => m.pathHit(l, ds, 'holder'))) return true;
       if (!r.dests.some((d) => m.pathHit(d, ds, 'holder'))) return false;
       return r.noTarget || r.sources.some((src) => {
@@ -8658,7 +8690,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1796: an earlier command of the line (any command of a loop c is in) may point a repository at another tree: `git config core.worktree`, `git --work-tree=DIR init`, or a line written to a git config
   const repoints = (d, i) => {
     const name = baseOf(d.argv[0] ?? '');
-    const written = [...writeTargetsOf(d, cmds[i + 1]).map((r) => r.target), ...(DEST_ONLY.has(name) || MOVERS.has(name) ? destsOf(wordsOf(d), name) : [])];
+    const written = [...writeTargetsOf(d, cmds[i + 1]).map((r) => r.target), ...(DEST_ONLY.has(name) || MOVERS.has(name) ? destsOf(wordsOf(d), name, suffixEnv(d)) : [])];
     if (written.some((t) => writesGitConfig(d, t))) return true;
     if (name !== 'git') return false;
     const args = wordsOf(d).slice(1);
@@ -8883,7 +8915,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
       if (hitsFromAbove(c, name)) return true; // (#1792)
-      if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
+      if (destsOf(wordsOf(c), name, suffixEnv(c)).some(tokenHitAll)) return true;
       if (name === 'rsync' && rsyncWritten(wordsOf(c), ctx, c).some(tokenHitAll)) return true; // (#1871: --log-file, --write-batch, --only-write-batch)
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync' && rsyncFillsHolder(c)) return true; // (#1696)
@@ -8894,7 +8926,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name) || editsFromAbove(c, name);
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name, suffixEnv(c)).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name) || editsFromAbove(c, name);
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
