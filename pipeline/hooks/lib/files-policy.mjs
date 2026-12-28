@@ -3903,15 +3903,15 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
 // The words of cp / rsync / install that name what is written: -t DIR, else the last word (`install -d`: all of them).
 // `sources` are the other words; copying SRC into a directory writes DIR/basename(SRC), which matters when that
 // lands on a protected path (cp -a /tmp/backup/.claude ~/).
-function destsOf(argv, name) {
-  return operandReadings(argv, name).flatMap((r) => r.written);
+function destsOf(argv, name, expand) {
+  return operandReadings(argv, name, expand).flatMap((r) => r.written);
 }
 // R2-B1 (#1726): GNU cp / mv / install / ln read a `t` inside a cluster (`cp -rt DIR`, `-rtDIR`) as the target directory; BSD / macOS has no -t. Where the two differ, BOTH readings are judged. (To rsync, -t is --times.)
 const CLUSTER_TARGET = new Set(['cp', 'mv', 'install', 'ln']);
 // the word a mover only receives into, which no check of what it moves reads: none when the two readings differ
 const onlyDest = (argv, name) => { const [r, other] = operandReadings(argv, name); return other ? undefined : r.written[0]; };
-function operandReadings(argv, name) {
-  const readings = (words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name)); return r.clustered ? [r, splitOperands(words, name)] : [r]; };
+function operandReadings(argv, name, expand) {
+  const readings = (words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name), expand); return r.clustered ? [r, splitOperands(words, name, false, expand)] : [r]; };
   const moved = withoutLateValues(argv, name);
   return moved ? [...readings(argv), ...readings(moved)] : readings(argv);
 }
@@ -3946,7 +3946,42 @@ const remoteSource = (s) => (RSYNC_REMOTE.test(s) ? `${s.replace(RSYNC_REMOTE, '
 // #1749: the other side may split a remote path on blanks (not an escaped one) and expand its braces: each name that gives is a source too (written out, so `h:{notes,x}` into home still names x). It may also
 // expand variables and quotes: such a path, or one with braces (remoteRunTime), can name what only run time tells.
 const bracePieces = (x) => { const b = braceExpand(x, {}); return b === x ? [x] : b.split(' '); }; // (unexpanded stays whole: an escaped blank is in it)
-const remoteReadings = (s) => { const p = remoteSource(s); return p === s ? [s] : [p, ...p.split(/(?<!\\)[ \t\n]+/).flatMap(bracePieces).filter(Boolean)]; };
+// #1813: the far side's shell also reads the path as any shell reads words: quotes and escapes dropped, split on unquoted blanks, unquoted braces (nested too) expanded. One pass; a quoted or escaped brace or comma
+// is hidden (BRACE_HIDE) so that it expands nothing. unread: what only run time tells (an open quote, a `$` or backtick, `$'…'`, more text or brace words than are read).
+const remoteWords = (p) => {
+  if (p.length > 5000) return { words: [], unread: true }; // (braceExpand's own limit)
+  const raw = [];
+  let cur = null; // (null between words: `''` is a word, an empty one)
+  let q = '';
+  let unread = false;
+  for (let i = 0; i < p.length; i++) {
+    let ch = p[i];
+    if (!q && /[ \t\n]/.test(ch)) { if (cur !== null) raw.push(cur); cur = null; continue; }
+    cur ??= '';
+    if (ch === q) { q = ''; continue; }
+    if (!q && (ch === "'" || ch === '"')) { q = ch; continue; }
+    if (!q && ch === '$' && /['"]/.test(p[i + 1] ?? '')) unread = true;
+    // (inside double quotes a backslash escapes only these; inside single quotes it escapes nothing)
+    const escaped = ch === '\\' && i + 1 < p.length && (!q || (q === '"' && '$`"\\\n'.includes(p[i + 1])));
+    if (escaped) ch = p[++i];
+    if (!(escaped && ch === '\n')) cur += escaped || q ? BRACE_HIDE[ch] ?? ch : ch;
+  }
+  if (cur !== null) raw.push(cur);
+  const words = raw.flatMap((w) => {
+    if (w === '') return ['./']; // (rsync reads an empty word as the current folder)
+    const r = expandBraceWord(w);
+    unread ||= r.over;
+    return r.list.filter(Boolean).map((x) => x.replace(//g, '{').replace(//g, '}').replace(//g, ','));
+  });
+  return { words, unread: unread || q !== '' || words.some((w) => RUN_TIME.test(w)) };
+};
+// (every reading stands beside the path as written, which a newer rsync sends literally; `$(remote)` stands for what cannot be read, so it is refused where a run-time name is)
+const remoteReadings = (s) => {
+  const p = remoteSource(s);
+  if (p === s) return [s];
+  const { words, unread } = remoteWords(p);
+  return unique([p, ...p.split(/(?<!\\)[ \t\n]+/).flatMap(bracePieces).filter(Boolean), ...words, ...(unread ? ['$(remote)'] : [])]);
+};
 const remoteRunTime = (s) => { const p = remoteSource(s); return p !== s && /[{}$`\\'"]/.test(p); };
 // #1702: the value of install's -g / -o / -m (--group / --owner / --mode) is no source. It is dropped only while every word before it surely is an install option (BSD stops at the first operand, so after one `-g` is a
 // source; an option not listed may take the next `-g` as its own value), and only as a plain literal (an unquoted `$G` may be several words). BSD install's -D and -T take a value, so they are listed for GNU alone.
@@ -3960,7 +3995,7 @@ function installOption(a, next = '') {
   return INSTALL_LONG.test(a) || new RegExp(`^-(?:[${flags}]+|[${flags}]*[gom][A-Za-z0-9_.,:+=-]+|t(?!-)[A-Za-z0-9_.,:+=\\/-]+)$`).test(a) ? 'flag' : null;
 }
 // (R4 #288: the same split, with the sources too: rsync --remove-source-files deletes them)
-function splitOperands(argv, name, clusterTarget = false) {
+function splitOperands(argv, name, clusterTarget = false, expand = null) {
   const args = argv.slice(1);
   const pos = [];
   let target = null;
@@ -3996,7 +4031,9 @@ function splitOperands(argv, name, clusterTarget = false) {
   // (R1-B2 of #1764: `ln SRC`, one operand, links it in the command's own directory, as ./basename(SRC))
   if (target) { dests = [target]; sources = pos; } else if (dirMode) { dests = pos; sources = []; } else if (name === 'ln' && pos.length === 1) { dests = ['.']; sources = pos; } else if (pos.length >= 2) { dests = [pos[pos.length - 1]]; sources = pos.slice(0, -1); } else { dests = []; sources = []; }
   const written = [...dests];
-  for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), ...(name === 'rsync' ? [remoteSource(toPosix(src)), ...remoteReadings(src).map(toPosix)] : [])])) {
+  // (#1813: the other side gets the word with the line's variables filled in, so a remote source is read that way too)
+  const filled = (src) => { const x = expand && RUNTIME_PART.test(src) ? expand(src) : src; return x !== src && remoteSource(x) !== x ? remoteReadings(x) : []; };
+  for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), ...(name === 'rsync' ? [remoteSource(toPosix(src)), ...[...remoteReadings(src), ...filled(src)].map(toPosix)] : [])])) {
     const b = posix.basename(trimSlashes(s));
     if (b && b !== '.' && b !== '..' && !/[*?[]/.test(b)) written.push(`${trimSlashes(d)}/${b}`);
   }
@@ -8826,7 +8863,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
       if (hitsFromAbove(c, name)) return true; // (#1792)
-      if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
+      if (destsOf(wordsOf(c), name, (w) => expandRefs(w, ctx)).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync' && rsyncFillsHolder(c)) return true; // (#1696)
       if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)

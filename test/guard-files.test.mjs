@@ -3193,6 +3193,9 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   for (const cmd of [
     'cp dir/* ~/', 'cp -r dir/* ~/', 'cp /tmp/x/*(N) ~/', 'shopt -s dotglob; cp -r /tmp/x/* /tmp/out/', 'shopt -s dotglob; cp -r /tmp/x/notes* ~/',
   ]) assert.equal(bash(cmd), 'allow', cmd);
+  // #1827: failure caught = `cp -a /tmp/x/sub/.. ~/` copies the CONTENTS of /tmp/x into home, as `/tmp/x/.` does, but a `..` source was counted only for a holder
+  for (const cmd of ['cp -a /tmp/x/sub/.. ~/', 'cp -r /tmp/x/sub/.. ~']) assert.equal(bash(cmd), 'deny', cmd);
+  assert.equal(bash('cp -a /tmp/x/sub/.. /tmp/y/'), 'allow');
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
   const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };
   for (const cmd of [
