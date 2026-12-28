@@ -8613,8 +8613,8 @@ function evaluateBashForFilesFrame(command, opts) {
     // (R3-B1, R4-B1: every match of a glob behind a literal folder, `docs/*.md` or `"My Notes"/*.md`, starts as that folder does, not with `-`, so it is no option; no qualifier or extended glob)
     const underDir = (w) => /^[^-*?[][^*?[]*(?=[*?[])/.exec(w)?.[0].includes('/') === true && !/[$`{}(^#]/.test(w);
     // #1734: `"staging/$F"`, wholly in double quotes wherever it stands, is one word and, behind a literal folder that does not start with `-`, no option. Only plain `$NAME` / `${NAME}` after the folder, and no other kind of
-    // `$` in the whole command: quotes inside a `$(…)` or `${…:-…}` would mislead the reading of which words are quoted. (`(?!\w)`: a name is read in one way only, so a long one is scanned once)
-    const inPlace = /\$(?![A-Za-z_]|\{[A-Za-z_]\w*\})/.test(c.raw) ? () => false : quotedInPlace(c, ctx, (l) => l === '');
+    // `$` or backtick in the whole command: quotes inside a `$(…)`, `${…:-…}` or backticks would mislead the reading of which words are quoted (#1734 R1-F1). (`(?!\w)`: a name is read in one way only, so a long one is scanned once)
+    const inPlace = /`|\$(?![A-Za-z_]|\{[A-Za-z_]\w*\})/.test(c.raw) ? () => false : quotedInPlace(c, ctx, (l) => l === '');
     const oneWord = (w) => /^(?!-)[\w.@%+,= -]+\/(?:[\w./@%+,= -]|\$(?:[A-Za-z_]\w*(?!\w)|\{[A-Za-z_]\w*\}))*$/.test(w) && inPlace(w);
     for (let k = 0; k < sub; k++) {
       if (args[k] === '-C' && literal(args[k + 1] ?? '')) k++;

@@ -3671,6 +3671,7 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'git rm -n -r .setup "docs/$(cat f)"', 'git rm -n -r .setup "docs/`cat f`"',
     // ... the same text must be quoted in every place it stands, and no substitution in another word may make it look quoted
     'git rm -n -r .setup "docs/$F" docs/$F', 'git rm -n -r .setup docs/$F -- "$( " "docs/$F" " )"',
+    'git rm -n -r .setup docs/$F -- "`echo " "docs/$F" " `"', 'git rm -n -r --ignore-unmatch .setup docs/$F -- "`: " "docs/$F" " `x"',
     // ... not a value of --pathspec-from-file, nor of -C
     'git rm -n -r --pathspec-from-file "docs/$F" .setup', 'git rm -n -r --pathspec-from-file="docs/$F" .setup', 'git -C "docs/$F" rm -n -r .setup',
     // the last of the three decides
