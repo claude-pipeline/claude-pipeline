@@ -48,8 +48,9 @@ const STRAY_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 // and would quarantine a full local copy on `state show`.
 // Version 17: a round carries `testOnly` (#728: the one free small test-only round of a PR, not counted): a pipeline of version 16 counts it, so its ordinal k is one higher, a grant it consumes is stored with that k and
 // fails verification here, and a normal round at the cap reads there as an unadmitted past-cap round.
+// Version 18: a final carries `sameOnBase` and Claude may still rule it (#1842: it waits for a human, or Claude ruled it): a pipeline of version 17 drops the mark when its claude-ruling rewrites the final, so the dismissal leaves the owner's bound items.
 // A writer picks the HIGHEST version any feature of the state needs (requiredStateVersion).
-export const SUPPORTED_STATE_VERSION = 17;
+export const SUPPORTED_STATE_VERSION = 18;
 export const STATE_VERSION_CLAUDE = 2;
 export const STATE_VERSION_DEFERRAL = 3;
 export const STATE_VERSION_SUBSTITUTE = 4;
@@ -73,6 +74,9 @@ export const STATE_VERSION_CATCH_UP = 14;
 export const STATE_VERSION_TEST_ONLY = 17;
 // Does any round of the state hold the free test-only round (testOnly: true)? Then the writer lifts the state to STATE_VERSION_TEST_ONLY (and only then).
 export const stateNeedsTestOnlyVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.testOnly === true);
+export const STATE_VERSION_SAME_ON_BASE_OPEN = 18;
+// Does any final carry the same-on-base mark AND wait for a human or hold a Claude ruling (a cached copy too)? Then the writer lifts the state to STATE_VERSION_SAME_ON_BASE_OPEN (and only then: a settled arbiter mark stays at 9).
+export const stateNeedsSameOnBaseOpenVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => (Array.isArray(r?.items) ? r.items : []).some((i) => typeof i?.final?.sameOnBase === 'string' && i.final.sameOnBase !== '' && (i.final.needsHuman === true || i.final.by === 'claude' || isPlainObject(i.final.claude))));
 // Does any round of the state hold a catch-up round (catchUp: true)? Then the writer lifts the state to STATE_VERSION_CATCH_UP (and only then).
 export const stateNeedsCatchUpVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.catchUp === true);
 // Did review.max_rounds get lowered under this state (lowerCapTo recorded the higher cap it ran under)? Then the writer lifts the state to STATE_VERSION_CAP_LOWERED (and only then).
@@ -104,9 +108,10 @@ export const isSubstituteRound = (round) => round?.firstReviewer === 'substitute
 // Who gave a second review: 'codex' (no `by`, the first kind), or the pinned Claude substitute that did (R5-5). Anything else that starts with `substitute` reads as plain `substitute`.
 export const secondReviewerOf = (sr) => (typeof sr?.by !== 'string' || !sr.by.startsWith('substitute') ? 'codex' : sr.by === 'substitute-opus' || sr.by === 'substitute-fable' ? sr.by : 'substitute');
 const isSubstituteSecondReview = (item) => typeof item?.secondReview?.by === 'string' && item.secondReview.by.startsWith('substitute');
-// The lowest version that may hold this state, the HIGHEST any feature in it needs: 16 when the state is a redacted copy (stateNeedsRedactedVersion), 15 when an item is marked fixed by a base merge (stateNeedsBaseMergeVersion), 14 when a round is a catch-up round (stateNeedsCatchUpVersion), 13 when an arbiter round is an Opus one (stateNeedsOpusVersion), 12 when the cap was lowered after the state was created (stateNeedsCapLoweredVersion), 11 when a round's review base is 'conflict' (stateNeedsConflictVersion), 10 when a final carries the cap-low rule (stateNeedsCapLowVersion), 9 when a final carries the same-on-base mark, 8 when a round's owner grant carries the click-dialog variant (stateNeedsClickDialogVersion), 7 when a final carries the owner-deferral mark, 6 when a final carries the post-max marker, 5 when a final carries the out-of-model marker (stateNeedsOutOfModelVersion), else
+// The lowest version that may hold this state, the HIGHEST any feature in it needs: 18 when a same-on-base final waits for a human or is Claude-ruled (stateNeedsSameOnBaseOpenVersion), 16 when the state is a redacted copy (stateNeedsRedactedVersion), 15 when an item is marked fixed by a base merge (stateNeedsBaseMergeVersion), 14 when a round is a catch-up round (stateNeedsCatchUpVersion), 13 when an arbiter round is an Opus one (stateNeedsOpusVersion), 12 when the cap was lowered after the state was created (stateNeedsCapLoweredVersion), 11 when a round's review base is 'conflict' (stateNeedsConflictVersion), 10 when a final carries the cap-low rule (stateNeedsCapLowVersion), 9 when a final carries the same-on-base mark, 8 when a round's owner grant carries the click-dialog variant (stateNeedsClickDialogVersion), 7 when a final carries the owner-deferral mark, 6 when a final carries the post-max marker, 5 when a final carries the out-of-model marker (stateNeedsOutOfModelVersion), else
 // 4 when it holds a substitute round / second review or a governor / budget decision, else 1.
 export function requiredStateVersion(state) {
+  if (stateNeedsSameOnBaseOpenVersion(state)) return STATE_VERSION_SAME_ON_BASE_OPEN;
   if (stateNeedsTestOnlyVersion(state)) return STATE_VERSION_TEST_ONLY;
   if (stateNeedsRedactedVersion(state)) return STATE_VERSION_REDACTED;
   if (stateNeedsBaseMergeVersion(state)) return STATE_VERSION_BASE_MERGE;
