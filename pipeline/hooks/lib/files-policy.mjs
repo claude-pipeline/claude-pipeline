@@ -7993,9 +7993,14 @@ function evaluateBashForFilesFrame(command, opts) {
     if (e.split(/\s+/).some((p) => /^-[^-tS]*[rRa]/.test(p) || /^--(?:rec|ar)/.test(p))) return true;
     return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (/\$\{?\*|\[\*\]/.test(w) && starUnquoted(c)) || (!c.quotedWords?.has(w) && !pathLike(e)))));
   });
+  // #1792: a command whose own folder is only known at run time (`git -C "$X"`, `env -C "$X"`, `sudo -D "$X"`) may stand in any folder above one that holds a link target: those are read too (each list is built once, when first needed)
+  const foldersAbove = (paths) => { const out = new Set(); for (const p of paths) for (let d = posix.dirname(p); !out.has(d); d = posix.dirname(d)) out.add(d); return [...out]; };
+  let aboveHolders = null;
+  const holderParents = () => (aboveHolders ??= foldersAbove(ctx.holders));
+  const holderDirs = (c, known = null) => { const { ds, unknown } = dirsOf(c); return unknown ? unique([...(known ?? ds), ...holderParents()]) : (known ?? ds); };
   const landsInHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
-    const { ds } = dirsOf(c);
+    const ds = holderDirs(c);
     const merges = name === 'cp' && cpRecurses(c);
     return operandReadings(wordsOf(c), name).some((r) => r.dests.some((d) => landsOnTarget(d, r.sources, ds, merges)));
   };
@@ -8117,7 +8122,19 @@ function evaluateBashForFilesFrame(command, opts) {
   const movesHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || !(name === 'rm' || name === 'rmdir' || name === 'mv')) return false;
     const dest = name === 'mv' ? onlyDest(wordsOf(c), name) : undefined;
-    return operandsOf(c).some((w) => w !== dest && m.pathHit(w, dirs, 'holder'));
+    const from = holderDirs(c, dirs);
+    return operandsOf(c).some((w) => w !== dest && m.pathHit(w, from, 'holder'));
+  };
+  // #1792: under a wrapper folder only known at run time (`env -C "$X" rm -rf pipeline`), what rm / mv removes and cp / install / mv / ln writes is also read from the folders above the protected roots
+  // (git's own `-C` is no wrapper; a folder that is itself protected is left out, or any new name below it would count)
+  let aboveRoots = null;
+  const hitsFromAbove = (c, name) => {
+    if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln'].includes(name) || !dirsOf(c).unknown) return false;
+    const from = (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
+    const dest = name === 'mv' ? onlyDest(wordsOf(c), name) : undefined;
+    const removed = ['rm', 'rmdir', 'mv'].includes(name) ? operandsOf(c).filter((w) => w !== dest) : [];
+    const written = name === 'rm' || name === 'rmdir' ? [] : destsOf(wordsOf(c), name);
+    return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, false));
   };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
   // and a destination folder is no holder to the check of what is written, so it is judged here: a source `.` / `…/.` / `…/..` (the folder's contents), a trailing slash on macOS (BSD cp copies the contents), or -T (the source IS the
@@ -8125,7 +8142,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // (`cd /tmp/staging && cp -a /tmp/template/. .` is no copy into the repo the session started in). (rsync has its own reading of a contents source: rsyncFillsHolder, #1696.)
   const copiesContentsIntoHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || name === 'rsync' || !ctx.holders.length) return false; // (#951: with no link target there is no holder, and reading each path would still spend the expansion budget)
-    const { ds } = dirsOf(c);
+    const ds = holderDirs(c);
     return operandReadings(wordsOf(c), name).some((r) => {
       if (r.written.slice(r.dests.length).some((l) => m.pathHit(l, ds, 'holder'))) return true;
       if (!r.dests.some((d) => m.pathHit(d, ds, 'holder'))) return false;
@@ -8166,7 +8183,7 @@ function evaluateBashForFilesFrame(command, opts) {
       || (!magic.has('glob') && wholeReaches(p, from));
   };
   // #1762: git pointed at another work tree may read its paths there too, so those folders are ADDED to the command's own; a git directory alone makes the command's folder the top. unknown: a tree only known at run time
-  const gitWorkTrees = (c, globals, ds) => {
+  const gitWorkTrees = (c, globals, ds, lost) => {
     // (a variable the line does not set comes from the hook's own environment; on Windows its backslashes are separators)
     const inherited = (n) => (ctx.platform === 'win32' && ctx.env[n] ? toPosix(ctx.env[n]) : ctx.env[n]);
     const bound = (n) => (envUnset(c.env, n) === true ? undefined : c.env?.[n] ?? (Object.hasOwn(ctx.vars, n) || ctx.unknownVars.has(n) || ctx.pickUnknown.has(n) || ctx.srcChanged.has(n) ? `$${n}` : inherited(n))); // (`env -u NAME` / `env -i`: git does not get it)
@@ -8178,7 +8195,7 @@ function evaluateBashForFilesFrame(command, opts) {
       else if (opt === '--work-tree') named.push(glued ?? globals[k + 1] ?? '');
     }
     const trees = [];
-    let unknown = false;
+    let unknown = lost; // (#1792: a command folder only known at run time is read like such a work tree)
     // the folders a value names, seen from the command's own; null when it is only known at run time
     const folders = (v) => {
       const e = expandRefs(v, ctx);
@@ -8197,7 +8214,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     if (gitDir !== undefined && !trees.length) trees.push(...ds);
     // (a tree only known at run time may be any folder above a link target's)
-    if (unknown) for (const h of ctx.holders) for (let d = posix.dirname(h); !trees.includes(d); d = posix.dirname(d)) trees.push(d);
+    if (unknown) trees.push(...holderParents());
     return { trees: unique(trees), unknown };
   };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
@@ -8220,8 +8237,8 @@ function evaluateBashForFilesFrame(command, opts) {
       } else pos.push(args[k]);
     }
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
-    const { ds: own } = dirsOf(c);
-    const { trees, unknown } = gitWorkTrees(c, args.slice(0, i), own);
+    const { ds: own, unknown: lost } = dirsOf(c);
+    const { trees, unknown } = gitWorkTrees(c, args.slice(0, i), own, lost);
     const ds = unique([...own, ...trees]);
     if (unknown && (pos.some((w) => homeWord(w, ds, 'git', true)) || flags.some((f) => /^--pathspec-fr/.test(f)))) return true;
     if (sub === 'rm') {
@@ -8266,7 +8283,7 @@ function evaluateBashForFilesFrame(command, opts) {
     if (tooMany || opts._writesOnly === true) return false;
     if (rsyncDryRun(c)) return false; // (#1664: a preview deletes nothing)
     const { ds, unknown } = dirsOf(c); // (#1667: the command's own folders, and the line's too when they are not known)
-    const from = unknown ? unique([...ds, ...dirs]) : ds;
+    const from = unknown ? unique([...ds, ...dirs, ...holderParents()]) : ds;
     if (f.rm || f.unknown) {
       const sink = f.del || f.unknown ? null : rsyncReceiver(c, from);
       return operandsOf(c).some((w) => w !== sink && m.pathHit(w, from, 'holder'));
@@ -8304,7 +8321,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1696: an rsync that deletes nothing still overwrites the script when it merges a folder's contents into a holder, as `cp -a SRC/. DEST/` does (#1607)
   const rsyncFillsHolder = (c) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
-    const { ds } = dirsOf(c);
+    const ds = holderDirs(c);
     return mergesContents(c, 'rsync', (w) => m.pathHit(w, ds, 'holder'), ds);
   };
   // does it WRITE one? cp / rsync / install only write their destination
@@ -8318,6 +8335,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (usesLast(c)) return true; // (T1.7 b)
       if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
+      if (hitsFromAbove(c, name)) return true; // (#1792)
       if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync' && rsyncFillsHolder(c)) return true; // (#1696)
@@ -8328,7 +8346,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'git' && gitMovesHolder(c));
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name);
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
