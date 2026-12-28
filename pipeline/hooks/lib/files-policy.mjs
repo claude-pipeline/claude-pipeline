@@ -4210,6 +4210,7 @@ function rsyncFlags(argv, ctx, { raw, fanWords }) {
 // #478 R1-F1: is every name that the words of this rsync command hold given its value once, by a command that surely runs before it? (`N=-n; rsync -a --delete $N SRC ~/`: yes. `[ -n "$DRY" ] && N=-n`, an
 // if / loop / group / subshell / pipe stage / background job, a second assignment, a prefix of the rsync command itself (the shell expands the word first), a function or a sourced file that may set it: no.)
 // A word that holds a substitution, a backtick or an expansion form other than `$NAME` / `${NAME}` is not read. A name the line never gives is no value the line made.
+// (#1852: `words` lets another command's words be judged the same way)
 // #493: the next command at the text's own level (the parser lists a substitution's inner commands before the command that holds them: cmds[site + 1] can be one of them)
 const nextTopSep = (cmds, i) => {
   if (cmds[i]?.depth > 0) return cmds[i + 1]?.sep;
@@ -4217,7 +4218,7 @@ const nextTopSep = (cmds, i) => {
   return undefined;
 };
 const SURE_BINDERS = new Set(['export', 'declare', 'typeset', 'readonly']);
-function rsyncNamesSure(cmds, idx, ctx) {
+function rsyncNamesSure(cmds, idx, ctx, words = cmds[idx].argv.slice(1)) {
   // the names a text refers to (null: a form that is not read: a substitution, a backtick, an expansion other than $NAME / ${NAME})
   const refs = (w) => {
     const out = [];
@@ -4226,7 +4227,7 @@ function rsyncNamesSure(cmds, idx, ctx) {
     return [...new Set(out)]; // (#483: a name repeated in one value is walked once)
   };
   const names = new Set();
-  for (const w of cmds[idx].argv.slice(1)) {
+  for (const w of words) {
     if (!/[$`]/.test(w)) continue;
     const r = refs(w);
     if (!r) return false;
@@ -8617,19 +8618,32 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1804: every index the subcommand may stand at. A word only known at run time there may vanish, be an option, or take the NEXT word as its value (X=-C in `git $X . rm`),
   // so it is passed over, and a plain word right after it may be that value. With no such word this is the one index after git's own options.
   // #1836: `${CI:+--no-pager}` is not such a word: it is that harmless option or nothing. #1837: an option whose NAME is only known at run time (`-$X`, `--work-$X`) is one; `--git-dir=$X` holds its own value.
-  const harmlessOrNothing = (w) => ctx.shell !== 'powershell' && HARMLESS_GIT_OPTS.has(/^\$\{[A-Za-z_]\w*:?\+(-[\w-]+)\}$/.exec(w)?.[1]);
-  const opaqueGlobal = (w) => RUNTIME_PART.test(w.startsWith('-') ? w.split('=')[0] : w) && !harmlessOrNothing(w);
-  const gitSubPlaces = (args) => {
+  // #1853: --noglob-pathspecs only makes names match less (they are judged as if globs work). #1852: `$O` is such an option when the line surely gives O that one value before this command
+  // (the value is checked too: rsyncNamesSure passes a name the line never gives).
+  const NOTHING_OPTS = new Set([...HARMLESS_GIT_OPTS, '--noglob-pathspecs']);
+  const harmlessOrNothing = (w, c) => {
+    if (ctx.shell === 'powershell') return false;
+    if (NOTHING_OPTS.has(/^\$\{[A-Za-z_]\w*:?\+(-[\w-]+)\}$/.exec(w)?.[1])) return true;
+    if (!/^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})$/.test(w) || !NOTHING_OPTS.has(expandRefs(w, ctx))) return false;
+    const idx = cmds.indexOf(c);
+    return idx >= 0 && rsyncNamesSure(cmds, idx, ctx, [w]);
+  };
+  const opaqueGlobal = (w, c) => RUNTIME_PART.test(w.startsWith('-') ? w.split('=')[0] : w) && !harmlessOrNothing(w, c);
+  // #1851: long options of `git grep` that git itself does not have. A listed set, not "any long option git lacks": a global missing from that would fail open, an entry missing here only stays refused.
+  const GREP_ONLY_LONG = new Set(('--text --textconv --no-textconv --ignore-case --word-regexp --invert-match --full-name --extended-regexp --basic-regexp --perl-regexp --fixed-strings --line-number --column '
+    + '--files-with-matches --files-without-match --name-only --open-files-in-pager --null --only-matching --count --all-match --quiet --max-depth --recursive --no-recursive --color --no-color --break --heading '
+    + '--show-function --function-context --after-context --before-context --context --max-count --threads --and --or --not --recurse-submodules --cached --untracked --no-index --exclude-standard --no-exclude-standard').split(' '));
+  const gitSubPlaces = (c, args) => {
     const places = [];
     let afterRuntime = false;
     for (let i = 0; i < args.length; i++) {
-      if (opaqueGlobal(args[i])) afterRuntime = true;
+      if (opaqueGlobal(args[i], c)) afterRuntime = true;
       else if (args[i].startsWith('-')) {
-        // #1835: a short option git itself does not have ends its options: the plain word before it was the subcommand (`git $X grep -n rm`), not a value
-        if (places.length && !afterRuntime && /^-[^-]/.test(args[i]) && !/^-[CcPpvh]$/.test(args[i])) break;
+        // #1835 #1851: a short option git itself does not have, or a long one of git grep's, ends its options: the plain word before it was the subcommand (`git $X grep -n rm`), not a value
+        if (places.length && !afterRuntime && (/^-[^-]/.test(args[i]) ? !/^-[CcPpvh]$/.test(args[i]) : GREP_ONLY_LONG.has(args[i].split('=')[0]))) break;
         if (GIT_VALUE_GLOBALS.has(args[i])) i++;
         afterRuntime = false;
-      } else if (!harmlessOrNothing(args[i])) {
+      } else if (!harmlessOrNothing(args[i], c)) {
         places.push(i);
         if (!afterRuntime) break;
         afterRuntime = false;
@@ -8638,11 +8652,11 @@ function evaluateBashForFilesFrame(command, opts) {
     return places;
   };
   // #1837 #1836: the words before the subcommand: the -C values among them, also behind a word only known at run time; lost: such a word may itself name another folder or work tree
-  const gitGlobalsRead = (globals) => {
+  const gitGlobalsRead = (c, globals) => {
     const dirWords = [];
     let lost = false;
     for (let k = 0; k < globals.length; k++) {
-      if (opaqueGlobal(globals[k])) lost = true;
+      if (opaqueGlobal(globals[k], c)) lost = true;
       else if (GIT_VALUE_GLOBALS.has(globals[k])) { if (globals[k] === '-C' && k + 1 < globals.length) dirWords.push(globals[k + 1]); k++; }
     }
     return { dirWords, lost };
@@ -8664,7 +8678,7 @@ function evaluateBashForFilesFrame(command, opts) {
       } else pos.push(args[k]);
     }
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
-    const before = gitGlobalsRead(args.slice(0, i));
+    const before = gitGlobalsRead(c, args.slice(0, i));
     const { ds: own, unknown: noFolder } = dirsOf(c, before.dirWords);
     const lost = noFolder || before.lost;
     // (a sure preview removes and moves nothing: it is not read in the trees an unknown folder, the line or the repository's config add)
@@ -8700,7 +8714,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const gitMovesHolder = (c) => {
     if (tooMany || opts._writesOnly === true) return false;
     const args = wordsOf(c).slice(1);
-    return gitSubPlaces(args).some((i) => gitMovesHolderAt(c, args, i));
+    return gitSubPlaces(c, args).some((i) => gitMovesHolderAt(c, args, i));
   };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
   // --remove-source-files removes the files of its sources, and an option only known at run time may be either (every word is then judged). With a deletion flag alone only the destination counts (rsync permutes
