@@ -4,9 +4,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  applyClaudeRuling, applyRulings, fableFindingItems, reviewEligibilityProblems, roundOutcome, rulingRecommendationRefusal, rulingsBlock, SCOPE_CONTRADICTED_REASON, rulingsDigest, rulingsInventory, sameOnBaseRows, settleSecondReview, validateRulings,
+  applyClaudeRuling, applyRulings, claudeRulingRows, fableFindingItems, reviewEligibilityProblems, roundOutcome, rulingRecommendationRefusal, rulingsBlock, SCOPE_CONTRADICTED_REASON, rulingsDigest, rulingsInventory, sameOnBaseRows, settleSecondReview, validateRulings,
   validateSecondReview,
 } from '../pipeline/lib/triage.mjs';
+import { requiredStateVersion, STATE_VERSION_SAME_ON_BASE, STATE_VERSION_SAME_ON_BASE_OPEN } from '../pipeline/lib/state.mjs';
 import { rulingsBlockDigest } from '../pipeline/hooks/lib/owner-go.mjs';
 
 const GLOBS = ['pipeline/hooks/**', 'docs/**'];
@@ -59,7 +60,8 @@ test('applyRulings: no regression list, a file outside the globs, or no scope: t
   for (const opts of [{ regression: null }, { regression: undefined }, { regression: { globs: [], files: FILES } }, { regression: { globs: GLOBS, files: null } }]) {
     const [out] = apply([it], [rule(it)], opts);
     assert.deepEqual(parked(out), HUMAN, JSON.stringify(opts));
-    assert.equal(out.final.sameOnBase, undefined);
+    // the parked final still names the glob when the file is on the list (no readable diff only refuses the waiver)
+    assert.equal(out.final.sameOnBase, opts.regression?.files === null ? 'pipeline/hooks/**' : undefined, JSON.stringify(opts));
   }
   const elsewhere = item({ file: 'src/outside.mjs' });
   assert.deepEqual(parked(apply([elsewhere], [rule(elsewhere)])[0]), HUMAN);
@@ -96,7 +98,8 @@ test('F4 applyRulings: an added file, a rename (into or inside the matched paths
     const it = item(over);
     const [out] = apply([it], [rule(it)], { regression: { globs: GLOBS, files } });
     assert.deepEqual(parked(out), HUMAN, name);
-    assert.equal(out.final.sameOnBase, undefined, name);
+    assert.equal(out.final.scope, undefined, name);
+    assert.equal(out.final.sameOnBase, name === 'absolute' ? undefined : 'pipeline/hooks/**', name);
   }
 });
 
@@ -177,14 +180,14 @@ test('F2 applyRulings: a SUGGESTION FOLLOW-UP without scope on a matched file is
   assert.deepEqual(reviewEligibilityProblems(stateOf([{ ...out[0], followupIssue: 'https://github.com/a/b/issues/9' }])), []);
 });
 
-test('F2 applyRulings: nothing is marked for an ACCEPT, a file outside the globs, a needs-human item or when the list is empty: an ordinary arbiter ruling is unchanged', () => {
+test('F2 applyRulings: nothing is marked for an ACCEPT, a file outside the globs or when the list is empty: an ordinary arbiter ruling is unchanged; a needs-human FOLLOW-UP on a listed file is marked', () => {
   const acc = item({ bucket: 'SUGGESTION', category: 'design' });
   const other = item({ bucket: 'SUGGESTION', category: 'design', file: 'src/outside.mjs' });
   const plain = item({ bucket: 'SUGGESTION', category: 'design' });
   const low = item({ bucket: 'SUGGESTION', category: 'design' });
   const out = apply([acc, other, plain, low], [rule(acc, { ruling: 'ACCEPT', scope: undefined }), rule(other, { scope: undefined }), rule(plain, { scope: undefined }), rule(low, { scope: undefined, confidence: 'low' })],
     {});
-  assert.deepEqual(out.map((i) => i.final.sameOnBase), [undefined, undefined, 'pipeline/hooks/**', undefined]);
+  assert.deepEqual(out.map((i) => i.final.sameOnBase), [undefined, undefined, 'pipeline/hooks/**', 'pipeline/hooks/**']);
   const [none] = apply([plain], [rule(plain, { scope: undefined })], { regression: null });
   assert.deepEqual(none.final, { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: false, reason: 'the same code is on the base' });
   assert.deepEqual(reviewEligibilityProblems(stateOf([none])), []);
@@ -367,6 +370,53 @@ test('#1815 settleSecondReview: every missing condition still forces ACCEPT', ()
     const out = settleSecondReview(parkedItem, verdict);
     assert.deepEqual([out.final.decision, out.final.forcedBy, out.secondReview.decision, out.secondReview.answered], ['ACCEPT', 'second-review', 'ACCEPT', undefined], name);
   }
+});
+
+// ---- Claude dismisses a parked finding on a matched file (#1842) -------------------------------------------------------------------------------------------
+// Failure caught: the arbiter's own dismissal of a finding on a watched file is listed for the owner, but the same dismissal made by Claude after the arbiter PARKED it dropped off the merge inventory.
+
+const filedIssue = 'https://github.com/a/b/issues/9';
+const claudeRules = (it, decision) => applyClaudeRuling(it, { decision, reason: 'the base has it', ruledAt: 't' });
+const listed = (it) => rulingsInventory(stateOf([it])).rows.map((r) => r.split(' · ')[4]);
+const unfiled = (it) => reviewEligibilityProblems(stateOf([it])).join(';');
+
+test('#1842 a contradicted scope the second review deferred: Claude\'s FOLLOW-UP has its Rulings row and owner item and is held until filed; re-ruling keeps the mark, an ACCEPT drops it', () => {
+  const fromFinding = findingItems([finding({ bucket: 'SUGGESTION', category: 'bug', line: 4 })], { regression: NEAR })[0];
+  for (const [what, parkedItem] of [['applyRulings', parkedBy({ bucket: 'SUGGESTION' })], ['fableFindingItems', fromFinding]]) {
+    const deferred = settleSecondReview(parkedItem, second());
+    const ruled = claudeRules(deferred, 'FOLLOW-UP');
+    assert.deepEqual(listed(ruled), ['by claude+codex'], what);
+    assert.deepEqual(sameOnBaseRows(stateOf([ruled])).map((r) => r.id), [ruled.id], what);
+    assert.deepEqual(claudeRulingRows(stateOf([ruled])).map((r) => r.id), [ruled.id], `${what}: the owner item`);
+    assert.match(unfiled(ruled), new RegExp(`same-on-base follow-up\\(s\\) without a filed issue: ${ruled.id} `), what);
+    assert.deepEqual(reviewEligibilityProblems(stateOf([{ ...ruled, followupIssue: filedIssue }])), [], what);
+    assert.equal(ruled.final.scope, undefined, `${what}: a contradicted claim never stores the scope`);
+    assert.deepEqual(listed(claudeRules(ruled, 'REJECT')), ['by claude+codex'], `${what}: Claude re-rules its own dismissal`);
+    assert.equal(claudeRules(deferred, 'ACCEPT').final.sameOnBase, undefined, what);
+    assert.equal(claudeRules(ruled, 'ACCEPT').final.sameOnBase, undefined, what);
+  }
+});
+
+test('#1842 parked on low confidence: not listed or held while it waits for a human; Claude\'s FOLLOW-UP is listed; a file outside the globs stays unlisted', () => {
+  const low = (over = {}, ruled = {}) => {
+    const it = item({ bucket: 'SUGGESTION', category: 'bug', ...over });
+    return apply([it], [rule(it, { scope: undefined, confidence: 'low', ...ruled })])[0];
+  };
+  const fromFinding = findingItems([finding({ bucket: 'SUGGESTION', category: 'bug', scope: undefined, confidence: 'low' })])[0];
+  const acceptFinding = findingItems([finding({ bucket: 'SUGGESTION', category: 'bug', scope: undefined, confidence: 'low', ruling: 'ACCEPT' })])[0];
+  for (const [what, parkedItem] of [['applyRulings FOLLOW-UP', low()], ['applyRulings REJECT', low({}, { ruling: 'REJECT' })], ['fableFindingItems', fromFinding],
+    ['applyRulings ACCEPT', low({}, { ruling: 'ACCEPT' })], ['fableFindingItems ACCEPT', acceptFinding]]) {
+    assert.equal(parkedItem.final.needsHuman, true, what);
+    assert.deepEqual(listed(parkedItem), [], `${what}: still waiting`);
+    assert.doesNotMatch(unfiled(parkedItem), /without a filed issue/, what);
+    assert.equal(requiredStateVersion(stateOf([parkedItem])), STATE_VERSION_SAME_ON_BASE_OPEN, `${what}: an older pipeline must not rule it and drop the mark`);
+    const ruled = claudeRules(parkedItem, 'FOLLOW-UP');
+    assert.deepEqual(listed(ruled), ['by claude'], what);
+    assert.equal(requiredStateVersion(stateOf([ruled])), STATE_VERSION_SAME_ON_BASE_OPEN, `${what}: an older pipeline must not re-rule it and drop the mark`);
+  }
+  const outside = claudeRules(low({ file: 'src/outside.mjs' }), 'FOLLOW-UP');
+  assert.equal(outside.final.sameOnBase, undefined);
+  assert.deepEqual(listed(outside), []);
 });
 
 // Failure caught: a misspelt value from the second reviewer accepted and stored, or an answer without the two fields (every packet without the bar) refused.

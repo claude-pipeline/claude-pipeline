@@ -279,6 +279,21 @@ function getopt(args, shortVal = '', longVal = []) {
   }
   return { pos, opts };
 }
+// xxd [options] [infile [outfile]]: options (one or two dashes) end at the first word that is none, at `--` or `---` (consumed) or at a lone `-` (the first operand). These take the next word when nothing is
+// attached, or the letters attached spell the long name; -capitalize and every other option take none.
+const XXD_NEXT_WORD = /^-(?:c(?:$|ols)|g(?:$|roup)|l(?:$|en)|n(?:$|ame)|o(?:$|ffset)|s(?:$|kip|eek)|R$)/;
+export function xxdOperands(args) {
+  let i = 0;
+  for (; i < args.length && /^-./.test(args[i]); i++) {
+    const opt = args[i].replace(/^--(?=.)/, '-'); // (xxd drops one dash of a longer `--` word)
+    if (opt === '--') { i++; break; }
+    if (XXD_NEXT_WORD.test(opt)) i++;
+  }
+  return args.slice(i);
+}
+// Whether an argument is plain text (a leading `~/` is), so certainly ONE word of the run command. Anything else, quoted or not, may be several (`""$F`, "$@", `{1..2}`, a wildcard beside a quoted folder):
+// xxd and json.tool, whose second operand is the output, are read-only only when every word passes.
+export const plainWord = (w) => !/[$`*?[(^<{]|.[#~]/.test(w);
 // `file` as read from inside `dir`; an absolute, `~`, drive or run-time-led name may be a place of its own and is left as it is
 const underDir = (dir, file) => (dir && !/^(?:[/\\~$`]|[A-Za-z]:)/.test(file) ? `${dir.replace(/\/+$/, '')}/${file}` : file);
 // `name` as read from each of `froms`: a run-time-led name may be relative to one or a place of its own, so both readings are kept (one more per name, never double)
@@ -453,6 +468,9 @@ function stdinItems(cmd) {
   return withParts(dedupe(items), [...partsOfStream(x), ...(unknown && !x.computed.length && !x.dyn ? [[{ unknown: true }]] : [])]);
 }
 
+// What an INPUT operand puts into the OUTPUT of a command that rewrites it (uniq, xxd): a text computed from the file, or, for `-`, from whatever feeds stdin
+const inputItems = (cmd, input) => [...(input === '-' ? stdinItems(cmd).map((i) => (i.file !== undefined ? { scan: i.file } : i)) : [{ scan: input }]), { unknown: true }];
+
 // cat with no option at all (-u is ignored, -- and - are operands) prints its files as they are; every other reader and every other cat option changes the text
 const isExactCat = (name, argv) => {
   if (name !== 'cat') return false;
@@ -611,7 +629,7 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
   if (name === 'uniq') { // uniq [OPTION] [INPUT [OUTPUT]]: OUTPUT holds the lines of INPUT with repeats dropped, not INPUT
     const { pos, bad } = getoptStrict(args, UNIQ_OPTIONS);
     if (bad) return orAnywhere([], idx, true);
-    return pos.length >= 2 ? [{ idx, dest: pos[1], items: [{ scan: pos[0] }, { unknown: true }] }] : [];
+    return pos.length >= 2 ? [{ idx, dest: pos[1], items: inputItems(cmd, pos[0]) }] : [];
   }
   if (name === 'sort') { // sort -o OUT / --output=OUT: the lines of its inputs, reordered
     const { pos, opts, bad } = getoptStrict(args, SORT_OPTIONS);
@@ -629,8 +647,8 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
     return out === null ? null : [{ idx, dest: out, items: stdinItems(cmd) }];
   }
   if (name === 'xxd') { // xxd [infile [outfile]]
-    const { pos } = getopt(args, 'clgsoiL', ['cols', 'len', 'groupsize', 'seek']);
-    return pos.length >= 2 ? [{ idx, dest: pos[1], items: [{ scan: pos[0] }, { unknown: true }] }] : null;
+    const pos = xxdOperands(args);
+    return pos.length >= 2 ? [{ idx, dest: pos[1], items: inputItems(cmd, pos[0]) }] : null;
   }
   if (name === 'tee') {
     const { pos, opts, bad } = getoptStrict(args, { shortSwitch: 'aip', longOpt: ['output-error'], longSwitch: ['append', 'ignore-interrupts', 'help', 'version'] });
@@ -1157,7 +1175,7 @@ function isPure(cmd, name, lineEnv = {}, io = {}) {
   if (name === 'sed' || name === 'gsed') return !args.some((a) => sedInPlaceArg(a) || OUTPUT_LONG.test(a)) && !sedArgsUnsafe(args);
   if (AWK_NAMES.has(name)) return awkArgsPure(args, { ...cmd.env, ...lineEnv }, io.readProgram);
   if (name === 'find') return !args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(a));
-  if (name === 'xxd') return !args.includes('-r') && args.filter((a) => !a.startsWith('-')).length <= 1;
+  if (name === 'xxd') { const ops = xxdOperands(args); return !args.includes('-r') && args.every(plainWord) && (ops.length <= 1 || ops[1] === '-'); }
   if (name === 'uniq') { const { pos, bad } = getoptStrict(args, UNIQ_OPTIONS); return !bad && pos.length <= 1; }
   if (name === 'sort') return sortArgsPure(args);
   if (name === 'rg') return !args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a)) && !args.some((a) => OUTPUT_LONG.test(a));

@@ -691,6 +691,15 @@ test('h: commands on the read-only list that write a named file are writers', ()
   denyBoth('sort f.sh --output=n.sh; bash n.sh');
   denyBoth('sort -o n.sh < x.b64; bash n.sh');
   denyBoth('xxd -r x.b64 n.sh; bash n.sh');
+  // xxd: `-i` takes no value, `-R` and `-n` do: the word after the input is the output
+  denyBoth('xxd -i f.sh n.sh; bash n.sh');
+  denyBoth('xxd -R never f.sh n.sh; bash n.sh');
+  denyBoth('xxd -n nm f.sh n.sh; bash n.sh');
+  // an input operand `-` is stdin: what feeds it ends up in OUT
+  denyBoth('xxd - n.sh < f.sh; bash n.sh');
+  denyBoth('xxd -r - n.sh < x.b64; bash n.sh');
+  denyBoth('uniq - n.sh < f.sh; bash n.sh');
+  allowBoth('uniq - n.sh < ok.sh; bash n.sh');
   denyBoth('cat f.sh | less -o n.sh; bash n.sh');
   denyBoth('cat f.sh | less --log-file=n.sh; bash n.sh');
   denyBoth('cat f.sh | more -O n.sh; bash n.sh');
@@ -712,6 +721,19 @@ test('h: commands on the read-only list that write a named file are writers', ()
     (m) => `du --output=n.sh; ${m}; bash n.sh`, (m) => `cut --output-file x f; ${m}; bash n.sh`, (m) => `wc --log-file=n.sh f; ${m}; bash n.sh`, (m) => `tr -o n.sh a b; ${m}; bash n.sh`,
     (m) => `xxd f.sh n.sh; ${m}; bash n.sh`, (m) => `rg --pre ./gen x; ${m}; bash n.sh`,
   ]) denyBoth((_, mid) => mk(mid));
+  // xxd: a word that is not plain text may be several (input and output), so the call stays unknown, quoted or not, wherever the word stands
+  for (const mk of [
+    (m) => `xxd -l 64 restore.*; ${m}; bash restore.sh`, (m) => `xxd -l 64 $F; ${m}; bash restore.sh`, (m) => `xxd -l 64 "$@"; ${m}; bash restore.sh`,
+    (m) => `xxd -l 64 "$F"; ${m}; bash restore.sh`, (m) => `xxd -l 64 ""$F; ${m}; bash restore.sh`, (m) => `xxd -l 64 "\${(f)F}"; ${m}; bash restore.sh`,
+    (m) => `xxd -l 64 n{1..2}.sh; ${m}; bash n2.sh`,
+    // ... a lone one too, which may be the input and the output; quoting a part of it, or a brace list that yields it, changes nothing
+    (m) => `xxd restore.*; ${m}; bash restore.sh`, (m) => `xxd $F; ${m}; bash restore.sh`, (m) => `xxd "restore files"/restore.*; ${m}; bash "restore files/restore.sh"`,
+    (m) => `xxd "$@"; ${m}; bash restore.sh`, (m) => `xxd ""$F; ${m}; bash restore.sh`, (m) => `xxd -l {64,$F}; ${m}; bash restore.sh`,
+  ]) denyBoth((_, mid) => mk(mid), { ...SPEC, 'restore.sh': 'ok', 'restore files/restore.sh': 'ok', 'n2.sh': 'ok' });
+  // the control, asked of the tracker (the files policy refuses every such `mid; bash` line, so no verdict can show it): a one-word call writes nothing, the quoted variable may
+  const unmodelled = (l) => [...writesOf(simpleCommands(l)).unmodelled];
+  assert.deepEqual(unmodelled('xxd -l 64 ok.sh'), []);
+  assert.deepEqual(unmodelled('xxd -l 64 "$F"'), [0]);
   // ... while the usual options are fine
   for (const c of ['grep -o x f.sh', 'ls -lo', 'git diff --stat', 'git log --oneline', 'sort -u ok.sh', 'uniq -c ok.sh', 'head -n 3 ok.sh', 'stat -f %z ok.sh']) allowBoth((_, _m, mid) => `${c}; ${mid}; bash n.sh`);
 });

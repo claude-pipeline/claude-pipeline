@@ -26,7 +26,7 @@ import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
 import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, envUnset, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED, unwrapWords } from './shell-parse.mjs';
-import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
+import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, xxdOperands, plainWord, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
 
@@ -3043,7 +3043,19 @@ const shellQuote = (w) => (/^[\w@%+=:,./~-]+$/.test(w) ? w : `'${w.replace(/'/g,
 
 // `-i`, `-i.bak`, `-pi`, `-ni`, `--in-place`
 const inPlaceFlag = sedInPlaceArg;
-const positional = (args) => args.filter((a) => !a.startsWith('-') && !/^\d+$/.test(a));
+// `python -m json.tool [infile [outfile]]`: the options are its own switches (or an abbreviation; only --indent without `=` takes the next word); every other word, dash-led too (`-`, `-1.json`, `-a b`), is an operand
+const JSON_TOOL_SWITCHES = ['--sort-keys', '--no-ensure-ascii', '--json-lines', '--indent', '--tab', '--no-indent', '--compact', '--help'];
+function jsonToolOperands(args) {
+  const ops = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') return [...ops, ...args.slice(i + 1)];
+    const name = a.split('=')[0];
+    if (a !== '-h' && !(name.length > 2 && JSON_TOOL_SWITCHES.some((o) => o.startsWith(name)))) ops.push(a);
+    else if (a.length > 2 && '--indent'.startsWith(a)) i++;
+  }
+  return ops;
+}
 
 // A sed script with a `w FILE` / `W FILE` command or flag, or an `e` command or flag, writes or runs something.
 // (a space after w / W / e is not needed: GNU sed takes `wfile`; the program may be attached to an option: -e'...', --expression=...; -f FILE is a script we do not read)
@@ -3889,9 +3901,9 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
   if (name === 'awk' || name === 'gawk' || name === 'mawk' || name === 'nawk') return awkReadOnly(args, cmd.env);
   if (name === 'sort') return sortArgsPure(args); // (one reading of sort's options, --out= included)
   if (name === 'tree') return !args.some((a) => /^-[A-Za-z]*o/.test(a) || a.startsWith('--output'));
-  if (name === 'xxd') return !args.includes('-r') && positional(args).length <= 1;
+  if (name === 'xxd') { const ops = xxdOperands(args); return !args.includes('-r') && args.every(plainWord) && (ops.length <= 1 || ops[1] === '-'); }
   if (name === 'openssl') return args[0] === 'dgst' && !args.some((a) => a === '-out' || a === '-sign' || a === '-prverify');
-  if ((name === 'python' || name === 'python3') && args[0] === '-m' && args[1] === 'json.tool') return positional(args.slice(2)).length <= 1;
+  if ((name === 'python' || name === 'python3') && args[0] === '-m' && args[1] === 'json.tool') { const words = args.slice(2); return words.every(plainWord) && jsonToolOperands(words).length <= 1; }
   // (T1.7 f: the trusted CLI runs foreign code when NODE_OPTIONS / NODE_PATH make node load it)
   if (isPipelineTool(argv[0], ctx)) return !toolEnvTouched(cmd, ctx, NODE_TOOL_ENV);
   if (name === 'node') {

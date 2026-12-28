@@ -725,7 +725,7 @@ export function reviewCheck({ root, config, pr, repo, diff, hash, hashError, own
   const shownRuled = (i) => `${i.id} "${clip(String(i.final.ownerQuote).replace(/\s+/g, ' ').trim(), OWNER_QUOTE_SHOWN)}"${isOwnerDeferral(i) ? ` (defers ${['arbiter', 'judge', 'cache'].includes(i.final.ownerDeferral.accepted) ? i.final.ownerDeferral.accepted : 'unknown'} ACCEPT, not fixed)` : ''}`;
   // E3: a dismissal CLAUDE made (not the arbiter, the judge or a test) is an owner item too: the owner's "merge" is bound to its inventory row, so a changed ruling needs a new word.
   const claudeRulings = claudeRulingRows(state);
-  // #559 A2 F3: an arbiter dismissal on a review.regression_only_paths file (final.sameOnBase: "same as the merge base", waived or not) is an owner item too, bound to its inventory row like a Claude one.
+  // #559 A2 F3: a settled dismissal on a review.regression_only_paths file (final.sameOnBase: "same as the merge base", waived or not) is an owner item too, bound to its inventory row like a Claude one.
   // A row Claude made AND marked is one item, not two.
   const sameRulings = sameOnBaseRows(state).filter((r) => !claudeRulings.some((c) => c.id === r.id));
   if (claudeRulings.length > 0 || sameRulings.length > 0) {
