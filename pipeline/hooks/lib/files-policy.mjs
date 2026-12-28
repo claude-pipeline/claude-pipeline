@@ -2531,15 +2531,17 @@ function lineTouches(names, cmds, ctx) {
 }
 // The names that move where git finds its repository or its configuration.
 const GIT_MOVERS = ['GIT_CONFIG_PARAMETERS', 'PATH', 'HOME', 'XDG_CONFIG_HOME', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_COUNT', 'GIT_COMMON_DIR', 'GIT_CEILING_DIRECTORIES'];
-// The texts of a git directory's own configuration (the common directory's `config` for a linked worktree, and `config.worktree`); one that cannot be read is not a string
+// a path a git file names (`gitdir:`, `commondir`), seen from the folder that file stands in; a drive path is absolute on Windows
+const pointedFrom = (dir, p) => (isAbs(p) ? pathsFor().normalize(p) : pathsFor().join(dir, p));
+// The texts of a git directory's own configuration (the common directory's `config` for a linked worktree, and `config.worktree`); one that cannot be read is not a string (null: it is there)
 function gitDirConfigs(gitdir, mayBeLinked, ctx) {
   // (R1-F1: a linked worktree's own git dir holds no `config`: the common dir's is the one that counts, and an absent one is skipped; any other git dir's config must be readable)
   const own = pathsFor().join(gitdir, 'config');
   const common = mayBeLinked ? ctx.readText(pathsFor().join(gitdir, 'commondir')) : null;
   const linked = typeof common === 'string' && common.trim() !== '';
-  const configs = linked ? [pathsFor().join(posix.resolve(gitdir, toPosix(common.trim())), 'config'), ...(ctx.api.existsSync(own) ? [own] : [])] : [own];
+  const configs = linked ? [pathsFor().join(pointedFrom(gitdir, toPosix(common.trim())), 'config'), ...(ctx.api.existsSync(own) ? [own] : [])] : [own];
   // (the per-worktree file `config.worktree` is read when extensions.worktreeConfig is on: its core.worktree moves the root too)
-  return [...configs, pathsFor().join(gitdir, 'config.worktree')].filter((q, qi) => qi < configs.length || ctx.api.existsSync(q)).map((q) => ctx.readText(q));
+  return [...configs, pathsFor().join(gitdir, 'config.worktree')].filter((q, qi) => qi < configs.length || ctx.api.existsSync(q)).map((q) => ctx.readText(q) ?? (ctx.api.existsSync(q) ? null : undefined));
 }
 // (a worktree key anywhere, with or without a value and past any whitespace git skips (isspace: also \f \v \r), an include of another file, or a file that cannot be read: the root may be elsewhere)
 const mayMoveRoot = (texts) => texts.some((x) => typeof x !== 'string') || texts.some((x) => /(?:^|\])\s*worktree(?:config)?\s*(?:=|$)/mi.test(x) || /^\s*\[\s*include/mi.test(x));
@@ -2551,7 +2553,7 @@ function findRepo(start, ctx) {
       const text = ctx.readText(dotgit);
       if (typeof text !== 'string') return { root: d, gitdir: dotgit, linked: false }; // (a directory)
       const g = /^gitdir:\s*(.+?)\s*$/m.exec(text);
-      return g ? { root: d, gitdir: posix.resolve(d, toPosix(g[1])), linked: true } : null;
+      return g ? { root: d, gitdir: pointedFrom(d, toPosix(g[1])), linked: true } : null;
     }
     if (['HEAD', 'objects', 'refs'].every((n) => ctx.api.existsSync(pathsFor().join(d, n)))) return { gitdir: d, linked: true }; // (#373: all three, as git's own check: a case-insensitive disk finds `head` for HEAD, which alone would make an ordinary folder read as a git directory)
     const up = pathsFor().dirname(d);
@@ -2574,18 +2576,21 @@ function gitRootFrom(start, ctx) {
   return mayMoveRoot(texts) ? null : repo.root;
 }
 // #1796: with no git directory or work tree named, git still takes the tree from the repository's own config (core.worktree, relative to the git directory; an include or the user's config moves nothing).
-// The folders its values name; null when one is no plain literal. A config that cannot be read names none: every plain `git rm` comes here.
+// The folders its values name; null when one is no plain literal, or a config that is there cannot be read. An absent one names none: every plain `git rm` comes here.
 function configWorkTrees(start, ctx) {
   const repo = findRepo(start, ctx);
   if (!repo) return [];
   const out = [];
-  for (const line of gitDirConfigs(repo.gitdir, repo.linked, ctx).flatMap((t) => (typeof t === 'string' ? t.split('\n') : []))) {
+  const texts = gitDirConfigs(repo.gitdir, repo.linked, ctx);
+  if (texts.includes(null)) return null;
+  for (const line of texts.flatMap((t) => (typeof t === 'string' ? t.split('\n') : []))) {
     const kv = /(?:^|\])\s*worktree\s*(?:=(.*))?$/is.exec(line);
     if (!kv) continue;
-    const plain = /^\s*(?:"([^"\\]*)"|([^"\\#;]*?))\s*$/.exec(kv[1] ?? '');
+    // (trimmed first: optional blanks around the value in the pattern backtrack badly on a long run of them)
+    const plain = /^(?:"([^"\\]*)"|([^"\\#;]*))$/.exec((kv[1] ?? '').trim());
     const value = plain?.[1] ?? plain?.[2];
     if (!value || value.startsWith('~')) return null;
-    out.push(isAbs(value) ? pathsFor().normalize(value) : pathsFor().join(repo.gitdir, value));
+    out.push(pointedFrom(repo.gitdir, value));
   }
   return out;
 }
