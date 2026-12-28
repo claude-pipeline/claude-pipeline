@@ -8094,8 +8094,8 @@ function evaluateBashForFilesFrame(command, opts) {
   // git's abbreviations count; a shortened --no- is read as the last) the last one wins; the value of --pathspec-from-file is no option. A pager already exported is no concern: without -p these do not page.
   const gitDryRun = (c, args, sub) => {
     // (_depth: inside a script or a held command line, the line that receives the output is not seen here)
-    // (ctx.shadowed: an earlier alias or PATH move; `$"…"` is translated as it runs)
-    if (opts._depth || c.fanWords || c.wrapped || c.spawn || c.viaRunner || Object.keys(c.env ?? {}).length || ctx.shadowed.has(c) || cmds.redef === true || cmds.fns?.has('git') || c.raw.includes('$"')) return false;
+    // (ctx.shadowed: an earlier alias or PATH move; `$"…"` is translated as it runs; an escape in `$'…'` may be a NUL, where the shell ends the word and this reading does not)
+    if (opts._depth || c.fanWords || c.wrapped || c.spawn || c.viaRunner || Object.keys(c.env ?? {}).length || ctx.shadowed.has(c) || cmds.redef === true || cmds.fns?.has('git') || /\$(?:"|'[^']*\\)/.test(c.raw.replace(/\\\n/g, ''))) return false;
     if (!/^(?:\/(?:usr\/|usr\/local\/|opt\/homebrew\/)?bin\/)?git(?:\.exe)?$/.test(c.argv[0])) return false;
     // #1766 R1-F1: a preview prints runnable `rm '…'` lines: not sure unless every other command is a non-writer or read-only (`source` / `.` run what they read) and no stdout on the line goes to a file, as on main
     if (!cmds.every((x) => !(x.redirects ?? []).some(stdoutToFile) && (x === c || !x.argv.length || isReadOnly(x, ctx) || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0])))))) return false;
