@@ -3829,8 +3829,31 @@ const CLUSTER_TARGET = new Set(['cp', 'mv', 'install', 'ln']);
 // the word a mover only receives into, which no check of what it moves reads: none when the two readings differ
 const onlyDest = (argv, name) => { const [r, other] = operandReadings(argv, name); return other ? undefined : r.written[0]; };
 function operandReadings(argv, name) {
-  const r = splitOperands(argv, name, CLUSTER_TARGET.has(name));
-  return r.clustered ? [r, splitOperands(argv, name)] : [r];
+  const readings = (words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name)); return r.clustered ? [r, splitOperands(words, name)] : [r]; };
+  const moved = withoutLateValues(argv, name);
+  return moved ? [...readings(argv), ...readings(moved)] : readings(argv);
+}
+// #1771: GNU cp / mv / ln / install permute their options, so the value of one that stands after an operand (`install SRC DIR -m 755`) is no destination, though splitOperands takes it for one. The options that
+// take the next word as their value: short letters (alone or ending a cluster) and long names (or an abbreviation of at least 3 letters). -t / --target-directory is splitOperands's own.
+const LATE_VALUES = { cp: ['S', ['suffix', 'sparse', 'no-preserve']], mv: ['S', ['suffix']], ln: ['S', ['suffix']], install: ['mogS', ['mode', 'owner', 'group', 'suffix', 'strip-program']] };
+// the words without every such option and value after the first operand; null when there is none
+function withoutLateValues(argv, name) {
+  if (!LATE_VALUES[name]) return null;
+  const [letters, longs] = LATE_VALUES[name];
+  const takesNext = (a) => {
+    if (a.startsWith('--')) return !a.includes('=') && a.length >= 5 && a !== '--strip' && longs.some((l) => l.startsWith(a.slice(2)));
+    const at = [...a].findIndex((ch, k) => k > 0 && (ch === 't' || letters.includes(ch)));
+    return at === a.length - 1 && a[at] !== 't';
+  };
+  const out = argv.slice(0, 1);
+  let operand = false;
+  let dropped = false;
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') { out.push(...argv.slice(i)); break; }
+    if (a.length < 2 || a[0] !== '-') { operand = true; out.push(a); } else if (!takesNext(a)) out.push(a); else if (operand) { i++; dropped = true; } else out.push(...argv.slice(i, ++i + 1));
+  }
+  return dropped ? out : null;
 }
 // R1-B2 (#1726): the path an rsync source on another machine names: `host:path`, `user@host:path`, `host::module/path` (a colon before the first slash, an `[IPv6]` host included) and `rsync://host/path` write the path's
 // name, never the host's; nothing after the host is that folder's contents, and a module named bare (`host::module`) is a folder too: read with a trailing slash, its name still judged. (To cp / mv / install `a:b` is a
