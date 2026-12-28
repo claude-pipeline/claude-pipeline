@@ -3306,6 +3306,33 @@ test('#1804 a word only known at run time before the git subcommand does not hid
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
+// #1837: failure caught = from outside the repository, `git $X -C REPO rm -r .setup` deletes the folder of a linked script: the -C behind the run-time word was not followed, and the word itself may name the folder.
+// #1836 #1835: failure caught = a removal in another repository, or a search for the text `rm`, is refused because a word that is a harmless option or nothing was read as one that may move the command.
+test('#1837 #1836 #1835 the folder and the subcommand of a git command are read past a word only known at run time', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  const outside = { ...fake, cwd: '/tmp/work' };
+  for (const cmd of [
+    `git $X -C ${M} rm -r .setup`, `git $X -C ${M} mv .setup x`, `git \${CI:+--no-pager} -C ${M} rm -r .setup`,
+    `git $X -C ${M}/a/b rm -r ../../.setup`, // only the literal -C leads there
+    `OPTS="-C ${M}"; git $OPTS rm -r .setup`, 'git "$X" rm -r .setup', 'git $X -C "$Y" rm -r .setup',
+    'git -$X . rm -r .setup', 'git --work-$X . rm -r .setup', // the option takes the next word as its value
+  ]) assert.equal(bash(cmd, outside), 'deny', cmd);
+  for (const cmd of [
+    'git -$X . rm -r .setup', 'git --work-$X . rm -r .setup', 'git --git-dir=$X rm -r .setup', 'git ${CI:+--no-pager} rm -r .setup',
+    'git $X -C ../scratch rm -r .setup', // X may be --work-tree=REPO
+    'git ${CI:+-C} ../claude-memory rm -r .setup', 'git ${CI:---no-pager} . rm -r .setup', // not a harmless option or nothing
+    'git $X . -p rm -r .setup', 'git $X . -c a=b rm -r .setup', // X=-C, then more of git's own options
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'git ${CI:+--no-pager} -C ../scratch rm -r .setup', 'git ${CI+-P} -C ../scratch mv .setup x', // #1836
+    'git ${CI:+--no-pager} grep -n rm -- .', 'git ${CI:+--no-pager} grep rm .', 'git $X grep -n rm -- .', 'git $X log -n 3 -- rm .setup', // #1835
+    'git $X rm notes.md', 'git $X mv notes old-notes', 'git --git-dir=$X status',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of ['git $X rm -r build', 'git $X rm -r src/old', 'git $X mv a.md b.md', 'git -$X . status']) assert.equal(bash(cmd, outside), 'allow', cmd);
+});
+
 // #1709: failure caught = `git mv staging/*.sh .setup/` is refused although git without -f never overwrites an existing file. Only a whole typed line that is one plain `git mv`, with the script on disk in DEST, is let through:
 // any way to force it, a word that may become an option, another command on the line or a missing script would let the move replace (or create) the script.
 test('#1709 a plain unforced git mv of a wildcard into the folder of an existing linked script is allowed; a move that could force or create it is refused', () => {

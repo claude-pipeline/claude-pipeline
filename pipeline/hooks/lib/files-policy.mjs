@@ -8043,7 +8043,8 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return dirOpts === 1;
   };
-  const dirsOf = (c) => {
+  // (gitDirWords: the -C values of a git command already read by the caller, instead of the ones baseDirsOf finds)
+  const dirsOf = (c, gitDirWords = null) => {
     let cur = withReal(narrowDirs.get(c) ?? dirs);
     let unknown = false;
     const apply = (v, tool = '') => {
@@ -8059,7 +8060,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (to === null) unknown = true; else cur = withReal(to);
     };
     if (c.chdir === null) unknown = true; else if (typeof c.chdir === 'string') apply(c.chdir);
-    if (['git', 'make', 'gmake', 'tar', 'bsdtar', 'gtar'].includes(baseOf(c.argv[0] ?? ''))) for (const v of baseDirsOf(c.argv)) apply(v, baseOf(c.argv[0]));
+    if (['git', 'make', 'gmake', 'tar', 'bsdtar', 'gtar'].includes(baseOf(c.argv[0] ?? ''))) for (const v of gitDirWords ?? baseDirsOf(c.argv)) apply(v, baseOf(c.argv[0]));
     return { ds: cur, unknown };
   };
   const NON_PATH_OPTIONS = new Set(['base', 'base-href', 'public-path', 'basename', 'deploy-url']); // (a URL prefix, not a path: `vite build --base=/`)
@@ -8606,21 +8607,36 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // #1804: every index the subcommand may stand at. A word only known at run time there may vanish, be an option, or take the NEXT word as its value (X=-C in `git $X . rm`),
   // so it is passed over, and a plain word right after it may be that value. With no such word this is the one index after git's own options.
+  // #1836: `${CI:+--no-pager}` is not such a word: it is that harmless option or nothing. #1837: an option whose NAME is only known at run time (`-$X`, `--work-$X`) is one; `--git-dir=$X` holds its own value.
+  const harmlessOrNothing = (w) => ctx.shell !== 'powershell' && HARMLESS_GIT_OPTS.has(/^\$\{[A-Za-z_]\w*:?\+(-[\w-]+)\}$/.exec(w)?.[1]);
+  const opaqueGlobal = (w) => RUNTIME_PART.test(w.startsWith('-') ? w.split('=')[0] : w) && !harmlessOrNothing(w);
   const gitSubPlaces = (args) => {
     const places = [];
     let afterRuntime = false;
     for (let i = 0; i < args.length; i++) {
-      if (args[i].startsWith('-')) {
+      if (opaqueGlobal(args[i])) afterRuntime = true;
+      else if (args[i].startsWith('-')) {
+        // #1835: a short option git itself does not have ends its options: the plain word before it was the subcommand (`git $X grep -n rm`), not a value
+        if (places.length && !afterRuntime && /^-[^-]/.test(args[i]) && !/^-[CcPpvh]$/.test(args[i])) break;
         if (GIT_VALUE_GLOBALS.has(args[i])) i++;
         afterRuntime = false;
-      } else if (RUNTIME_PART.test(args[i])) afterRuntime = true;
-      else {
+      } else if (!harmlessOrNothing(args[i])) {
         places.push(i);
         if (!afterRuntime) break;
         afterRuntime = false;
       }
     }
     return places;
+  };
+  // #1837 #1836: the words before the subcommand: the -C values among them, also behind a word only known at run time; lost: such a word may itself name another folder or work tree
+  const gitGlobalsRead = (globals) => {
+    const dirWords = [];
+    let lost = false;
+    for (let k = 0; k < globals.length; k++) {
+      if (opaqueGlobal(globals[k])) lost = true;
+      else if (GIT_VALUE_GLOBALS.has(globals[k])) { if (globals[k] === '-C' && k + 1 < globals.length) dirWords.push(globals[k + 1]); k++; }
+    }
+    return { dirWords, lost };
   };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
@@ -8639,7 +8655,9 @@ function evaluateBashForFilesFrame(command, opts) {
       } else pos.push(args[k]);
     }
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
-    const { ds: own, unknown: lost } = dirsOf(c);
+    const before = gitGlobalsRead(args.slice(0, i));
+    const { ds: own, unknown: noFolder } = dirsOf(c, before.dirWords);
+    const lost = noFolder || before.lost;
     // (a sure preview removes and moves nothing: it is not read in the trees an unknown folder, the line or the repository's config add)
     // (#1824: words after `--` are pathspecs, never options. The text is cut there only when its first ` -- ` is surely that word: no escape, no `--` taken as a value; a cut inside quotes is unreadable to unquotedGlob)
     const head = end < args.length && args.indexOf('--') === end && !c.raw.includes('\\') ? c.raw.split(/(?<=[ \t])--(?=[ \t]|$)/)[0] : c.raw;
