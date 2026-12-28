@@ -3917,13 +3917,46 @@ function operandReadings(argv, name) {
   // (#1838: splitOperands reads the words as each of targetReadings gives them)
   const readings = (given) => targetReadings(given, name).flatMap((words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name)); return r.clustered ? [r, splitOperands(words, name)] : [r]; });
   const moved = withoutLateValues(argv, name);
-  return moved ? [...readings(argv), ...readings(moved)] : readings(argv);
+  const out = moved ? [...readings(argv), ...readings(moved)] : readings(argv);
+  // #1772 / #1816: before the first operand GNU's backup suffix is no source or option either (BSD's -S is a flag, so the readings above stay); a reading another one covers is dropped, so onlyDest keeps its answer
+  const bare = withoutLateValues(argv, name, true);
+  if (bare) {
+    const covers = out.map((o) => [o, new Set(o.sources)]);
+    out.push(...readings(bare).filter((r) => !covers.some(([o, has]) => o.noTarget === r.noTarget && o.dests.length === r.dests.length && o.dests.every((d, i) => d === r.dests[i]) && r.sources.every((s) => has.has(s)))));
+  }
+  // R1-B1 (#1854): with a backup suffix the file replaced is first renamed to its own name + suffix, so that path is written too (a suffix only known at run time may be any: `*`, as landsOnTarget reads such a name; GNU ignores one with a `/`)
+  const sufs = LATE_VALUES[name] ? (name === 'install' ? ['S', 'B'] : ['S']).map((letter) => backupSuffix(argv, name, letter)).map((s) => (RUN_TIME.test(s) ? '*' : s)).filter((s) => s && !s.includes('/')) : [];
+  if (!sufs.length) return out;
+  return out.map((r) => {
+    const names = r.sources.map((s) => posix.basename(trimSlashes(toPosix(s)))).filter((b) => b && b !== '.' && b !== '..'); // (a wildcard stays: the backup name is then a pattern)
+    const olds = r.dests.flatMap((d) => [trimSlashes(d), ...names.map((b) => `${trimSlashes(d)}/${b}`)]).filter((old) => !['.', '..'].includes(posix.basename(old))); // (GNU never renames `.` or `..`: `.` + `*` would read as every dot name)
+    return { ...r, written: [...r.written, ...sufs.flatMap((suf) => olds.map((old) => `${old}${suf}`))] };
+  });
+}
+// the backup suffix a cp / mv / ln / install call gives: GNU's `-S X` / `-SX` / `-bSX` / `--suffix[=]X`, or BSD install's `-B X`; the last one wins
+function backupSuffix(argv, name, letter) {
+  const valued = `t${name === 'install' ? 'mog' : ''}${letter}`;
+  let suffix = '';
+  for (let i = 1; i < argv.length && argv[i] !== '--'; i++) {
+    const a = argv[i];
+    if (a.length < 2 || a[0] !== '-') continue;
+    if (a[1] === '-') {
+      const eq = a.indexOf('=');
+      const key = eq < 0 ? a : a.slice(0, eq);
+      if (letter === 'S' && key.length >= 4 && '--suffix'.startsWith(key)) suffix = eq < 0 ? argv[++i] ?? '' : a.slice(eq + 1);
+      continue;
+    }
+    let j = 1;
+    while (j < a.length && !valued.includes(a[j])) j++;
+    if (a[j] === letter) suffix = a.slice(j + 1) || (argv[++i] ?? '');
+  }
+  return suffix;
 }
 // #1771: GNU cp / mv / ln / install permute their options, so the value of one that stands after an operand (`install SRC DIR -m 755`) is no destination, though splitOperands takes it for one. The options that
 // take the next word as their value: short letters (alone or ending a cluster) and long names (or an abbreviation of at least 3 letters). -t / --target-directory is splitOperands's own.
 const LATE_VALUES = { cp: ['S', ['suffix', 'sparse', 'no-preserve']], mv: ['S', ['suffix']], ln: ['S', ['suffix']], install: ['mogS', ['mode', 'owner', 'group', 'suffix', 'strip-program']] };
-// the words without every such option and value after the first operand; null when there is none
-function withoutLateValues(argv, name) {
+// the words without every such option and value after the first operand (`anySuffix`: the backup suffix and its value wherever they stand, the cluster's other flags kept); null when there is none
+function withoutLateValues(argv, name, anySuffix = false) {
   if (!LATE_VALUES[name]) return null;
   const [letters, longs] = LATE_VALUES[name];
   const takesNext = (a) => {
@@ -3931,13 +3964,14 @@ function withoutLateValues(argv, name) {
     const at = [...a].findIndex((ch, k) => k > 0 && (ch === 't' || letters.includes(ch)));
     return at === a.length - 1 && a[at] !== 't';
   };
+  const isSuffix = (a) => (a.startsWith('--') ? a.length >= 4 && '--suffix'.startsWith(a) : a.endsWith('S') && takesNext(a));
   const out = argv.slice(0, 1);
   let operand = false;
   let dropped = false;
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--') { out.push(...argv.slice(i)); break; }
-    if (a.length < 2 || a[0] !== '-') { operand = true; out.push(a); } else if (!takesNext(a)) out.push(a); else if (operand) { i++; dropped = true; } else out.push(...argv.slice(i, ++i + 1));
+    if (a.length < 2 || a[0] !== '-') { operand = true; out.push(a); } else if (anySuffix && isSuffix(a)) { if (a[1] !== '-' && a.length > 2) out.push(a.slice(0, -1)); i++; dropped = true; } else if (!takesNext(a)) out.push(a); else if (operand) { i++; dropped = true; } else out.push(...argv.slice(i, ++i + 1));
   }
   return dropped ? out : null;
 }
@@ -6542,6 +6576,12 @@ function setsSeamForPipeline(cmds) {
 // `ln -s ~ /tmp/h`: a second name for home (or a protected root, or a directory above one) lets later commands reach
 // the protected files through a path that names none of them. Judged by what is LINKED TO, never by the link name.
 function linkTargets(argv) {
+  // #1772 / #1816: judged as written, and with GNU's backup suffix and its value dropped
+  const bare = withoutLateValues(argv, baseOf(argv[0] ?? ''), true);
+  return bare ? unique([...linkOperands(argv), ...linkOperands(bare)]) : linkOperands(argv);
+}
+
+function linkOperands(argv) {
   return unique(targetReadings(argv, baseOf(argv[0] ?? '')).flatMap((words) => { // (#1838: the targets of every reading)
     const pos = [];
     let dirMode = false;
