@@ -1036,7 +1036,9 @@ const contentOfState = (state) => (ids) => {
 const known = (list, x, fallback) => (list.includes(x) ? x : fallback);
 function summaryRow(i) {
   const waits = i.final?.needsHuman === true ? ` · waits: ${needsHumanCause(i)}` : '';
-  const second = i.secondReview !== null && typeof i.secondReview === 'object' ? ` · second review: ${known(DECISIONS, i.secondReview.decision, 'unknown')} (${known(CONFIDENCES, i.secondReview.confidence, 'unknown')})` : '';
+  // (#1815: an ACCEPT counted as a deferral says so: a plain FOLLOW-UP would contradict the dialog's "the second review said ACCEPT" warning)
+  const said = (sr) => (sr.answered === 'ACCEPT' ? 'ACCEPT, same on base, counted as FOLLOW-UP' : known(DECISIONS, sr.decision, 'unknown'));
+  const second = i.secondReview !== null && typeof i.secondReview === 'object' ? ` · second review: ${said(i.secondReview)} (${known(CONFIDENCES, i.secondReview.confidence, 'unknown')})` : '';
   return `${i.id} · ${known(BUCKETS, i.bucket, 'other')} · ${known(CATEGORIES, i.category, 'other')} · ${oneLine(i.title)}${i.file ? ` · ${oneLine(i.file)}${i.line ? `:${i.line}` : ''}` : ''}${isDeferrableAccept(i) || isOwnerDeferral(i) ? ` · ${deferNote(i, { id: false })}` : ''}${waits}${second}`;
 }
 const oneLine = (x) => String(x ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);

@@ -1000,6 +1000,9 @@ test('triage ruling-request --ask: every item row shows category, why it waits a
   const q = r.output.ask.questions[0].question;
   assert.equal(q, `Your ruling on #${PR}? (${r.output.ask.askId})\n\nR1-B1 · SUGGESTION · data-loss · Missing check · src/app.js:1 · waits: test-security · second review: FOLLOW-UP (high)\nClaude recommends Reject all (when asked): Claude checked the code for each item: what it describes can only happen in a case users never reach (for example while an update is being installed), so it is not worth changing.\n${r.output.line}`);
   assert.equal(readAsk(r.output.ask.askId, { home }).ok, true);
+  // failure caught (#1815): a second review that said ACCEPT, stored as FOLLOW-UP, shown as a plain FOLLOW-UP next to the warning that it said ACCEPT
+  const converted = await askRec(triageWorld(CHAT(), { final: LOW_CONF, secondReview: { decision: 'FOLLOW-UP', answered: 'ACCEPT', confidence: 'high' } }), '--recommend', 'reject', '--why', 'not-a-bug');
+  assert.match(converted.output.ask.questions[0].question, / · second review: ACCEPT, same on base, counted as FOLLOW-UP \(high\)\n/);
 });
 
 test('triage ruling-request --ask --recommend reject: with clicks off a failed PR lookup still returns the typed line and askSkipped', async () => {
