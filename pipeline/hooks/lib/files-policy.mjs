@@ -4288,7 +4288,7 @@ const nextTopSep = (cmds, i) => {
   return undefined;
 };
 const SURE_BINDERS = new Set(['export', 'declare', 'typeset', 'readonly']);
-function rsyncNamesSure(cmds, idx, ctx) {
+function rsyncNamesSure(cmds, idx, ctx, argv = cmds[idx].argv) {
   // the names a text refers to (null: a form that is not read: a substitution, a backtick, an expansion other than $NAME / ${NAME})
   const refs = (w) => {
     const out = [];
@@ -4297,7 +4297,7 @@ function rsyncNamesSure(cmds, idx, ctx) {
     return [...new Set(out)]; // (#483: a name repeated in one value is walked once)
   };
   const names = new Set();
-  for (const w of cmds[idx].argv.slice(1)) {
+  for (const w of argv.slice(1)) {
     if (!/[$`]/.test(w)) continue;
     const r = refs(w);
     if (!r) return false;
@@ -6628,7 +6628,7 @@ function linkReachesProtected(cmds, dirs, ctx) {
     }
     if (prog !== 'ln') continue;
     for (const t of linkTargets(c.argv)) {
-      const e = expandRefs(t, ctx);
+      const e = pwdSpelled(t, ctx).replace(PWD_HEAD, '.'); // (#1775: `$PWD` is read like `.`)
       if (/[*?[]/.test(e)) continue; // a glob target is judged by the glob rules
       for (const d of isAbs(e) ? [''] : dirs) {
         const full = pathsFor().normalize(isAbs(e) ? e : pathsFor().join(d, e));
@@ -8229,11 +8229,20 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return false;
   };
+  // #1775: rsync's words for its flags and dry run, with the shell's folder filled in: it is absolute, so such a word is no option. Only where it surely stays one: the shell stands in one folder
+  // (cwdDirs: `dirs` also holds folders a command names, rsync's destination included) with no blank in its name, the line gives no PWD or IFS, and no run-time part is left in the word.
+  // (The command is not copied: its folders are looked up by identity.)
+  const shellFilled = (c, words) => {
+    if (!words.some((w) => RUNTIME_PART.test(w))) return words;
+    const at = narrowDirs.get(c) ?? cwdDirs;
+    if (at.length !== 1 || withReal(at).some((d) => /\s/.test(d)) || lineTouches(['PWD'], cmds, ctx) || ifsMayBeSet(ctx)) return words;
+    return words.map((w) => { const f = pwdPaths(w, at)[0]; return f && !RUNTIME_PART.test(f) ? f : w; });
+  };
   // an rsync that surely only previews (see the home check below for the conditions; R1-B2 of #1693: a quoted option value only known at run time is no option word)
   const rsyncDryRun = (c) => [true, false].every((split) => {
-    const r = rsyncOperands(wordsOf(c), ctx, c, split);
+    const r = rsyncOperands(shellFilled(c, wordsOf(c)), ctx, c, split);
     return r.dry && !rsyncFlags([c.argv[0], ...r.own], ctx, c).unknown;
-  }) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx);
+  }) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx, shellFilled(c, c.argv));
   const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHSWX]+|-(?:archive|recursive|verbose|quiet|progress|stats|human-readable|itemize-changes|compress|checksum|dry-run|times|perms|links|update|del|delete(?:-before|-during|-delay|-after|-excluded)?|(?:ex|in)clude(?:-from)?(?:=.*)?))$/s;
   // #1733: an rsync that surely only lists and writes nothing anywhere: every other option a known plain one (a log, batch or remote-shell option is not), no word made at run time but an untouched `$HOME/`, no RSYNC_… variable
   // (R2-B1 of #1801: in a listing no flag writes: a cluster with no letter that takes a value, a known flag but the daemon's, a `--no-…`, a limit that is a plain number)
@@ -8910,7 +8919,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (destsOf(wordsOf(c), name, (w) => expandRefs(w, ctx), name === 'rsync' && rsyncKeepsNames(c)).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync' && rsyncFillsHolder(c)) return true; // (#1696)
-      if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
+      if (name === 'rsync') { const f = rsyncFlags(shellFilled(c, c.argv), ctx, c); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
       // (#111: `cp x .review/{state,y}.json` -- the parser keeps only the last expansion as the destination, but a brace form is a family of targets: each expansion is judged as one)
       const bw = braceWordsOf(rawOfCmd(c));
       return (bw.over && ctx.hasReviewDir()) || bw.words.some(tokenHitAll);

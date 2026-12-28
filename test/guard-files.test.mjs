@@ -2919,6 +2919,22 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   // #1865: failure caught = the folder `.setup` names could be removed or moved with the shell's folder written another way
   for (const cmd of ['git rm -r "$(pwd)/.setup"', 'rm -rf "${PWD%/}/.setup"', 'mv "`pwd`/.setup" /tmp/x', 'git -C home rm -r "$(pwd -P)/.setup"']) assert.equal(bash(cmd, inRepo), 'deny', `in ${M}: ${cmd}`);
   for (const cmd of ['rm -rf "$(pwd)/node_modules"', 'cat "$(pwd)/.setup/memory-sync.sh"', 'PWD=/tmp/x; rm -rf "${PWD%/}/.setup"']) assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
+  // #1775 #1865: failure caught = an rsync that only reads the shell's folder (or previews into it) was refused where a linked script lives, the folder's word taken for a possible --delete
+  for (const cwd of [M, `${M}/.setup`]) {
+    for (const pwd of ['$PWD', '$(pwd)', '${PWD%/}']) {
+      for (const cmd of [`rsync -a "${pwd}/" h:/b/`, `rsync -a "${pwd}" h:/b/`, `rsync -an --delete /tmp/x/ "${pwd}"`]) assert.equal(bash(cmd, { ...fake, cwd }), 'allow', `in ${cwd}: ${cmd}`);
+    }
+    // failure caught = filling the folder in hid a deletion flag, a word only known at run time, or a PWD the line itself gives
+    for (const cmd of [
+      'rsync -a --delete /tmp/x/ "$PWD"', 'rsync -a --remove-source-files "$PWD/" h:/b/', 'rsync -a $OPTS "$PWD/" h:/b/', 'rsync -a "$X" "$PWD/" h:/b/', 'rsync -a /tmp/x/ $PWD/$X .',
+      'PWD=--delete; rsync -a /tmp/x/ $PWD .', 'read PWD; rsync -a /tmp/x/ "$PWD" .', 'rm -rf "$PWD"', 'mv "$PWD" /tmp/x',
+    ]) assert.equal(bash(cmd, { ...fake, cwd }), 'deny', `in ${cwd}: ${cmd}`);
+  }
+  // #1775: failure caught = a link to the folder that holds the linked script was let through with that folder written as the shell's
+  for (const cwd of [M, `${M}/.setup`]) {
+    for (const pwd of ['$PWD', '$(pwd)', '${PWD%/}']) assert.equal(bash(`ln -s "${pwd}" /tmp/l`, { ...fake, cwd }), 'deny', `in ${cwd}: ln -s ${pwd}`);
+    assert.equal(bash('ln -s "$PWD/notes.md" /tmp/l', { ...fake, cwd }), 'allow', `in ${cwd}: a link to a plain file`);
+  }
   // R3-B1: the same folder taken away by a filesystem MCP tool; a plain write into the repo stays open
   assert.equal(file('mcp__filesystem__move_file', { source: `${M}/.setup`, destination: `${M}/.setup-old` }, fake), 'deny', 'MCP move_file of the holder');
   assert.equal(file('mcp__filesystem__move_file', { source: '/tmp/a', destination: `${M}/home/a.md` }, fake), 'allow', 'MCP move_file into the repo');
