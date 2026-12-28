@@ -420,6 +420,25 @@ test('codex-review: a base-merge mark made while the free test-only reviewer run
   assert.equal(t2.json.error, 'test-only-changed');
   assert.equal(testOnly.state().rounds.length, 1, 'no round recorded');
 });
+// Failure caught (#1707): origin's default branch was rewound while the reviewer ran, so the commits the free test-only round left out of its range were no longer on it, yet the round was saved as free on the admission's old proof.
+for (const [kind, main, resolve] of [
+  ['synthetic', { 'src/from-main.js': 'export const other = 1;\n' }, {}],
+  ['conflict', { 'src/x.test.js': testLines(1, 'main') }, { 'src/x.test.js': testLines(1, 'both') }],
+]) {
+  test(`codex-review: the default branch rewound while the free test-only reviewer runs (${kind} range) is refused under the lock (test-only-changed), nothing recorded`, (t) => {
+    const w = worldIgnoringReview(t, { yml: MAX1, baseFiles: { 'src/x.test.js': testLines(1, 'base') }, featFiles: { 'src/x.test.js': testLines(1, 'pr') } });
+    assertExit(w.codex(1, findingsOf()), 0);
+    mergeMainInto(w, main, { resolve });
+    w.repo.write('src/y.test.js', testLines(2, 'a'));
+    const head2 = w.repo.commit('add tests');
+    const plan = w.cli(['codex-review', '--pr', '7', '--round', '2', '--base', w.head, '--head', head2, '--plan']);
+    assert.deepEqual([plan.json.plan.reviewKind, plan.json.plan.testOnly], [kind, true], 'precondition: the round is the free test-only one');
+    const r = w.codex(2, findingsOf(), { from: w.head, to: head2, env: { FAKE_CODEX_DURING: `git -C "${w.repo.dir}" update-ref refs/heads/main ${w.base}` } });
+    assertExit(r, 2, r.stdout + r.stderr);
+    assert.equal(r.json.error, 'test-only-changed');
+    assert.equal(w.state().rounds.length, 1, 'no round recorded');
+  });
+}
 test('codex-review: a base-merge mark made while the resolution-only reviewer runs is refused under the lock (resolution-changed), nothing recorded', (t) => {
   const resolution = worldIgnoringReview(t, { yml: MAX1 });
   assertExit(resolution.codex(1, findingsOf([finding()])), 0);
