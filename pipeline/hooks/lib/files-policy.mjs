@@ -8624,11 +8624,11 @@ function evaluateBashForFilesFrame(command, opts) {
   // (the value is checked too: rsyncNamesSure passes a name the line never gives).
   const NOTHING_OPTS = new Set([...HARMLESS_GIT_OPTS, '--noglob-pathspecs']);
   // Why: an earlier command may point the repository at another work tree in a way this text does not show, so `$O` and `${V:+--noglob-pathspecs}` are trusted only where c is the one command of the typed line
-  // that runs anything (every other entry assigns, with no redirect)
+  // that runs anything (every other entry assigns, with no redirect: a bare assignment, or the shell's own `export` …; `./export` is a script)
   let runners = null;
   const onlyRunner = (c) => {
     if (opts._depth) return false; // (inside a nested text the outer line is not seen)
-    runners ??= cmds.filter((d) => d.redirects?.length || (d.argv.length && !SURE_BINDERS.has(baseOf(d.argv[0]))));
+    runners ??= cmds.filter((d) => d.redirects?.length || (d.argv.length && (d.wrapped || !SURE_BINDERS.has(d.argv[0]))));
     return runners.length === 1 && runners[0] === c;
   };
   const harmlessOrNothing = (w, c) => {
