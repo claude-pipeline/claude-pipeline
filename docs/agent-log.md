@@ -676,3 +676,4 @@ full record.
 - 2026-12-28 · #1764 · Guard: links and zsh-style wildcards can no longer replace a protected script; a plain copy from a variable folder is allowed (#1735 #1736 #1748) · risk high · rounds 3 · arbiter 3 · merged · Codex 7d: 213 runs (82 high)
 - 2026-12-28 · #1790 · Guard: a line with many folder steps, a nested wrapper, an rsync -- value or another git work tree can no longer hide a protected folder (#1761 #1753 #1760 #1752 #1757 #1762) · risk high · rounds 3 · arbiter 3 · merged
 - 2026-12-28 · #1805 · Guard: empty quotes, hidden-file wildcards and several names in one remote path can no longer hide an overwrite (#1777 #1776 #1765 #1749) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 220 runs (84 high)
+- 2026-12-28 · #1801 · Guard: a sync that only lists files is allowed; a shortened target-folder option is read (#1733 #1763) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 224 runs (86 high)
