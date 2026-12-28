@@ -8358,21 +8358,36 @@ function evaluateBashForFilesFrame(command, opts) {
   // (rsync by its own reading of its operands: the destination and where a named source lands in it, and every operand when it removes sources or may; a sure preview writes nothing)
   // (git's own `-C` is no wrapper; a folder that is itself protected is left out, or any new name below it would count)
   let aboveRoots = null;
+  const rootParents = () => (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
+  // #1826 #1829: what a source lands as below DEST: '' = DEST itself (a contents copy, or a path that cannot be told), none for a basename that may be any name.
+  // With -R it keeps its own path (after a `/./`); that reading stands alone only when -R is surely in force, else both are judged.
+  const rsyncLands = (src, { relative, filesFrom }, sure) => {
+    if (filesFrom) return [''];
+    const s = remoteSource(toPosix(src));
+    const b = posix.basename(s);
+    const plain = s.endsWith('/') || b === '.' || b === '..' ? [''] : GLOB_CHARS.test(b) || RUN_TIME.test(b) ? [] : [b];
+    if (!relative) return plain;
+    const cut = s.indexOf('/./');
+    const p = cut < 0 ? s.replace(/^(?:[A-Za-z]:)?\/*(?:\.\/+)*/, '') : s.slice(cut + 3);
+    const kept = /(?:^|\/)\.\.(?:\/|$)/.test(p) || GLOB_CHARS.test(p) || RUN_TIME.test(p) ? '' : p;
+    return sure ? [kept] : [kept, ...plain];
+  };
   const hitsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln', 'rsync'].includes(name) || !dirsOf(c).unknown) return false;
-    const from = (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
+    const from = rootParents();
     if (name === 'rsync') {
       if (rsyncDryRun(c)) return false;
-      const f = rsyncFlags(c.argv, ctx, c.raw);
+      const f = rsyncFlags(c.argv, ctx, c);
+      // (an R in a short cluster is read as the harmless `a`; a brace or an appended word can bring a --no-R)
+      const sure = !c.fanWords && !mayHoldBraces(c.raw) && wordsOf(c).every((w) => !w.startsWith('-') || w === '--relative' || PLAIN_RSYNC.test(w.replace(/^-[^-]+$/, (o) => o.replaceAll('R', 'a'))));
       return [true, false].some((split) => {
-        const { pos, expanded, maybe } = rsyncOperands(wordsOf(c), ctx, c, split);
+        const r = rsyncOperands(wordsOf(c), ctx, c, split);
+        const { pos, expanded, maybe } = r;
         if (f.rm || f.unknown) return pos.some((w) => m.pathHit(w, from));
         for (let i = pos.length - 1; i >= 1; i--) {
-          // #1826: a source lands as DEST/basename(SRC) (a wildcard or run-time name may be any name: not read)
-          const lands = expanded.slice(0, i).map((s) => remoteSource(toPosix(s))).filter((s) => !s.endsWith('/')).map((s) => posix.basename(s))
-            .filter((b) => b && b !== '.' && b !== '..' && !GLOB_CHARS.test(b) && !RUN_TIME.test(b)).map((b) => `${trimSlashes(pos[i])}/${b}`);
-          // (#1823: --delete clears the destination, so there a folder above a root counts too)
-          if (lands.some((w) => m.pathHit(w, from, false)) || m.pathHit(pos[i], from, f.del)) return true;
+          const lands = expanded.slice(0, i).flatMap((s) => rsyncLands(s, r, sure)).map((p) => (p ? `${trimSlashes(pos[i])}/${trimSlashes(p)}` : pos[i]));
+          // (#1832: where a source lands, a folder above a root counts; #1823: for the destination word only when --delete clears it)
+          if (lands.some((w) => m.pathHit(w, from)) || m.pathHit(pos[i], from, f.del)) return true;
           if (!maybe.has(i)) break;
         }
         return false;
@@ -8381,6 +8396,8 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = name === 'mv' ? onlyDest(wordsOf(c), name) : undefined;
     const removed = ['rm', 'rmdir', 'mv'].includes(name) ? operandsOf(c).filter((w) => w !== dest) : [];
     const written = name === 'rm' || name === 'rmdir' ? [] : destsOf(wordsOf(c), name);
+    // (#1832: a recursive cp merges folders, so what lands and a contents copy count a folder above a root too)
+    if (name === 'cp' && cpRecurses(c) && (operandReadings(wordsOf(c), name).some((r) => r.written.slice(r.dests.length).some((w) => m.pathHit(w, from))) || mergesContents(c, name, (w) => m.pathHit(w, from)))) return true;
     return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, false));
   };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
