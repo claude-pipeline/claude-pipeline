@@ -1877,7 +1877,7 @@ function makeMatchers(ctx) {
   // model (`(a|b)`, a qualifier before the last name).
   const MAX_LINK_GLOB = 4000;
   const MAX_DEEP_GLOB = 8000;
-  const MAX_FIRST_GLOB = 100000; // (shared evenly between the first-level entries of a `**`, so a wide folder of big ones stays well inside the guard's time budget)
+  const MAX_FIRST_GLOB = 100000; // (shared evenly between the first-level entries of a `**` that are walked, so a wide folder of big ones stays well inside the guard's time budget)
   const MIN_FIRST_GLOB = 250; // (... and no first-level entry gets less than this)
   const linkGlobMemo = new Map();
   const listings = new Map(); // (a folder is listed once: a descent's walk into it, and each further `**` word of the command, ask again)
@@ -1897,7 +1897,7 @@ function makeMatchers(ctx) {
     // `**`: the rest is judged in every folder reached through real folders only. A queue, so the depth of the tree is no recursion depth and the nearest levels are looked at first. In each folder the links are
     // judged first, then the real folders, the smallest listing first: below the first level that decides what the shared allowance reaches, at the first level only the order of the descent.
     // Each first-level entry (of the folder `**` starts in, at most MAX_LINK_GLOB of them), link or real folder, has an allowance of its own for the rest of the word, which no sibling can use up: MAX_DEEP_GLOB
-    // entries, less where there are many siblings (MAX_FIRST_GLOB / their number, never under MIN_FIRST_GLOB). Everything deeper shares one allowance of MAX_DEEP_GLOB entries sorted or matched (sorting the
+    // entries, less where many are walked (MAX_FIRST_GLOB / the links and folders among them, never under MIN_FIRST_GLOB). Everything deeper shares one allowance of MAX_DEEP_GLOB entries sorted or matched (sorting the
     // first level counts against it, the first-level walks do not). Running out stops and judges what was collected: a checkout with node_modules is no reason to refuse. NOT checked then:
     //   - within one first-level entry, what a wildcard of the rest matches past that entry's allowance (only the word with the wildcard kept is judged): a link there, a linked file included, is not seen;
     //   - deeper, the same for what is past the shared allowance; in the folder where it ran out only the entries already sorted are judged, and no further folder is opened.
@@ -1912,7 +1912,6 @@ function makeMatchers(ctx) {
         if (!first && deepWork > MAX_DEEP_GLOB) break;
         const [dir, text, names] = queue[q];
         if (!Array.isArray(names)) return true;
-        const own = first ? Math.max(MIN_FIRST_GLOB, Math.min(MAX_DEEP_GLOB, Math.floor(MAX_FIRST_GLOB / names.length))) : 0;
         const links = []; // [name, path]
         const folders = []; // [name, path, listing (null: cannot be listed, but holds the next written name)]
         for (const e of names) {
@@ -1923,6 +1922,7 @@ function makeMatchers(ctx) {
           if (inside !== null || (named !== null && ctx.api.lexists(`${child}/${named}`))) folders.push([e, child, inside]); // (else nothing to judge below it)
         }
         folders.sort((a, b) => (a[2]?.length ?? 0) - (b[2]?.length ?? 0));
+        const own = first ? Math.max(MIN_FIRST_GLOB, Math.min(MAX_DEEP_GLOB, Math.floor(MAX_FIRST_GLOB / (links.length + folders.length || 1)))) : 0;
         for (const [e, child, inside] of [...links, ...folders]) {
           if (inside !== undefined) realMemoPath.set(child, child); // (an entry of a real folder that is no link is where it says: no lookup per folder)
           const shared = deepWork;

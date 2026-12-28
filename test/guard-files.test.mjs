@@ -2918,6 +2918,12 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   for (const cmd of [`cd ${H} && unzip -o /tmp/u.zip`, `tar -C ${M} -C .setup -xf /tmp/u.tar`]) assert.equal(bash(cmd, sub), 'deny', cmd);
   // ... the same spellings of a protected folder's parent reading
   for (const cmd of ['tar -xC /home/u/.claude/todos/.? -f /tmp/a.tar', 'tar xCf /home/u/.claude/todos/.? /tmp/a.tar', 'unzip -od /home/u/.claude/todos/.? /tmp/a.zip', 'unzip /tmp/a.zip -d/home/u/.claude/todos/.?']) assert.equal(bash(cmd, up), 'deny', cmd);
+  // R5-B1: failure caught = a first-level allowance was divided by ALL names, so 399 plain files left the one linked folder 250 matches, and a linked script past them was never looked at
+  const flat = ['lib', ...Array.from({ length: 399 }, (_, i) => `n${i}.tmp`)];
+  const sh = Array.from({ length: 300 }, (_, i) => `s${i}.sh`);
+  const sparse = (link) => ({ readDir: (d) => ({ '/home/u/flat': flat, '/home/u/lib': sh })[d] ?? dirs[d] ?? null, readlink: (p) => ({ '/home/u/flat/lib': '/home/u/lib', ...link })[p] ?? fake.readlink(p) });
+  assert.equal(bash('chmod +x /home/u/flat/**/*.sh', sparse({ '/home/u/lib/s250.sh': `${M}/.setup/memory-sync.sh` })), 'deny', 'the 251st match of the only walked entry');
+  assert.equal(bash('chmod +x /home/u/flat/**/*.sh', sparse({})), 'allow', 'the same tree with no protected link');
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
