@@ -251,13 +251,15 @@ function readLinkIfAny(p) {
 // intermediate link files, at their real location, so they cannot be retargeted) and the final resolved target. Never the target's
 // parent folder: its siblings stay writable. Bounded, because the hook runs on every tool call: at most WALK_DEPTH levels below a root
 // and WALK_ENTRIES entries in all, the roots that hold the owner's own scripts / hooks first (a big install tree comes last, so it cannot
-// use up the allowance). A link is never followed while walking (its target is a root already, and a folder link could loop).
+// use up the allowance). A link is never descended into where it stands. #1597: a folder that a link ends in is walked too, after all the roots, its links followed the same way (the script that runs may sit
+// behind one); those folders share one more allowance of WALK_ENTRIES, and each is read once among them, so a link loop ends.
 const WALK_DEPTH = 3;
 const WALK_ENTRIES = 512;
 const WALK_FIRST = new Set(['scripts', 'hooks', 'pipeline-local', 'settings.json', 'settings.local.json']);
 const MAX_LINK_HOPS = 8; // (as realResolve)
 function linkTargetRoots(lexRoots, api, readDir, budget) {
   const out = [];
+  const ends = []; // (#1597: where each followed chain ends; a folder among them is walked after the roots)
   let left = WALK_ENTRIES;
   // (#1598: the evaluation's deadline is read before each lookup of the disk, so a slow disk ends the walk with the usual GuardLimit denial instead of running past the hook timeout; the throw is never swallowed by the catch below)
   const readLink = (p) => { checkDeadline(budget); try { const l = api.readlink(p); return typeof l === 'string' && l ? l : null; } catch { return null; } };
@@ -272,16 +274,18 @@ function linkTargetRoots(lexRoots, api, readDir, budget) {
       const target = pathsFor().normalize(isAbs(l) ? l : pathsFor().join(realResolve(pathsFor().dirname(cur), api, 0, budget), l));
       // the spelling as written; where the link file really sits (its folder resolved, the name kept: a hop is a file that must not be retargeted); and, at the end of the chain, the resolved target
       out.push(target, pathsFor().join(realResolve(pathsFor().dirname(target), api, 0, budget), posix.basename(target)));
-      if (readLink(target) === null) { out.push(realResolve(target, api, 0, budget)); return; }
+      if (readLink(target) === null) { const end = realResolve(target, api, 0, budget); out.push(end); ends.push(end); return; }
       cur = target;
     }
   };
-  for (const root of ordered) {
+  const walk = (root, seen) => {
     checkDeadline(budget); // (#1598 R1-B1: the clock is read before each folder read, a missing root or an ordinary file included: each is a disk call)
     let level = Array.isArray(readDir(root)) ? [root] : [];
     for (let depth = 0; depth < WALK_DEPTH && level.length && left > 0; depth++) {
       const next = [];
       for (const dir of level) {
+        if (seen?.has(dir)) continue;
+        seen?.add(dir);
         checkDeadline(budget);
         const names = readDir(dir);
         if (!Array.isArray(names)) continue;
@@ -295,8 +299,14 @@ function linkTargetRoots(lexRoots, api, readDir, budget) {
       }
       level = next;
     }
+  };
+  for (const root of ordered) {
+    walk(root);
     if (left <= 0) break;
   }
+  left = WALK_ENTRIES;
+  const seen = new Set();
+  for (let i = 0; i < ends.length && left > 0; i++) if (!seen.has(ends[i])) walk(ends[i], seen); // (`ends` grows as these walks follow further links)
   return out;
 }
 

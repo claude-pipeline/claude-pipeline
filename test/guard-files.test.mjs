@@ -2875,6 +2875,32 @@ test('#1523 the targets of symlinks inside the config scripts folder are protect
   const many = { readDir: (d) => (d === S ? [...Array.from({ length: 600 }, (_, i) => `f${i}`), 'late.sh'] : null), readlink: (p) => (p === `${S}/late.sh` ? '/home/u/late-target.sh' : null) };
   assert.equal(file('Write', { file_path: '/home/u/late-target.sh', content: 'x' }, many), 'allow', 'past the entry bound');
   assert.equal(file('Write', { file_path: `${M}/.setup/memory-sync.sh`, content: 'x' }, { readlink: fake.readlink }), 'allow', 'no readDir under a faked existsSync: no walk');
+  // #1597: failure caught = a link inside a LINKED folder leads elsewhere and was not followed, so the script that really runs stayed writable
+  const tree = (dirMap, linkMap) => ({ readDir: (d) => dirMap[d] ?? null, readlink: (p) => linkMap[p] ?? null });
+  const nested = tree(
+    { '/home/u': ['.claude'], [S]: ['tools'], '/home/u/shared/tools': ['job.sh', 'more'], '/home/u/shared/more': ['deep.sh'] },
+    { [`${S}/tools`]: '/home/u/shared/tools', '/home/u/shared/tools/job.sh': '/home/u/jobs/job.sh', '/home/u/shared/tools/more': '/home/u/shared/more', '/home/u/shared/more/deep.sh': '/home/u/deep/real.sh' },
+  );
+  for (const p of ['/home/u/jobs/job.sh', '/home/u/deep/real.sh']) {
+    assert.equal(file('Write', { file_path: p, content: 'x' }, nested), 'deny', `Write ${p}`);
+    assert.equal(file('Edit', { file_path: p, old_string: 'a', new_string: 'b' }, nested), 'deny', `Edit ${p}`);
+    assert.equal(bash(`sed -i s/a/b/ ${p}`, nested), 'deny', `sed -i ${p}`);
+  }
+  assert.equal(file('Write', { file_path: '/home/u/jobs/other.sh', content: 'x' }, nested), 'allow', 'a sibling of the nested target');
+  // a link loop (to itself, to its parent, two folders to each other) ends
+  const L = '/home/u/shared/loop';
+  const loop = tree(
+    { '/home/u': ['.claude'], [S]: ['loop'], [L]: ['self', 'up', 'peer'], '/home/u/shared': ['loop', 'loop2'], '/home/u/shared/loop2': ['back'] },
+    { [`${S}/loop`]: L, [`${L}/self`]: L, [`${L}/up`]: '/home/u/shared', [`${L}/peer`]: '/home/u/shared/loop2', '/home/u/shared/loop2/back': L },
+  );
+  assert.equal(file('Write', { file_path: '/home/u/notes.md', content: 'x' }, loop), 'allow', 'a link loop');
+  // a big linked folder has its own allowance: a link in the last ordinary root is still followed
+  const P = '/home/u/.claude/pipeline-versions';
+  const big = tree(
+    { '/home/u': ['.claude'], [S]: ['big'], '/home/u/big': Array.from({ length: 600 }, (_, i) => `f${i}`), [P]: ['v.sh'] },
+    { [`${S}/big`]: '/home/u/big', [`${P}/v.sh`]: '/home/u/keep/v.sh' },
+  );
+  assert.equal(file('Write', { file_path: '/home/u/keep/v.sh', content: 'x' }, big), 'deny', 'a link in the last ordinary root');
 });
 
 // #1523 round 1 (R1-B1): failure caught = a relative link is read against the link's LEXICAL folder, so when the scripts folder is itself a link (~/.claude/scripts -> ~/dotfiles/scripts)
