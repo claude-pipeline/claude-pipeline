@@ -464,6 +464,9 @@ function stdinItems(cmd) {
   return withParts(dedupe(items), [...partsOfStream(x), ...(unknown && !x.computed.length && !x.dyn ? [[{ unknown: true }]] : [])]);
 }
 
+// What an INPUT operand puts into the OUTPUT of a command that rewrites it (uniq, xxd): a text computed from the file, or, for `-`, from whatever feeds stdin
+const inputItems = (cmd, input) => [...(input === '-' ? stdinItems(cmd).map((i) => (i.file !== undefined ? { scan: i.file } : i)) : [{ scan: input }]), { unknown: true }];
+
 // cat with no option at all (-u is ignored, -- and - are operands) prints its files as they are; every other reader and every other cat option changes the text
 const isExactCat = (name, argv) => {
   if (name !== 'cat') return false;
@@ -622,7 +625,7 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
   if (name === 'uniq') { // uniq [OPTION] [INPUT [OUTPUT]]: OUTPUT holds the lines of INPUT with repeats dropped, not INPUT
     const { pos, bad } = getoptStrict(args, UNIQ_OPTIONS);
     if (bad) return orAnywhere([], idx, true);
-    return pos.length >= 2 ? [{ idx, dest: pos[1], items: [{ scan: pos[0] }, { unknown: true }] }] : [];
+    return pos.length >= 2 ? [{ idx, dest: pos[1], items: inputItems(cmd, pos[0]) }] : [];
   }
   if (name === 'sort') { // sort -o OUT / --output=OUT: the lines of its inputs, reordered
     const { pos, opts, bad } = getoptStrict(args, SORT_OPTIONS);
@@ -641,7 +644,7 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
   }
   if (name === 'xxd') { // xxd [infile [outfile]]
     const pos = xxdOperands(args);
-    return pos.length >= 2 ? [{ idx, dest: pos[1], items: [{ scan: pos[0] }, { unknown: true }] }] : null;
+    return pos.length >= 2 ? [{ idx, dest: pos[1], items: inputItems(cmd, pos[0]) }] : null;
   }
   if (name === 'tee') {
     const { pos, opts, bad } = getoptStrict(args, { shortSwitch: 'aip', longOpt: ['output-error'], longSwitch: ['append', 'ignore-interrupts', 'help', 'version'] });

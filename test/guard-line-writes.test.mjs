@@ -695,6 +695,11 @@ test('h: commands on the read-only list that write a named file are writers', ()
   denyBoth('xxd -i f.sh n.sh; bash n.sh');
   denyBoth('xxd -R never f.sh n.sh; bash n.sh');
   denyBoth('xxd -n nm f.sh n.sh; bash n.sh');
+  // an input operand `-` is stdin: what feeds it ends up in OUT
+  denyBoth('xxd - n.sh < f.sh; bash n.sh');
+  denyBoth('xxd -r - n.sh < x.b64; bash n.sh');
+  denyBoth('uniq - n.sh < f.sh; bash n.sh');
+  allowBoth('uniq - n.sh < ok.sh; bash n.sh');
   denyBoth('cat f.sh | less -o n.sh; bash n.sh');
   denyBoth('cat f.sh | less --log-file=n.sh; bash n.sh');
   denyBoth('cat f.sh | more -O n.sh; bash n.sh');
