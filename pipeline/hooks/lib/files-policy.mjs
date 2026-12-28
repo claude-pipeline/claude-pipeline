@@ -8559,22 +8559,23 @@ function evaluateBashForFilesFrame(command, opts) {
     if (written.some((t) => writesGitConfig(d, t))) return true;
     if (name !== 'git') return false;
     const args = wordsOf(d).slice(1);
-    let at = 0;
-    while (at < args.length && args[at].startsWith('-')) at += GIT_VALUE_GLOBALS.has(args[at]) ? 2 : 1;
-    if (args[at] === 'init') return namedTrees(d, args.slice(0, at)).named.some((v) => v !== undefined);
-    if (args[at] !== 'config') return false;
-    // (the key is written only when a value follows it; an option or word that reads or unsets counts only before the key)
-    const rest = args.slice(at + 1);
-    let key;
-    for (let k = 0; k < rest.length; k++) {
-      const w = rest[k];
-      if (/^(?:-f|--file|--blob|--type|--default|--comment|--value)$/.test(w)) k++;
-      else if (w.startsWith('-')) { if (key === undefined && /^(?:--get(?:-all|-regexp|-urlmatch)?|--unset(?:-all)?|--list|-l)$/.test(w)) return false; }
-      else if (key !== undefined) { const e = expandRefs(key, ctx); return /^core\.worktree$/i.test(e) || RUN_TIME.test(e); }
-      else if (['get', 'unset', 'list'].includes(w)) return false;
-      else if (w !== 'set') key = w;
-    }
-    return false;
+    // (#1852: the subcommand is looked for as for git rm / git mv, at every place it may stand: `$O` or a word only known at run time before it hides no `config` / `init`)
+    return gitSubPlaces(d, args).some((at) => {
+      if (args[at] === 'init') return namedTrees(d, args.slice(0, at)).named.some((v) => v !== undefined);
+      if (args[at] !== 'config') return false;
+      // (the key is written only when a value follows it; an option or word that reads or unsets counts only before the key)
+      const rest = args.slice(at + 1);
+      let key;
+      for (let k = 0; k < rest.length; k++) {
+        const w = rest[k];
+        if (/^(?:-f|--file|--blob|--type|--default|--comment|--value)$/.test(w)) k++;
+        else if (w.startsWith('-')) { if (key === undefined && /^(?:--get(?:-all|-regexp|-urlmatch)?|--unset(?:-all)?|--list|-l)$/.test(w)) return false; }
+        else if (key !== undefined) { const e = expandRefs(key, ctx); return /^core\.worktree$/i.test(e) || RUN_TIME.test(e); }
+        else if (['get', 'unset', 'list'].includes(w)) return false;
+        else if (w !== 'set') key = w;
+      }
+      return false;
+    });
   };
   let repointers = null;
   const repointedBefore = (c) => {
@@ -8629,10 +8630,11 @@ function evaluateBashForFilesFrame(command, opts) {
     return idx >= 0 && rsyncNamesSure(cmds, idx, ctx, [w]);
   };
   const opaqueGlobal = (w, c) => RUNTIME_PART.test(w.startsWith('-') ? w.split('=')[0] : w) && !harmlessOrNothing(w, c);
-  // #1851: long options of `git grep` that git itself does not have. A listed set, not "any long option git lacks": a global missing from that would fail open, an entry missing here only stays refused.
-  const GREP_ONLY_LONG = new Set(('--text --textconv --no-textconv --ignore-case --word-regexp --invert-match --full-name --extended-regexp --basic-regexp --perl-regexp --fixed-strings --line-number --column '
-    + '--files-with-matches --files-without-match --name-only --open-files-in-pager --null --only-matching --count --all-match --quiet --max-depth --recursive --no-recursive --color --no-color --break --heading '
-    + '--show-function --function-context --after-context --before-context --context --max-count --threads --and --or --not --recurse-submodules --cached --untracked --no-index --exclude-standard --no-exclude-standard').split(' '));
+  // #1851: long options of `git grep` that git itself does not have, their `--no-…` spellings included. A listed set, not "any long option git lacks": a global missing from that would fail open, an entry missing here only stays refused.
+  const GREP_ONLY_LONG = new Set(('--text --textconv --ignore-case --word-regexp --invert-match --full-name --extended-regexp --basic-regexp --perl-regexp --fixed-strings --line-number --column '
+    + '--files-with-matches --files-without-match --name-only --open-files-in-pager --null --only-matching --count --all-match --quiet --max-depth --recursive --color --break --heading '
+    + '--show-function --function-context --after-context --before-context --context --max-count --threads --and --or --not --recurse-submodules --cached --untracked --no-index --exclude-standard').split(' '));
+  const grepOnly = (name) => GREP_ONLY_LONG.has(name) || GREP_ONLY_LONG.has(name.replace(/^--no-/, '--')); // (none of git's own --no-… options reads as a listed one)
   const gitSubPlaces = (c, args) => {
     const places = [];
     let afterRuntime = false;
@@ -8640,7 +8642,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (opaqueGlobal(args[i], c)) afterRuntime = true;
       else if (args[i].startsWith('-')) {
         // #1835 #1851: a short option git itself does not have, or a long one of git grep's, ends its options: the plain word before it was the subcommand (`git $X grep -n rm`), not a value
-        if (places.length && !afterRuntime && (/^-[^-]/.test(args[i]) ? !/^-[CcPpvh]$/.test(args[i]) : GREP_ONLY_LONG.has(args[i].split('=')[0]))) break;
+        if (places.length && !afterRuntime && (/^-[^-]/.test(args[i]) ? !/^-[CcPpvh]$/.test(args[i]) : grepOnly(args[i].split('=')[0]))) break;
         if (GIT_VALUE_GLOBALS.has(args[i])) i++;
         afterRuntime = false;
       } else if (!harmlessOrNothing(args[i], c)) {

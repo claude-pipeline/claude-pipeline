@@ -3369,6 +3369,7 @@ test('#1852 #1851 #1853 a git option the line itself gives, a git grep long opti
     'export O=-P; git $O -C /tmp/scratch mv .setup x', // #1852: the same for an exported value and a move
     'git $GIT_OPTS grep --line-number rm -- .', // #1851: a search for the text `rm` is refused as a removal
     'git $X grep --color=never rm .', // #1851: the same for a long option that holds its value
+    'git $GIT_OPTS grep --no-line-number rm -- .', // #1851: the same for the negated spelling of a long option
     'git ${V:+--noglob-pathspecs} -C /tmp/scratch rm -r .setup', // #1853: an option that only makes names match less is refused
   ]) assert.equal(bash(cmd, outside), 'allow', cmd);
   assert.equal(bash('O=--no-pager; git "$O" rm -r .setup', fake), 'deny', 'the proven option hides the removal in the repository');
@@ -3743,7 +3744,11 @@ test("#1796 git rm and git mv read their paths in the work tree the repository's
   const meta = holderFake({ '/repos/meta.git/config': '' });
   for (const [set, run] of [[`git config core.worktree ${M}; `, 'git'], [`git config Core.WorkTree ${M}; `, 'git'], [`git config "$K" ${M}; `, 'git'],
     [`git --git-dir=/repos/meta.git config core.worktree ${M}; `, 'git --git-dir=/repos/meta.git'], [`git --git-dir=.git --work-tree=${M} init; `, 'git'], [`GIT_WORK_TREE=${M} git init; `, 'git'],
-    [`printf '[core] worktree=${M}' >> .git/config; `, 'git']]) check(set, meta, [`${set}${run} rm -r .setup`, `${set}${run} mv .setup x`], [`${set}${run} rm notes.md`]);
+    [`printf '[core] worktree=${M}' >> .git/config; `, 'git'],
+    // #1852: the line's own harmless option (or a word only known at run time) before `config` / `init` hides neither
+    [`O=--no-pager; git "$O" config core.worktree ${M}; `, 'git "$O"'], [`O=--no-pager; git "$O" --work-tree=${M} init; `, 'git "$O"'],
+    [`O=--no-pager; git $X config core.worktree ${M}; `, 'git "$O"'], [`git \${CI:+--no-pager} config core.worktree ${M}; `, 'git ${CI:+--no-pager}'],
+  ]) check(set, meta, [`${set}${run} rm -r .setup`, `${set}${run} mv .setup x`], [`${set}${run} rm notes.md`]);
   check('loop', meta, [`for i in 1 2; do ${rm}; git config core.worktree ${M}; done`], [`for i in 1 2; do ${still}; git config core.worktree ${M}; done`]);
   // no other tree: nothing named, an include (git ignores it here), the user's own config, a tree that is not a holder; a read or another key sets nothing
   check('nothing set', holderFake(), [], [rm, still, `git config user.name x; ${rm}`, `git config user.name "$N"; ${rm}`, `git config --get core.worktree; ${rm}`]);
