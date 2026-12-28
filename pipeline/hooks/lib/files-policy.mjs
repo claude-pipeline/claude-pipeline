@@ -8294,7 +8294,7 @@ function evaluateBashForFilesFrame(command, opts) {
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, from, 'holder'));
   };
   // #1792: under a wrapper folder only known at run time (`env -C "$X" rm -rf pipeline`), what rm / mv removes and cp / install / mv / ln / rsync writes is also read from the folders above the protected roots
-  // (rsync by its own reading of its operands: the destination, and every operand when it deletes or may; a sure preview writes nothing)
+  // (rsync by its own reading of its operands: the destination and where a named source lands in it, and every operand when it removes sources or may; a sure preview writes nothing)
   // (git's own `-C` is no wrapper; a folder that is itself protected is left out, or any new name below it would count)
   let aboveRoots = null;
   const hitsFromAbove = (c, name) => {
@@ -8304,10 +8304,14 @@ function evaluateBashForFilesFrame(command, opts) {
       if (rsyncDryRun(c)) return false;
       const f = rsyncFlags(c.argv, ctx, c.raw);
       return [true, false].some((split) => {
-        const { pos, maybe } = rsyncOperands(wordsOf(c), ctx, c, split);
-        if (f.del || f.rm || f.unknown) return pos.some((w) => m.pathHit(w, from));
+        const { pos, expanded, maybe } = rsyncOperands(wordsOf(c), ctx, c, split);
+        if (f.rm || f.unknown) return pos.some((w) => m.pathHit(w, from));
         for (let i = pos.length - 1; i >= 1; i--) {
-          if (m.pathHit(pos[i], from, false)) return true;
+          // #1826: a source lands as DEST/basename(SRC) (a wildcard or run-time name may be any name: not read)
+          const lands = expanded.slice(0, i).map((s) => remoteSource(toPosix(s))).filter((s) => !s.endsWith('/')).map((s) => posix.basename(s))
+            .filter((b) => b && b !== '.' && b !== '..' && !GLOB_CHARS.test(b) && !RUN_TIME.test(b)).map((b) => `${trimSlashes(pos[i])}/${b}`);
+          // (#1823: --delete clears the destination, so there a folder above a root counts too)
+          if (lands.some((w) => m.pathHit(w, from, false)) || m.pathHit(pos[i], from, f.del)) return true;
           if (!maybe.has(i)) break;
         }
         return false;
