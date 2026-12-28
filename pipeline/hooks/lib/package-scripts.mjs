@@ -431,8 +431,8 @@ const takesSuffix = (prev, name) => /^-[^-]*S$/.test(prev) || (prev.length >= 4 
 // #1838: GNU's reading of an option: is the next word its value? A short letter only as the first value letter of its cluster and its last character (`-S.bS` holds its value), a long name in an accepted prefix.
 const takesValue = (opt, name) => (name === 'install' ? /^-[^-Stmog]*[Stmog]$/ : /^-[^-St]*[St]$/).test(opt) || (opt.length >= 3 && '--target-directory'.startsWith(opt)) || (opt.startsWith('--') && takesSuffix(opt, name)) || (name === 'install' && opt === '--strip-');
 // #1838: whether a word is an option or the value of the word before it cannot always be told, so every possible reading of the words is returned (each with the shortened target options written in full) and any of them may
-// refuse: the word before read alone (what was refused stays refused); the options read in order, a value word being consumed (one that looks like an option is written as a plain flag); and in order with a word
-// only known at run time taking the suffix option after it as its value (`$X -S`: $X may itself be -S).
+// refuse: the word before read alone (what was refused stays refused), a second time with the word after -t / --target-directory left as written (it is the folder's name); the options read in order, a value word being
+// consumed (one that looks like an option is written as a plain flag); and in order with a word only known at run time taking the suffix option after it as its value (`$X -S`: $X may itself be -S).
 export function targetReadings(words, name) {
   if (!['cp', 'mv', 'ln', 'install'].includes(name)) return [words];
   const inOrder = (runTime) => {
@@ -447,7 +447,9 @@ export function targetReadings(words, name) {
     }
     return out;
   };
-  const all = [words.map((w, i) => (i && !takesSuffix(words[i - 1], name) ? fullTargetOpt(w, name) : w)), inOrder(false), inOrder(true)];
+  const alone = (isValue) => words.map((w, i) => (i && !isValue(words[i - 1]) ? fullTargetOpt(w, name) : w));
+  const takesTarget = (prev) => /^-[^-]*t$/.test(prev) || (prev.length >= 3 && '--target-directory'.startsWith(prev));
+  const all = [alone((prev) => takesSuffix(prev, name)), alone((prev) => takesSuffix(prev, name) || takesTarget(prev)), inOrder(false), inOrder(true)];
   return all.filter((r, i) => !all.slice(0, i).some((o) => o.every((w, k) => w === r[k])));
 }
 // string[] of the paths (a glob stays in the text; UNKNOWN_HEAD + the literal tail when only the directory is unknown), with a `null` for each one only known at run time; undefined when the command is none of these.
