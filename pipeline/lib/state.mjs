@@ -32,7 +32,7 @@ const STRAY_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 // and would quarantine the owner's step on `state show`.
 // Version 8 (round discipline 2, PR B): a round's `ownerGrant` carries `askVariant` (the owner's grant came from a click on a new-variant round dialog): an older pipeline cannot re-verify such a grant (it does
 // not know the variant), so it must refuse the state loudly instead of misreading it.
-// Version 9: a final carries `sameOnBase` (an arbiter dismissal on a review.regression_only_paths file, #559 A2): a pipeline of version 8 would not hold the review back until its FOLLOW-UP is filed,
+// Version 9: a final carries `sameOnBase` (a dismissal on a review.regression_only_paths file, #559 A2; also parked for a human, or Claude's of a parked one, #1842):a pipeline of version 8 would not hold the review back until its FOLLOW-UP is filed,
 // and would leave it out of the owner's bound items.
 // Version 10: a final carries `postMax.rule === 'cap-low'` (an unbuilt low-severity ACCEPT deferred at the round cap, the owner-approval route): a pipeline of version 9 reads it as an ordinary post-limit follow-up and would merge it
 // with no owner "merge" and no Rulings block shown.
