@@ -1870,34 +1870,46 @@ function makeMatchers(ctx) {
   // #1743: a wildcard may itself match a link (`lin*/.setup/x`, `scrip?-link`), so each entry on disk that a wildcard segment matches is read as the exact path would be. `raw` is absolute and NOT
   // normalised: `..` after a matched link is the physical parent. -> [reading, viaLink] for the readings that went through a link (they differ from the lexical path) or through a wildcard that matched `.` / `..` on the way
   // (`viaLink` false: judged as the folder spelled out), or null past a cap / for an unreadable pattern
-  // (the caller fails closed). Caps as hitReviewGlob. `**` is read as `*` and as any depth of folders (below). Residuals: a link met by `**` itself is matched as by `*` but not descended (bash globstar and zsh `**` do not
+  // (the caller fails closed). Caps as hitReviewGlob, except inside a `**` descent: past MAX_DEEP_GLOB entries it stops and what it collected is judged, so a link deeper (breadth-first) than that is not seen.
+  // `**` is read as `*` (that first listing keeps the cap) and as any depth of folders (below). Residuals: a link met by `**` itself is matched as by `*` but not descended (bash globstar and zsh `**` do not
   // follow it; zsh `***` does, and is refused); a dot folder is descended only when the line can switch dot matching on; a `..` written after a wildcard is applied only along entries that exist; zsh forms globToRe does not
   // model (`(a|b)`, a qualifier before the last name).
   const MAX_LINK_GLOB = 4000;
+  const MAX_DEEP_GLOB = 8000;
   const linkGlobMemo = new Map();
+  const listings = new Map(); // (a folder is listed once: a descent's walk into it, and each further `**` word of the command, ask again)
   const linkGlobReadings = (raw) => {
     if (linkGlobMemo.has(raw)) return linkGlobMemo.get(raw);
     const P = pathsFor();
     const readings = new Map(); // reading -> it came through a link
     const note = (p, viaLink) => readings.set(p, viaLink && (readings.get(p) ?? true));
     let work = 0;
-    const listed = (p) => { checkDeadline(ctx.budget); return ctx.linkReadDir(p); };
+    let deepWork = 0; // what the `**` descents of this word have looked at
+    let inDeep = 0; // > 0 while inside one
+    // one more entry to look at. -> true: the allowance is spent (inside a descent: stop there; elsewhere: fail closed)
+    const spent = () => (inDeep ? ++deepWork > MAX_DEEP_GLOB : ++work > MAX_LINK_GLOB);
+    const listed = (p) => { checkDeadline(ctx.budget); if (!listings.has(p)) listings.set(p, ctx.linkReadDir(p)); return listings.get(p); };
     const isLink = (p) => { checkDeadline(ctx.budget); try { const l = ctx.api.readlink(p); return typeof l === 'string' && l !== ''; } catch { return false; } };
-    // `**`: the rest is judged in every folder reached through real folders only. A queue, so the depth of the tree is no recursion depth; the work cap counts folders and links, not every file listed.
+    // `**`: the rest is judged in every folder reached through real folders only. A queue, so the depth of the tree is no recursion depth and the nearest levels are looked at first; past its own allowance
+    // (every entry looked at, so a big tree costs bounded time) the descent stops and what it collected is judged: a checkout with node_modules is no reason to refuse.
     const below = (top, topLex, topNames, after, depth, dotted) => {
       const queue = [[top, topLex, topNames]];
-      for (let q = 0; q < queue.length; q++) {
+      inDeep++;
+      for (let q = 0; q < queue.length && deepWork <= MAX_DEEP_GLOB; q++) {
         const [dir, text, names] = queue[q];
-        if (!Array.isArray(names) || names.length > MAX_LINK_GLOB) return true;
+        if (!Array.isArray(names)) return true;
         for (const e of names) {
+          if (spent()) break;
           const child = P.join(dir, e);
           const link = isLink(child);
           const inside = link ? null : listed(child);
           if (!link && inside === null) continue; // (a plain file holds nothing)
-          if (++work > MAX_LINK_GLOB || walk(child, P.join(text, e), after, depth + 1, dotted)) return true;
+          if (!link) realMemoPath.set(child, child); // (an entry of a real folder that is no link is where it says: no lookup per folder)
+          if (walk(child, P.join(text, e), after, depth + 1, dotted)) return true;
           if (!link && (ctx.dotGlob === true || !e.startsWith('.'))) queue.push([child, P.join(text, e), inside]);
         }
       }
+      inDeep--;
       return false;
     };
     // `at`: where the word really is so far; `lex`: the same names joined as text; `dotted`: a wildcard stood for `.` or `..` on the way, so `lex` is not the path written. -> true: give up (fail closed)
@@ -1918,18 +1930,22 @@ function makeMatchers(ctx) {
         if (depth >= 8) return true;
         const after = segs.slice(i + 1);
         const deep = isDeepSeg(s);
-        if (deep && (++work > MAX_LINK_GLOB || walk(at, lex, after, depth + 1, dotted))) return true;
+        if (deep) {
+          if (spent()) return !inDeep;
+          if (walk(at, lex, after, depth + 1, dotted)) return true;
+        }
         const re = globToRe(deep ? '*' : s, ctx.ci);
         if (re.unreadable) return true;
         const names = listed(real);
         if (names === null) return false;
-        if (!Array.isArray(names) || names.length > MAX_LINK_GLOB) return true;
+        if (!Array.isArray(names) || (!inDeep && names.length > MAX_LINK_GLOB)) return true;
         if (deep) return s.length > 2 || below(real, lex, names, after, depth, dotted); // (zsh `***` follows links: given up on)
         for (const e of s.startsWith('.') ? [...names, '.', '..'] : names) {
           if (e !== s && !re.test(e)) continue; // (a folder may really be named `a[1]`)
-          if (++work > MAX_LINK_GLOB) return true;
+          if (spent()) return !inDeep;
           const dot = e === '.' || e === '..';
           const onTheWay = dot && after.some((x) => x !== '' && x !== '.'); // (a last name `..` is no file: rm and cp refuse it)
+          if (inDeep && !dot && at === real) { const hit = P.join(at, e); if (!isLink(hit)) realMemoPath.set(hit, hit); } // (no lookup per matched file of a big tree)
           if (walk(dot ? at : P.join(at, e), dot ? lex : P.join(lex, e), dot ? [e, ...after] : after, depth + 1, dotted || onTheWay)) return true;
         }
         return false;

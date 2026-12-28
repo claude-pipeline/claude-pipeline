@@ -2839,6 +2839,18 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   // a folder too big to list in full may hide the link: refused, not waved through
   const big = { ...fake, readDir: (d) => (d === '/tmp/big' ? Array.from({ length: 4001 }, (_, i) => `f${i}`) : dirs[d] ?? null) };
   assert.equal(bash('rm /tmp/big/lin*/x', big), 'deny', 'over the listing cap');
+  // R2-F1: failure caught = `**` over a checkout holding more than 4000 ordinary folders (any node_modules) was refused as a protected file; the nearest levels are still checked
+  const huge = (d) => {
+    if (d === '/home/u/huge') return ['team', ...Array.from({ length: 100 }, (_, i) => `p${i}`)];
+    if (d === '/home/u/huge/team') return ['current'];
+    if (d === '/home/u/huge/p0') return Array.from({ length: 4001 }, (_, i) => `f${i}.tmp`); // (one folder too big to list, met on the way down)
+    if (/^\/home\/u\/huge\/p\d+$/.test(d)) return Array.from({ length: 50 }, (_, i) => `d${i}`);
+    if (/^\/home\/u\/huge\/p\d+\/d\d+$/.test(d)) return ['a.tmp'];
+    return dirs[d] ?? null;
+  };
+  const wide = { readDir: huge, readlink: fake.readlink };
+  for (const cmd of ['rm /home/u/huge/**/*.tmp', 'rm -rf /home/u/huge/**/dist', 'rm /home/u/huge/**/lin*/x']) assert.equal(bash(cmd, wide), 'allow', cmd);
+  assert.equal(bash('rm /home/u/huge/**/current/*.sh', { ...wide, readlink: (p) => (p === '/home/u/huge/team/current' ? `${M}/.setup` : fake.readlink(p)) }), 'deny', 'a link in the first levels of a huge tree');
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
