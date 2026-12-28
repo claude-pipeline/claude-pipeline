@@ -596,7 +596,7 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
       for (const d of dests) {
         const olds = [d, ...bases.map((b) => `${d.replace(/\/+$/, '')}/${b}`)];
         for (const old of olds) {
-          if (simple) for (const suf of sufs) out.push({ idx, dest: old + suf, items: [{ file: old }] });
+          if (simple) for (const suf of sufs) out.push({ idx, dest: old.replace(/\$([A-Za-z_]\w*)$/, '$${$1}') + suf, items: [{ file: old }] }); // (#1869: `$D` + `sh` must not read as `$Dsh`)
           if (numbered) out.push({ idx, dest: `${old}.~[0-9]*~`, items: [{ file: old }] });
         }
       }

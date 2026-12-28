@@ -3934,8 +3934,9 @@ function operandReadings(argv, name, envSuffix) { // (envSuffix only changes `wr
   // #1869: a backup asked for with no ending in the words takes the environment's; and a word that may be an option at run time (`$O .sh`) may bring any
   if (LATE_VALUES[name] && asksBackup(argv, name)) {
     const end = argv.indexOf('--');
+    const worded = given.length;
     if (argv.slice(1, end < 0 ? argv.length : end).some((a) => /^[-$`]/.test(a) && RUN_TIME.test(a))) given.push('*');
-    else if (!given.length && envSuffix !== undefined) given.push(envSuffix ?? '*');
+    if (!worded && envSuffix !== undefined) given.push(envSuffix ?? '*'); // (R2-B1 of #1890: beside `*`, which alone names no one file: a bare `$DEST` is such a word too)
   }
   const sufs = given.map((s) => (RUN_TIME.test(s) ? '*' : s)).filter((s) => s && !s.includes('/'));
   if (!sufs.length) return out;

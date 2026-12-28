@@ -1518,4 +1518,11 @@ test('a backup that an inherited suffix puts over a project plugin manifest is c
   assert.equal(bash(cmd, inherited), 'deny');
   assert.equal(bash(cmd, disk), 'allow', 'no variable');
   assert.equal(bash(`SIMPLE_BACKUP_SUFFIX=.bak ${cmd}`, inherited), 'allow', "the command's own value comes first");
+  // R2-B1: the shell reads `$DEST` before cp adds the ending, so the record must not join them into `$DESTjson`
+  const bare = 'DEST=.claude-plugin/plugin.; DESTjson=/tmp/other; cp -b notes.md $DEST';
+  const dotted = onDisk({ '/repo/.claude-plugin/plugin.json': '{"name":"p"}', '/repo/.claude-plugin/plugin.': HOOKED, '/repo/notes.md': 'x' });
+  assert.equal(bash(bare, { ...dotted, env: { SIMPLE_BACKUP_SUFFIX: 'json' } }), 'deny', 'inherited');
+  assert.equal(bash(bare.replace('-b', '-S json'), dotted), 'deny', 'in the words');
+  assert.equal(bash(bare.replace('cp ', 'SIMPLE_BACKUP_SUFFIX=json cp '), dotted), 'deny', "the command's own");
+  assert.equal(bash(bare, dotted), 'allow', 'no ending given');
 });
