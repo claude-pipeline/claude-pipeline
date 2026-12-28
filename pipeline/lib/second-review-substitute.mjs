@@ -29,7 +29,7 @@ export const TAG_RE = /^pipeline-substitute-2nd R([1-9][0-9]*) ([0-9a-f]{8})(?: 
 export const headerFor = (round, digest) => `MODE: ${SECOND_MODE}\nROUND: ${round}\nINPUT-DIGEST: ${digest}`;
 export const firstPromptFor = (round, digest, inputPath) => `${headerFor(round, digest)}\nRead ${inputPath} and verify the findings it lists.\n`;
 
-// The whole input: the Codex second-review prompt (without the scope / effect questions, which only Codex is asked), then what a reviewer without a shell needs. -> { text, digest, body }
+// The whole input: the Codex second-review prompt (without the Regression-only bar and its scope / effect questions, which only Codex gets), then what a reviewer without a shell needs. -> { text, digest, body }
 export function buildSecondInput({ round, prompt, root, head, evidence, resetText, model }) {
   const body = [
     prompt,

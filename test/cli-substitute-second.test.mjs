@@ -172,7 +172,8 @@ test('apply: a substitute is not asked for scope / effect and cannot get the rel
   w.edit((s) => Object.assign(s.rounds[0].items[0], { final: parked, arbiter: { ruling: 'FOLLOW-UP', confidence: 'high', reasoning: 'r', transcript: null } }));
   const first = w.ready('R1-B1');
   const input = readFileSync(first.inputPath, 'utf8');
-  assert.match(input, /## Regression-only bar[^]*\(items: \[\{id, decision, confidence, reasoning\}\]\)/);
+  assert.doesNotMatch(input, /## Regression-only bar|same on base|git show [0-9a-f]{40}/, 'nothing asks for a merge-base comparison it cannot make');
+  assert.match(input, /\(items: \[\{id, decision, confidence, reasoning\}\]\)/);
   assert.doesNotMatch(input, /\n- (scope|effect): /);
   const extra = { items: [{ id: 'R1-B1', decision: 'ACCEPT', confidence: 'high', reasoning: 'the base refuses it too', scope: 'same-on-base', effect: 'false-refusal' }] };
   const model = first.agent === 'substitute-fable' ? { models: [FABLE] } : {};

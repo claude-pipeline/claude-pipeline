@@ -363,14 +363,14 @@ export const SECOND_REVIEW_SCOPED_SCHEMA_PATH = fileURLToPath(new URL('../schema
 // (a test it ran), nothing a judge, the arbiter or Claude concluded about it: the caller passes only those fields, and the item's `final`, `judge`,
 // `arbiter` and `secondReview` never reach this function. Every text the finding or the PR author wrote is fenced as untrusted data.
 // regressionOnly: { globs, forkPoint } for a Fable-lane round with a finding on a matched file (see regressionOnlyLines), else null: the packet is then byte-identical.
-// With it the reviewer also answers `scope` and `effect` (#1815: settleSecondReview reads these two fields, never the prose). scopeQuestions: false leaves those two
-// questions out (the bar section stays): the Claude substitute's packet, because it cannot read the merge base and so gets no relief.
-export function buildSecondReviewPrompt({ pr, title, risk, head, items, regressionOnly = null, scopeQuestions = true }) {
+// With it the reviewer also answers `scope` and `effect` (#1815: settleSecondReview reads these two fields, never the prose), from the two committed sides, not the checked-out
+// file (it can change while the reviewer runs). The Claude substitute gets no regressionOnly: it cannot read the merge base, so it gets no relief.
+export function buildSecondReviewPrompt({ pr, title, risk, head, items, regressionOnly = null }) {
   assertRev('head', head);
   if (!isPositiveInt(pr)) throw new Error(`invalid pr ${JSON.stringify(pr)}: expected a positive integer`);
   if (!Array.isArray(items) || items.length === 0) throw new Error('items: expected at least one finding');
   const bar = regressionOnlyLines(regressionOnly);
-  const scoped = scopeQuestions && bar.length > 0;
+  const scoped = bar.length > 0;
   const lines = [
     'You are an independent second reviewer. Another reviewer raised the findings below about a pull request; you did not write the change and have no stake in it.',
     'Decide for each finding whether it is real, by checking its claims in the code yourself.',
@@ -417,6 +417,7 @@ export function buildSecondReviewPrompt({ pr, title, risk, head, items, regressi
     ...(scoped ? [
       '- scope: same-on-base (you compared the file with the merge base yourself and the same weakness is there, unchanged), regression (this PR adds or worsens it) or unsure (anything else, and always when you did not compare with the merge base yourself)',
       '- effect: false-refusal (the finding is only that a harmless command or input is refused), newly-allowed (something that should be refused gets through) or other',
+      `For scope and effect, read the finding's file as committed on both sides, \`git show ${regressionOnly.forkPoint}:<path>\` and \`git show ${head}:<path>\` (or \`git diff ${regressionOnly.forkPoint} ${head} -- <path>\`), never from the checked-out file, which may change while you work: if you read the checked-out file instead, answer unsure for scope.`,
       'The decision is still about whether the finding is real: do not change it because of the scope. For the Regression-only bar above, what is read is the scope and effect fields, not a sentence in your reasoning.',
     ] : []),
     'Use each id exactly as written above. When you cannot confirm a claim, say so in the reasoning and lower the confidence; do not guess.',

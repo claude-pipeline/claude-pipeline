@@ -241,6 +241,9 @@ test('second review prompt: the bar block and the scope / effect questions only 
   for (const l of answerLines.slice(0, -1)) assert.ok(p.includes(`\n${l}\n`), l);
   assert.match(p, /\n- scope: same-on-base .*regression .*unsure .*did not compare with the merge base yourself/);
   assert.match(p, /\n- effect: false-refusal .*newly-allowed .*other/);
+  // Failure caught: scope / effect judged from the checked-out file, which another process can set back to the base version while Codex runs and restore before the verdict is recorded.
+  for (const sha of ['c', 'b']) assert.ok(p.includes(`\`git show ${sha.repeat(40)}:<path>\``), `the committed side ${sha} is named`);
+  assert.match(p, /never from the checked-out file[^\n]*answer unsure/);
   assert.ok(p.endsWith('(items: [{id, decision, confidence, reasoning, scope, effect}]).\n'));
   assert.doesNotMatch(plain, /\n- (scope|effect):|false-refusal/);
 });
@@ -292,6 +295,8 @@ for (const [name, change] of Object.entries(UNREVIEWED_TREE)) {
   test(`second-review: no relief when the second reviewer did not read the reviewed content (${name}): the ACCEPT is forced`, (t) => {
     const { w, r } = secondOnNearLine(t, change);
     assert.deepEqual(r.json.forcedAccept, ['R1-F1']);
+    // (and the forced ACCEPT is not silent: one second review per item, so the call cannot be repeated on a clean tree)
+    assert.match(r.json.next, /R1-F1: the same-on-base relief was withheld because the checkout was not clean at the round's reviewed head/);
     const item = w.state().rounds[0].items[0];
     assert.deepEqual([item.final.decision, item.final.forcedBy, item.secondReview.decision, item.secondReview.answered], ['ACCEPT', 'second-review', 'ACCEPT', undefined]);
   });

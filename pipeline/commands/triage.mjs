@@ -655,13 +655,18 @@ const substituteVerdictFields = ({ agent, route, proof, transcript }) => ({
 });
 
 // The output of a recorded second review, the same for Codex and for a substitute.
-function secondReviewOutput({ n, settled, published, publishNext, extra = {} }) {
+// `withheld`: ids whose same-on-base relief was lost because the checkout was not the reviewed one (one second review per item, so it is said, not retried).
+function secondReviewOutput({ n, settled, published, publishNext, withheld = [], extra = {} }) {
   const verdicts = settled.map((i) => ({ id: i.id, decision: i.secondReview.decision, ...(i.secondReview.answered === undefined ? {} : { answered: i.secondReview.answered }), confidence: i.secondReview.confidence, reasoning: i.secondReview.reasoning, final: i.final }));
   return {
     exitCode: EXIT.OK,
     output: {
       ok: true, round: n, verdicts, forcedAccept: verdicts.filter((v) => v.decision === 'ACCEPT').map((v) => v.id), ...extra, ...published,
-      next: [secondReviewNext(verdicts), publishNext].filter(Boolean).join('. '),
+      next: [
+        secondReviewNext(verdicts),
+        withheld.length > 0 ? `${withheld.join(', ')}: the same-on-base relief was withheld because the checkout was not clean at the round's reviewed head (when asked or when recorded), so the ACCEPT is forced and must be fixed` : null,
+        publishNext,
+      ].filter(Boolean).join('. '),
     },
   };
 }
@@ -738,8 +743,8 @@ async function secondReview(rest, ctx) {
       if (globs.length > 0) regressionOnly = { globs, forkPoint: asked.forkPoint };
     } catch { /* no section */ }
   }
-  const packet = { pr, title, risk: asked.risk, head: asked.head, items: asked.items, ...(regressionOnly === null ? {} : { regressionOnly }) };
-  const prompt = buildSecondReviewPrompt(packet);
+  const packet = { pr, title, risk: asked.risk, head: asked.head, items: asked.items };
+  const prompt = buildSecondReviewPrompt({ ...packet, regressionOnly });
   const promptBytes = Buffer.from(prompt, 'utf8');
   const inputDigest = createHash('sha256').update(promptBytes).digest('hex');
   const dir = ensureRoundDir(root, n);
@@ -803,8 +808,8 @@ async function secondReview(rest, ctx) {
     let substitute = verdict;
     if (verdict.eligible) {
       const prepared = await withStateLock(root, ctx, () => prepareSecondAttempt({
-        // (no scope / effect questions: the substitute cannot read the merge base, so its route never gets that relief, #1815)
-        root, round: n, packetId, ids, agent: asked.agent, prompt: buildSecondReviewPrompt({ ...packet, scopeQuestions: false }), head: asked.head, minWaitMinutes: sub.minWaitMinutes, env: ctx.env ?? process.env,
+        // (no Regression-only bar: the substitute cannot read the merge base, so it is asked for no comparison and its route never gets that relief, #1815)
+        root, round: n, packetId, ids, agent: asked.agent, prompt: buildSecondReviewPrompt(packet), head: asked.head, minWaitMinutes: sub.minWaitMinutes, env: ctx.env ?? process.env,
         ...(modelStopProven ? { evidence: 'model', model } : { evidence: 'quota', resetText: ran.quota.resetText, resetAt: ran.quota.resetAt }),
       }), pr);
       substitute = prepared.ok
@@ -852,6 +857,7 @@ async function secondReview(rest, ctx) {
     if (now.digest !== asked.snapshot.digest) return refuse('a finding changed while Codex was reviewing; nothing was recorded, run second-review again');
     if (now.finals !== asked.snapshot.finals) return refuse('an item\'s final changed while Codex was reviewing; nothing was recorded, run second-review again');
     // Still this attempt (a newer one for the same packet replaced it: exit 2, nothing written)? The compare and the final write hold the route lock together (review, then route; R1-B2).
+    const withheld = [];
     const { saved, settled } = await withRouteLock(root, pr, ctx, () => {
       const pending = assertCurrentAttempt(root, n, attempt.attemptId, routeFile);
       seedBaseline({ ctx, root, pr, state });
@@ -860,7 +866,11 @@ async function secondReview(rest, ctx) {
       const readReviewed = asked.askedReviewed && atReviewedHead(round);
       const settled = items.map((item) => {
         const e = byId.get(item.id);
-        return settleSecondReview(item, { decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), ...(readReviewed ? scopeFields(e) : {}), model, effort: SECOND_REVIEW_EFFORT, inputDigest, ranAt });
+        const settle = (scope) => settleSecondReview(item, { decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), ...scope, model, effort: SECOND_REVIEW_EFFORT, inputDigest, ranAt });
+        const relieved = settle(scopeFields(e));
+        if (readReviewed) return relieved;
+        if (relieved.secondReview.answered === 'ACCEPT') withheld.push(item.id);
+        return settle({});
       });
       // Format version 2 at least: an older pipeline must not read a state that holds a second-review verdict (state.mjs SUPPORTED_STATE_VERSION); a higher version stays.
       const saved = withStateVersion(updateItems(state, n, settled), STATE_VERSION_CLAUDE);
@@ -869,7 +879,7 @@ async function secondReview(rest, ctx) {
       return { saved, settled };
     });
     const { next: publishNext, ...published } = publishRuling({ ctx, root, pr, state: saved });
-    return secondReviewOutput({ n, settled, published, publishNext, ...(modelNote === undefined ? {} : { extra: { modelNote } }) });
+    return secondReviewOutput({ n, settled, published, publishNext, withheld, ...(modelNote === undefined ? {} : { extra: { modelNote } }) });
   }, pr);
   // Codex answered: the PR is no longer waiting for it and its last outage is over (best effort, as after a first review).
   if (recorded.exitCode !== EXIT.OK) return recorded;
