@@ -1886,7 +1886,7 @@ function makeMatchers(ctx) {
     const readings = new Map(); // reading -> it came through a link
     const note = (p, viaLink) => readings.set(p, viaLink && (readings.get(p) ?? true));
     let work = 0;
-    let deepWork = 0; // what the `**` descents of this word have looked at
+    let deepWork = 0; // what the `**` descents of one reading of this word have looked at
     let inDeep = 0; // > 0 while inside one
     // one more entry to look at. -> true: the allowance is spent (inside a descent: stop there; elsewhere: fail closed)
     const spent = () => (inDeep ? ++deepWork > MAX_DEEP_GLOB : ++work > MAX_LINK_GLOB);
@@ -1971,8 +1971,8 @@ function makeMatchers(ctx) {
       return false;
     };
     const root = ((drivePaths && /^\/\/[^/*?[]+\/[^/*?[]+\//.exec(raw)) || /^(?:[A-Za-z]:)?\//.exec(raw))?.[0]; // (Windows: a `//server/share/` root is one piece, as drivePosix reads it)
-    const over = root !== undefined && withoutQualifier(raw).some((q) => walk(root, root, q.slice(root.length).split('/'), 0));
-    const got = over ? null : [...readings];
+    // (R3-F1: each reading has the descent allowance to itself: the literal `*.sh(N)` must not use up what `*.sh` needs)
+    const over = root !== undefined && withoutQualifier(raw).some((q) => { deepWork = 0; return walk(root, root, q.slice(root.length).split('/'), 0); });    const got = over ? null : [...readings];
     linkGlobMemo.set(memoKey, got);
     return got;
   };

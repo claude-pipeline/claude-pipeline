@@ -2872,6 +2872,13 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
     assert.equal(bash('rm /home/u/big/**/*.sh', beside(name, folders, link)), 'deny', why);
     assert.equal(bash('rm /home/u/big/**/*.sh', beside(name, folders, {})), 'allow', `${why}: the same tree with no link`);
   }
+  // R3-F1: failure caught = `*.sh(N)` is read literally first and then without the qualifier; the literal reading spent the one allowance, so the real one checked no file
+  const full = { '/home/u/big/build': Array.from({ length: 9000 }, (_, i) => `f${i}.tmp`), '/home/u/big/team': ['current'] }; // (no name `*.sh` matches: only the walk into `build` spends)
+  const second = { '/home/u/big/team/current': `${M}/.setup` }; // (two levels down, and only `*.sh`, not `*.sh(N)`, reaches the script there)
+  for (const cmd of ['rm /home/u/big/**/*.sh', 'rm /home/u/big/**/*.sh(N)']) {
+    assert.equal(bash(cmd, beside('team', full, second)), 'deny', cmd);
+    assert.equal(bash(cmd, beside('team', full, {})), 'allow', `${cmd}: the same tree with no link`);
+  }
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
