@@ -870,6 +870,8 @@ test("buildReviewPrompt baseKind 'resolution': names the base as a marker tree, 
   const p = buildReviewPrompt({ pr: 5, title: 't', body: 'b', base: sha('a'), head: sha('b'), baseKind: 'resolution', resolution });
   assert.match(p, /trial-merged with the base branch/);
   assert.match(p, /exactly how each merge conflict was resolved/);
+  // Failure caught (#1681): the reviewer read "exactly" and skipped a trailing-whitespace change the free-round check had ignored, where it breaks a line continuation.
+  assert.match(p, /may differ from the side it was taken from by trailing spaces or tabs or CRLF against LF only/);
   assert.ok(p.includes(`git show ${sha('c')}:<path>`) && p.includes(`git show ${sha('d')}:<path>`));
   assert.match(p, /````conflicted paths\nsrc\/a ``` b\.js\n\(\+2 more\)\n````/, 'a path with backticks cannot close the fence; the rest is counted');
   assert.match(p, /justify EVERY dropped base-branch line/);
