@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
+  SECOND_REVIEW_EFFECTS,
+  SECOND_REVIEW_SCOPES,
   SECURITY_CATEGORIES,
   BUCKETS,
   DECISIONS,
@@ -617,6 +619,10 @@ test('schemas on disk list exactly the enums the validators enforce', () => {
   assert.deepEqual(rItem.properties.scope.enum, ['out-of-model', 'same-on-base'], 'a scope the validator accepts but the schema forbids would be refused by the model\'s own output check');
   assert.deepEqual([...rItem.required].sort(), ['confidence', 'id', 'reasoning', 'ruling']);
   assert.deepEqual(r.required, ['rulings']);
+  // Codex strict output refuses a schema with an optional property: every key of the scoped second review is required, and its values are the ones validateSecondReview accepts.
+  const s = read('second-review-scoped.schema.json').properties.items.items;
+  assert.deepEqual([...s.required].sort(), Object.keys(s.properties).sort());
+  assert.deepEqual([s.properties.scope.enum, s.properties.effect.enum], [SECOND_REVIEW_SCOPES, SECOND_REVIEW_EFFECTS]);
 });
 
 // ---- roundOutcome ---------------------------------------------------------------------------

@@ -3947,6 +3947,11 @@ function withoutLateValues(argv, name) {
 const RSYNC_REMOTE = /^(?:rsync:\/\/[^/]*\/?|(?:[^/:[]*\[[^\]/]*\]|[^/:]*):(?::(?:[^/]*\/)?)?)/; // (an empty host: rsync lets a later source leave it out, `h:a :b`)
 const RSYNC_BARE_MODULE = /^(?:rsync:\/\/[^/]*\/|(?:[^/:[]*\[[^\]/]*\]|[^/:[]*)::)[^/]+$/i;
 const remoteSource = (s) => (RSYNC_REMOTE.test(s) ? `${s.replace(RSYNC_REMOTE, '') || './'}${RSYNC_BARE_MODULE.test(s) ? '/' : ''}` : s);
+// #1749: the other side may split a remote path on blanks (not an escaped one) and expand its braces: each name that gives is a source too (written out, so `h:{notes,x}` into home still names x). It may also
+// expand variables and quotes: such a path, or one with braces (remoteRunTime), can name what only run time tells.
+const bracePieces = (x) => { const b = braceExpand(x, {}); return b === x ? [x] : b.split(' '); }; // (unexpanded stays whole: an escaped blank is in it)
+const remoteReadings = (s) => { const p = remoteSource(s); return p === s ? [s] : [p, ...p.split(/(?<!\\)[ \t\n]+/).flatMap(bracePieces).filter(Boolean)]; };
+const remoteRunTime = (s) => { const p = remoteSource(s); return p !== s && /[{}$`\\'"]/.test(p); };
 // #1702: the value of install's -g / -o / -m (--group / --owner / --mode) is no source. It is dropped only while every word before it surely is an install option (BSD stops at the first operand, so after one `-g` is a
 // source; an option not listed may take the next `-g` as its own value), and only as a plain literal (an unquoted `$G` may be several words). BSD install's -D and -T take a value, so they are listed for GNU alone.
 const INSTALL_LITERAL = /^(?!-)[A-Za-z0-9_.,:+=-]+$/;
@@ -3995,7 +4000,7 @@ function splitOperands(argv, name, clusterTarget = false) {
   // (R1-B2 of #1764: `ln SRC`, one operand, links it in the command's own directory, as ./basename(SRC))
   if (target) { dests = [target]; sources = pos; } else if (dirMode) { dests = pos; sources = []; } else if (name === 'ln' && pos.length === 1) { dests = ['.']; sources = pos; } else if (pos.length >= 2) { dests = [pos[pos.length - 1]]; sources = pos.slice(0, -1); } else { dests = []; sources = []; }
   const written = [...dests];
-  for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), name === 'rsync' ? remoteSource(toPosix(src)) : toPosix(src)])) {
+  for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), ...(name === 'rsync' ? [remoteSource(toPosix(src)), ...remoteReadings(src).map(toPosix)] : [])])) {
     const b = posix.basename(trimSlashes(s));
     if (b && b !== '.' && b !== '..' && !/[*?[]/.test(b)) written.push(`${trimSlashes(d)}/${b}`);
   }
@@ -7062,11 +7067,13 @@ function evaluateBashForFilesFrame(command, opts) {
     const readings = [true, false].map((split) => rsyncOperands(ws, ctx, c, split).emptyValues);
     return ws.map((w, i) => w || (readings.every((values) => values.has(i - 1)) ? '' : '.'));
   };
-  // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands)
+  // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands), nor cp's (cpRecurses, #1777). Two sets: they are keyed by word text, so a cp's mark must never change how an rsync is read
   ctx.partQuoted = new Set();
+  ctx.cpPartQuoted = new Set();
   for (const c of cmds) {
-    const held = baseOf(c.argv[0] ?? '') === 'rsync' ? c.argv.filter((w) => RUNTIME_PART.test(w) && c.quotedWords?.has(w)) : [];
+    const held = ['rsync', 'cp'].includes(baseOf(c.argv[0] ?? '')) ? c.argv.filter((w) => RUNTIME_PART.test(w) && c.quotedWords?.has(w)) : [];
     if (!held.length) continue;
+    const marks = baseOf(c.argv[0]) === 'cp' ? ctx.cpPartQuoted : ctx.partQuoted;
     // (the space after a plain name keeps a quoted span that is cut out from joining the name to what follows, and reads `"${X}"` as `"$X"`; \x01 marks a name written against a quote or a backslash
     // (`$X"ude"`), which the word's own text does join to what follows: there the name is matched by its start)
     const t = withoutQuotes((c.raw === undefined ? undefined : dropTrailingComment(c.raw))?.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g, (_, a, b, q) => `$${a ?? b}${q ? '\x01' : ''} `))?.replace(/\\[\s\S]/g, '');
@@ -7078,7 +7085,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const inPlace = quotedInPlace(c, ctx); // (#1745: the name may be written unquoted elsewhere while this word is quoted where it stands)
     for (const w of held) {
       checkDeadline(ctx.budget);
-      if (unknown || (!inPlace(w) && [...w.matchAll(/\$\{?([A-Za-z_]\w*|[\d@*#?$!-])/g)].some(([, r]) => whole.has(r) || [...starts].some((n) => r.startsWith(n))))) ctx.partQuoted.add(w);
+      if (unknown || (!inPlace(w) && [...w.matchAll(/\$\{?([A-Za-z_]\w*|[\d@*#?$!-])/g)].some(([, r]) => whole.has(r) || [...starts].some((n) => r.startsWith(n))))) marks.add(w);
     }
   }
   for (const c of cmds) {
@@ -8056,7 +8063,8 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return dirOpts === 1;
   };
-  const dirsOf = (c) => {
+  // (gitDirWords: the -C values of a git command already read by the caller, instead of the ones baseDirsOf finds)
+  const dirsOf = (c, gitDirWords = null) => {
     let cur = withReal(narrowDirs.get(c) ?? dirs);
     let unknown = false;
     const apply = (v, tool = '') => {
@@ -8072,7 +8080,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (to === null) unknown = true; else cur = withReal(to);
     };
     if (c.chdir === null) unknown = true; else if (typeof c.chdir === 'string') apply(c.chdir);
-    if (['git', 'make', 'gmake', 'tar', 'bsdtar', 'gtar'].includes(baseOf(c.argv[0] ?? ''))) for (const v of baseDirsOf(c.argv)) apply(v, baseOf(c.argv[0]));
+    if (['git', 'make', 'gmake', 'tar', 'bsdtar', 'gtar'].includes(baseOf(c.argv[0] ?? ''))) for (const v of gitDirWords ?? baseDirsOf(c.argv)) apply(v, baseOf(c.argv[0]));
     return { ds: cur, unknown };
   };
   const NON_PATH_OPTIONS = new Set(['base', 'base-href', 'public-path', 'basename', 'deploy-url']); // (a URL prefix, not a path: `vite build --base=/`)
@@ -8226,15 +8234,15 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return slash;
   };
-  // (R2-B1 of #1764: quotedWords lists a word with ANY quoting, so a `*` form is looked for in what is left once the quoted spans are removed. `"${a[*]}"` is written `"$*"` first: withoutQuotes cannot read a `${` inside quotes. A line it cannot read counts as unquoted.)
+  // (R2-B1 of #1764: quotedWords lists a word with ANY quoting, so a `*` form is looked for in what is left once the quoted spans are removed. `"${a[*]}"` is written `"$*"` and a plain `${x}` `$x` first (#1776): withoutQuotes cannot read a `${` inside quotes. A line it cannot read counts as unquoted.)
   const starUnquoted = (c) => {
-    const t = withoutQuotes(c.raw?.replace(/\$\{(?:\*|[A-Za-z_]\w*\[\*\])\}/g, '$*'));
+    const t = withoutQuotes(c.raw?.replace(/\$\{(?:\*|[A-Za-z_]\w*\[\*\])\}/g, '$*').replace(/\$\{([A-Za-z_]\w*)\}/g, '$$$1'));
     return t === null || /\$\{?\*|\[\*\]/.test(t);
   };
   const cpRecurses = (c) => wordsOf(c).slice(1).some((w) => {
     const e = RUNTIME_PART.test(w) ? expandRefs(w, ctx) : w;
     if (e.split(/\s+/).some((p) => /^-[^-tS]*[rRa]/.test(p) || /^--(?:rec|ar)/.test(p))) return true;
-    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (/\$\{?\*|\[\*\]/.test(w) && starUnquoted(c)) || (!c.quotedWords?.has(w) && !pathLike(e)))));
+    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (/\$\{?\*|\[\*\]/.test(w) && starUnquoted(c)) || ((!c.quotedWords?.has(w) || ctx.cpPartQuoted.has(w)) && !pathLike(e)))));
   });
   // #1792: a command whose own folder is only known at run time (`git -C "$X"`, `env -C "$X"`, `sudo -D "$X"`) may stand in a folder that holds a link target, or in any folder above one: those are read too (each list is built once, when first needed)
   const foldersAbove = (paths) => { const out = new Set(); for (const p of paths) for (let d = posix.dirname(p); !out.has(d); d = posix.dirname(d)) out.add(d); return [...out]; };
@@ -8261,7 +8269,8 @@ function evaluateBashForFilesFrame(command, opts) {
       // R1-B4: a source only known at run time may be a folder with a trailing slash (an rsync call only: `cp "$f" ~/` is an everyday copy of one file)
       if (name === 'rsync' && RUN_TIME.test(s) && (/[`]|\$\(/.test(s) || RUN_TIME.test(s.slice(s.lastIndexOf('/') + 1)))) return true;
       const b = posix.basename(trimSlashes(s));
-      return b === '.' || ((name === 'rsync' || ds !== null) && b === '..') || /^\.[^/]*[*?[]/.test(b);
+      // #1765: with dot matching (qualified) a wildcard that starts with `*`, `?` or `[` matches dot names too
+      return b === '.' || ((name === 'rsync' || ds !== null) && b === '..') || /^\.[^/]*[*?[]/.test(b) || qualified(s).some(([w, dots]) => dots && /^[*?[]/.test(posix.basename(trimSlashes(w))));
     });
     if (name !== 'rsync') {
       return operandReadings(words, name).some((r) => {
@@ -8281,9 +8290,10 @@ function evaluateBashForFilesFrame(command, opts) {
       for (let ci = r.pos.length - 1; ci >= 1; ci--) {
         if ((r.filesFrom || r.relative) && hit(r.pos[ci])) return true;
         const from = r.expanded.slice(0, ci);
-        const sources = [...from, ...from.map(remoteSource)]; // (R1-B2 of #1726)
+        const sources = [...from, ...from.flatMap(remoteReadings)]; // (R1-B2 of #1726, #1749)
         if (contents([r.pos[ci]], sources)) return true;
-        if (ds !== null && landsOnTarget(r.pos[ci], sources, ds, true)) return true;
+        // (#1749: the run-time name, `$( )`, is judged as a landing only, so only a holder refuses it: `h:my\ notes.txt` into home is no contents merge)
+        if (ds !== null && landsOnTarget(r.pos[ci], from.some(remoteRunTime) ? [...sources, '$(remote)'] : sources, ds, true)) return true;
         if (!r.maybe.has(ci)) break;
       }
       return false;
@@ -8394,21 +8404,36 @@ function evaluateBashForFilesFrame(command, opts) {
   // (rsync by its own reading of its operands: the destination and where a named source lands in it, and every operand when it removes sources or may; a sure preview writes nothing)
   // (git's own `-C` is no wrapper; a folder that is itself protected is left out, or any new name below it would count)
   let aboveRoots = null;
+  const rootParents = () => (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
+  // #1826 #1829: what a source lands as below DEST: '' = DEST itself (a contents copy, or a path that cannot be told), none for a basename that may be any name.
+  // With -R it keeps its own path (after a `/./`); that reading stands alone only when -R is surely in force, else both are judged.
+  const rsyncLands = (src, { relative, filesFrom }, sure) => {
+    if (filesFrom) return [''];
+    const s = remoteSource(toPosix(src));
+    const b = posix.basename(s);
+    const plain = s.endsWith('/') || b === '.' || b === '..' ? [''] : GLOB_CHARS.test(b) || RUN_TIME.test(b) ? [] : [b];
+    if (!relative) return plain;
+    const cut = s.indexOf('/./');
+    const p = cut < 0 ? s.replace(/^(?:[A-Za-z]:)?\/*(?:\.\/+)*/, '') : s.slice(cut + 3);
+    const kept = /(?:^|\/)\.\.(?:\/|$)/.test(p) || GLOB_CHARS.test(p) || RUN_TIME.test(p) ? '' : p;
+    return sure ? [kept] : [kept, ...plain];
+  };
   const hitsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln', 'rsync', 'ditto'].includes(name) || !dirsOf(c).unknown) return false;
-    const from = (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
+    const from = rootParents();
     if (name === 'rsync') {
       if (rsyncDryRun(c)) return false;
-      const f = rsyncFlags(c.argv, ctx, c.raw);
+      const f = rsyncFlags(c.argv, ctx, c);
+      // (an R in a short cluster is read as the harmless `a`; a brace or an appended word can bring a --no-R)
+      const sure = !c.fanWords && !mayHoldBraces(c.raw) && wordsOf(c).every((w) => !w.startsWith('-') || w === '--relative' || PLAIN_RSYNC.test(w.replace(/^-[^-]+$/, (o) => o.replaceAll('R', 'a'))));
       return [true, false].some((split) => {
-        const { pos, expanded, maybe } = rsyncOperands(wordsOf(c), ctx, c, split);
+        const r = rsyncOperands(wordsOf(c), ctx, c, split);
+        const { pos, expanded, maybe } = r;
         if (f.rm || f.unknown) return pos.some((w) => m.pathHit(w, from));
         for (let i = pos.length - 1; i >= 1; i--) {
-          // #1826: a source lands as DEST/basename(SRC) (a wildcard or run-time name may be any name: not read)
-          const lands = expanded.slice(0, i).map((s) => remoteSource(toPosix(s))).filter((s) => !s.endsWith('/')).map((s) => posix.basename(s))
-            .filter((b) => b && b !== '.' && b !== '..' && !GLOB_CHARS.test(b) && !RUN_TIME.test(b)).map((b) => `${trimSlashes(pos[i])}/${b}`);
-          // (#1823: --delete clears the destination, so there a folder above a root counts too)
-          if (lands.some((w) => m.pathHit(w, from, false)) || m.pathHit(pos[i], from, f.del)) return true;
+          const lands = expanded.slice(0, i).flatMap((s) => rsyncLands(s, r, sure)).map((p) => (p ? `${trimSlashes(pos[i])}/${trimSlashes(p)}` : pos[i]));
+          // (#1832: where a source lands, a folder above a root counts; #1823: for the destination word only when --delete clears it)
+          if (lands.some((w) => m.pathHit(w, from)) || m.pathHit(pos[i], from, f.del)) return true;
           if (!maybe.has(i)) break;
         }
         return false;
@@ -8418,7 +8443,29 @@ function evaluateBashForFilesFrame(command, opts) {
     const removed = ['rm', 'rmdir', 'mv'].includes(name) ? operandsOf(c).filter((w) => w !== dest) : [];
     // (#1839: ditto merges a folder's contents into DEST, so no source lands there by name and a DEST above a root counts too)
     const written = name === 'rm' || name === 'rmdir' ? [] : name === 'ditto' ? dittoDests(c).map((d) => d.dest) : destsOf(wordsOf(c), name);
+    // (#1832: a recursive cp merges folders, so what lands and a contents copy count a folder above a root too)
+    if (name === 'cp' && cpRecurses(c) && (operandReadings(wordsOf(c), name).some((r) => r.written.slice(r.dests.length).some((w) => m.pathHit(w, from))) || mergesContents(c, name, (w) => m.pathHit(w, from)))) return true;
     return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, name === 'ditto'));
+  };
+  // #1840: the other writers, read from the same folders: a creator by its operands, an editor only by a file that is there (a folder above a root counts for find and a recursive ch…).
+  // Not read here: an output named by an option (`sort -o`, `curl -o`), an archive extractor, a redirect inside `sh -c`.
+  const editsFromAbove = (c, name) => {
+    if (tooMany || opts._writesOnly === true || !dirsOf(c).unknown) return false;
+    const words = operandsOf(c).filter((w) => !w.startsWith('-'));
+    if (['tee', 'touch', 'truncate'].includes(name)) return words.some((w) => m.pathHit(w, rootParents(), false));
+    if (name === 'dd') return words.some((w) => w.startsWith('of=') && m.pathHit(w.slice(3), rootParents(), false));
+    const args = wordsOf(c).slice(1);
+    const find = name === 'find' && args.some((a) => FIND_UNSAFE.test(a));
+    if (!(find || ['chmod', 'chown', 'chgrp', 'chflags', 'shred', 'unlink'].includes(name) || (['sed', 'gsed'].includes(name) && args.some(inPlaceFlag))
+      || (['perl', 'ruby'].includes(name) && args.some((a) => /^-[acFlnpsSwW0-9]*i/.test(a))))) return false;
+    let targets = words;
+    if (find) { // (only its start folders, after a leading -H / -L / -P)
+      const rest = args.slice(args.findIndex((a) => !/^-[HLP]+$/.test(a)));
+      const end = rest.findIndex((a) => /^[-(!]/.test(a));
+      targets = end < 0 ? rest : rest.slice(0, end);
+    }
+    const above = find || (name.startsWith('ch') && args.some((a) => /^-[A-Za-z]*R|^--rec/.test(a)));
+    return targets.some((w) => m.pathHit(w, rootParents(), above, (full) => ctx.api.existsSync(full)));
   };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
   // and a destination folder is no holder to the check of what is written, so it is judged here: a source `.` / `…/.` / `…/..` (the folder's contents), a trailing slash on macOS (BSD cp copies the contents), or -T (the source IS the
@@ -8628,21 +8675,36 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // #1804: every index the subcommand may stand at. A word only known at run time there may vanish, be an option, or take the NEXT word as its value (X=-C in `git $X . rm`),
   // so it is passed over, and a plain word right after it may be that value. With no such word this is the one index after git's own options.
+  // #1836: `${CI:+--no-pager}` is not such a word: it is that harmless option or nothing. #1837: an option whose NAME is only known at run time (`-$X`, `--work-$X`) is one; `--git-dir=$X` holds its own value.
+  const harmlessOrNothing = (w) => ctx.shell !== 'powershell' && HARMLESS_GIT_OPTS.has(/^\$\{[A-Za-z_]\w*:?\+(-[\w-]+)\}$/.exec(w)?.[1]);
+  const opaqueGlobal = (w) => RUNTIME_PART.test(w.startsWith('-') ? w.split('=')[0] : w) && !harmlessOrNothing(w);
   const gitSubPlaces = (args) => {
     const places = [];
     let afterRuntime = false;
     for (let i = 0; i < args.length; i++) {
-      if (args[i].startsWith('-')) {
+      if (opaqueGlobal(args[i])) afterRuntime = true;
+      else if (args[i].startsWith('-')) {
+        // #1835: a short option git itself does not have ends its options: the plain word before it was the subcommand (`git $X grep -n rm`), not a value
+        if (places.length && !afterRuntime && /^-[^-]/.test(args[i]) && !/^-[CcPpvh]$/.test(args[i])) break;
         if (GIT_VALUE_GLOBALS.has(args[i])) i++;
         afterRuntime = false;
-      } else if (RUNTIME_PART.test(args[i])) afterRuntime = true;
-      else {
+      } else if (!harmlessOrNothing(args[i])) {
         places.push(i);
         if (!afterRuntime) break;
         afterRuntime = false;
       }
     }
     return places;
+  };
+  // #1837 #1836: the words before the subcommand: the -C values among them, also behind a word only known at run time; lost: such a word may itself name another folder or work tree
+  const gitGlobalsRead = (globals) => {
+    const dirWords = [];
+    let lost = false;
+    for (let k = 0; k < globals.length; k++) {
+      if (opaqueGlobal(globals[k])) lost = true;
+      else if (GIT_VALUE_GLOBALS.has(globals[k])) { if (globals[k] === '-C' && k + 1 < globals.length) dirWords.push(globals[k + 1]); k++; }
+    }
+    return { dirWords, lost };
   };
   // #1605: `git mv SRC… DEST` moves its sources as mv does, and `git rm -r DIR` deletes a folder from disk (not with --cached: the files stay; of --cached and --no-cached the last one decides): the folder that holds a link
   // target, as a source, is refused. git's own options (-C DIR, -c k=v, --no-pager ...) and mv's (-f, -k, -n, -v, --) are no operands; the last word of git mv is the destination, which only receives: DEST/basename(SRC) is
@@ -8661,7 +8723,9 @@ function evaluateBashForFilesFrame(command, opts) {
       } else pos.push(args[k]);
     }
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
-    const { ds: own, unknown: lost } = dirsOf(c);
+    const before = gitGlobalsRead(args.slice(0, i));
+    const { ds: own, unknown: noFolder } = dirsOf(c, before.dirWords);
+    const lost = noFolder || before.lost;
     // (a sure preview removes and moves nothing: it is not read in the trees an unknown folder, the line or the repository's config add)
     // (#1824: words after `--` are pathspecs, never options. The text is cut there only when its first ` -- ` is surely that word: no escape, no `--` taken as a value; a cut inside quotes is unreadable to unquotedGlob)
     const head = end < args.length && args.indexOf('--') === end && !c.raw.includes('\\') ? c.raw.split(/(?<=[ \t])--(?=[ \t]|$)/)[0] : c.raw;
@@ -8784,7 +8848,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name);
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name) || editsFromAbove(c, name);
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
