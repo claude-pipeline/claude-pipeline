@@ -3798,6 +3798,34 @@ test('#1771 an option value after the destination of cp or install is no destina
   ], ['install /tmp/x/a.sh deploy/ -m 755', 'cp /tmp/x/a.sh deploy/ -S .bak', 'install /tmp/x/job.sh out/ -m 755', 'cp deploy/job.sh out/ -S .bak']), []);
 });
 
+// #1772 / #1816: failure caught = GNU's backup suffix before the first operand was read as a source (`cd .setup && ln -sf -S .bak ../staging/memory-sync.sh` replaces the script) or as an option (`-S --target-directory`), so what is written or linked was not judged
+test('#1772 #1816 a backup suffix before the first operand is no operand and no option', () => {
+  const M = '/home/u/claude-memory';
+  const inRepo = { ...holderFake(), cwd: M };
+  const ln = (s) => `cd .setup && ln -sf ${s} .bak ../staging/memory-sync.sh`;
+  assert.deepEqual(wrongRows(inRepo, [
+    ln('-S'), ln('-bS'), ln('--suffix'),
+    'cp -b -S --target-directory /tmp/x/notes.md .setup/memory-sync.sh',
+    'ln -s -S --target-directory ~ /tmp/h', 'ln -s -S .bak ~',
+  ], [
+    'mv -S .bak a.txt b.txt', 'cp -b -S .bak notes.md /tmp/x/notes.md', 'ln -sf -S .bak /tmp/x/a /tmp/x/b',
+    'mv -b -S .bak notes.md .', // `.` holds the link target and only receives: the same destination must not make it count as moved
+  ]), []);
+  assert.deepEqual(wrongRows({ ...inRepo, cwd: '/tmp/w' }, [], ['ln -s -S .bak /tmp/x/a']), []);
+  // the file replaced is first renamed to DEST + suffix (or DIR/basename(SRC) + suffix), so that path is written too
+  const bk = (s) => `cp ${s} notes.md .setup/memory-sync`;
+  assert.deepEqual(wrongRows(inRepo, [
+    bk('--backup=simple -S .sh'), bk('--backup=simple --suffix=.sh'), bk('--suff .sh'), bk('-bS.sh'), bk('-bS .sh'), bk('-S.sh'),
+    'cp notes.md .setup/memory-sync -S .sh', 'cp notes.md .setup/memory-sync --su=.sh', 'cp -b /tmp/x/memory-sync .setup/ -S.sh', 'cp -b -S .sh -t .setup /tmp/x/memory-sync', 'cp -b -S sh /tmp/x/memory-syn? .setup/memory-sync.',
+    'mv -b -S .sh notes.md .setup/memory-sync', 'ln -f -S .sh notes.md .setup/memory-sync', 'install -S .sh notes.md .setup/memory-sync', 'install -b -B .sh notes.md .setup/memory-sync',
+    'install -b -B .sh -S notes.md .setup/memory-sync', bk('-S "$X"'),
+    // the reading without the suffix differs only in -T or in a wildcard source, which write no new path
+    'cp -r -S -- -T /tmp/x/t .setup', 'cp -r -S -- -T /tmp/x ~', 'install -S -d /tmp/x/* .setup',
+  ], [
+    'cp -b -S .bak notes.md .setup/notes.md', 'cp -S .sh notes.md /tmp/x/job', 'cp notes.md /tmp/x/job --suffix=.sh', 'cp -b -S "$X" notes.md /tmp/x/job', 'cp -b -S .bak /tmp/x/*.md /tmp/y/', 'install -b -B .sh notes.md /tmp/x/job', 'cp -b -S "$X" /tmp/x/notes.md .', // `.` is never renamed
+  ]), []);
+});
+
 // #1791: failure caught = `cd ~/.claude; pwd` is refused as a write in the protected tree, so a session cannot ask where it is; or `pwd` passes where a function may stand in for it
 test('#1791 pwd only reads on the typed line', () => {
   assert.deepEqual(wrongRows({ typedLine: true }, ['cd ~/.claude/pipeline; pwd > a.mjs', 'pwd() { echo x > settings.json; }; cd ~/.claude; pwd', 'cd ~/.claude && /opt/tools/pwd', 'cd ~/.claude && ./pwd'], ['cd ~/.claude; pwd', 'cd ~/.claude; pwd -P', 'env -C d0 pwd; cd ~/.claude; ls']), []);
