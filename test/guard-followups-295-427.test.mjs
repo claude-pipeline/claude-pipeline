@@ -173,6 +173,7 @@ describe('#300: a contents merge into the home directory (or a parent of it) is 
   decide('allow', [
     ['a dry run of the merge (-n cluster)', 'rsync -avn /tmp/x/ ~/'],
     ['a dry run of the merge (--dry-run)', 'rsync -a --dry-run /tmp/x/ ~/'],
+    ['#1733: a listing of the source writes nothing (--list-only)', 'rsync -a --list-only /tmp/x/ ~/'],
     ['merging into a folder of home', 'rsync -a /tmp/x/ ~/backup/'],
     ['merging a folder of home somewhere else', 'rsync -a ~/proj/ /tmp/backup/'],
     ['cp SRC/. DIR/ below home', 'cp -r ./template/. ~/newproj/'],

@@ -3931,7 +3931,7 @@ function rsyncOperands(words, ctx, quoted, split = true) {
       const sub = SUBST_TEXT.test(e); // (an option word that holds a substitution is only known at run time: it is no dry run)
       if (e[1] === '-') {
         const eq = e.indexOf('=');
-        const o = eq < 0 ? e.slice(2) : e.slice(2, eq);
+        const o = (eq < 0 ? e.slice(2) : e.slice(2, eq)).replace(/^list-only$/, 'dry-run'); // (#1733: --list-only only lists, so it reads as a dry run)
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
         if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) takeNext(); } // (its value is the next word)
         else if (o === 'dry-run' && eq < 0 && !sub && sure) dry = true;
