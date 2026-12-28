@@ -279,14 +279,15 @@ function getopt(args, shortVal = '', longVal = []) {
   }
   return { pos, opts };
 }
-// xxd [options] [infile [outfile]]: options (one or two dashes) end at the first word that is none, at `--` (consumed) or at a lone `-` (the first operand). These take the next word when nothing is
+// xxd [options] [infile [outfile]]: options (one or two dashes) end at the first word that is none, at `--` or `---` (consumed) or at a lone `-` (the first operand). These take the next word when nothing is
 // attached, or the letters attached spell the long name; -capitalize and every other option take none.
 const XXD_NEXT_WORD = /^-(?:c(?:$|ols)|g(?:$|roup)|l(?:$|en)|n(?:$|ame)|o(?:$|ffset)|s(?:$|kip|eek)|R$)/;
 export function xxdOperands(args) {
   let i = 0;
   for (; i < args.length && /^-./.test(args[i]); i++) {
-    if (args[i] === '--') { i++; break; }
-    if (XXD_NEXT_WORD.test(args[i].replace(/^--/, '-'))) i++;
+    const opt = args[i].replace(/^--(?=.)/, '-'); // (xxd drops one dash of a longer `--` word)
+    if (opt === '--') { i++; break; }
+    if (XXD_NEXT_WORD.test(opt)) i++;
   }
   return args.slice(i);
 }
@@ -1163,6 +1164,9 @@ function awkScan(args, env = {}, read = null) {
 }
 export const awkArgsPure = (args, env = {}, read = null) => !awkScan(args, env, read).impure;
 
+// an argument that may be several words: an unquoted glob or expansion (a quoted word stays one, except "$@" / "${a[@]}"; the character test leaves a plain `~/x` alone, which litWords does not list)
+const maySplit = (cmd, w) => !cmd.litWords?.has(w) && /[$`*?[(^<]|.[#~]/.test(w) && (!cmd.quotedWords?.has(w) || cmd.quotedPatternWords?.has(w) || /\$\{?@|\[@\]/.test(w));
+
 function isPure(cmd, name, lineEnv = {}, io = {}) {
   const args = cmd.argv.slice(1);
   if (!cmd.argv.length) return true; // a bare assignment / redirect
@@ -1171,7 +1175,7 @@ function isPure(cmd, name, lineEnv = {}, io = {}) {
   if (name === 'sed' || name === 'gsed') return !args.some((a) => sedInPlaceArg(a) || OUTPUT_LONG.test(a)) && !sedArgsUnsafe(args);
   if (AWK_NAMES.has(name)) return awkArgsPure(args, { ...cmd.env, ...lineEnv }, io.readProgram);
   if (name === 'find') return !args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(a));
-  if (name === 'xxd') { const ops = xxdOperands(args); return !args.includes('-r') && (ops.length <= 1 || ops[1] === '-'); }
+  if (name === 'xxd') { const ops = xxdOperands(args); return !args.includes('-r') && !args.some((w) => maySplit(cmd, w)) && (ops.length <= 1 || ops[1] === '-'); }
   if (name === 'uniq') { const { pos, bad } = getoptStrict(args, UNIQ_OPTIONS); return !bad && pos.length <= 1; }
   if (name === 'sort') return sortArgsPure(args);
   if (name === 'rg') return !args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a)) && !args.some((a) => OUTPUT_LONG.test(a));

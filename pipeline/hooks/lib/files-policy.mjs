@@ -3032,13 +3032,15 @@ const shellQuote = (w) => (/^[\w@%+=:,./~-]+$/.test(w) ? w : `'${w.replace(/'/g,
 
 // `-i`, `-i.bak`, `-pi`, `-ni`, `--in-place`
 const inPlaceFlag = sedInPlaceArg;
-// `python -m json.tool [infile [outfile]]`: only --indent (or an abbreviation without `=`) takes the next word; a lone `-` and a negative number are operands, and so is every word after `--`
+// `python -m json.tool [infile [outfile]]`: the options are its own switches (or an abbreviation; only --indent without `=` takes the next word); every other word, dash-led too (`-`, `-1.json`, `-a b`), is an operand
+const JSON_TOOL_SWITCHES = ['--sort-keys', '--no-ensure-ascii', '--json-lines', '--indent', '--tab', '--no-indent', '--compact', '--help'];
 function jsonToolOperands(args) {
   const ops = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--') return [...ops, ...args.slice(i + 1)];
-    if (a === '-' || !a.startsWith('-') || /^-(?:\d+|\d*\.\d+)$/.test(a)) ops.push(a);
+    const name = a.split('=')[0];
+    if (a !== '-h' && !(name.length > 2 && JSON_TOOL_SWITCHES.some((o) => o.startsWith(name)))) ops.push(a);
     else if (a.length > 2 && '--indent'.startsWith(a)) i++;
   }
   return ops;
@@ -3888,11 +3890,11 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
   if (name === 'awk' || name === 'gawk' || name === 'mawk' || name === 'nawk') return awkReadOnly(args, cmd.env);
   if (name === 'sort') return sortArgsPure(args); // (one reading of sort's options, --out= included)
   if (name === 'tree') return !args.some((a) => /^-[A-Za-z]*o/.test(a) || a.startsWith('--output'));
-  // (an unquoted glob operand may be any number of files, the second of them the output)
-  const globbed = (ops) => ops.some((a) => GLOB_CHARS.test(a) && !cmd.litWords?.has(a)) && unquotedGlob(cmd.raw);
-  if (name === 'xxd') { const ops = xxdOperands(args); return !args.includes('-r') && !globbed(ops) && (ops.length <= 1 || ops[1] === '-'); }
+  // (an unquoted glob may be any number of words, the second operand being the output: asked of every word, an option's value too)
+  const globbed = (words) => words.some((a) => GLOB_CHARS.test(a) && !cmd.litWords?.has(a)) && unquotedGlob(cmd.raw);
+  if (name === 'xxd') { const ops = xxdOperands(args); return !args.includes('-r') && !globbed(args) && (ops.length <= 1 || ops[1] === '-'); }
   if (name === 'openssl') return args[0] === 'dgst' && !args.some((a) => a === '-out' || a === '-sign' || a === '-prverify');
-  if ((name === 'python' || name === 'python3') && args[0] === '-m' && args[1] === 'json.tool') { const ops = jsonToolOperands(args.slice(2)); return !globbed(ops) && ops.length <= 1; }
+  if ((name === 'python' || name === 'python3') && args[0] === '-m' && args[1] === 'json.tool') { const words = args.slice(2); return !globbed(words) && jsonToolOperands(words).length <= 1; }
   // (T1.7 f: the trusted CLI runs foreign code when NODE_OPTIONS / NODE_PATH make node load it)
   if (isPipelineTool(argv[0], ctx)) return !toolEnvTouched(cmd, ctx, NODE_TOOL_ENV);
   if (name === 'node') {
