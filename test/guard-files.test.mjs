@@ -3101,6 +3101,35 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
   assert.equal(bash('rsync -a backup:report.txt ~/', inHome), 'allow');
 });
 
+// #1871: failure caught = `rsync -a --log-file=.setup/memory-sync.sh backup:notes .setup/` writes rsync's log over the linked script, but only the destination was judged, never the files that --log-file,
+// --write-batch and --only-write-batch write (FILE.sh too, for a batch). A preview writes its log all the same.
+test('#1871 a file that an rsync option writes is judged as a written file', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'rsync -a --log-file=.setup/memory-sync.sh backup:notes .setup/', // the issue's command
+    'rsync -a --log-file .setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'rsync -a --write-batch=.setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'rsync -a --only-write-batch .setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'rsync -a --write-b=.setup/memory-sync.sh /tmp/src/ /tmp/out/', 'rsync -a --only-w .setup/memory-sync.sh /tmp/src/ /tmp/out/', // abbreviations
+    'rsync -a --write-batch=.setup/memory-sync /tmp/src/ /tmp/out/', 'rsync -a --only-write-batch .setup/memory-sync /tmp/src/ /tmp/out/', // writes memory-sync.sh beside the batch
+    'rsync -an --log-file=.setup/memory-sync.sh /tmp/src/ /tmp/out/', 'rsync -a --dry-run --log-file .setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'F=.setup/memory-sync.sh; rsync -a --log-file="$F" /tmp/src/ /tmp/out/',
+    'env -C "$X" rsync -a --log-file=memory-sync.sh /tmp/src/ /tmp/out/', // (#1792: a folder only known at run time may be .setup)
+    // other protected files take the same path
+    'rsync -a --log-file=/home/u/.claude/settings.json /tmp/src/ /tmp/out/', 'rsync -a --log-file=.review/state.json /tmp/src/ /tmp/out/',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // (#1871: a run-time name is judged as a destination of that spelling is)
+  assert.equal(bash('rsync -a /tmp/notes.md "$V/.claude/settings.local.json"', fake), 'deny', 'control: the name as a destination');
+  assert.equal(bash('rsync -a --log-file="$V/.claude/settings.local.json" /tmp/src/ /tmp/out/', fake), 'deny');
+  assert.equal(bash('rsync -a --log-file="$TMPDIR/rsync.log" src/ /tmp/out/', fake), 'allow');
+  for (const cmd of [
+    'rsync -a --log-file=/tmp/rsync.log src/ /tmp/out/', 'rsync -a --write-batch=/tmp/b src/ /tmp/out/', 'rsync -a --read-batch=/tmp/b /tmp/out/',
+    'rsync -a --log-file-format=%f src/ /tmp/out/', 'rsync -a --log-file-format=.setup/memory-sync.sh src/ /tmp/out/', // a format, no file: the exact name wins over --log-file
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
 // destination it reports is `.setup/`, which (R3-B3) is no longer judged as a holder. A contents copy (source `/.`, or a trailing slash on macOS, or -T) into a holder, or a folder that holds one, is refused; a copy of one
 // plain file into it, a folder copy that lands as a named subfolder, and a contents copy elsewhere stay open.
