@@ -8259,23 +8259,40 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return { named, gitDir };
   };
+  // a written `config` / `config.worktree` is git's only inside a git directory: below a `.git` or `x.git` folder, or in the git directory of a folder d stands in (a command run inside `.git`)
+  const writesGitConfig = (d, target) => {
+    const fold = (x) => (ctx.ci ? x.toLowerCase() : x);
+    const e = expandRefs(target ?? '', ctx);
+    if (!/(?:^|\/)config(?:\.worktree)?$/.test(fold(e))) return false;
+    if (/\.git\//.test(fold(e))) return true;
+    return dirsOf(d).ds.some((at) => {
+      const gitdir = findRepo(at, ctx)?.gitdir;
+      return gitdir !== undefined && fold(trimSlashes(gitdir)) === fold(trimSlashes(pathsFor().dirname(pointedFrom(at, e))));
+    });
+  };
   // #1796: an earlier command of the line (any command of a loop c is in) may point a repository at another tree: `git config core.worktree`, `git --work-tree=DIR init`, or a line written to a git config
   const repoints = (d, i) => {
     const name = baseOf(d.argv[0] ?? '');
     const written = [...writeTargetsOf(d, cmds[i + 1]).map((r) => r.target), ...(DEST_ONLY.has(name) || MOVERS.has(name) ? destsOf(wordsOf(d), name) : [])];
-    if (written.some((t) => /(?:^|\/)config(?:\.worktree)?$/.test(t ?? ''))) return true;
+    if (written.some((t) => writesGitConfig(d, t))) return true;
     if (name !== 'git') return false;
     const args = wordsOf(d).slice(1);
     let at = 0;
     while (at < args.length && args[at].startsWith('-')) at += GIT_VALUE_GLOBALS.has(args[at]) ? 2 : 1;
     if (args[at] === 'init') return namedTrees(d, args.slice(0, at)).named.some((v) => v !== undefined);
+    if (args[at] !== 'config') return false;
+    // (the key is written only when a value follows it; an option or word that reads or unsets counts only before the key)
     const rest = args.slice(at + 1);
-    if (args[at] !== 'config' || rest.some((w) => /^(?:--get(?:-all|-regexp|-urlmatch)?|--unset(?:-all)?|--list|-l)$/.test(w))) return false;
-    // (the key is the first word that is no option or option value, past a `set`)
-    const words = rest.filter((w, k) => !w.startsWith('-') && !/^(?:-f|--file|--blob|--type|--default|--comment|--value)$/.test(rest[k - 1] ?? ''));
-    if (['get', 'unset', 'list'].includes(words[0])) return false;
-    const key = words[words[0] === 'set' ? 1 : 0];
-    return rest.some((w) => /^core\.worktree$/i.test(w)) || (key !== undefined && RUN_TIME.test(expandRefs(key, ctx)));
+    let key;
+    for (let k = 0; k < rest.length; k++) {
+      const w = rest[k];
+      if (/^(?:-f|--file|--blob|--type|--default|--comment|--value)$/.test(w)) k++;
+      else if (w.startsWith('-')) { if (key === undefined && /^(?:--get(?:-all|-regexp|-urlmatch)?|--unset(?:-all)?|--list|-l)$/.test(w)) return false; }
+      else if (key !== undefined) { const e = expandRefs(key, ctx); return /^core\.worktree$/i.test(e) || RUN_TIME.test(e); }
+      else if (['get', 'unset', 'list'].includes(w)) return false;
+      else if (w !== 'set') key = w;
+    }
+    return false;
   };
   let repointers = null;
   const repointedBefore = (c) => {
@@ -8285,10 +8302,10 @@ function evaluateBashForFilesFrame(command, opts) {
     return repointers.some(({ d, i }) => d !== c && (i < at || d.loops?.some((l) => c.loops?.includes(l))));
   };
   // #1762: git pointed at another work tree may read its paths there too, so those folders are ADDED to the command's own; a git directory alone makes the command's folder the top. unknown: a tree only known at run time
-  const gitWorkTrees = (c, globals, ds, lost) => {
+  const gitWorkTrees = (c, globals, ds, lost, preview) => {
     const { named, gitDir } = namedTrees(c, globals);
     const trees = [];
-    let unknown = lost || repointedBefore(c); // (#1792: a command folder only known at run time is read like such a work tree; #1796: so is a tree the line may have moved)
+    let unknown = !preview && (lost || repointedBefore(c)); // (#1792: a command folder only known at run time is read like such a work tree; #1796: so is a tree the line may have moved)
     // the folders a value names, seen from the command's own; null when it is only known at run time
     const folders = (v) => {
       const e = expandRefs(v, ctx);
@@ -8305,7 +8322,7 @@ function evaluateBashForFilesFrame(command, opts) {
       const at = folders(gitDir);
       if (at === null || unique(at).some((g) => mayMoveRoot(gitDirConfigs(g, true, ctx)))) unknown = true;
     }
-    if (gitDir === undefined && named.every((v) => v === undefined)) {
+    if (!preview && gitDir === undefined && named.every((v) => v === undefined)) {
       for (const d of ds) {
         const to = configWorkTrees(d, ctx);
         if (to === null) unknown = true; else trees.push(...to);
@@ -8337,7 +8354,10 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
     const { ds: own, unknown: lost } = dirsOf(c);
-    const { trees, unknown } = gitWorkTrees(c, args.slice(0, i), own, lost);
+    // (a sure preview removes and moves nothing: it is not read in the trees an unknown folder, the line or the repository's config add)
+    const preview = flags.some((f) => f === '--dry-run' || /^-[A-Za-z]*n[A-Za-z]*$/.test(f)) && !flags.some((f) => f.startsWith('--no-d'))
+      && !c.fanWords && !unquotedGlob(c.raw) && !/[{}]/.test(withoutQuotes(c.raw)) && !c.argv.some((a) => RUNTIME_PART.test(a));
+    const { trees, unknown } = gitWorkTrees(c, args.slice(0, i), own, lost, preview);
     const ds = unique([...own, ...trees]);
     if (unknown && (pos.some((w) => homeWord(w, ds, 'git', true)) || flags.some((f) => /^--pathspec-fr/.test(f)))) return true;
     if (sub === 'rm') {
