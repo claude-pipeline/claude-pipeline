@@ -3963,9 +3963,9 @@ const mayHoldBraces = (raw) => {
   const at = text.indexOf('{');
   return at >= 0 && /,|\.\./.test(text.slice(at));
 };
-// #1800: every expansion of a word that starts with a plain character stays no option (`/tmp/*/`, `/tmp/{a..c}/`); so does a glob of plain characters with a literal `.` (`*.txt`: a match that starts
+// #1800: every expansion of a word that starts with a plain character stays no option (`/tmp/*/`, `/tmp/{a..c}/`, `~/x/*`), and one that starts with `--name=` takes no next word; nor does a glob of plain characters with a literal `.` (`*.txt`: a match that starts
 // with a dash holds the `.`, so it is an attached value or a usage error and takes no next word)
-const SURE_START = /^[\w./](?![(#])/;
+const SURE_START = /^(?:~\/|--[\w-]+=|[\w./](?![(#]))/;
 const DOTTED_GLOB = /^(?!-)(?=[^.]*\.)[\w./*?-]+$/;
 const harmlessGlob = (t) => SURE_START.test(t) || DOTTED_GLOB.test(t);
 // #1799: a brace sequence or one-item brace (`{e..e}`; zsh's BRACE_CCL `{e}`). A comma list is already expanded by the parser, a bare `{}` is a placeholder, `${NAME}` is no brace.
