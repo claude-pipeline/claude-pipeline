@@ -863,7 +863,7 @@ async function secondReview(rest, ctx) {
       seedBaseline({ ctx, root, pr, state });
       const ranAt = new Date().toISOString();
       const byId = new Map(answer.items.map((e) => [e.id, e]));
-      const readReviewed = asked.askedReviewed && atReviewedHead(round);
+      const readReviewed = asked.head === round.toHead && asked.askedReviewed && atReviewedHead(round); // (asked.head: the commit the prompt pinned, so the comparison was about the reviewed one whatever HEAD did meanwhile)
       const settled = items.map((item) => {
         const e = byId.get(item.id);
         const settle = (scope) => settleSecondReview(item, { decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), ...scope, model, effort: SECOND_REVIEW_EFFORT, inputDigest, ranAt });
