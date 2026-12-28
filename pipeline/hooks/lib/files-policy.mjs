@@ -1635,6 +1635,9 @@ function balancedOpeners(w) {
   for (const i of open.reverse()) out = out.slice(0, i) + out.slice(i + 1);
   return out;
 }
+// `$PWD` / `${PWD}` at the head of a word: the folder the command runs in (one the line sets is filled in before this is asked)
+const PWD_HEAD = /^\$(?:PWD|\{PWD\})(?=\/|$)/;
+
 function makeMatchers(ctx) {
   // The readings of a word to look for a protected path in: its own defaults / alternatives (paramReadings: too many of them is a hit) and the words a name it reads may hold (readingsOf). A word an
   // assignment holds that the scan cannot work out (or that holds a `$`) is no hit here: collectVars makes the name a run-time variable, and a write through one is refused as such.
@@ -1882,8 +1885,12 @@ function makeMatchers(ctx) {
       if (rs.over) return true;
       // Why: a target built by a command substitution (`"$(echo ~/.claude)"/settings.json`) is only known at run time: when its own text names a protected thing it is refused
       if (/\$\(|`/.test(part) && sensitive(part)) return true;
-      for (const reading of rs) {
+      // #1775: a word that still starts with `$PWD` is judged as that path under each folder too, beside the word as written
+      const words = rs.flatMap((reading) => {
         const e = expandRefs(reading, ctx);
+        return PWD_HEAD.test(e) ? [e, ...dirs.map((d) => e.replace(PWD_HEAD, () => d))] : [e];
+      });
+      for (const e of words) {
         const bases = isAbs(e) ? [''] : dirs;
         for (const d of bases) {
           const full = isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e);
@@ -8493,7 +8500,6 @@ function evaluateBashForFilesFrame(command, opts) {
   const wholeReaches = (p, from) => p.includes('*') && from.some((d) => { const re = globToRe(isAbs(p) ? p : pathsFor().join(d, p), ctx.ci); return ctx.roots.some((r) => re.test(r)); });
   // #1722: the word as git reads it, not as written: `\x` in a pattern is x (`*\.sh`), a variable expanded (`$PWD`: a folder of the shell, not only git's -C one) and the path normalised; without glob magic `*`, `?` and `[…]`
   // match `/` as any character does, so there `/` is made an ordinary one on both sides. In any case (`anyCase`) a holder is named by a plain word too. Asked BESIDE the checks on the written word: it only adds a refusal.
-  const PWD_HEAD = /^\$(?:PWD|\{PWD\})(?=\/|$)/;
   // (#1766: inside a bracket `\]` is a member and a first `]` is literal, so each complete bracket is read as `?` (broader) before the escapes go; group 1 is its closing `]`, optional so the scan never goes back)
   const GIT_BRACKET = /\\[^]|\[[!^]?\]?(?:\[:[a-z]*:\]|\\[^]|[^\\\]])*(\])?/g;
   const readReaches = (word, from, anyCase, glob) => [word, expandKeepingBackslash(word, ctx)].some((written) => { // (PR #1766: and as the variables hold it: their `\]` and `\.` are git's to read too)
@@ -8711,9 +8717,13 @@ function evaluateBashForFilesFrame(command, opts) {
       && !c.fanWords && !unquotedGlob(head) && !/[{}]/.test(withoutQuotes(head)) && ![c.argv[0], ...args.slice(0, end)].some((a) => RUNTIME_PART.test(a));
     const { trees, unknown } = gitWorkTrees(c, args.slice(0, i), own, lost, preview);
     const ds = unique([...own, ...trees]);
+    // #1775: the shell fills `$PWD` in before git moves to its `-C` / work-tree folder, so such a word is read from the shell's own folders too
+    const shell = withReal(narrowDirs.get(c) ?? dirs);
+    const fromShell = (w) => { const e = expandRefs(w, ctx); return PWD_HEAD.test(e) ? [w, ...shell.map((d) => e.replace(PWD_HEAD, () => d))] : [w]; };
     if (unknown && (pos.some((w) => homeWord(w, ds, 'git', true)) || flags.some((f) => /^--pathspec-fr/.test(f)))) return true;
     if (sub === 'rm') {
-      const specs = pos.map(gitPathspec);
+      const words = pos.flatMap(fromShell);
+      const specs = words.map(gitPathspec);
       if (specs.length && specs.every((s) => s.magic?.has('exclude'))) specs.push(gitPathspec('.')); // (exclusions alone: git takes everything else under `.`)
       if (flags.some((f) => /^--pathspec-fr/.test(f))) specs.push(gitPathspec(':/'));
       // (--literal-pathspecs turns magic off, so `:archive` is a file name: each word is read literally too)
@@ -8721,18 +8731,19 @@ function evaluateBashForFilesFrame(command, opts) {
       const anyCase = args.slice(0, i).includes('--icase-pathspecs') || ctx.env.GIT_ICASE_PATHSPECS !== undefined || lineTouches(['GIT_ICASE_PATHSPECS'], cmds, ctx);
       // (a top pathspec also starts at a named work tree that holds no .git)
       const fromTree = (s) => trees.length > 0 && s.magic?.has('top') && pathspecReaches({ magic: new Set([...s.magic].filter((x) => x !== 'top')), rest: s.rest }, trees, anyCase);
-      return pos.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds, anyCase) || fromTree(s));
+      return words.some((w) => m.pathHit(w, ds, 'holder')) || specs.some((s) => pathspecReaches(s, ds, anyCase) || fromTree(s));
     }
-    const srcs = pos.slice(0, -1);
-    const dest = pos[pos.length - 1];
+    const srcs = pos.slice(0, -1).flatMap(fromShell);
     if (srcs.some((w) => m.pathHit(w, ds, 'holder'))) return true;
-    if (dest === undefined) return false;
-    const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..').map((b) => `${trimSlashes(dest)}/${b}`);
-    // (a glob landing may expand to the script's name, so it is judged as written; not as a holder: `git mv notes/* .` would match the holder folder itself)
-    const globs = lands.some((w) => /[*?[]/.test(w)) ? unforcedMatchers(c, dest) : m; // (#1709)
-    const hits = (w, by) => by.rawHit(w, ds) || by.pathHit(w, ds);
-    return hits(dest, m) || lands.some((w) => hits(w, /[*?[]/.test(w) ? globs : m)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
-      || (ctx.holders.length > 0 && landsOnTarget(dest, srcs, ds, false, globs)); // (#1695: a run-time name, a dot wildcard)
+    if (!pos.length) return false;
+    return fromShell(pos[pos.length - 1]).some((dest) => {
+      const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..').map((b) => `${trimSlashes(dest)}/${b}`);
+      // (a glob landing may expand to the script's name, so it is judged as written; not as a holder: `git mv notes/* .` would match the holder folder itself)
+      const globs = lands.some((w) => /[*?[]/.test(w)) ? unforcedMatchers(c, dest) : m; // (#1709)
+      const hits = (w, by) => by.rawHit(w, ds) || by.pathHit(w, ds);
+      return hits(dest, m) || lands.some((w) => hits(w, /[*?[]/.test(w) ? globs : m)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
+        || (ctx.holders.length > 0 && landsOnTarget(dest, srcs, ds, false, globs)); // (#1695: a run-time name, a dot wildcard)
+    });
   };
   const gitMovesHolder = (c) => {
     if (tooMany || opts._writesOnly === true) return false;

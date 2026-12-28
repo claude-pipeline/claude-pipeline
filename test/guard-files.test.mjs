@@ -2908,6 +2908,14 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   // R3-B3 / R3-F1: failure caught = a word that merely names the holder (`.`, the folder, a copy into it) counted as moving it: `git add .`, `prettier --write .` and a copy of an unrelated file into the repo were refused
   for (const cmd of ['touch notes.md', 'npm test', 'git commit -m x', 'echo x > notes.md', 'cp /tmp/notes.md .', 'git add .', 'npx prettier --write .', `git -C ${M} add notes.md`]) assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
   for (const cmd of ['mv .setup x', `mv ${M}/.setup x`, `rm -rf ${M}`, 'rm -rf .setup', 'rm -rf .', 'rmdir .setup', 'mv .set* x']) assert.equal(bash(cmd, inRepo), 'deny', `in ${M}: ${cmd}`);
+  // #1775: failure caught = `$PWD/.setup` was joined to the folder as a literal name, so the folder `.setup` names could be removed or moved
+  for (const cmd of [
+    'git rm -r "$PWD/.setup"', 'git rm -r "${PWD}/.setup"', 'rm -rf "$PWD/.setup"', 'rm -rf "${PWD}/.setup"', 'mv "$PWD/.setup" /tmp/x', 'rm -rf "$PWD"', 'cd .setup && git rm -r "$PWD"',
+    'git -C home rm -r "$PWD/.setup"', 'git -C home mv "$PWD/.setup" /tmp/x', // (the shell fills $PWD in before git moves to its -C folder)
+  ]) assert.equal(bash(cmd, inRepo), 'deny', `in ${M}: ${cmd}`);
+  for (const cmd of ['rm -rf "$PWD/node_modules"', 'git rm -r "$PWD/docs"', 'cat "$PWD/.setup/memory-sync.sh"', 'cp "$PWD/notes.md" /tmp/out/', 'PWD=/tmp/x; rm -rf "$PWD/.setup"']) {
+    assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
+  }
   // R3-B1: the same folder taken away by a filesystem MCP tool; a plain write into the repo stays open
   assert.equal(file('mcp__filesystem__move_file', { source: `${M}/.setup`, destination: `${M}/.setup-old` }, fake), 'deny', 'MCP move_file of the holder');
   assert.equal(file('mcp__filesystem__move_file', { source: '/tmp/a', destination: `${M}/home/a.md` }, fake), 'allow', 'MCP move_file into the repo');
