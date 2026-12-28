@@ -165,6 +165,30 @@ test('quota stop: exit 3 with the substitute packet (tag, header, input path), a
   assert.deepEqual(substituteInventory(w.state()).map((e) => [e.item, e.agent, e.evidence]), [['R1-B1', 'substitute-opus', 'quota'], ['R1-B2', 'substitute-opus', 'quota']]);
 });
 
+// Failure caught: a substitute, which has Read / Grep / Glob only and so never saw the merge base, turning its own ACCEPT into a deferral by answering "same on base" (#1815).
+test('apply: a substitute is not asked for scope / effect and cannot get the relief: the two keys are refused, a four-key ACCEPT for an eligible finding is forced', (t) => {
+  const w = world(t, { yml: `${CHAT_YML}review:\n  arbiter_always_paths: [src/a.js]\n  regression_only_paths: [src/a.js]\n`, items: 1 });
+  const parked = { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause: 'security-dismissal', scopeContradicted: true, contradictedNearLine: true, reason: 'x' };
+  w.edit((s) => Object.assign(s.rounds[0].items[0], { final: parked, arbiter: { ruling: 'FOLLOW-UP', confidence: 'high', reasoning: 'r', transcript: null } }));
+  const first = w.ready('R1-B1');
+  const input = readFileSync(first.inputPath, 'utf8');
+  assert.doesNotMatch(input, /## Regression-only bar|same on base|git show [0-9a-f]{40}/, 'nothing asks for a merge-base comparison it cannot make');
+  assert.match(input, /\(items: \[\{id, decision, confidence, reasoning\}\]\)/);
+  assert.doesNotMatch(input, /\n- (scope|effect): /);
+  const extra = { items: [{ id: 'R1-B1', decision: 'ACCEPT', confidence: 'high', reasoning: 'the base refuses it too', scope: 'same-on-base', effect: 'false-refusal' }] };
+  const model = first.agent === 'substitute-fable' ? { models: [FABLE] } : {};
+  const refused = w.apply(first.tag, install(w, first, ['R1-B1'], { answer: extra, ...model }));
+  assertExit(refused, 1, refused.stdout + refused.stderr);
+  assert.match(refused.json.errors.join(';'), /unexpected key "scope"[^]*unexpected key "effect"/);
+  assert.deepEqual(w.item('R1-B1').final, parked, 'nothing recorded');
+  const sub = w.ready('R1-B1');
+  const r = w.apply(sub.tag, install(w, sub, ['R1-B1'], { answer: answerOf(['R1-B1', 'ACCEPT', 'high']), agentId: 'a2', ...model }));
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual(r.json.forcedAccept, ['R1-B1']);
+  const item = w.item('R1-B1');
+  assert.deepEqual([item.final.decision, item.final.forcedBy, item.secondReview.decision, item.secondReview.answered], ['ACCEPT', 'second-review', 'ACCEPT', undefined]);
+});
+
 test('R1-B4: --ids in any order (not the sorted one) gives the same packet, and applying the substitute answer still matches the stored state', (t) => {
   const w = world(t);
   const sub = w.ready('R1-B2,R1-B1');
