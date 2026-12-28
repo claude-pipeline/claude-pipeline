@@ -403,7 +403,9 @@ test('#1842 parked on low confidence: not listed or held while it waits for a hu
     return apply([it], [rule(it, { scope: undefined, confidence: 'low', ...ruled })])[0];
   };
   const fromFinding = findingItems([finding({ bucket: 'SUGGESTION', category: 'bug', scope: undefined, confidence: 'low' })])[0];
-  for (const [what, parkedItem] of [['applyRulings FOLLOW-UP', low()], ['applyRulings REJECT', low({}, { ruling: 'REJECT' })], ['fableFindingItems', fromFinding]]) {
+  const acceptFinding = findingItems([finding({ bucket: 'SUGGESTION', category: 'bug', scope: undefined, confidence: 'low', ruling: 'ACCEPT' })])[0];
+  for (const [what, parkedItem] of [['applyRulings FOLLOW-UP', low()], ['applyRulings REJECT', low({}, { ruling: 'REJECT' })], ['fableFindingItems', fromFinding],
+    ['applyRulings ACCEPT', low({}, { ruling: 'ACCEPT' })], ['fableFindingItems ACCEPT', acceptFinding]]) {
     assert.equal(parkedItem.final.needsHuman, true, what);
     assert.deepEqual(listed(parkedItem), [], `${what}: still waiting`);
     assert.doesNotMatch(unfiled(parkedItem), /without a filed issue/, what);
