@@ -166,8 +166,9 @@ const nearChange = (entry, line) => {
   return spans === null || spans.some(([lo, hi]) => line >= lo - SAME_ON_BASE_DISTANCE && line <= hi + SAME_ON_BASE_DISTANCE);
 };
 
-// -> { name, waive } | null. `name` is the first glob that matches the item's file: the marker `final.sameOnBase`, set for EVERY arbiter FOLLOW-UP / REJECT on such a file, whatever its
-// bucket, category or scope (so the Rulings block lists it, the filing gate holds a FOLLOW-UP until its issue is filed and the owner's merge is bound to it). `waive` is true only when
+// -> { name, waive } | null. `name` is the first glob that matches the item's file: the marker `final.sameOnBase`, set for EVERY proven, valid arbiter FOLLOW-UP / REJECT on such a file, whatever its
+// bucket, category or scope (so the Rulings block lists it, the filing gate holds a FOLLOW-UP until its issue is filed and the owner's merge is bound to it). One parked for a human carries it
+// too, as does an ACCEPT parked for low confidence: without effect while it waits, and a Claude dismissal of it keeps it (#1842). `waive` is true only when
 // the BLOCKING-security needsHuman exception may apply: `files` (the PR's WHOLE diff from the merge base, git.mjs#diffFiles entries) holds exactly ONE entry for the file, it is a plain
 // modification (status M: not an added file, a rename or a copy, so the path exists at the merge base and the arbiter could compare it; not a binary file by git's own numstat verdict (`gitBinary`: --text hides it
 // in `binary`), a symlink or a submodule, which have no text to compare; and no change of the PR's whole diff, an added OR a removed line, lies at or within 3 lines of the cited line (a weakness it added in an earlier round is no
@@ -233,15 +234,17 @@ export function fableFindingItems(findings, round, { transcript = null, fingerpr
   return findings.map((f, i) => {
     const defersBlockingSecurity = f.bucket === 'BLOCKING' && SECURITY_CATEGORIES.includes(f.category) && f.ruling === 'FOLLOW-UP';
     let final = { decision: f.ruling, by: 'arbiter', needsHuman: false, reason: f.reasoning };
-    const sob = f.ruling === 'FOLLOW-UP' ? sameOnBaseOf(f, regression ?? {}) : null;
+    const hit = sameOnBaseOf(f, regression ?? {});
+    const sob = f.ruling === 'FOLLOW-UP' ? hit : null;
     // a same-on-base claim the whole-PR diff disproves (sob.waive false) waits for a human whatever the bucket or category (the arbiter files its own findings as SUGGESTION), and never stores the scope;
     // the contradiction is kept as its own marker (final.scopeContradicted), whatever reason the final shows
     const contradicted = f.scope === SAME_ON_BASE && sob !== null && sob.waive !== true;
-    if (f.confidence === 'low') final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence', scopeContradicted: contradicted };
+    const parkedMark = hit === null ? {} : { sameOnBase: hit.name };
+    if (f.confidence === 'low') final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence', scopeContradicted: contradicted, ...parkedMark };
     else {
       const oom = f.scope === OUT_OF_MODEL && f.ruling === 'FOLLOW-UP' ? outOfModelOf(f, { models, files: diffFiles }) : null;
       const waived = oom?.waive === true || (sob?.waive === true && f.scope === SAME_ON_BASE);
-      if ((defersBlockingSecurity && !waived) || contradicted) final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: defersBlockingSecurity ? 'would defer a blocking security/data finding' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted, ...(contradicted && sob.nearLine ? { contradictedNearLine: true } : {}) };
+      if ((defersBlockingSecurity && !waived) || contradicted) final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: defersBlockingSecurity ? 'would defer a blocking security/data finding' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted, ...(contradicted && sob.nearLine ? { contradictedNearLine: true } : {}), ...parkedMark };
       else final = { ...final, ...(oom === null ? {} : { outOfModel: oom.name }), ...(sob === null ? {} : { sameOnBase: sob.name, ...(f.scope === SAME_ON_BASE ? { scope: SAME_ON_BASE } : {}) }) };
     }
     const item = {
@@ -562,8 +565,10 @@ export function applyRulings(items, rulings, { proofOk, transcript, proofCause, 
       SECURITY_CATEGORIES.includes(item.category) &&
       (r.ruling === 'REJECT' || r.ruling === 'FOLLOW-UP');
     // see fableFindingItems: a same-on-base claim the diff disproves parks for a human whatever the bucket or category, and is marked as such on the final
-    const sob = r.ruling === 'FOLLOW-UP' || r.ruling === 'REJECT' ? sameOnBaseOf(item, regression ?? {}) : null;
+    const hit = sameOnBaseOf(item, regression ?? {});
+    const sob = r.ruling === 'FOLLOW-UP' || r.ruling === 'REJECT' ? hit : null;
     const contradicted = r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP' && sob !== null && sob.waive !== true;
+    const parkedMark = hit === null ? {} : { sameOnBase: hit.name };
     if (!proofOk) {
       // The ruling is not provably from Fable, so it must not steer the decision: fall back to the
       // judge's (a human decides anyway). With no judge on record the ruling is all there is.
@@ -584,12 +589,12 @@ export function applyRulings(items, rulings, { proofOk, transcript, proofCause, 
         cause: 'invalid-arbiter',
       };
     } else if (r.confidence === 'low') {
-      next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence', scopeContradicted: contradicted };
+      next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence', scopeContradicted: contradicted, ...parkedMark };
     } else {
       const oom = r.scope === OUT_OF_MODEL && r.ruling === 'FOLLOW-UP' ? outOfModelOf(item, { models, files: diffFiles }) : null;
       const waived = oom?.waive === true || (sob?.waive === true && r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP');
       if ((dismissesBlockingSecurity && !waived) || contradicted) {
-        next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: dismissesBlockingSecurity ? 'would dismiss a blocking security/data item' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted, ...(contradicted && sob.nearLine ? { contradictedNearLine: true } : {}) };
+        next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: dismissesBlockingSecurity ? 'would dismiss a blocking security/data item' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted, ...(contradicted && sob.nearLine ? { contradictedNearLine: true } : {}), ...parkedMark };
       } else {
         next.final = { decision: r.ruling, by: 'arbiter', needsHuman: false, reason: r.reasoning, ...(oom === null ? {} : { outOfModel: oom.name }), ...(sob === null ? {} : { sameOnBase: sob.name, ...(r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP' ? { scope: SAME_ON_BASE } : {}) }) };
       }
@@ -706,11 +711,14 @@ export function applyClaudeRuling(item, { decision, reason, ruledAt }) {
   if (refusal) throw new Error(refusal);
   const next = structuredClone(item);
   const codex = DECISIONS.includes(item.secondReview?.decision) ? item.secondReview.decision : null;
+  const ruled = codex === null ? decision : strictest(decision, codex);
   next.final = {
-    decision: codex === null ? decision : strictest(decision, codex),
+    decision: ruled,
     by: 'claude',
     needsHuman: false,
     reason,
+    // #1842: a dismissal on a review.regression_only_paths file stays marked, so the owner's merge still lists it
+    ...(ruled !== 'ACCEPT' && isSameOnBase(item) ? { sameOnBase: item.final.sameOnBase } : {}),
     claude: { ruledAt, cause: needsHumanCause(item), critical: isCriticalDismissal(item, decision), overruled: structuredClone(item.final) },
   };
   return next;
@@ -1331,7 +1339,8 @@ const byLabel = (item) => {
   if (by === 'arbiter' && isSameOnBase(item)) return item.final.scope === SAME_ON_BASE ? 'arbiter (same as merge-base)' : 'arbiter (regression-only path)';
   return typeof by === 'string' && by !== '' ? by : 'unknown';
 };
-// An arbiter dismissal on a file review.regression_only_paths covers (final.sameOnBase, also on a cached copy): listed in the Rulings block, and a FOLLOW-UP needs its issue.
+// A dismissal on a file review.regression_only_paths covers (final.sameOnBase: the arbiter's, or Claude's of one the arbiter parked; also on a cached copy): listed in the Rulings block, and a
+// FOLLOW-UP needs its issue. A final still waiting for a human carries the mark too and is neither: every user also excludes needsHuman.
 export const isSameOnBase = (item) => typeof item?.final?.sameOnBase === 'string' && item.final.sameOnBase !== '';
 const isCriticalItem = (item) => item.bucket === 'BLOCKING' || SECURITY_CATEGORIES.includes(item.category);
 const byIdAsc = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -1396,7 +1405,7 @@ export function rulingsInventory(state) {
 // The inventory rows of the dismissals CLAUDE made (final.by 'claude', or a cached copy carrying final.claude): [{ id, row }]. The gated merge route counts each as an owner item (E3).
 export const claudeRulingRows = (state) => inventoryEntries(state).filter((e) => isClaudeRuled(e.item)).map(({ id, row }) => ({ id, row }));
 
-// The inventory rows of the arbiter dismissals on a regression-only file (final.sameOnBase): [{ id, row }]. The gated merge route counts each as an owner item (#559 A2 F3), whether or not the
+// The inventory rows of the dismissals on a regression-only file (final.sameOnBase): [{ id, row }]. The gated merge route counts each as an owner item (#559 A2 F3), whether or not the
 // scope waived a human: the owner's "merge" is bound to the row, so a changed ruling needs a new word.
 export const sameOnBaseRows = (state) => inventoryEntries(state).filter((e) => isSameOnBase(e.item)).map(({ id, row }) => ({ id, row }));
 
@@ -1606,8 +1615,8 @@ export function reviewEligibilityProblems(state, gate = DEFAULT_GATE, { holdsMer
   // An arbiter FOLLOW-UP ruled outside a threat model (final.outOfModel) leaves the merge only through its issue, like the Claude-ruled one above (#374). Only here: roundOutcome is untouched.
   const noModelIssue = allItems(state).filter((i) => typeof i.final?.outOfModel === 'string' && i.final.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
   if (noModelIssue.length > 0) problems.push(`out-of-model follow-up(s) without a filed issue: ${noModelIssue.join(', ')} (run followups create)`);
-  // An arbiter FOLLOW-UP on a regression-only file (final.sameOnBase, review.regression_only_paths) leaves the merge only through its issue (#559). Only here: roundOutcome is untouched.
-  const noSameIssue = allItems(state).filter((i) => isSameOnBase(i) && i.final.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
+  // A settled FOLLOW-UP on a regression-only file (final.sameOnBase, review.regression_only_paths) leaves the merge only through its issue (#559). Only here: roundOutcome is untouched.
+  const noSameIssue = allItems(state).filter((i) => isSameOnBase(i) && i.final.decision === 'FOLLOW-UP' && i.final.needsHuman !== true && !i.followupIssue).map((i) => i.id);
   if (noSameIssue.length > 0) problems.push(`same-on-base follow-up(s) without a filed issue: ${noSameIssue.join(', ')} (run followups create)`);
   // A post-limit FOLLOW-UP (final.postMax: an ACCEPT the judge or arbiter made, turned into a follow-up by review.post_max_suggestions) leaves the merge only through its issue. Only here: roundOutcome is untouched.
   const noPostMaxIssue = allItems(state).filter((i) => isPostMaxFinal(i) && !i.followupIssue).map((i) => i.id);

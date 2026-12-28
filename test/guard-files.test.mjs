@@ -2878,6 +2878,40 @@ test('#1523 the targets of symlinks inside the config scripts folder are protect
   const many = { readDir: (d) => (d === S ? [...Array.from({ length: 600 }, (_, i) => `f${i}`), 'late.sh'] : null), readlink: (p) => (p === `${S}/late.sh` ? '/home/u/late-target.sh' : null) };
   assert.equal(file('Write', { file_path: '/home/u/late-target.sh', content: 'x' }, many), 'allow', 'past the entry bound');
   assert.equal(file('Write', { file_path: `${M}/.setup/memory-sync.sh`, content: 'x' }, { readlink: fake.readlink }), 'allow', 'no readDir under a faked existsSync: no walk');
+  // #1597: failure caught = a link inside a LINKED folder leads elsewhere and was not followed, so the script that really runs stayed writable
+  const tree = (dirMap, linkMap) => ({ readDir: (d) => dirMap[d] ?? null, readlink: (p) => linkMap[p] ?? null });
+  const nested = tree(
+    { '/home/u': ['.claude'], [S]: ['tools'], '/home/u/shared/tools': ['job.sh', 'more'], '/home/u/shared/more': ['deep.sh'] },
+    { [`${S}/tools`]: '/home/u/shared/tools', '/home/u/shared/tools/job.sh': '/home/u/jobs/job.sh', '/home/u/shared/tools/more': '/home/u/shared/more', '/home/u/shared/more/deep.sh': '/home/u/deep/real.sh' },
+  );
+  for (const p of ['/home/u/jobs/job.sh', '/home/u/deep/real.sh']) {
+    assert.equal(file('Write', { file_path: p, content: 'x' }, nested), 'deny', `Write ${p}`);
+    assert.equal(file('Edit', { file_path: p, old_string: 'a', new_string: 'b' }, nested), 'deny', `Edit ${p}`);
+    assert.equal(bash(`sed -i s/a/b/ ${p}`, nested), 'deny', `sed -i ${p}`);
+  }
+  assert.equal(file('Write', { file_path: '/home/u/jobs/other.sh', content: 'x' }, nested), 'allow', 'a sibling of the nested target');
+  // a link loop (to itself, to its parent, two folders to each other) ends
+  const L = '/home/u/shared/loop';
+  const loop = tree(
+    { '/home/u': ['.claude'], [S]: ['loop'], [L]: ['self', 'up', 'peer'], '/home/u/shared': ['loop', 'loop2'], '/home/u/shared/loop2': ['back'] },
+    { [`${S}/loop`]: L, [`${L}/self`]: L, [`${L}/up`]: '/home/u/shared', [`${L}/peer`]: '/home/u/shared/loop2', '/home/u/shared/loop2/back': L },
+  );
+  assert.equal(file('Write', { file_path: '/home/u/notes.md', content: 'x' }, loop), 'allow', 'a link loop');
+  // failure caught = an earlier linked folder passed through a later target at its depth limit, so that target was skipped and a link below it was never read
+  for (const order of [['a', 'b'], ['b', 'a']]) {
+    const overlap = tree(
+      { '/home/u': ['.claude'], [S]: order, '/home/u/shared': ['sub'], '/home/u/shared/sub': ['deeper'], '/home/u/shared/sub/deeper': ['hooks'], '/home/u/shared/sub/deeper/hooks': ['job.sh'] },
+      { [`${S}/a`]: '/home/u/shared', [`${S}/b`]: '/home/u/shared/sub', '/home/u/shared/sub/deeper/hooks/job.sh': '/home/u/jobs/job.sh' },
+    );
+    assert.equal(file('Write', { file_path: '/home/u/jobs/job.sh', content: 'x' }, overlap), 'deny', `link order ${order}`);
+  }
+  // a big linked folder has its own allowance: a link in the last ordinary root is still followed
+  const P = '/home/u/.claude/pipeline-versions';
+  const big = tree(
+    { '/home/u': ['.claude'], [S]: ['big'], '/home/u/big': Array.from({ length: 600 }, (_, i) => `f${i}`), [P]: ['v.sh'] },
+    { [`${S}/big`]: '/home/u/big', [`${P}/v.sh`]: '/home/u/keep/v.sh' },
+  );
+  assert.equal(file('Write', { file_path: '/home/u/keep/v.sh', content: 'x' }, big), 'deny', 'a link in the last ordinary root');
 });
 
 // #1523 round 1 (R1-B1): failure caught = a relative link is read against the link's LEXICAL folder, so when the scripts folder is itself a link (~/.claude/scripts -> ~/dotfiles/scripts)
@@ -3139,6 +3173,24 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a backup:report.txt .setup/', 'rsync -a .setup/memory-sync.sh backup:', // another name; the script is only read
     'cp a:memory-sync.sh .setup/', // (to cp, `a:memory-sync.sh` is a file name)
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1807: failure caught = a dry run, which writes nothing, was refused as the write it previews
+  for (const cmd of [
+    'rsync -an backup:memory-sync.sh .setup/', 'rsync -a --dry-run backup:memory-sync.sh .setup/', "rsync -anv 'backup:notes memory-sync.sh' .setup/",
+    'rsync -an --no-devices backup:memory-sync.sh .setup/', 'rsync -an --no-dirs backup:memory-sync.sh .setup/', // (neither switches the dry run off)
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // ... and every word that is no sure preview, or that writes or runs something in a dry run, stays refused
+  for (const cmd of [
+    'rsync -a --exclude -n backup:memory-sync.sh .setup/', 'rsync -a -- -n backup:memory-sync.sh .setup/', 'rsync -a --timeout -n backup:memory-sync.sh .setup/',
+    'rsync -an --no-n backup:memory-sync.sh .setup/', 'rsync -a --dry-run --no-dry-run backup:memory-sync.sh .setup/', 'rsync -an --no-dry backup:memory-sync.sh .setup/', 'rsync -an --no-d backup:memory-sync.sh .setup/',
+    'rsync -an --log-file=.setup/memory-sync.sh backup:memory-sync.sh .setup/', 'rsync -an --write-batch=.setup/x backup:memory-sync.sh .setup/', 'rsync -an --only-write-batch .setup/x backup:memory-sync.sh .setup/',
+    ...['-e /tmp/x.sh', '--rsh=/tmp/x.sh', '--rsync-path=/tmp/x.sh', '-M--log-file=x', '-T .setup', '--daemon'].map((o) => `rsync -an ${o} backup:memory-sync.sh .setup/`),
+    ...['-fn', '-en', '-Tn', '-Bn', '-Mn'].map((o) => `rsync -a ${o} backup:memory-sync.sh .setup/`), // (the n is the value of the letter before it)
+    'rsync -an "$OPT" backup:memory-sync.sh .setup/', 'rsync -an $N backup:memory-sync.sh .setup/', 'rsync -a "$OPT" backup:memory-sync.sh .setup/', 'rsync -a $N backup:memory-sync.sh .setup/',
+    'rsync() { command rsync -a "${@:2}"; }; rsync -n backup:memory-sync.sh .setup/',
+    'rsync -an backup:memory-sync.sh .setup/ && rsync -a backup:memory-sync.sh .setup/', // the preview, then the real run
+    'rsync -an backup:report.txt .setup/ > .setup/memory-sync.sh',
+    'RSYNC_RSH=/tmp/x.sh rsync -an backup:memory-sync.sh .setup/',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // #1749: failure caught = the other machine may split a path on blanks or expand braces, variables and quotes, so a name that lands was read as part of one long file name
   for (const cmd of [
     'rsync -a "h:report.txt memory-sync.sh" .setup/', 'rsync -a "h:report.txt notes/" .setup/',
@@ -3214,6 +3266,15 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     // (R1-B1 of #1801: failure caught = an option name used as the backup suffix was read as the target option, so the real destination was not judged)
     'cp -b -S --target-dir /tmp/x/notes.md .setup/memory-sync.sh', 'cp --suffix --t /tmp/x/notes.md .setup/memory-sync.sh', 'cp -S .b --target-dir=.setup /tmp/x/memory-sync.sh',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // #1838: failure caught = one word of look-back read the target option as a suffix after `-S -S`, `-S.bS`, `-S --` or a `$X` that may be -S, and a full --target-directory suffix as the option, so the real destination was not judged
+  assert.deepEqual(wrongRows(fake, [
+    'cp -r -S -S --target-dir=/home/u /tmp/x/.', 'cp -r -S.bS --target-dir=/home/u /tmp/x/.', 'cp -r -S -S --target-dir /home/u /tmp/x/.',
+    'mv -S -S --target-dir=.setup /tmp/x/memory-sync.sh', 'install -S.bS --target-dir .setup /tmp/x/memory-sync.sh', 'install -g -S --t=.setup /tmp/x/memory-sync.sh',
+    'ln -f -S -S --target-dir=.setup /tmp/x/memory-sync.sh', 'ln -s -S -S --target-dir /tmp ~',
+    'cp -r -S -- --target-dir=/home/u /tmp/x/.', 'cp -b -S --target-directory /tmp/x/notes.md .setup/memory-sync.sh',
+    'cp $X -S --target-dir=.setup /tmp/x/memory-sync.sh',
+    'install --strip- -S --target-dir=.setup /tmp/x/memory-sync.sh', 'install -b -S -d /tmp/x/memory-sync.sh .setup', // the shortest --strip-program; a suffix that spells install's directory mode
+  ], ['cp -S .b --target-dir=/tmp/out .setup/memory-sync.sh', 'cp -r -S -S --target-dir=/tmp/out /tmp/x/.', 'cp -S .b /tmp/a /tmp/b']), []);
   // (R1-B3 of #1801: cp moves no shell, so a later redirect is not read in its shortened target folder)
   assert.equal(bash(`cp --target-dir ${M} /tmp/notes.md; echo x > .setup/memory-sync.sh`, { ...fake, cwd: '/tmp/w' }), 'allow');
   for (const cmd of [
@@ -3239,6 +3300,9 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp staging/*(N) .setup/', 'mv -f staging/*(.) .setup/', 'cp -r staging/*(/) .setup/', 'cp staging/memory-sync.sh(N) .setup/',
     'cp -r staging/*(D) ~/claude-memory/', 'cp -r staging/*(ND) .',
     'shopt -s dotglob; cp -r staging/* .', 'setopt globdots; cp -r staging/* .',
+    // #1812: failure caught = zsh's other spellings of the option (any case, underscores anywhere, the letter -4) read as no dot option
+    'setopt DOT_GLOB; cp -r staging/* .', 'setopt dot_glob; cp -r staging/* .', 'setopt d_otglob; cp -r staging/* .', 'setopt glob__dots; cp -r staging/* .',
+    'setopt -4; cp -r staging/* .', 'set -4; cp -r staging/* .', 'setopt nullglob -4; cp -r staging/* .', 'set -e4; cp -r staging/* .',
     // (a wildcard with text after its `*` or `?` reaches the dot folder only through the merging copy's own reading)
     'cp -r staging/*etup(D) .', 'cp -r staging/?setup(D) .', 'cp -r staging/*etup(D) ~/claude-memory/', 'shopt -s dotglob; cp -r staging/*etup .', 'setopt globdots; cp -r staging/?set* .',
     'cd .setup && ln -sf ../staging/memory-sync.sh', 'cd .setup && ln -sf ../staging/*', 'cd .setup && ln -f "../staging/$F"',
@@ -3247,6 +3311,7 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   for (const cmd of [
     'ln -s /tmp/notes.md .setup/', 'ln -s notes/*.md .setup/', 'ln -sf notes/* archive/', 'ln -s "$f" ~/bin/',
     'cp notes/*.md(N) .setup/', 'cp -r notes/*(N) .',
+    'setopt nullglob; cp -r staging/* .', 'git log -4 && cp -r staging/* .', 'set -e; git log -4; cp -r staging/* .', // #1812: no dot option
     'cp -r notes/*etup . && echo "(Done)"', // a D in parentheses elsewhere on the line is not this word's qualifier
     'ln -s /tmp/notes.md', 'cd .setup && ln -s /tmp/notes.md', 'cd /tmp/out && ln -sf /tmp/staging/memory-sync.sh', 'ln -s "$F"',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
@@ -3479,6 +3544,32 @@ test('#1837 #1836 #1835 the folder and the subcommand of a git command are read 
   for (const cmd of ['git $X rm -r build', 'git $X rm -r src/old', 'git $X mv a.md b.md', 'git -$X . status']) assert.equal(bash(cmd, outside), 'allow', cmd);
 });
 
+test('#1852 #1851 #1853 a git option the line itself gives, a git grep long option and ${V:+--noglob-pathspecs} are not refused as an unknown git command', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  const outside = { ...fake, cwd: '/tmp/work' };
+  for (const cmd of [
+    'GIT_OPTS=--no-pager; git "$GIT_OPTS" -C /tmp/scratch rm -r .setup', // #1852: a removal elsewhere is refused although the line gives the variable one harmless option
+    'export O=-P; git $O -C /tmp/scratch mv .setup x', // #1852: the same for an exported value and a move
+    'git $GIT_OPTS grep --line-number rm -- .', // #1851: a search for the text `rm` is refused as a removal
+    'git $X grep --color=never rm .', // #1851: the same for a long option that holds its value
+    'git $GIT_OPTS grep --no-line-number rm -- .', // #1851: the same for the negated spelling of a long option
+    'git ${V:+--noglob-pathspecs} -C /tmp/scratch rm -r .setup', // #1853: an option that only makes names match less is refused
+  ]) assert.equal(bash(cmd, outside), 'allow', cmd);
+  assert.equal(bash('O=--no-pager; git "$O" rm -r .setup', fake), 'deny', 'the proven option hides the removal in the repository');
+  for (const cmd of [
+    '[ -n "$Q" ] && O=--no-pager; git "$O" -C ../scratch rm -r .setup', // the assignment may not run: O may be --work-tree=REPO
+    'O=--no-pager git $O -C ../scratch rm -r .setup', // a prefix assignment: the shell expands the word before it
+    'O=--no-pager; O=$Z; git "$O" -C ../scratch rm -r .setup', // a second value nobody knows
+    `O=--work-tree=${M}; git "$O" -C ../scratch rm -r .setup`, // a proven value that is no harmless option
+    'git "$O" -C ../scratch rm -r .setup; O=--no-pager', // given only after the use
+    'git $X --line-number rm -r .setup', 'git $X . $Y --line-number rm -r .setup', // the run-time word may take the grep option as its value: `rm` is then the subcommand
+    'git ${V:+--icase-pathspecs} -C ../scratch rm -r .setup', // an option that widens what a name matches is not harmless
+    'git ${V:+--noglob-pathspecs} rm -r .setup', // the harmless option hides the removal in the repository
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+});
+
 // #1709: failure caught = `git mv staging/*.sh .setup/` is refused although git without -f never overwrites an existing file. Only a whole typed line that is one plain `git mv`, with the script on disk in DEST, is let through:
 // any way to force it, a word that may become an option, another command on the line or a missing script would let the move replace (or create) the script.
 test('#1709 a plain unforced git mv of a wildcard into the folder of an existing linked script is allowed; a move that could force or create it is refused', () => {
@@ -3682,6 +3773,7 @@ test('#1703 a ditto into the folder of a link target, or a folder above it, is r
     'rm notes.md && mv /tmp/backup notes.md && ditto notes.md .setup/', 'echo x | xargs -I notes.md ditto notes.md .setup/',
     'D=.setup; ditto /tmp/backup "$D"', 'cd "$X" && ditto /tmp/backup .',
     'ditto /tmp/backup --bom -- .setup --arch arm64', 'ditto /tmp/backup --bom -- .setup', // `--` is the value of --bom, not the end of the options
+    '. /tmp/prep.sh && ditto notes.md .setup/', 'source /tmp/prep.sh && ditto notes.md .setup/', // #1839: a sourced script may turn the proven file into a folder
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'ditto /tmp/backup /tmp/other', 'ditto /tmp/backup notes', 'ditto /tmp/backup .setup/backup', 'ditto -x -k /tmp/a.zip /tmp/out', 'cd /tmp/staging && ditto /tmp/template .',
@@ -3810,13 +3902,19 @@ test('#1792 a command folder only known at run time may be any folder above a li
     'git -C "$X" rm "$F"', 'git -C "$X" rm memory-sync.sh', 'git -C "$X" mv memory-sync.sh x', 'env -C "$X" rsync -a /tmp/t/ pipeline/', 'env -C "$X" rsync -a --delete /tmp/t/ pipeline',
     'X=; env -C "$D" rsync -a --exclude "$X" /tmp/src pipeline', 'env -C "$X" rsync -a --remove-source-files pipeline/ /tmp/backup/',
     'env -C "$X" rsync -a /tmp/pipeline .', 'env -C "$X" rsync -a host:/tmp/pipeline .',
+    // #1839: ditto merges a folder's contents into its destination, wherever its options stand
+    'env -C "$X" ditto /tmp/backup .setup', 'env -C "$X" ditto /tmp/backup pipeline',
+    'env -C "$X" ditto /tmp/backup .setup --arch arm64', 'env -C "$X" ditto /tmp/backup pipeline --arch arm64',
   ], [
+    'env -C "$X" ditto /tmp/backup out', 'env -C "$X" ditto .setup /tmp/backup', 'env -C "$X" ditto pipeline /tmp/backup',
     // #1823: --delete alone clears only the destination. #1826: a named source lands as DEST/basename, a trailing slash or a preview lands none
     'env -C "$X" rsync -a --delete pipeline/ /tmp/backup/', 'env -C "$X" rsync -a /tmp/t .', 'env -C "$X" rsync -a /tmp/pipeline/ out', 'env -C "$X" rsync -an /tmp/pipeline .',
-    'git -C "$X" status', 'git -C "$X" rm notes.md', 'git -C "$X" rm -r scripts', 'git -C "$X" mv a b', 'git -C "$X" rm -r --cached .setup', 'git -C "$X" add .setup',
+    'env -C "$X" ditto /tmp/backup notes/out', 'git -C "$X" status', 'git -C "$X" rm notes.md', 'git -C "$X" rm -r scripts', 'git -C "$X" mv a b', 'git -C "$X" rm -r --cached .setup', 'git -C "$X" add .setup',
     'env -C "$X" rm -r dist', 'env -C "$X" cp a b', 'env -C "$X" mv a b', 'env -C "$X" ls .setup', 'env -C "$X" rsync -a --delete /tmp/t/ out/', 'env -C "$X" node scripts/build.mjs', 'env -C "$X" npm run pipeline',
     'env -C "$X" rsync -a /tmp/t/ out/', 'env -C "$X" rsync -an /tmp/t/ out/',
   ]), []);
+  // #1839: with no linked script too, a ditto into a folder above a protected root writes over that root
+  assert.deepEqual(wrongRows({ cwd: '/home/u/other' }, ['env -C "$X" ditto /tmp/backup .claude', 'env -C "$X" ditto /tmp/backup .claude --arch arm64'], ['env -C "$X" ditto /tmp/backup out', 'env -C "$X" ditto .claude /tmp/backup']), []);
 });
 
 const protectedFake = () => holderFake(Object.fromEntries(['settings.json', 'pipeline', 'skills', 'pipeline/hooks/guard-git.mjs'].map((f) => [`/home/u/.claude/${f}`, ''])));
@@ -3882,7 +3980,16 @@ test("#1796 git rm and git mv read their paths in the work tree the repository's
   const meta = holderFake({ '/repos/meta.git/config': '' });
   for (const [set, run] of [[`git config core.worktree ${M}; `, 'git'], [`git config Core.WorkTree ${M}; `, 'git'], [`git config "$K" ${M}; `, 'git'],
     [`git --git-dir=/repos/meta.git config core.worktree ${M}; `, 'git --git-dir=/repos/meta.git'], [`git --git-dir=.git --work-tree=${M} init; `, 'git'], [`GIT_WORK_TREE=${M} git init; `, 'git'],
-    [`printf '[core] worktree=${M}' >> .git/config; `, 'git']]) check(set, meta, [`${set}${run} rm -r .setup`, `${set}${run} mv .setup x`], [`${set}${run} rm notes.md`]);
+    [`printf '[core] worktree=${M}' >> .git/config; `, 'git'],
+    // #1852: the line's own harmless option (or a word only known at run time) before `config` / `init` hides neither
+    [`O=--no-pager; git "$O" config core.worktree ${M}; `, 'git "$O"'], [`O=--no-pager; git "$O" --work-tree=${M} init; `, 'git "$O"'],
+    [`O=--no-pager; git $X config core.worktree ${M}; `, 'git "$O"'], [`git \${CI:+--no-pager} config core.worktree ${M}; `, 'git ${CI:+--no-pager}'],
+    // an earlier command may move the tree in a way the text does not show: an `init` behind a run-time word, and, with the line's own option or `${V:+--noglob-pathspecs}`, any other command at all
+    ['git --git-dir=.git "$X" init; ', 'git'], ['O=--no-pager; git --git-dir=.git "$X" init; ', 'git "$O"'], ['O=--no-pager; git --git-dir=.git $ARGS; ', 'git "$O"'],
+    [`O=--no-pager; git $SUB core.worktree ${M}; `, 'git "$O"'], ['git $ARGS; ', 'git ${V:+--noglob-pathspecs}'], ['O=--no-pager; sh setup.sh; ', 'git "$O"'],
+    [`O=--no-pager; Z=$(git $SUB core.worktree ${M}); `, 'git "$O"'],
+    ['O=--no-pager; ./export; ', 'git "$O"'], // a script with the name of the shell's own command
+  ]) check(set, meta, [`${set}${run} rm -r .setup`, `${set}${run} mv .setup x`], [`${set}${run} rm notes.md`]);
   check('loop', meta, [`for i in 1 2; do ${rm}; git config core.worktree ${M}; done`], [`for i in 1 2; do ${still}; git config core.worktree ${M}; done`]);
   // no other tree: nothing named, an include (git ignores it here), the user's own config, a tree that is not a holder; a read or another key sets nothing
   check('nothing set', holderFake(), [], [rm, still, `git config user.name x; ${rm}`, `git config user.name "$N"; ${rm}`, `git config --get core.worktree; ${rm}`]);
@@ -3930,6 +4037,34 @@ test('#1771 an option value after the destination of cp or install is no destina
   assert.deepEqual(wrongRows(fake, [
     `install ${src} -m 755`, `install ${src} -g staff`, `install ${src} --mode 755`, `cp ${src} -S .bak`, `cp ${src} --suffix .bak`, `cp ${src} -vS .bak`, `cp ${src} --sparse always`, 'cp -a /tmp/t/. deploy/ -S .bak',
   ], ['install /tmp/x/a.sh deploy/ -m 755', 'cp /tmp/x/a.sh deploy/ -S .bak', 'install /tmp/x/job.sh out/ -m 755', 'cp deploy/job.sh out/ -S .bak']), []);
+});
+
+// #1772 / #1816: failure caught = GNU's backup suffix before the first operand was read as a source (`cd .setup && ln -sf -S .bak ../staging/memory-sync.sh` replaces the script) or as an option (`-S --target-directory`), so what is written or linked was not judged
+test('#1772 #1816 a backup suffix before the first operand is no operand and no option', () => {
+  const M = '/home/u/claude-memory';
+  const inRepo = { ...holderFake(), cwd: M };
+  const ln = (s) => `cd .setup && ln -sf ${s} .bak ../staging/memory-sync.sh`;
+  assert.deepEqual(wrongRows(inRepo, [
+    ln('-S'), ln('-bS'), ln('--suffix'),
+    'cp -b -S --target-directory /tmp/x/notes.md .setup/memory-sync.sh',
+    'ln -s -S --target-directory ~ /tmp/h', 'ln -s -S .bak ~',
+  ], [
+    'mv -S .bak a.txt b.txt', 'cp -b -S .bak notes.md /tmp/x/notes.md', 'ln -sf -S .bak /tmp/x/a /tmp/x/b',
+    'mv -b -S .bak notes.md .', // `.` holds the link target and only receives: the same destination must not make it count as moved
+  ]), []);
+  assert.deepEqual(wrongRows({ ...inRepo, cwd: '/tmp/w' }, [], ['ln -s -S .bak /tmp/x/a']), []);
+  // the file replaced is first renamed to DEST + suffix (or DIR/basename(SRC) + suffix), so that path is written too
+  const bk = (s) => `cp ${s} notes.md .setup/memory-sync`;
+  assert.deepEqual(wrongRows(inRepo, [
+    bk('--backup=simple -S .sh'), bk('--backup=simple --suffix=.sh'), bk('--suff .sh'), bk('-bS.sh'), bk('-bS .sh'), bk('-S.sh'),
+    'cp notes.md .setup/memory-sync -S .sh', 'cp notes.md .setup/memory-sync --su=.sh', 'cp -b /tmp/x/memory-sync .setup/ -S.sh', 'cp -b -S .sh -t .setup /tmp/x/memory-sync', 'cp -b -S sh /tmp/x/memory-syn? .setup/memory-sync.',
+    'mv -b -S .sh notes.md .setup/memory-sync', 'ln -f -S .sh notes.md .setup/memory-sync', 'install -S .sh notes.md .setup/memory-sync', 'install -b -B .sh notes.md .setup/memory-sync',
+    'install -b -B .sh -S notes.md .setup/memory-sync', bk('-S "$X"'),
+    // the reading without the suffix differs only in -T or in a wildcard source, which write no new path
+    'cp -r -S -- -T /tmp/x/t .setup', 'cp -r -S -- -T /tmp/x ~', 'install -S -d /tmp/x/* .setup',
+  ], [
+    'cp -b -S .bak notes.md .setup/notes.md', 'cp -S .sh notes.md /tmp/x/job', 'cp notes.md /tmp/x/job --suffix=.sh', 'cp -b -S "$X" notes.md /tmp/x/job', 'cp -b -S .bak /tmp/x/*.md /tmp/y/', 'install -b -B .sh notes.md /tmp/x/job', 'cp -b -S "$X" /tmp/x/notes.md .', // `.` is never renamed
+  ]), []);
 });
 
 // #1791: failure caught = `cd ~/.claude; pwd` is refused as a write in the protected tree, so a session cannot ask where it is; or `pwd` passes where a function may stand in for it
