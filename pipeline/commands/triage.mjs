@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { EXIT, UnavailableError, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
 import { Fail, guarded, requireConfig, resolveRepo, untrustedAnchorRefusal } from '../lib/cmd-common.mjs';
-import { CATEGORIES, SECOND_REVIEW_SCHEMA_PATH, buildCodexArgs, buildSecondReviewPrompt } from '../lib/codex.mjs';
+import { CATEGORIES, SECOND_REVIEW_SCHEMA_PATH, SECOND_REVIEW_SCOPED_SCHEMA_PATH, buildCodexArgs, buildSecondReviewPrompt } from '../lib/codex.mjs';
 import { execCodex, readCodexAnswer } from '../lib/codex-exec.mjs';
 import { GitError, diffFiles, git, headSha, isAncestor, isClean, mergeBase, revParse, reviewContentHash, showFile } from '../lib/git.mjs';
 import { hashBranch, regressionOnlyFor } from '../lib/risk.mjs';
@@ -114,11 +114,13 @@ export const meta = {
     '     malfunction (re-run the judge/arbiter, or ACCEPT), a loosened ACCEPT (only the owner\'s typed ruling loosens), an implemented item, and anything settled by a test, the judge, the arbiter or the owner',
     '  -> the ruling is published at once, under the review lock (published: true): the triage comment is updated as a compare-and-swap on the state\'s content (lib/review-publish.mjs). When GitHub cannot be reached the ruling stands locally (published: false, next = the retry, `pipeline comment --kind triage`); when the PR holds a state this copy did not publish or restore it is published: false, publishError: \'stale-publication\' (run `pipeline state show --pr N`, then redo); when the PR\'s triage comment was written by a newer pipeline it is published: false, publishError: \'newer-format\' (run `pipeline update`, then `pipeline comment --kind triage`). It writes review state format version 2 (a state already at a higher version keeps it)',
     'pipeline triage second-review --round R --ids ID[,ID…] --pr N [--repo DIR]',
-    '  -> {ok, round, verdicts:[{id, decision, confidence, reasoning, final}], forcedAccept:[ids], published, publishError?, next}; runs ONE Codex call (the trusted review.codex_model: the config at the fork point of the default branch, else the built-in default; effort high, read-only, fresh session) over a BLIND packet of the named items',
+    '  -> {ok, round, verdicts:[{id, decision, answered?, confidence, reasoning, final}], forcedAccept:[ids], published, publishError?, next}; runs ONE Codex call (the trusted review.codex_model: the config at the fork point of the default branch, else the built-in default; effort high, read-only, fresh session) over a BLIND packet of the named items',
     '     and stores its verdict in each item (item.secondReview), for claude-ruling to read. The packet is built from the review state and git alone: the original finding (id, bucket, category, title, file, line, detail, the reviewer\'s reasoning),',
     '     the test evidence the CLI recorded, the pinned head, the PR title and risk, fenced as untrusted text; never the judge\'s, the arbiter\'s or Claude\'s reason or decision. Codex is told to verify the claims in the code, read-only',
     '  -> only with owner_approval: chat; each id must be an item of round R that waits for a human (final.needsHuman) with a cause that is not a judge/arbiter malfunction, is not implemented, is not a round-limit deferral and has no second review yet: anything else refuses the whole call naming the id (exit 1, state untouched)',
     '     (ONE second review per item: a second call refuses). Codex ACCEPT sets the final ACCEPT at once (final.forcedBy second-review; fix it); a dismissal leaves the final as it was: at high confidence claude-ruling may dismiss it (the stricter of the two stands), below high only ACCEPT (or the owner\'s typed ruling) is possible',
+    '     One exception (a packet with the regression-only bar also asks scope and effect): the arbiter ruled FOLLOW-UP same-on-base at high confidence, only a change near the cited line contradicted it, the category is not security / data, and the second review says ACCEPT, high, same-on-base, false-refusal:',
+    '     nothing is forced, the verdict is stored as FOLLOW-UP (answered: ACCEPT), the item still waits and claude-ruling may record FOLLOW-UP',
     '  -> the check runs under the review lock, Codex runs outside it, then the state is read again under the lock: nothing is recorded (exit 1) when HEAD moved, an item\'s final or finding text changed, or a verdict appeared meanwhile',
     '  -> exit 1 {ok:false, reason} for an answer that is not exactly one valid verdict per requested id (or no usable answer after Codex exited 0): nothing is stored, so run it again. exit 3 {ok:false, unavailable:true, reason: quota|auth|unavailable|error|github} when Codex or GitHub could not deliver: state untouched, the PR waits (review-loop.md rule 2)',
     '  -> the prompt and the raw answer are kept as .review/round-R/second-review-<first id>.md and .json; the result is published like a Claude ruling (published / publishError / next as for claude-ruling); it writes review state format version 2 (a state already at a higher version keeps it); env PIPELINE_CODEX_TIMEOUT_MS as for codex-review',
@@ -628,12 +630,18 @@ function substituteNextStep({ substitute, pr }) {
     : `call ${substitute.agent} once on the prepared packet (${substitute.inputPath}), then ${apply}. ${call}`;
 }
 
+// The two structured fields of a scoped answer, as far as they were given (settleSecondReview reads them).
+const scopeFields = (e) => ({ ...(e.scope === undefined ? {} : { scope: e.scope }), ...(e.effect === undefined ? {} : { effect: e.effect }) });
+
 function secondReviewNext(verdicts) {
   const forced = verdicts.filter((v) => v.decision === 'ACCEPT').map((v) => v.id);
-  const high = verdicts.filter((v) => v.decision !== 'ACCEPT' && v.confidence === 'high').map((v) => v.id);
-  const low = verdicts.filter((v) => v.decision !== 'ACCEPT' && v.confidence !== 'high').map((v) => v.id);
+  const sameOnBase = verdicts.filter((v) => v.answered === 'ACCEPT').map((v) => v.id);
+  const dismissed = verdicts.filter((v) => v.decision !== 'ACCEPT' && v.answered === undefined);
+  const high = dismissed.filter((v) => v.confidence === 'high').map((v) => v.id);
+  const low = dismissed.filter((v) => v.confidence !== 'high').map((v) => v.id);
   return [
     forced.length > 0 ? `${forced.join(', ')}: Codex says ACCEPT, so it is ACCEPT now (Claude cannot loosen it): fix it` : null,
+    sameOnBase.length > 0 ? `${sameOnBase.join(', ')}: Codex says it is real but the same on base and only a false refusal, so it is not forced: claude-ruling may now record FOLLOW-UP` : null,
     high.length > 0 ? `${high.join(', ')}: Codex dismisses it at high confidence, so claude-ruling may now dismiss it (the stricter of the two decisions stands)` : null,
     low.length > 0 ? `${low.join(', ')}: Codex dismisses it only below high confidence, so claude-ruling can only ACCEPT it (or the owner's typed ruling decides)` : null,
   ].filter(Boolean).join('; ');
@@ -648,7 +656,7 @@ const substituteVerdictFields = ({ agent, route, proof, transcript }) => ({
 
 // The output of a recorded second review, the same for Codex and for a substitute.
 function secondReviewOutput({ n, settled, published, publishNext, extra = {} }) {
-  const verdicts = settled.map((i) => ({ id: i.id, decision: i.secondReview.decision, confidence: i.secondReview.confidence, reasoning: i.secondReview.reasoning, final: i.final }));
+  const verdicts = settled.map((i) => ({ id: i.id, decision: i.secondReview.decision, ...(i.secondReview.answered === undefined ? {} : { answered: i.secondReview.answered }), confidence: i.secondReview.confidence, reasoning: i.secondReview.reasoning, final: i.final }));
   return {
     exitCode: EXIT.OK,
     output: {
@@ -712,7 +720,7 @@ async function secondReview(rest, ctx) {
     throw err;
   }
   // review.regression_only_paths of the round's pinned TRUSTED config (a Fable-lane round only), for the files the findings name: the second reviewer is told to say "same on base" or "regression"
-  // in its reasoning (its decision is unchanged). Anything unreadable: no section, the packet is byte-identical.
+  // in its reasoning and in two fields, `scope` and `effect` (its decision is unchanged). Anything unreadable: no section, the packet is byte-identical.
   let regressionOnly = null;
   if (asked.fableRound && typeof asked.trustedConfigSha === 'string' && typeof asked.forkPoint === 'string') {
     try {
@@ -728,7 +736,7 @@ async function secondReview(rest, ctx) {
   const outPath = path.join(dir, `second-review-${ids[0]}.json`);
   let args;
   try {
-    args = buildCodexArgs({ cwd: root, model, effort: SECOND_REVIEW_EFFORT, schemaPath: SECOND_REVIEW_SCHEMA_PATH, outPath });
+    args = buildCodexArgs({ cwd: root, model, effort: SECOND_REVIEW_EFFORT, schemaPath: regressionOnly === null ? SECOND_REVIEW_SCHEMA_PATH : SECOND_REVIEW_SCOPED_SCHEMA_PATH, outPath });
   } catch (err) {
     throw new UsageError(`${err.message}; the model comes from review.codex_model of the pipeline.yml at ${dflt}'s fork point: fix it on ${dflt}, then bring that fix into this branch`);
   }
@@ -840,7 +848,7 @@ async function secondReview(rest, ctx) {
       const byId = new Map(answer.items.map((e) => [e.id, e]));
       const settled = items.map((item) => {
         const e = byId.get(item.id);
-        return settleSecondReview(item, { decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), model, effort: SECOND_REVIEW_EFFORT, inputDigest, ranAt });
+        return settleSecondReview(item, { decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), ...scopeFields(e), model, effort: SECOND_REVIEW_EFFORT, inputDigest, ranAt });
       });
       // Format version 2 at least: an older pipeline must not read a state that holds a second-review verdict (state.mjs SUPPORTED_STATE_VERSION); a higher version stays.
       const saved = withStateVersion(updateItems(state, n, settled), STATE_VERSION_CLAUDE);
@@ -971,7 +979,7 @@ async function secondReviewApply(values, ctx) {
         const settled = items.map((item) => {
           const e = byId.get(item.id);
           return settleSecondReview(item, {
-            decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), model: Object.keys(proof.models ?? {}).join(', '),
+            decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), ...scopeFields(e), model: Object.keys(proof.models ?? {}).join(', '),
             effort: effortRan(proof), inputDigest: open.digest, ranAt, ...fields,
           });
         });

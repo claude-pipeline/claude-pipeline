@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Second review output (with the Regression-only bar)",
+  "description": "What Codex returns for `triage second-review` when the packet has the Regression-only bar: second-review.schema.json plus scope and effect per finding. validateSecondReview() in pipeline/lib/triage.mjs enforces it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["items"],
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "decision", "confidence", "reasoning", "scope", "effect"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "description": "The finding id exactly as given in the packet." },
+          "decision": { "enum": ["ACCEPT", "FOLLOW-UP", "REJECT"], "description": "ACCEPT: the finding is real, fix it in this PR. FOLLOW-UP: real but out of scope for this PR. REJECT: not a real problem or not worth doing." },
+          "confidence": { "enum": ["high", "medium", "low"], "description": "How sure you are, after checking the claims in the code." },
+          "reasoning": { "type": "string", "minLength": 1, "description": "At most three sentences, citing file:line of the code you checked." },
+          "scope": { "enum": ["same-on-base", "regression", "unsure"], "description": "same-on-base: you compared with the merge base yourself and the same weakness is there, unchanged. regression: this PR adds or worsens it. unsure: anything else." },
+          "effect": { "enum": ["false-refusal", "newly-allowed", "other"], "description": "false-refusal: only a harmless command or input is refused. newly-allowed: something that should be refused gets through. other: anything else." }
+        }
+      }
+    }
+  }
+}

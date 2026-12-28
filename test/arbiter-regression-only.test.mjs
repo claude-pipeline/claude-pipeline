@@ -227,7 +227,7 @@ test('Codex prompt: the Regression-only bar block is present only when globs are
   assert.doesNotMatch(prompt(off), /Regression-only bar/);
 });
 
-test('second review prompt: the bar block only with regressionOnly, the decision instructions unchanged; byte-identical otherwise', () => {
+test('second review prompt: the bar block and the scope / effect questions only with regressionOnly, the decision instructions unchanged; byte-identical otherwise', () => {
   const args = { pr: 7, title: 't', risk: 'high', head: 'b'.repeat(40), items: [{ id: 'R1-B1', bucket: 'BLOCKING', category: 'security', title: 'x', file: 'src/a.js', line: 1, detail: 'd' }] };
   const plain = buildSecondReviewPrompt(args);
   assert.equal(buildSecondReviewPrompt({ ...args, regressionOnly: null }), plain);
@@ -235,5 +235,38 @@ test('second review prompt: the bar block only with regressionOnly, the decision
   const p = buildSecondReviewPrompt({ ...args, regressionOnly: { globs: ['src/**'], forkPoint: 'c'.repeat(40) } });
   assert.ok(p.indexOf('## Regression-only bar') > p.indexOf('## Findings to verify') && p.indexOf('## Regression-only bar') < p.indexOf('## How to answer'));
   assert.match(p, /Do NOT change the bucket or category/);
-  assert.ok(p.endsWith(plain.slice(plain.indexOf('## How to answer') - 1)), 'the answer instructions are untouched');
+  // #1815: the two fields settleSecondReview reads are asked for here and only here; every plain instruction line but the closing JSON shape stays
+  const answerLines = plain.slice(plain.indexOf('## How to answer')).trim().split('\n');
+  for (const l of answerLines.slice(0, -1)) assert.ok(p.includes(`\n${l}\n`), l);
+  assert.match(p, /\n- scope: same-on-base .*regression .*unsure .*did not compare with the merge base yourself/);
+  assert.match(p, /\n- effect: false-refusal .*newly-allowed .*other/);
+  assert.ok(p.endsWith('(items: [{id, decision, confidence, reasoning, scope, effect}]).\n'));
+  assert.doesNotMatch(plain, /scope|effect|false-refusal/);
+});
+
+// Failure caught: the Codex path asking without the scoped schema, or dropping the two answers on the way to the state, so a refusal the base already has is forced to a must-fix every round (#1815).
+test('second-review: a finding parked because its line is near a change, answered ACCEPT + same-on-base + false-refusal, is not forced; claude-ruling records FOLLOW-UP', (t) => {
+  const w = world(t, { baseYml: `${yml()}owner_approval: chat\n` });
+  assertExit(w.apply(w.round1(), { rulings: [], findings: [finding({ bucket: 'SUGGESTION', category: 'bug', line: 14 })] }), 0);
+  const parkedFinal = w.state().rounds[0].items[0].final;
+  assert.deepEqual([parkedFinal.needsHuman, parkedFinal.contradictedNearLine], [true, true]);
+  const scratch = dirname(w.repo.dir);
+  const out = join(scratch, `${w.head}-sr.json`);
+  const capture = join(scratch, `${w.head}-capture.jsonl`);
+  t.after(() => { rmSync(out, { force: true }); rmSync(capture, { force: true }); });
+  writeFileSync(out, JSON.stringify({ items: [{ id: 'R1-F1', decision: 'ACCEPT', confidence: 'high', reasoning: 'the base refuses it too', scope: 'same-on-base', effect: 'false-refusal' }] }));
+  const r = w.cli(['triage', 'second-review', '--round', '1', '--ids', 'R1-F1', '--pr', '7'], { FAKE_CODEX_OUTPUT: out, FAKE_CODEX_CAPTURE: capture });
+  assertExit(r, 0, r.stdout + r.stderr);
+  const call = JSON.parse(readFileSync(capture, 'utf8').trim());
+  assert.match(call.argv[call.argv.indexOf('--output-schema') + 1], /second-review-scoped\.schema\.json$/);
+  assert.deepEqual(r.json.forcedAccept, []);
+  assert.equal(r.json.verdicts[0].answered, 'ACCEPT');
+  assert.match(r.json.next, /R1-F1: Codex says it is real but the same on base/);
+  assert.doesNotMatch(r.json.next, /Codex dismisses it/);
+  const item = w.state().rounds[0].items[0];
+  assert.deepEqual(item.final, parkedFinal);
+  assert.deepEqual([item.secondReview.decision, item.secondReview.scope, item.secondReview.effect], ['FOLLOW-UP', 'same-on-base', 'false-refusal']);
+  const ruled = w.cli(['triage', 'claude-ruling', '--round', '1', '--id', 'R1-F1', '--decision', 'FOLLOW-UP', '--reason', 'the base has it', '--pr', '7']);
+  assertExit(ruled, 0, ruled.stdout);
+  assert.equal(ruled.json.final.decision, 'FOLLOW-UP');
 });
