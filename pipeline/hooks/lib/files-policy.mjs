@@ -8011,7 +8011,8 @@ function evaluateBashForFilesFrame(command, opts) {
       // R1-B4: a source only known at run time may be a folder with a trailing slash (an rsync call only: `cp "$f" ~/` is an everyday copy of one file)
       if (name === 'rsync' && RUN_TIME.test(s) && (/[`]|\$\(/.test(s) || RUN_TIME.test(s.slice(s.lastIndexOf('/') + 1)))) return true;
       const b = posix.basename(trimSlashes(s));
-      return b === '.' || (ds !== null && b === '..') || /^\.[^/]*[*?[]/.test(b);
+      // #1765: with dot matching (qualified) a wildcard that starts with `*`, `?` or `[` matches dot names too
+      return b === '.' || (ds !== null && b === '..') || /^\.[^/]*[*?[]/.test(b) || qualified(s).some(([w, dots]) => dots && /^[*?[]/.test(posix.basename(trimSlashes(w))));
     });
     if (name !== 'rsync') {
       return operandReadings(words, name).some((r) => {

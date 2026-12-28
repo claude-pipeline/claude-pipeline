@@ -3006,6 +3006,14 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp -r notes/*etup . && echo "(Done)"', // a D in parentheses elsewhere on the line is not this word's qualifier
     'ln -s /tmp/notes.md', 'cd .setup && ln -s /tmp/notes.md', 'cd /tmp/out && ln -sf /tmp/staging/memory-sync.sh', 'ln -s "$F"',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1765: failure caught = with dot matching on (or a zsh D qualifier) `cp -r /tmp/x/* ~/` also merges a staged dot folder into the protected one in home, but only a wildcard written with a dot was read as a merge into home
+  for (const cmd of [
+    'shopt -s dotglob; cp -r /tmp/x/* ~/', 'setopt globdots; cp -r /tmp/x/* ~/', 'cp -r /tmp/x/*(D) ~/', 'cp -r /tmp/x/*(/D) ~/', 'cp -r /tmp/x/?onf(D) ~/', 'shopt -s dotglob; rsync -a /tmp/x/* ~/',
+    'cp -r /tmp/x/.*(N) ~/',
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  for (const cmd of [
+    'cp dir/* ~/', 'cp -r dir/* ~/', 'cp /tmp/x/*(N) ~/', 'shopt -s dotglob; cp -r /tmp/x/* /tmp/out/', 'shopt -s dotglob; cp -r /tmp/x/notes* ~/',
+  ]) assert.equal(bash(cmd), 'allow', cmd);
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
   const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };
   for (const cmd of [
