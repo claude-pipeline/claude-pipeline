@@ -2578,6 +2578,108 @@ test('#1720 #1706 #1714 an rsync word bash may split makes no preview, an empty 
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
 });
 
+// cp #1755: failure caught = a merge into home read as a preview though it can be real: a quoted LIST expansion (`"a$@"`) is several words and one can be an option that takes the -n; a -n from a name that
+// is only sometimes set (`[ -n "$D" ] && N=-n`) may not be there at run time; an unquoted glob taken as an option's value vanishes when nothing matches (nullglob), and the option then takes the -n. Allow side:
+// a quoted word that stays one word, a sure -n name, a literal -n before a run-time source, a quoted or attached glob, a -n before the glob, a glob that is an operand.
+test('#1755 a quoted list expansion or a -n that is only sometimes set makes no preview of a merge into home', () => {
+  const home = (cmd, cwd) => bash(cmd, { readDir: () => null, cwd });
+  const run = (ex) => `rsync -a --exclude ${ex} -n /tmp/x/ ~/`;
+  for (const cwd of ['/repo', '/home/u']) {
+    for (const cmd of [
+      ...['"a$@"', '"a$A[@]"', '"a${@}"', '"a${@:2}"', '"a${A[@]}"', '"a${!P@}"', '"a${X:-$@}"', '"a${(f)X}"', '"a${=X}"', '"a${^X}"', '"a$=X"', '"a$^X"'].map(run),
+      '[ -n "$D" ] && N=-n; rsync -a $N /tmp/x/ ~/',
+    ]) assert.equal(home(cmd, cwd), 'deny', `${cmd} (${cwd})`);
+    for (const cmd of [
+      'N=-n; rsync -a $N /tmp/x/ ~/', run('"$P"'), run('"${P}"'), run('"a$*"'),
+      'rsync -an "/tmp/$1/" ~/', 'rsync -an "/tmp/${SRC%/}/" ~/', 'rsync -a -n "/tmp/`pwd`/" ~/',
+    ]) assert.equal(home(cmd, cwd), 'allow', `${cmd} (${cwd})`);
+    for (const cmd of [
+      ...['*.tmp', 'x?', '[ab]', '"a"*', '"$X"*'].map(run), 'P=\'*.tmp\'; rsync -a --exclude $P -n /tmp/x/ ~/', 'rsync -a -f *.rules -n /tmp/x/ ~/', 'rsync -a --frob *.tmp -n /tmp/x/ ~/',
+      'rsync -a --delete --exclude *.tmp -n /tmp/x ~/', 'rsync -a --delete --exclude *.tmp --dry-run /tmp/x ~/',
+      'rsync -a -[e] -n /tmp/x/ ~/', 'rsync -a -n* /tmp/x/ ~/', // (a glob-spelled option word can be another option, or take the -n)
+    ]) assert.equal(home(cmd, cwd), 'deny', `${cmd} (${cwd})`);
+    for (const cmd of [
+      ...['\'*.tmp\'', '"*.tmp"', '\\*.tmp', '"$D/*.tmp"'].map(run), 'rsync -a --exclude=\'*.tmp\' -n /tmp/x/ ~/', 'rsync -a --exclude=*.tmp -n /tmp/x/ ~/', 'rsync -a -n --exclude *.tmp /tmp/x/ ~/',
+      'rsync -a /tmp/*/ -n ~/', 'rsync -a --backup-dir ~/old -n /tmp/x/ ~/', 'rsync -a --delete --exclude \'*.tmp\' -n /tmp/x ~/',
+    ]) assert.equal(home(cmd, cwd), 'allow', `${cmd} (${cwd})`);
+  }
+});
+
+// cp #1744: failure caught = `rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/` from home refused because the empty option value was read as the current folder. Deny side: an empty word that is an operand, or
+// that only may be a value (the option before it is itself a value, unknown, or only known at run time), is still the current folder. An unknown option can shift every later pair, so no word after one is a sure value.
+// A value that no name follows is no destination either: the word before it still is.
+test('#1744 an empty rsync word that is surely an option value names no folder; an empty operand is still the current folder', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null) };
+  const at = (cmd, cwd) => bash(cmd, { ...fake, cwd });
+  for (const cmd of [
+    "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/", "rsync -a --delete -f '' /tmp/src/ /tmp/dst/", "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/ -v",
+    "rsync -a --delete /tmp/src/ /tmp/dst/ --out-format ''", "rsync -a --delete --log-format '' /tmp/src/ /tmp/dst/",
+    "rsync -a --delete --exclude '*.tmp' --out-format '' /tmp/src/ /tmp/dst/",
+  ]) assert.equal(at(cmd, '/home/u'), 'allow', cmd);
+  // (an earlier word the shell may change can take the option before the empty word, which is then the destination)
+  for (const word of ['-[e]', '-?', '-{e,v}', '-{e..e}', '--exclude *.tmp', '[-]e']) {
+    const cmd = `rsync -a --delete /tmp/empty/ ${word} --out-format ''`;
+    assert.equal(at(cmd, '/home/u'), 'deny', cmd);
+  }
+  for (const [cwd, setup] of [['/home/u', 'claude-memory/.setup/'], [M, '.setup/']]) {
+    for (const cmd of [
+      "rsync -a --delete /tmp/src/ ~/ --out-format ''", `rsync -a --delete /tmp/src/ ${setup} --out-format ''`, `rsync -a /tmp/memory-sync.sh ${setup} --out-format ''`,
+      "rsync -a --delete /tmp/empty/ \"\" --out-format ''",
+    ]) assert.equal(at(cmd, cwd), 'deny', `${cmd} (${cwd})`);
+    // (what lands as DEST/basename(SRC) is judged from the destination alone, which the empty value must not replace)
+    const land = "rsync -a /tmp/backup/.claude ~/ --out-format ''";
+    assert.equal(at(land, cwd), 'deny', `${land} (${cwd})`);
+  }
+  for (const o of ['--frob', '--log-format']) {
+    const cmd = `rsync -a --delete /tmp/empty/ ${o} --include --include --exclude '' --timeout 30`;
+    assert.equal(at(cmd, '/home/u'), 'deny', cmd);
+  }
+  for (const cwd of ['/home/u', M]) {
+    for (const cmd of ['rsync -a --delete /tmp/empty/ ""', "rsync -a --delete /tmp/empty/ --include --exclude ''"]) assert.equal(at(cmd, cwd), 'deny', `${cmd} (${cwd})`);
+  }
+  for (const cmd of [
+    "rsync -a --delete --include --exclude '' /tmp/x/", "rsync -a --delete --frob '' /tmp/src/ /tmp/dst/", "rsync -a --delete /tmp/empty/ $O ''",
+    "O=--exclude; [ -n \"$D\" ] && O=; rsync -a --delete /tmp/empty/ $O ''",
+  ]) assert.equal(at(cmd, '/home/u'), 'deny', cmd);
+});
+
+// cp #1745: failure caught = `rsync -an --delete --exclude "$NAME" /tmp/$NAME/ ~/` refused because NAME is also written unquoted elsewhere on the command. Deny side: the word itself is split (`""$X`, `"a"$X`, once
+// quoted and once not), and a quoted twin that is no argument (a comment, a here-string, a redirect target, an escaped blank, an env prefix, another brace group) does not make it one quoted word. An escape inside quotes
+// makes the written text differ from the argument, so such a twin does not count either. A trailing comment is no part of the command and changes nothing.
+test('#1745 a word quoted where it stands stays one word although its name is written unquoted elsewhere; a quoted twin elsewhere in the text does not count', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ ~/', 'rsync -an --delete --exclude="$NAME" /tmp/$NAME/ ~/', 'rsync -a --exclude "$NAME" -n /tmp/$NAME/ ~/', 'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ .setup/',
+    'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ .setup/ 2>&1', 'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ .setup/ > /tmp/log',
+    ...[' # preview', " # don't", ' # "one', ' # `x` (y) <<z'].map((tail) => `rsync -an --delete --exclude "$NAME" /tmp/$NAME/ ~/${tail}`),
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    'rsync -a --exclude "a\\\\"$X -n --exclude "a\\$X" /tmp/x/ ~/', 'rsync -a --exclude \'a\\\'$X -n /tmp/x/ ~/ --exclude "a\\$X"', 'rsync -a --delete --exclude "a\\\\"$X -n --exclude "a\\$X" /tmp/x/ .setup/',
+    'rsync -an --delete --exclude "$NAME" /tmp/$NAME#old/ ~/', 'rsync -an --delete --exclude "$NAME" /tmp/$NAME/ ~/ \\\n# a \\\n"$NAME"',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  const run = (ex, tail = '') => `rsync -a --exclude ${ex} -n /tmp/x/ ~/${tail}`;
+  for (const cmd of [
+    run('""$X'), run('"a"$X'), run('"$X" --exclude $X'), run('"$X" --exclude ""$X'),
+    ...[' # "$X"', ' <<< "$X"', ' > "$X"', ' 2>> "$X"', ' >| "$X"', ' &> "$X"'].map((tail) => run('""$X', tail)),
+    run('""$X --exclude x\\ "$X"'), `E="$X" ${run('E=""$X')}`, `{ ${run('""$X')} } always { : "$X" }`,
+    // (an escaped blank before `#` starts no comment)
+    'rsync -a > /tmp/l\\ #1 --exclude "a"$X -n /tmp/x/ ~/', 'V=a\\ #b rsync -a --exclude "a"$X -n /tmp/x/ ~/',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+});
+
+// cp #1754: failure caught = `rsync -a /Volumes/backup$/ -n ~/` refused: a `$` before `/` starts no expansion, but it was read as a word the shell may split, so the -n after it did not count.
+test('#1754 a $ before / is the text itself and hides no later -n; every other $ form is still only known at run time', () => {
+  const home = (cmd) => bash(cmd, { readDir: () => null });
+  for (const cmd of ['rsync -a /Volumes/backup$/ -n ~/', 'rsync -a /Volumes/backup$/x$/ --dry-run ~/']) assert.equal(home(cmd), 'allow', cmd);
+  for (const cmd of [
+    ...['a$$/', '$X$/', 'a$/$X', 'a$[1]/', 'a$=X/', 'a$~X/', 'a${X}/', 'a$(x)/'].map((w) => `rsync -a /tmp/${w} -n ~/`), 'rsync -a /Volumes/backup$/ ~/',
+  ]) assert.equal(home(cmd), 'deny', cmd);
+});
+
 // cp #1691: failure caught = `rg -F "foo $HOME/a" ~/.claude/pipeline` refused as "not a read-only command": the expanded word holds a blank, so it was read as one the shell may split, though the blank was quoted.
 test('#1691 a quoted word holding a blank and $HOME/ stays a read-only search; a split value, a set HOME, a glob or a home with a blank stays refused', () => {
   const P = '~/.claude/pipeline';
@@ -3035,6 +3137,33 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   assert.equal(bash('cp -R /tmp/backup/ .setup/', fake), 'allow', 'Linux: trailing slash');
 });
 
+// #1702: failure caught = `install -g deploy README.md .` is refused when `deploy/` holds a linked script: the value of -g was kept as a source, which invented the landing ./deploy. The value is dropped only where it
+// surely is one; a word that is, or may be, a source stays judged.
+test('#1702 the value of install -g / -o / -m is no source; a word that may be one is still judged', () => {
+  const S = '/home/u/.claude/scripts';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['job.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/job.sh` ? '/home/u/repo/deploy/job.sh' : null), cwd: '/home/u/repo' };
+  for (const cmd of [
+    'install -g deploy README.md .', 'install -m 644 -g deploy README.md .', 'install -o deploy README.md .', 'install -m deploy README.md .',
+    'install --group deploy README.md .', 'install --owner deploy --mode 644 README.md .', 'install -Dm 644 -g deploy README.md .', 'install -pg deploy README.md .',
+    'install -g deploy -t . README.md', 'install -m755 --group=staff --backup -g deploy README.md .', 'install --target-directory . -g deploy README.md', 'install -d -g deploy dir',
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    'install -g staff x/deploy .', // a real source named like the holder
+    'install README.md -g deploy .', // BSD stops at the first operand: `deploy` is a source there
+    'install -S -g deploy README.md .', 'install --suffix -g deploy README.md .', 'install --strip-program -g deploy README.md .', 'install -B -g deploy README.md .', // the option before may take `-g`
+    'install $OPTS -g deploy README.md .', 'install -t ~/repo -g deploy README.md', 'install -m$M -g deploy README.md .',
+    'install -g deploy /tmp/x/job.sh deploy/', 'install -m 644 -g deploy /tmp/x/job.sh deploy/', // the script itself is still overwritten
+    'install -g $G deploy/', // a run-time value may hold more words
+    'cp -g deploy README.md .', // cp has no -g that takes a word
+    'install -g deploy deploy/*', 'install -g deploy deploy/j*', // one wildcard operand expands to sources and a destination
+    // R1-B1 (#1770): -T in a cluster that ends in an option with a value still makes `deploy` the file to write, not a folder to write into
+    'install -T -m 644 README.md deploy', 'install -Tm 644 README.md deploy', 'install -Tg staff README.md deploy', 'install -To root README.md deploy',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // BSD install's -D and -T take a value (-D destdir, -T tags), so after one `-g` may be that value and `deploy` a source
+  for (const cmd of ['install -D -g deploy README.md .', 'install -T -g deploy README.md .', 'install -Dm 644 -g deploy README.md .']) assert.equal(bash(cmd, { ...MAC, ...fake }), 'deny', `macOS: ${cmd}`);
+  assert.equal(bash('install -m 644 -g deploy README.md .', { ...MAC, ...fake }), 'allow', 'macOS');
+});
+
 // #1667: failure caught = `cd /tmp/staging && rsync -a --delete /tmp/assets/ .`, an ordinary deploy into a staging folder, refused because the deleting rsync was judged in the folder the session started in; and, the
 // other way, reading the cd's folder where the cd is not sure (`;`, `||`, `cd -`, a folder only known at run time) would let a real deletion of the linked script's folder through.
 // #1666: failure caught = `rsync --remove-source-files /tmp/notes.txt .setup/` refused because the folder that only receives was judged as a source; and, the other way, leaving that word out where it may also be a
@@ -3110,6 +3239,37 @@ test('#1605 git mv (and git rm) of the folder of a link target is refused; git a
     'git mv notes/*.md .setup/', 'git mv notes/* .', 'git mv notes/* archive/', // a glob that cannot name the script, or lands elsewhere
     'git add .', 'git add .setup', 'git status', 'git diff -- .setup', 'git rm notes.md', 'git rm -r --cached .setup', 'git rm -r --no-cached --cached .setup', // --cached leaves the files on disk
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
+// #1709: failure caught = `git mv staging/*.sh .setup/` is refused although git without -f never overwrites an existing file. Only a whole typed line that is one plain `git mv`, with the script on disk in DEST, is let through:
+// any way to force it, a word that may become an option, another command on the line or a missing script would let the move replace (or create) the script.
+test('#1709 a plain unforced git mv of a wildcard into the folder of an existing linked script is allowed; a move that could force or create it is refused', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const script = `${M}/.setup/memory-sync.sh`;
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? script : null), cwd: M, existsSync: (p) => p === script, typedLine: true };
+  for (const cmd of [
+    'git mv staging/*.sh .setup/', 'git mv -k staging/*.sh .setup', 'git mv staging/a.sh staging/*.sh .setup/', 'git mv -v -n --verbose --dry-run -- staging/memory-* .setup/',
+    'git mv staging/*.sh ~/claude-memory/.setup/', `git mv staging/?.sh ${M}/.setup/`,
+    'git mv -- *.sh .setup/', 'git mv -k -- ?.sh .setup/', // R1-B5 (#1770): after `--` git reads every word as a path, so a leading wildcard is no option
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    'git mv -f staging/*.sh .setup/', 'git mv -kf staging/*.sh .setup/', 'git mv --force staging/*.sh .setup/', 'git mv --forc staging/*.sh .setup/', 'git mv staging/*.sh .setup/ -f',
+    'git mv $OPTS staging/*.sh .setup/', 'git mv *.sh .setup/', 'git mv ?f staging/*.sh .setup/', 'git mv "staging/$F" .setup/', // a word that may be -f
+    'git mv staging/memory-sync.sh .setup/', 'git mv staging/*.sh staging/memory-sync.sh .setup/', // a name written out stays refused
+    'git mv *.sh -- .setup/', 'git mv -f -- *.sh .setup/', 'git mv -- *.sh .setup/ && true',
+    'git mv staging/*.sh .setup/ && true', './x.sh; git mv staging/*.sh .setup/', 'git mv staging/*.sh .setup/\ntrue', 'git -C . mv staging/*.sh .setup/', // not one plain git mv alone on the line
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  const plain = 'git mv staging/*.sh .setup/';
+  assert.equal(bash(plain, { ...MAC, ...fake }), 'allow', 'macOS');
+  const alias = { ...fake, existsSync: (p) => p === script || p === `${M}/alias`, realpath: (p) => (p === `${M}/alias` ? `${M}/.setup` : p) };
+  assert.equal(bash('git mv staging/*.sh alias/', alias), 'deny', 'DEST reached through a link');
+  assert.equal(bash(plain, { ...fake, existsSync: () => false }), 'deny', 'the script is missing: the move would create it');
+  assert.equal(bash(plain, { ...fake, typedLine: false }), 'deny', 'not the typed line: a script may do more around it');
+  const two = { ...fake, readDir: (d) => (d === S ? ['memory-sync.sh', 'other.sh'] : fake.readDir(d)), readlink: (p) => (p === `${S}/other.sh` ? `${M}/.setup/other.sh` : fake.readlink(p)) };
+  assert.equal(bash(plain, two), 'deny', 'a second linked script in DEST is missing');
+  const folder = { ...fake, readDir: (d) => (d === script ? [] : fake.readDir(d)) };
+  assert.equal(bash(plain, folder), 'deny', 'the link target is a folder, not a plain file');
 });
 
 // #1715: failure caught = the list of folders a line may be in holds 32 and dropped the rest without a word, so a line with enough `cd`s (five relative ones double the list past 32)
