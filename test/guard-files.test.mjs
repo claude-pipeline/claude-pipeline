@@ -2924,6 +2924,10 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   const sparse = (link) => ({ readDir: (d) => ({ '/home/u/flat': flat, '/home/u/lib': sh })[d] ?? dirs[d] ?? null, readlink: (p) => ({ '/home/u/flat/lib': '/home/u/lib', ...link })[p] ?? fake.readlink(p) });
   assert.equal(bash('chmod +x /home/u/flat/**/*.sh', sparse({ '/home/u/lib/s250.sh': `${M}/.setup/memory-sync.sh` })), 'deny', 'the 251st match of the only walked entry');
   assert.equal(bash('chmod +x /home/u/flat/**/*.sh', sparse({})), 'allow', 'the same tree with no protected link');
+  // R5-B2: failure caught = a tar that prints members to standard output was judged as an extraction into the folder it runs in
+  for (const cmd of ['tar -xOf /tmp/package.tar README.md', 'tar xOf /tmp/package.tar README.md', 'tar -xf /tmp/package.tar --to-stdout README.md', `tar -C ${H} -xzOf /tmp/u.tgz a`]) assert.equal(bash(cmd, inHolder), 'allow', cmd);
+  // ... while an `O` inside an option's value is no option
+  for (const cmd of ['tar -xf /tmp/package.tar README.md', 'tar -xfO', 'tar -x -s/xOy/z/ -f /tmp/u.tar', 'tar -xs,a,O, -f /tmp/u.tar', 'tar -xLO -f /tmp/u.tar']) assert.equal(bash(cmd, inHolder), 'deny', cmd);
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code

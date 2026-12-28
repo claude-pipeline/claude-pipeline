@@ -4834,6 +4834,7 @@ function unpackFolders(argv) {
   const folders = [];
   let reads = args.length === 0;
   let extracts = false;
+  let prints = false; // (tar `-O`: the members go to standard output and no file is written, as with `unzip -p`)
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--') break;
@@ -4845,6 +4846,7 @@ function unpackFolders(argv) {
         const v = eq < 0 ? args[++i] : a.slice(eq + 1);
         if (v !== undefined) folders.push(v);
       } else if (flag === 'extract' || flag === 'get') extracts = true;
+      else if (flag === 'to-stdout') prints = true;
       else if (TAR_ONLY_READS.has(flag)) reads = true;
       continue;
     }
@@ -4860,10 +4862,11 @@ function unpackFolders(argv) {
         if (!bundle) break; // (the rest of the cluster was the value)
       } else if (readLetters.includes(ch)) reads = true;
       else if (ch === 'x' && !unzip) extracts = true;
+      else if (ch === 'O' && !unzip && (bundle || !/[sWL]/.test(a.slice(1, k)))) prints = true; // (after `s`, `W` or `L`, which take a value in bsdtar or GNU tar, it may be part of that value)
     }
     i += taken;
   }
-  return reads && !extracts ? null : folders;
+  return prints || (reads && !extracts) ? null : folders;
 }
 
 // ---- prose flags -------------------------------------------------------------------------------------
