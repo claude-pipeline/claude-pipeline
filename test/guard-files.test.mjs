@@ -3206,7 +3206,15 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   ]) assert.equal(bash(cmd), 'deny', cmd);
   for (const cmd of [
     'cp dir/* ~/', 'cp -r dir/* ~/', 'cp /tmp/x/*(N) ~/', 'shopt -s dotglob; cp -r /tmp/x/* /tmp/out/', 'shopt -s dotglob; cp -r /tmp/x/notes* ~/',
+    // #1810: failure caught = a command that switches dot matching OFF was read as switching it on, so an everyday copy into home was refused
+    'shopt -u dotglob; cp -r /tmp/x/* ~/', 'unsetopt globdots && cp -r /tmp/x/* ~/', 'cd /tmp\nsetopt no_glob_dots\ncp -r /tmp/x/* ~/',
   ]) assert.equal(bash(cmd), 'allow', cmd);
+  // #1810: failure caught = blanking the disable hid dot matching that another word switches on, or a "disable" whose words are really the arguments of an enable
+  for (const cmd of [
+    'shopt -u dotglob; shopt -s dotglob; cp -r /tmp/x/* ~/', 'shopt -s dotglob; shopt -u dotglob; cp -r /tmp/x/* ~/', 'shopt -$X dotglob; cp -r /tmp/x/* ~/', 'shopt -u -s dotglob; cp -r /tmp/x/* ~/',
+    'shopt -s \\\nshopt -u dotglob; cp -r /tmp/x/* ~/', 'shopt -s x >&shopt -u dotglob; cp -r /tmp/x/* ~/', 'v=";shopt -u dotglob;"; shopt -s ${v:10:7}; cp -r /tmp/x/* ~/',
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  assert.equal(bash('shopt -u dotglob; cp -r /tmp/x/* ~/', { env: { BASHOPTS: 'dotglob' } }), 'deny', 'BASHOPTS still counts as on');
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
   const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };
   for (const cmd of [

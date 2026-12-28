@@ -2885,6 +2885,18 @@ function quoteSpans(s) {
   }
   return spans;
 }
+// #1810: a command that surely switches dot matching OFF is no mention of the option, so it is blanked before the line is searched for one. Only a whole, literal simple command: at the line's start or after `;`, `&`
+// or a newline (none escaped or part of a redirect), ending at one of those or at the end of the line, outside quotes (and never on a line with a heredoc). Every other mention still counts as on: no order or scope is read.
+const DOT_OFF = /(^|(?<![\\<>])[;&\n])[ \t]*(?:shopt[ \t]+-u[ \t]+dotglob|unsetopt[ \t]+(?:glob_?dots|dotglob)|setopt[ \t]+no_?glob_?dots)(?=[ \t]*(?:[;&\n]|$))/g;
+function withoutDotOff(raw) {
+  const spans = raw.includes('<<') ? null : quoteSpans(raw);
+  if (!spans) return raw;
+  let k = 0; // (the matches and the spans are both in order: one pass over each)
+  return raw.replace(DOT_OFF, (all, sep, at) => {
+    while (k < spans.length && spans[k][1] < at) k++;
+    return k < spans.length && spans[k][0] < at ? all : sep;
+  });
+}
 function maskQuotedLet(raw, cmds, ctx) {
   if (raw.search(QUOTED_WORD) < 0 || /<<|[<>]\(/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
   const spans = quoteSpans(raw);
@@ -7008,8 +7020,9 @@ function evaluateBashForFilesFrame(command, opts) {
   if (ctx.admin) return allow();
   const raw = typeof command === 'string' ? command : '';
   if (!raw.trim()) return allow();
-  ctx.dotGlob = DOT_GLOB.test(raw) || DOT_GLOB.test(String(ctx.env.BASHOPTS ?? '')); // (makeMatchers: may a wildcard match the .review folder)
-  ctx.dotOption = DOT_OPTION.test(raw) || DOT_OPTION.test(String(ctx.env.BASHOPTS ?? '')); // (#1736: without a qualifier elsewhere on the line, for landsOnTarget)
+  const dotText = withoutDotOff(raw); // (#1810)
+  ctx.dotGlob = DOT_GLOB.test(dotText) || DOT_GLOB.test(String(ctx.env.BASHOPTS ?? '')); // (makeMatchers: may a wildcard match the .review folder)
+  ctx.dotOption = DOT_OPTION.test(dotText) || DOT_OPTION.test(String(ctx.env.BASHOPTS ?? '')); // (#1736: without a qualifier elsewhere on the line, for landsOnTarget)
   ctx.cdpath = opts._cdpath === true || Boolean(ctx.env.CDPATH) || mentionsCdpath(raw); // (R19: CDPATH in the hook's environment, in a parent's text, or on this line: a plain `cd NAME` may lead anywhere)
   opts = { ...opts, _cdpath: ctx.cdpath }; // (a script, a -c text or a file this frame runs inherits it)
   // the words a `${X:=w}` on the line (or the line this text came from) may have assigned: a later $X may be any of them
