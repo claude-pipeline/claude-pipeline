@@ -1870,13 +1870,15 @@ function makeMatchers(ctx) {
   // #1743: a wildcard may itself match a link (`lin*/.setup/x`, `scrip?-link`), so each entry on disk that a wildcard segment matches is read as the exact path would be. `raw` is absolute and NOT
   // normalised: `..` after a matched link is the physical parent. -> [reading, viaLink] for the readings that went through a link (they differ from the lexical path) or through a wildcard that matched `.` / `..` on the way
   // (`viaLink` false: judged as the folder spelled out; a `..` matched as the LAST name counts only for a word written `into`, a copy or move destination), or null past a cap / for an unreadable pattern
-  // (the caller fails closed). Caps as hitReviewGlob, except inside a `**` descent: past MAX_DEEP_GLOB entries it stops and what it collected is judged, so a link further on than that may not be seen (see `below`).
+  // (the caller fails closed). Caps as hitReviewGlob, except inside a `**` descent: there an allowance that runs out stops the walk and what it collected is judged, so a link further on than that may not be seen (see `below`).
   // `**` is read as `*` (that first listing keeps the cap) and as any depth of folders (below). Residuals: a link met by `**` itself is matched as by `*` but not descended (bash globstar and zsh `**` do not
   // follow it; zsh `***` does, and is refused); a dot folder is descended only when the line can switch dot matching on; a `..` written after a wildcard is applied only along entries that exist; below a folder
   // that cannot be listed only a written name next is followed; zsh forms globToRe does not
   // model (`(a|b)`, a qualifier before the last name).
   const MAX_LINK_GLOB = 4000;
   const MAX_DEEP_GLOB = 8000;
+  const MAX_FIRST_GLOB = 100000; // (shared evenly between the first-level entries of a `**`, so a wide folder of big ones stays well inside the guard's time budget)
+  const MIN_FIRST_GLOB = 250; // (... and no first-level entry gets less than this)
   const linkGlobMemo = new Map();
   const listings = new Map(); // (a folder is listed once: a descent's walk into it, and each further `**` word of the command, ask again)
   const linkGlobReadings = (raw, into) => {
@@ -1893,11 +1895,12 @@ function makeMatchers(ctx) {
     const listed = (p) => { checkDeadline(ctx.budget); if (!listings.has(p)) listings.set(p, ctx.linkReadDir(p)); return listings.get(p); };
     const isLink = (p) => { checkDeadline(ctx.budget); try { const l = ctx.api.readlink(p); return typeof l === 'string' && l !== ''; } catch { return false; } };
     // `**`: the rest is judged in every folder reached through real folders only. A queue, so the depth of the tree is no recursion depth and the nearest levels are looked at first. In each folder the links are
-    // judged first, then the real folders, the smallest listing first, so one large folder is reached last. The descent has its own allowance (every entry sorted or matched, so a big tree costs bounded time);
-    // past it the descent stops and what it collected is judged: a checkout with node_modules is no reason to refuse. Past it, exactly this is still done:
-    //   - the first level (the folder `**` starts in, at most MAX_LINK_GLOB entries) is finished: every link there is judged as what it leads to followed by the rest of the word, and the rest is followed into every real folder there;
-    //   - deeper, only the entries already sorted in the folder where it ran out are judged that way, and no further folder is opened;
-    //   - anywhere, what a later wildcard matches is no longer looked at one by one (only the word with that wildcard kept is judged): a link among those matches, a linked file included, is not seen.
+    // judged first, then the real folders, the smallest listing first: below the first level that decides what the shared allowance reaches, at the first level only the order of the descent.
+    // Each first-level entry (of the folder `**` starts in, at most MAX_LINK_GLOB of them), link or real folder, has an allowance of its own for the rest of the word, which no sibling can use up: MAX_DEEP_GLOB
+    // entries, less where there are many siblings (MAX_FIRST_GLOB / their number, never under MIN_FIRST_GLOB). Everything deeper shares one allowance of MAX_DEEP_GLOB entries sorted or matched (sorting the
+    // first level counts against it, the first-level walks do not). Running out stops and judges what was collected: a checkout with node_modules is no reason to refuse. NOT checked then:
+    //   - within one first-level entry, what a wildcard of the rest matches past that entry's allowance (only the word with the wildcard kept is judged): a link there, a linked file included, is not seen;
+    //   - deeper, the same for what is past the shared allowance; in the folder where it ran out only the entries already sorted are judged, and no further folder is opened.
     const below = (top, topLex, topNames, after, depth, dotted) => {
       const queue = [[top, topLex, topNames]];
       // a failed listing is a plain file, or a folder that may be entered but not listed (search permission only): a name written out next is still reached in the latter
@@ -1909,6 +1912,7 @@ function makeMatchers(ctx) {
         if (!first && deepWork > MAX_DEEP_GLOB) break;
         const [dir, text, names] = queue[q];
         if (!Array.isArray(names)) return true;
+        const own = first ? Math.max(MIN_FIRST_GLOB, Math.min(MAX_DEEP_GLOB, Math.floor(MAX_FIRST_GLOB / names.length))) : 0;
         const links = []; // [name, path]
         const folders = []; // [name, path, listing (null: cannot be listed, but holds the next written name)]
         for (const e of names) {
@@ -1921,7 +1925,11 @@ function makeMatchers(ctx) {
         folders.sort((a, b) => (a[2]?.length ?? 0) - (b[2]?.length ?? 0));
         for (const [e, child, inside] of [...links, ...folders]) {
           if (inside !== undefined) realMemoPath.set(child, child); // (an entry of a real folder that is no link is where it says: no lookup per folder)
-          if (walk(child, P.join(text, e), after, depth + 1, dotted)) return true;
+          const shared = deepWork;
+          if (first) deepWork = MAX_DEEP_GLOB - own; // (R4-B1: `own` entries for this walk, whatever its siblings held)
+          const giveUp = walk(child, P.join(text, e), after, depth + 1, dotted);
+          if (first) deepWork = shared; // (nor does it eat into the allowance of the descent below)
+          if (giveUp) return true;
           if (inside !== undefined && inside !== null && (ctx.dotGlob === true || !e.startsWith('.'))) queue.push([child, P.join(text, e), inside]);
         }
       }

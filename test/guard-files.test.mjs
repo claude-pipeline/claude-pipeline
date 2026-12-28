@@ -2881,8 +2881,18 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
     assert.equal(bash(cmd, beside('team', full, second)), 'deny', cmd);
     assert.equal(bash(cmd, beside('team', full, {})), 'allow', `${cmd}: the same tree with no link`);
   }
+  // R4-B1: failure caught = a first-level entry with very many matches (a link to a large folder) used up the one `**` allowance before the `*.sh` walk into a sibling, so a linked file there was never looked at
+  const job = { '/home/u/proj/scripts/job.sh': `${M}/.setup/memory-sync.sh` };
+  const lots = Array.from({ length: 8001 }, (_, i) => `f${i}.sh`);
+  for (const order of [['scripts', 'vendor'], ['vendor', 'scripts']]) {
+    for (const [why, at, vendor] of [['a link to a large folder', '/home/u/elsewhere', { '/home/u/proj/vendor': '/home/u/elsewhere' }], ['a large real folder', '/home/u/proj/vendor', {}]]) {
+      const proj = (link) => ({ readDir: (d) => ({ '/home/u/proj': order, '/home/u/proj/scripts': ['job.sh'], [at]: lots })[d] ?? dirs[d] ?? null, readlink: (p) => link[p] ?? vendor[p] ?? fake.readlink(p) });
+      assert.equal(bash('chmod +x /home/u/proj/**/*.sh', proj(job)), 'deny', `${why}: ${order}`);
+      assert.equal(bash('chmod +x /home/u/proj/**/*.sh', proj({})), 'allow', `${why}: ${order}: the same tree with no protected link`);
+    }
+  }
   // security scan: the same last-name `..` when the destination is the folder that HOLDS a link target: the copy writes into it, over the script
-  const sub = { ...fake, readDir: (d) => (d === `${M}/.setup/sub` ? [] : dirs[d] ?? null) };
+  const sub ={ ...fake, readDir: (d) => (d === `${M}/.setup/sub` ? [] : dirs[d] ?? null) };
   for (const cmd of [
     `cp -a /tmp/x/. ${M}/.setup/sub/.?`, `cp /tmp/backup/* ${M}/.setup/sub/.?`, `rsync -a /tmp/x/ ${M}/.setup/sub/.?`,
     `rsync -a --delete /tmp/empty/ ${M}/.setup/sub/.?`, `mv /tmp/backup/* ${M}/.setup/sub/.?`,
