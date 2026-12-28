@@ -3334,7 +3334,7 @@ test("#1796 git rm and git mv read their paths in the work tree the repository's
   check('config words', meta, [`git config core.worktree ${M}; ${rm}`, `git config core.worktree ${M} --get; ${rm}`, `git config --type path core.worktree ${M}; ${rm}`, `git config set core.worktree ${M}; ${rm}`, `git config "$K" ${M}; ${rm}`],
     [`git config core.worktree && ${rm}`, `git config --get core.worktree; ${rm}`, `git config --unset core.worktree; ${rm}`, `git config user.name x; ${rm}`]);
   // a sure preview is not read in the trees only this reading adds
-  check('preview', own(tree(M)), ['git rm -n --no-dry-run -r .setup', rm, 'git rm -r "$F" .setup', `git --work-tree=${M} rm -n -r .setup`], ['git rm -n -r .setup', 'git rm -rn .setup', 'git mv --dry-run .setup x', 'git -C "$X" status']);
+  check('preview', own(tree(M)), ['git rm -n --no-dry-run -r .setup', rm, 'git rm -r "$F" .setup', `git --work-tree=${M} rm -n -r .setup`, 'git -C "$X" rm -n -r .setup'], ['git rm -n -r .setup', 'git rm -rn .setup', 'git mv --dry-run .setup x', 'git -C "$X" status']);
   // a long run of blanks in the value is judged at once (one warm-up call first)
   bash(rm, own(tree(M)));
   const blanks = own(tree(`${' '.repeat(200000)}x\\`));
