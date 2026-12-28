@@ -74,12 +74,20 @@ export const CASES = [
 // The scratch hook: writes the session's transcript location (from its own hook input) to SPIKE_WHERE, and answers AskUserQuestion per SPIKE_MODE
 // (answer = PreToolUse allow + updatedInput.answers; askfill = PreToolUse ask + updatedInput.answers; fill = PreToolUse updatedInput.answers and no permissionDecision;
 // permreq = PermissionRequest allow + updatedInput.answers). The prefilled answer is PREFILL_LABEL, an option no case's keys select.
+// (#594) Before it answers, it appends to SPIKE_INPUTS the SHAPE of what it was handed, one line per AskUserQuestion event ({ event, input }): key names, and each value replaced by its type name
+// (a list by its distinct element shapes; a key that is the question's text by <question>, any other that is not a plain identifier by ?). So the record shows what a hook really receives and holds no value.
 export const HOOK = `import fs from 'node:fs';
 const input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}');
 const ev = input.hook_event_name;
 const mode = process.env.SPIKE_MODE;
 if (typeof input.transcript_path === 'string' && process.env.SPIKE_WHERE) fs.writeFileSync(process.env.SPIKE_WHERE, input.transcript_path);
 if (input.tool_name === 'AskUserQuestion') {
+  try {
+    const asked = (input.tool_input?.questions ?? []).map((x) => x?.question);
+    const key = (k) => (asked.includes(k) ? '<question>' : /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(k) ? k : '?');
+    const shape = (v) => (v === null ? 'null' : Array.isArray(v) ? [...new Map(v.map(shape).map((s) => [JSON.stringify(s), s])).values()] : typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [key(k), shape(x)])) : typeof v);
+    if (process.env.SPIKE_INPUTS) fs.appendFileSync(process.env.SPIKE_INPUTS, JSON.stringify({ event: ev, input: shape(input) }) + '\\n');
+  } catch { /* a record that cannot be written never changes the answer below */ }
   const q = input.tool_input.questions[0];
   const filled = { ...input.tool_input, answers: { [q.question]: ${JSON.stringify(PREFILL_LABEL)} } };
   if (ev === 'PreToolUse' && mode === 'answer') process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: 'spike', updatedInput: filled } }));
@@ -242,11 +250,13 @@ async function runCase(c, { claude, scratch }) {
   const cwd = realpathSync(proj);
   const tty = join(scratch, `${c.name}.tty`);
   const where = join(scratch, `${c.name}.where`); // the scratch hook writes the session's transcript location here
+  const inputsFile = join(scratch, `${c.name}.inputs`); // and the shape of each hook input here (read after the session has quit)
+  const spikeEnv = { SPIKE_MODE: c.mode, SPIKE_WHERE: where, SPIKE_INPUTS: inputsFile };
   const transcript = () => (existsSync(where) ? readFileSync(where, 'utf8').trim() : null);
   const claudeArgs = ['--model', 'haiku', '--setting-sources', 'project', '--settings', join(scratch, 'settings.json'), '--session-id', sid, c.prompt];
   if (c.headless) {
     // `claude -p`: no terminal, nobody to click. The case passes only if the run ends by itself with exit 0 and AskUserQuestion was never called (headlessVerdict).
-    const env = { ...process.env, SPIKE_MODE: c.mode, SPIKE_WHERE: where };
+    const env = { ...process.env, ...spikeEnv };
     const run = await new Promise((resolve) => {
       const p = spawn(claude, ['-p', ...claudeArgs], { cwd, env, stdio: 'ignore' });
       let timedOut = false;
@@ -254,13 +264,13 @@ async function runCase(c, { claude, scratch }) {
       p.on('error', (e) => { clearTimeout(t); resolve({ code: null, signal: null, timedOut, error: e.message }); });
       p.on('exit', (code, signal) => { clearTimeout(t); resolve({ code, signal, timedOut }); });
     });
-    return { sid, headless: true, ...run, called: Boolean(transcript()), transcript: transcript() ?? `(no AskUserQuestion call: session ${sid})`, fixture: transcript() ? trim(readJsonl(transcript()), cwd) : null };
+    return { sid, headless: true, ...run, called: Boolean(transcript()), inputs: readJsonl(inputsFile), transcript: transcript() ?? `(no AskUserQuestion call: session ${sid})`, fixture: transcript() ? trim(readJsonl(transcript()), cwd) : null };
   }
   const quote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
   const [cmd, args] = platform() === 'linux'
     ? ['script', ['-q', '-c', [claude, ...claudeArgs].map(quote).join(' '), tty]]
     : ['/usr/bin/script', ['-q', tty, claude, ...claudeArgs]];
-  const env = { ...process.env, SPIKE_MODE: c.mode, SPIKE_WHERE: where, COLUMNS: '80', LINES: '40' };
+  const env = { ...process.env, ...spikeEnv, COLUMNS: '80', LINES: '40' };
   // `script` needs a stdin it can tcgetattr: a plain pipe works, a socket does not (Node's own stdio pipe is a socket pair, and on macOS so is a
   // named pipe). So the keys go into a named pipe that `cat` copies into a shell pipe. Opened read-write first so neither open blocks.
   const fifo = join(scratch, `${c.name}.keys`);
@@ -308,7 +318,7 @@ async function runCase(c, { claude, scratch }) {
   closeSync(rfd);
   await sleep(1000);
   if (!exited) { try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already gone */ } }
-  return { sid, sent, transcript: transcript() ?? `(no hook call: session ${sid})`, fixture: answered() };
+  return { sid, sent, inputs: readJsonl(inputsFile), transcript: transcript() ?? `(no hook call: session ${sid})`, fixture: answered() };
 }
 
 async function main() {
@@ -324,7 +334,8 @@ async function main() {
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'click-spike-')));
   writeFileSync(join(scratch, 'hook.mjs'), HOOK);
   const hook = { type: 'command', command: `node ${JSON.stringify(join(scratch, 'hook.mjs'))}` };
-  writeFileSync(join(scratch, 'settings.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [hook] }], PermissionRequest: [{ matcher: 'AskUserQuestion', hooks: [hook] }] } }));
+  const onAsk = [{ matcher: 'AskUserQuestion', hooks: [hook] }];
+  writeFileSync(join(scratch, 'settings.json'), JSON.stringify({ hooks: { PreToolUse: onAsk, PermissionRequest: onAsk, PostToolUse: onAsk } }));
   const { cases, unknown } = selectCases(opt.only);
   if (unknown.length > 0) { console.error(`unknown case(s) in --only: ${unknown.join(', ')} (cases: ${CASES.map((c) => c.name).join(', ')})`); process.exit(2); }
   console.log(`build ${build}: recording ${cases.length} case(s) into ${out} (scratch ${scratch})`);

@@ -166,6 +166,42 @@ test('R1-F1/F3: the scratch hook prefills the non-navigable label; mode fill ret
   assert.equal(run('none', 'PreToolUse'), null);
 });
 
+// one run of the scratch hook with the input a PostToolUse event carries
+function runHook(input, env) {
+  const file = join(mkdtempSync(join(tmpdir(), 'spike-hook-')), 'hook.mjs');
+  writeFileSync(file, HOOK);
+  const r = spawnSync(process.execPath, [file], { input: JSON.stringify(input), env: { ...process.env, ...env }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+}
+
+test('#594: the hook records the shape of its input and no value of it (the record is committed: a home path, session id or answer must not reach it)', () => {
+  const question = 'Spike ask-0123456789ab: merge #1?';
+  const secrets = ['/Users/someone/.claude/projects/p/t.jsonl', '0f9e8d7c-1111-2222-3333-444455556666', 'my own free text answer', question, 'a label value', '31337'];
+  const input = {
+    hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion', transcript_path: secrets[0], session_id: secrets[1], 'not a plain key /Users/someone': true,
+    tool_input: { questions: [{ question, options: [{ label: secrets[4] }, { label: 'other' }] }], answers: { [question]: secrets[2] }, annotations: {} },
+    tool_response: { durationMs: 31337, interrupted: false, extra: null },
+  };
+  const inputs = join(mkdtempSync(join(tmpdir(), 'spike-inputs-')), 'case.inputs');
+  runHook(input, { SPIKE_MODE: 'none', SPIKE_INPUTS: inputs });
+  runHook({ ...input, hook_event_name: 'PreToolUse' }, { SPIKE_MODE: 'none', SPIKE_INPUTS: inputs });
+  const text = readFileSync(inputs, 'utf8');
+  for (const secret of secrets) assert.ok(!text.includes(secret), `the record holds ${secret}`);
+  const lines = text.trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((l) => l.event), ['PostToolUse', 'PreToolUse'], 'one line per event');
+  assert.deepEqual(lines[0].input.tool_input, { questions: [{ question: 'string', options: [{ label: 'string' }] }], answers: { '<question>': 'string' }, annotations: {} });
+  assert.deepEqual(lines[0].input.tool_response, { durationMs: 'number', interrupted: 'boolean', extra: 'null' });
+  assert.equal(lines[0].input['?'], 'boolean');
+});
+
+test('#594: a record that cannot be written leaves the hook\'s answer as it was', () => {
+  const input = { hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: 'Q?' }] } };
+  const answer = runHook(input, { SPIKE_MODE: 'answer', SPIKE_INPUTS: '' });
+  assert.ok(answer.includes('permissionDecision'));
+  assert.equal(runHook(input, { SPIKE_MODE: 'answer', SPIKE_INPUTS: tmpdir() }), answer, 'SPIKE_INPUTS is a folder: the append throws');
+});
+
 test('R1-F3: the matrix has the PreToolUse updatedInput-only case, expected waits, recorded on 2.1.323', () => {
   const c = byName('pretooluse-fill-no-decision');
   assert.ok(c);
