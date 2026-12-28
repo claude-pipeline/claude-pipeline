@@ -3812,7 +3812,7 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
     if (name === 'rg' && args.some((a) => a === '--pre' || a.startsWith('--pre='))) return false;
     return !(['less', 'more', 'bat', 'rg'].includes(name) && toolEnvTouched(cmd, ctx, GIT_TOOL_ENV));
   }
-  if (name === 'pwd') return ctx.plainPwd === true && !cmd.depth && !ctx.shadowed?.has(cmd) && argv.slice(1).every((a) => /^-[LP]+$/.test(a)); // (#1791: see plainPwd)
+  if (name === 'pwd') return argv[0] === 'pwd' && ctx.plainPwd === true &&!cmd.depth && !ctx.shadowed?.has(cmd) && argv.slice(1).every((a) => /^-[LP]+$/.test(a)); // (#1791: see plainPwd)
   if (name === 'find') return !args.some((a) => FIND_UNSAFE.test(a));
   if (name === 'git') return gitReadOnly(args) && !toolEnvTouched(cmd, ctx, GIT_TOOL_ENV);
   if (name === 'gh') return ghReadOnly(args, cmd, ctx);
@@ -8037,10 +8037,10 @@ function evaluateBashForFilesFrame(command, opts) {
     if (e.split(/\s+/).some((p) => /^-[^-tS]*[rRa]/.test(p) || /^--(?:rec|ar)/.test(p))) return true;
     return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (/\$\{?\*|\[\*\]/.test(w) && starUnquoted(c)) || (!c.quotedWords?.has(w) && !pathLike(e)))));
   });
-  // #1792: a command whose own folder is only known at run time (`git -C "$X"`, `env -C "$X"`, `sudo -D "$X"`) may stand in any folder above one that holds a link target: those are read too (each list is built once, when first needed)
+  // #1792: a command whose own folder is only known at run time (`git -C "$X"`, `env -C "$X"`, `sudo -D "$X"`) may stand in a folder that holds a link target, or in any folder above one: those are read too (each list is built once, when first needed)
   const foldersAbove = (paths) => { const out = new Set(); for (const p of paths) for (let d = posix.dirname(p); !out.has(d); d = posix.dirname(d)) out.add(d); return [...out]; };
   let aboveHolders = null;
-  const holderParents = () => (aboveHolders ??= foldersAbove(ctx.holders));
+  const holderParents = () => (aboveHolders ??= unique([...ctx.holders, ...foldersAbove(ctx.holders)]));
   const holderDirs = (c, known = null) => { const { ds, unknown } = dirsOf(c); return unknown ? unique([...(known ?? ds), ...holderParents()]) : (known ?? ds); };
   const landsInHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
@@ -8169,12 +8169,26 @@ function evaluateBashForFilesFrame(command, opts) {
     const from = holderDirs(c, dirs);
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, from, 'holder'));
   };
-  // #1792: under a wrapper folder only known at run time (`env -C "$X" rm -rf pipeline`), what rm / mv removes and cp / install / mv / ln writes is also read from the folders above the protected roots
+  // #1792: under a wrapper folder only known at run time (`env -C "$X" rm -rf pipeline`), what rm / mv removes and cp / install / mv / ln / rsync writes is also read from the folders above the protected roots
+  // (rsync by its own reading of its operands: the destination, and every operand when it deletes or may; a sure preview writes nothing)
   // (git's own `-C` is no wrapper; a folder that is itself protected is left out, or any new name below it would count)
   let aboveRoots = null;
   const hitsFromAbove = (c, name) => {
-    if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln'].includes(name) || !dirsOf(c).unknown) return false;
+    if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln', 'rsync'].includes(name) || !dirsOf(c).unknown) return false;
     const from = (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
+    if (name === 'rsync') {
+      if (rsyncDryRun(c)) return false;
+      const f = rsyncFlags(c.argv, ctx, c.raw);
+      return [true, false].some((split) => {
+        const { pos, maybe } = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
+        if (f.del || f.rm || f.unknown) return pos.some((w) => m.pathHit(w, from));
+        for (let i = pos.length - 1; i >= 1; i--) {
+          if (m.pathHit(pos[i], from, false)) return true;
+          if (!maybe.has(i)) break;
+        }
+        return false;
+      });
+    }
     const dest = name === 'mv' ? onlyDest(wordsOf(c), name) : undefined;
     const removed = ['rm', 'rmdir', 'mv'].includes(name) ? operandsOf(c).filter((w) => w !== dest) : [];
     const written = name === 'rm' || name === 'rmdir' ? [] : destsOf(wordsOf(c), name);
