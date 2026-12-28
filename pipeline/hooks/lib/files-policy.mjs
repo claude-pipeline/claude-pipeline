@@ -2786,8 +2786,8 @@ function arithView(line, cmds, ctx) {
 }
 // #359 PR B: the arithmetic gate reads a view of the line in which `((`, the let / integer words and the numeric operator words are hidden (same length) ONLY inside text proven to be data: JavaScript in a quoted heredoc or `node -e`, a
 // pipeline, `gh` or `jq` argument, a search pattern. All of it is needed: a complete parse, nothing shadowed, EVERY command at every depth running no text as shell (noShellText), literal text with a proven owner (a quoted heredoc body outside every substitution, or a
-// whole-word literal quote in a command tiled onto the line) and a consumer that only reads it. Any doubt hides nothing. `$((`, `$[` and a lone `_` stay visible everywhere. Text that is part of a `git` command (`-m`, `-F -`, a
-// `"$(cat <<'E' … )"` message) is never hidden, on purpose: those keep the refusal.
+// whole-word literal quote in a command tiled onto the line) and a consumer that only reads it. Any doubt hides nothing. `$((`, `$[` and a lone `_` stay visible everywhere. Of a `git` command only the quoted messages of the
+// plain commit (PLAIN_COMMIT) are hidden; every other form (`-F -`, a `"$(cat <<'E' … )"` message, any other option) keeps the refusal, on purpose. A body read inside a substitution is hidden only as ASSIGNED_CAT.
 const DATA_FILE = /\.(?:[cm]?[jt]sx?|py|md|txt|sql|css|html|jsonl?|csv|patch|diff|log)$/i; // (no extensionless name, no .sh: nothing a shell runs)
 const PACKAGE_JSON = /(?:^|[/\\])package\.json$/i; // (npm runs its scripts in a shell)
 const SPAWNS = /child_process|execSync|execFile|spawn|subprocess|popen|\bos\.exec|\bpty\b|\bsystem\b/i;
@@ -2837,6 +2837,12 @@ const ASSIGNING_EXPANSION = /\$\{[($]|\$\{(?:[^}={\n]{0,200}[={]|[^}={\n]{200})/
 // The word after a pipe
 const PIPED_TO = /\s*([^\s;&|<>()]*)/y;
 const PROGRAM_SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
+// The plain commit, matched against a command's whole text: `git [-C PATH] commit`, the listed flags and quoted messages (at least one), nothing else. A message is single-quoted, or double-quoted with no `$`, backtick or backslash. Linear: each word begins with a blank and `-`, a quote ends at its next quote.
+const COMMIT_FLAG = /(?:-[qasn]+|--(?:quiet|all|signoff|no-verify|amend|no-edit|allow-empty))/.source;
+const COMMIT_MESSAGE = /(?:-[qasn]*m|--message)[ \t]+(?:'[^']*'|"[^"$`\\]*")/.source;
+const PLAIN_COMMIT = new RegExp(`^(?:(?:then|do|else)\\s+)?git(?:[ \\t]+-C[ \\t]+~?[\\w./-]+)?[ \\t]+commit(?:[ \\t]+${COMMIT_FLAG})*[ \\t]+${COMMIT_MESSAGE}(?:[ \\t]+(?:${COMMIT_FLAG}|${COMMIT_MESSAGE}))*$`);
+// The one command that may read a hidden body inside a substitution, tested on its text with the body cut out: nothing but an assignment whose whole value it is
+const ASSIGNED_CAT = /^([A-Za-z_]\w*)="\$\(cat <<'([A-Za-z_]\w*)'\n\n?\2\n[ \t]*\)"$/;
 // Names whose value makes a program run or load something, or steers the shell itself (with PROGRAM_ENV and EDITOR_ENV)
 const LOADER_ENV = /^(?:BASH_ENV|ENV|ZDOTDIR|SHELL|SHELLOPTS|BASHOPTS|IFS|PATH|path|FPATH|fpath|CDPATH|cdpath|MODULE_PATH|module_path|HOME|XDG_\w*|PROMPT_COMMAND|PS4|NULLCMD|READNULLCMD|TMPPREFIX|BROWSER|LESSOPEN|LESSCLOSE|PERL5\w*|RUBY\w*|JAVA_TOOL_OPTIONS|RIPGREP_\w*|(?:npm_|NPM_|PYTHON|NODE_|GIT_|GH_|LD_|DYLD_)\w*|\w*(?:PAGER|EDITOR|VISUAL))$/;
 // a name the line may set without changing what a later program runs: not exported to begin with, and none of the names above
@@ -2893,7 +2899,7 @@ const programArg = (c) => { // 2: the inline program is argv[2]; 0: the program 
 const pipelineCall = (c, ctx) => c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx);
 const runsProgram = (c, ctx) => (pipelineCall(c, ctx) ? c.argv.includes('--') : /^(?:node|npm|npx|python3?|vitest|tsc|eslint)$/.test(bareName(c.argv[0] ?? '')));
 // A positive list: an unknown program, a shell, eval, source, `.`, trap, xargs, env, sudo, cp, mv, ln, chmod, tee or a run-time command word is not on it. Wider than evaluatesNoText (any depth; node, git, npm), which masks unquoted words too.
-const noShellText = (c, ctx) => {
+const noShellText = (c, ctx, commits) => {
   const prefixed = Object.keys(c.env ?? {});
   if (c.argv.length === 0) return (c.redirects ?? []).length === 0 && prefixed.every((k) => quietName(k, ctx)); // (a bare `< file` runs zsh's READNULLCMD)
   if (prefixed.length) return false; // (`EDITOR='sh f' git commit`, `BASH_ENV=f npm test`: a prefix can name a program, whatever its name)
@@ -2921,7 +2927,7 @@ const noShellText = (c, ctx) => {
   if (name === 'npx' && JS_TOOLS.has(c.argv[1])) return !jsToolWrites(c.argv[1], c.argv.slice(2));
   if (name === 'npm' && ((c.argv[1] === 'run' && c.argv.length === 3 && /^[\w:-]+$/.test(c.argv[2])) || (c.argv.length === 2 && ['test', 'ci'].includes(c.argv[1])))) return true;
   if (name === 'node' && ['--check', '--test'].includes(c.argv[1]) && c.argv.slice(2).every((w) => !w.startsWith('-') || /^--test-(?:name-pattern|reporter)=/.test(w))) return true;
-  if (name === 'git' && gitOpensOrWrites(c)) return false;
+  if (name === 'git' && !commits?.has(c) && gitOpensOrWrites(c)) return false; // (a plain commit's message words are not options; maskData reads one after all when it is not hidden)
   if (name === 'git' && GIT_PLAIN.has(gitSub(c.argv))) return true;
   const tool = baseOf(c.argv[0]);
   if (tool === 'xxd' || tool === 'openssl' || /^python3?$/.test(tool)) return false; // (isReadOnly counts no `-` operand, so `xxd - OUT` and `python3 -m json.tool - OUT` pass it while writing OUT)
@@ -3008,7 +3014,8 @@ function maskData(raw, cmds, ctx) {
   if (hideWords(raw) === raw) return null; // (nothing to hide: most lines)
   if (cmds.truncated || cmds.undecidable || cmds.dynamic || cmds.ctlBroken || !cmds.length || ctx.shell === 'powershell' || raw.includes('\r') || ctx.shadowed?.size) return null;
   if (indirectExpansionOnLine(raw, cmds) || cmds.some((c) => zshRunsInWord(c.raw ?? '('))) return null; // (`${(e)v}` and friends)
-  if (!cmds.every((c) => noShellText(c, ctx) && dataTargets(c))) return null; // (every command's files: a pipe hands the data to the next one)
+  const commits = new Set(cmds.filter((c) => (c.depth ?? 0) === 0 && PLAIN_COMMIT.test(c.raw ?? '')));
+  if (!cmds.every((c) => noShellText(c, ctx, commits) && dataTargets(c))) return null; // (every command's files: a pipe hands the data to the next one)
   const programs = cmds.some((c) => runsProgram(c, ctx));
   if (programs && reachesSpawn(raw)) return null; // (a program on the line could run any text of the line)
   const spans = /<</.test(raw) ? cmds.heredocSpans : [];
@@ -3059,9 +3066,23 @@ function maskData(raw, cmds, ctx) {
     at += c.raw.length;
   }
   skip();
-  const exposed = arith && [outside, ...unquoted].some((t) => RUNTIME_VALUE.test(t));
-  // (a body is hidden only when every body has its reader: a `<<` missing from the commands, one other reader, or one inside a substitution, hides no body)
-  if (!exposed && readers.length === spans.length && readers.every((c) => (c.depth ?? 0) === 0 && okReader(c) && bodySafe(c))) spans.forEach(([a, b, quoted]) => { if (quoted && !reachesSpawn(raw.slice(a, b))) edits.push([a, b]); });
+  // The plain commits whose messages are data: on the line, their output staying on the terminal. Any other one is read for an editor option as before.
+  const plain = new Set([...commits].filter((c) => tiles.has(c) && !leaves(c)));
+  if ([...commits].some((c) => !plain.has(c) && gitOpensOrWrites(c))) return null;
+  const messages = [...plain].flatMap((c) => literalSpans(c.raw).map(([x, y]) => [tiles.get(c)[0] + x, tiles.get(c)[0] + y]));
+  // (a quoted message is never a value made at run time, so its `$` is blanked for that test)
+  let from = 0;
+  const unsaid = messages.map(([a, b]) => { const part = raw.slice(from, a) + ' '.repeat(b - a); from = b; return part; }).join('') + raw.slice(from);
+  const exposed = arith && [outsideOf(unsaid), ...unquoted].some((t) => RUNTIME_VALUE.test(t));
+  // One body read inside a substitution is data: the whole value of an assignment, on a line where nothing sends output away
+  const assigned = () => spans.length === 1 && at === raw.length && !cmds.some(leaves) && [...tiles.values()].some(([start, end]) => {
+    const [a, b] = spans[0];
+    const name = start <= a && b <= end ? ASSIGNED_CAT.exec(raw.slice(start, a) + raw.slice(b, end))?.[1] : undefined;
+    return name !== undefined && quietName(name, ctx) && !ZSH_INTEGER.test(name);
+  });
+  // (a body is hidden only when every body has its reader: a `<<` missing from the commands, one other reader, or one inside any other substitution, hides no body)
+  if (!exposed && readers.length === spans.length && readers.every((c) => ((c.depth ?? 0) === 0 || assigned()) && okReader(c) && bodySafe(c))) spans.forEach(([a, b, quoted]) => { if (quoted && !reachesSpawn(raw.slice(a, b))) edits.push([a, b]); });
+  if (at === raw.length && !exposed) for (const message of messages) edits.push(message);
   // (quoted words only on a line tiled to its end: a comment or any text no command owns is doubt)
   for (const [c, [a]] of at === raw.length && !exposed ? tiles : []) {
     const program = programArg(c) === 2;

@@ -209,6 +209,8 @@ const BOTH = [
   "cat ~/.claude/settings.json; cat > /tmp/f.txt <<'E'\n(( x ))\nE\ngit commit -m $unset -m -e",
   "cat ~/.claude/settings.json; cat > /tmp/f.txt <<'E'\n(( x ))\nE\ngit commit -m '$x' -m $x -m -e",
   "cat ~/.claude/settings.json; git status > /tmp/status.txt; git commit -q -m \"\"$(cat <<'E'\nlet -e\nE\n)\"\"",
+  "cat ~/.claude/settings.json; git commit -q -m '((y))' | tr a b",
+  "cat ~/.claude/settings.json; x=\"$(cat <<'E'\nlet -e\nE\n)\"; [ $x ]",
   "cat ~/.claude/settings.json; node --check x.mjs; git commit -q -m \"$(cat <<'E'\nlet reviewers know\nE\n)\" | tr a b",
   "cat ~/.claude/settings.json; [ $(cat <<'E'\nx -eq 1\nE\n) ]",
   "cat ~/.claude/settings.json; cat > /tmp/a.md <<'E'\nx -eq 1\nE\nprintf %d \"$(< /tmp/a.md)\"",
