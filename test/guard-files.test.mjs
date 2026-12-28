@@ -3668,7 +3668,8 @@ test('#1840 under an unknown command folder the other writers are read from the 
     'sudo -D "$X" tee settings.json',
   ], inUnknownDir([
     'tee out.log', 'sed s/a/b/ settings.json', 'sed -i s/a/b/ hooks/useThing.ts', 'chmod +x scripts/build.sh', 'chmod a+w skills', 'dd if=settings.json of=/tmp/x',
-    'perl -Mstrict -ne print settings.json', 'find pipeline -name x', 'node scripts/build.mjs', 'npm run pipeline', 'touch README.md',  ])), []);
+    'perl -Mstrict -ne print settings.json', 'find pipeline -name x', 'node scripts/build.mjs', 'npm run pipeline', 'touch README.md',
+  ])), []);
 });
 
 // #1795: failure caught = `env -C sub env -C C:/Users/u/.claude rm -rf pipeline` passes on Windows: the parser read the drive path as a folder it cannot know
