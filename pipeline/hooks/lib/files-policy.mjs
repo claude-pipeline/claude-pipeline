@@ -3976,7 +3976,7 @@ const dropNames = (t) => t.replace(/\$\{\w+\}/g, '');
 // #1720: ... unless an expansion in it is also written unquoted (ctx.partQuoted: `""$X`, `"a"$X`), which bash splits; an empty value next to quoting is still one empty word.
 // R3-F1: zsh (the shell of the Bash tool here) does not split an unquoted name, so the caller reads the words BOTH ways (split = true / false) and calls the line a dry run only when both readings agree. The text of a
 // backtick or $( ) substitution is never cut up (what it prints is only known at run time: no dry run). R3-B1: the shell splits on space, tab and newline only (no \s: U+00A0 is no blank to it).
-function rsyncOperands(words, ctx, c, split = true) {
+function rsyncOperands(words, ctx, c, split = true, spare = true) {
   const { quotedWords: quoted, quotedPatternWords: patterns, litWords: literal } = c;
   const items = []; // [as written (or the piece), as expanded, the index of its word]
   const oneWord = (w) => quoted?.has(w) && !ctx.partQuoted?.has(w) && !RSYNC_LIST_WORD.test(w);
@@ -4004,6 +4004,9 @@ function rsyncOperands(words, ctx, c, split = true) {
   const values = new Set(); // (R1-B2 of #1693: the indexes of the words an option takes as its value)
   let after = false;
   let rest = false;
+  // #1794: a glob that is surely an option's value (`--exclude *.tmp`) need not end the preview: the words are read with it and without it (nullglob). One such word a command, and only when every other word is plain.
+  const spareable = spare && !c.fanWords && !words.some((w) => RUNTIME_PART.test(w) || BRACE_GROUP.test(w));
+  let spared; // (its index)
   const globWord = (word) => (RUNTIME_PART.test(word) ? !oneWord(word) || patterns?.has(word) : patterns?.has(word) || (!quoted?.has(word) && !literal?.has(word)));
   let bare; // (the command's text without its quotes and `${NAME}`s, null when it cannot be read; read once)
   const bareText = () => (bare === undefined ? (bare = withoutQuotes(typeof c.raw === 'string' ? dropNames(c.raw) : null)) : bare);
@@ -4021,7 +4024,15 @@ function rsyncOperands(words, ctx, c, split = true) {
       const [word, , n] = items[i];
       if (globWord(word) && GLOB_IN_WORD.test(text)) loose = Math.min(loose, n);
     };
-    const takeNext = () => { if (++i < items.length) { values.add(items[i][2]); if (!shifted) optionValues.add(items[i][2]); noteGlobValue(); noteShift(items[i]); } };
+    const takeNext = () => {
+      if (++i >= items.length) return;
+      const [word, text, n] = items[i];
+      values.add(n);
+      if (!shifted) optionValues.add(n);
+      if (spareable && spared === undefined && !shifted && globWord(word) && GLOB_IN_WORD.test(text) && harmlessGlob(text)) spared = n;
+      else noteGlobValue();
+      noteShift(items[i]);
+    };
     if (unsure) noteGlobValue();
     const option = !rest && e.length > 1 && e[0] === '-';
     // (an option whose NAME is an unquoted glob can become another one, which takes the next word: neither it nor a later word is surely the dry-run flag)
@@ -4078,7 +4089,11 @@ function rsyncOperands(words, ctx, c, split = true) {
     const one = (literal?.has(w) || quoted?.has(w)) && !patterns?.has(w) && !ctx.partQuoted?.has(w) && !RSYNC_LIST_WORD.test(w);
     if (!one || unquotedBrace(w, /[{}]/) || (holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))))) break;
   }
-  return { pos, expanded, dry, surely, emptyValues, filesFrom, relative, maybe, own };
+  const read = { pos, expanded, dry, surely, emptyValues, filesFrom, relative, maybe, own };
+  if (spared === undefined) return read;
+  // #1794: without the glob word the option takes the next one (a `-n` too): a preview is sure only when both readings say so. That reading spares no glob, so it goes no deeper.
+  const without = rsyncOperands(words.filter((_, k) => k !== spared + 1), ctx, c, split, false);
+  return { ...read, dry: dry && without.dry, surely: surely && without.surely };
 }
 
 // #1757: may this word take the next one as its value (a `--` included)? An unknown or ambiguous long option may, as far as can be told

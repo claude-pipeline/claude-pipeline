@@ -2582,6 +2582,7 @@ test('#1720 #1706 #1714 an rsync word bash may split makes no preview, an empty 
 // is only sometimes set (`[ -n "$D" ] && N=-n`) may not be there at run time; an unquoted glob taken as an option's value vanishes when nothing matches (nullglob), and the option then takes the -n. Allow side:
 // a quoted word that stays one word, a sure -n name, a literal -n before a run-time source, a quoted or attached glob, a -n before the glob, a glob that is an operand.
 // cp #1800 #1799: failure caught = a word the shell turns into an option that takes the next word (`[-]e`, `-{e..e}`, `-{e}`) let the `-n` after it pass as a preview, so a real merge into home ran.
+// cp #1794: failure caught = a preview refused although its `-n` stays one whether the one glob value matches or not (`--exclude *.tmp -v -n`). Deny side: the option can then still take the -n, or two globs can vanish.
 test('#1755 a quoted list expansion or a -n that is only sometimes set makes no preview of a merge into home', () => {
   const home = (cmd, cwd) => bash(cmd, { readDir: () => null, cwd });
   const run = (ex) => `rsync -a --exclude ${ex} -n /tmp/x/ ~/`;
@@ -2600,11 +2601,13 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
       'rsync -a -[e] -n /tmp/x/ ~/', 'rsync -a -n* /tmp/x/ ~/', // (a glob-spelled option word can be another option, or take the -n)
       'rsync -a -{e..e} -n /tmp/x/ ~/', 'rsync -a [-]e -n /tmp/x/ ~/', 'rsync -a --delete -{e..e} -n /tmp/x ~/', 'rsync -a --delete [-]e -n /tmp/x ~/', // (#1800 #1799)
       'rsync -a -{e} -n /tmp/x/ ~/', 'rsync -a --exclude -{d..e} -n /tmp/x/ ~/', 'rsync -a "-"{e..e} -n /tmp/x/ ~/',
+      'rsync -a --exclude *.tmp --exclude --exclude -n /tmp/x/ ~/', 'rsync -a --exclude * -v -n /tmp/x/ ~/', 'rsync -a --exclude *.a --exclude *.b -v -n /tmp/x/ ~/', // (#1794)
     ]) assert.equal(home(cmd, cwd), 'deny', `${cmd} (${cwd})`);
     for (const cmd of [
       ...['\'*.tmp\'', '"*.tmp"', '\\*.tmp', '"$D/*.tmp"'].map(run), 'rsync -a --exclude=\'*.tmp\' -n /tmp/x/ ~/', 'rsync -a --exclude=*.tmp -n /tmp/x/ ~/', 'rsync -a -n --exclude *.tmp /tmp/x/ ~/',
       'rsync -a /tmp/*/ -n ~/', 'rsync -a --backup-dir ~/old -n /tmp/x/ ~/', 'rsync -a --delete --exclude \'*.tmp\' -n /tmp/x ~/',
       'rsync -a /tmp/{a..c}/ -n ~/', 'rsync -a *.txt -n ~/', 'S=/tmp/x; rsync -a --exclude \'*.{a,b}\' -n "${S}/" ~/', 'rsync -a -n -{e..e} /tmp/x/ ~/', // (#1800: no option that takes the -n)
+      'rsync -a --exclude-from /tmp/filters/*.lst -v -n /tmp/src/ ~/', 'rsync -a --exclude *.tmp -v -n /tmp/x/ ~/', 'rsync -a --delete --exclude *.tmp -v -n /tmp/x ~/', // (#1794)
     ]) assert.equal(home(cmd, cwd), 'allow', `${cmd} (${cwd})`);
   }
 });
