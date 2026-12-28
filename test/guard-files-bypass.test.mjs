@@ -519,6 +519,9 @@ table('still non-read-only', [
   'python3 -m json.tool --indent 2* ~/.claude/settings.json',
   'xxd -c 1* ~/.claude/settings.json',
   'xxd --- -c ~/.claude/settings.json', // (`---` ends the options as `--` does)
+  // a brace range is several words: the parser does not expand it
+  'xxd -c {1..2} ~/.claude/settings.json',
+  'python3 -m json.tool --indent {1..2} ~/.claude/settings.json',
   // a dash-led word that is no switch of json.tool is the input file
   'python3 -m json.tool -1.json ~/.claude/settings.json',
   "python3 -m json.tool '-a b' ~/.claude/settings.json",

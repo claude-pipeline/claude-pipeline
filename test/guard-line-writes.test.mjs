@@ -721,11 +721,15 @@ test('h: commands on the read-only list that write a named file are writers', ()
     (m) => `du --output=n.sh; ${m}; bash n.sh`, (m) => `cut --output-file x f; ${m}; bash n.sh`, (m) => `wc --log-file=n.sh f; ${m}; bash n.sh`, (m) => `tr -o n.sh a b; ${m}; bash n.sh`,
     (m) => `xxd f.sh n.sh; ${m}; bash n.sh`, (m) => `rg --pre ./gen x; ${m}; bash n.sh`,
   ]) denyBoth((_, mid) => mk(mid));
-  // xxd: an option's value is not counted, so one word that may be several (input and output) keeps the call unknown
+  // xxd: an option's value is not counted, so a word that may be several (input and output) keeps the call unknown, quoted or not, and a brace range too
   for (const mk of [
     (m) => `xxd -l 64 restore.*; ${m}; bash restore.sh`, (m) => `xxd -l 64 $F; ${m}; bash restore.sh`, (m) => `xxd -l 64 "$@"; ${m}; bash restore.sh`,
+    (m) => `xxd -l 64 "$F"; ${m}; bash restore.sh`, (m) => `xxd -l 64 ""$F; ${m}; bash restore.sh`, (m) => `xxd -l 64 "\${(f)F}"; ${m}; bash restore.sh`,
+    (m) => `xxd -l 64 n{1..2}.sh; ${m}; bash restore.sh`,
+    // ... and a lone unquoted glob / expansion, which may be the input and the output
+    (m) => `xxd restore.*; ${m}; bash restore.sh`, (m) => `xxd $F; ${m}; bash restore.sh`,
   ]) denyBoth((_, mid) => mk(mid), { ...SPEC, 'restore.sh': 'ok' });
-  allowBoth((_, _m, mid) => `xxd -l 64 "$F"; ${mid}; bash restore.sh`, { ...SPEC, 'restore.sh': 'ok' });
+  allowBoth((_, mid) => `xxd -l 64 ok.sh; ${mid}; bash restore.sh`, { ...SPEC, 'restore.sh': 'ok' });
   // ... while the usual options are fine
   for (const c of ['grep -o x f.sh', 'ls -lo', 'git diff --stat', 'git log --oneline', 'sort -u ok.sh', 'uniq -c ok.sh', 'head -n 3 ok.sh', 'stat -f %z ok.sh']) allowBoth((_, _m, mid) => `${c}; ${mid}; bash n.sh`);
 });
