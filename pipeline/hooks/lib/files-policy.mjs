@@ -3936,6 +3936,11 @@ function withoutLateValues(argv, name) {
 const RSYNC_REMOTE = /^(?:rsync:\/\/[^/]*\/?|(?:[^/:[]*\[[^\]/]*\]|[^/:]*):(?::(?:[^/]*\/)?)?)/; // (an empty host: rsync lets a later source leave it out, `h:a :b`)
 const RSYNC_BARE_MODULE = /^(?:rsync:\/\/[^/]*\/|(?:[^/:[]*\[[^\]/]*\]|[^/:[]*)::)[^/]+$/i;
 const remoteSource = (s) => (RSYNC_REMOTE.test(s) ? `${s.replace(RSYNC_REMOTE, '') || './'}${RSYNC_BARE_MODULE.test(s) ? '/' : ''}` : s);
+// #1749: the other side may split a remote path on blanks (not an escaped one) and expand its braces: each name that gives is a source too (written out, so `h:{notes,x}` into home still names x). It may also
+// expand variables and quotes: such a path, or one with braces (remoteRunTime), can name what only run time tells.
+const bracePieces = (x) => { const b = braceExpand(x, {}); return b === x ? [x] : b.split(' '); }; // (unexpanded stays whole: an escaped blank is in it)
+const remoteReadings = (s) => { const p = remoteSource(s); return p === s ? [s] : [p, ...p.split(/(?<!\\)[ \t\n]+/).flatMap(bracePieces).filter(Boolean)]; };
+const remoteRunTime = (s) => { const p = remoteSource(s); return p !== s && /[{}$`\\'"]/.test(p); };
 // #1702: the value of install's -g / -o / -m (--group / --owner / --mode) is no source. It is dropped only while every word before it surely is an install option (BSD stops at the first operand, so after one `-g` is a
 // source; an option not listed may take the next `-g` as its own value), and only as a plain literal (an unquoted `$G` may be several words). BSD install's -D and -T take a value, so they are listed for GNU alone.
 const INSTALL_LITERAL = /^(?!-)[A-Za-z0-9_.,:+=-]+$/;
@@ -3984,7 +3989,7 @@ function splitOperands(argv, name, clusterTarget = false) {
   // (R1-B2 of #1764: `ln SRC`, one operand, links it in the command's own directory, as ./basename(SRC))
   if (target) { dests = [target]; sources = pos; } else if (dirMode) { dests = pos; sources = []; } else if (name === 'ln' && pos.length === 1) { dests = ['.']; sources = pos; } else if (pos.length >= 2) { dests = [pos[pos.length - 1]]; sources = pos.slice(0, -1); } else { dests = []; sources = []; }
   const written = [...dests];
-  for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), name === 'rsync' ? remoteSource(toPosix(src)) : toPosix(src)])) {
+  for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), ...(name === 'rsync' ? [remoteSource(toPosix(src)), ...remoteReadings(src).map(toPosix)] : [])])) {
     const b = posix.basename(trimSlashes(s));
     if (b && b !== '.' && b !== '..' && !/[*?[]/.test(b)) written.push(`${trimSlashes(d)}/${b}`);
   }
@@ -7049,11 +7054,13 @@ function evaluateBashForFilesFrame(command, opts) {
     const readings = [true, false].map((split) => rsyncOperands(ws, ctx, c, split).emptyValues);
     return ws.map((w, i) => w || (readings.every((values) => values.has(i - 1)) ? '' : '.'));
   };
-  // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands)
+  // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands), nor cp's (cpRecurses, #1777). Two sets: they are keyed by word text, so a cp's mark must never change how an rsync is read
   ctx.partQuoted = new Set();
+  ctx.cpPartQuoted = new Set();
   for (const c of cmds) {
-    const held = baseOf(c.argv[0] ?? '') === 'rsync' ? c.argv.filter((w) => RUNTIME_PART.test(w) && c.quotedWords?.has(w)) : [];
+    const held = ['rsync', 'cp'].includes(baseOf(c.argv[0] ?? '')) ? c.argv.filter((w) => RUNTIME_PART.test(w) && c.quotedWords?.has(w)) : [];
     if (!held.length) continue;
+    const marks = baseOf(c.argv[0]) === 'cp' ? ctx.cpPartQuoted : ctx.partQuoted;
     // (the space after a plain name keeps a quoted span that is cut out from joining the name to what follows, and reads `"${X}"` as `"$X"`; \x01 marks a name written against a quote or a backslash
     // (`$X"ude"`), which the word's own text does join to what follows: there the name is matched by its start)
     const t = withoutQuotes((c.raw === undefined ? undefined : dropTrailingComment(c.raw))?.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g, (_, a, b, q) => `$${a ?? b}${q ? '\x01' : ''} `))?.replace(/\\[\s\S]/g, '');
@@ -7065,7 +7072,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const inPlace = quotedInPlace(c, ctx); // (#1745: the name may be written unquoted elsewhere while this word is quoted where it stands)
     for (const w of held) {
       checkDeadline(ctx.budget);
-      if (unknown || (!inPlace(w) && [...w.matchAll(/\$\{?([A-Za-z_]\w*|[\d@*#?$!-])/g)].some(([, r]) => whole.has(r) || [...starts].some((n) => r.startsWith(n))))) ctx.partQuoted.add(w);
+      if (unknown || (!inPlace(w) && [...w.matchAll(/\$\{?([A-Za-z_]\w*|[\d@*#?$!-])/g)].some(([, r]) => whole.has(r) || [...starts].some((n) => r.startsWith(n))))) marks.add(w);
     }
   }
   for (const c of cmds) {
@@ -8211,15 +8218,15 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return slash;
   };
-  // (R2-B1 of #1764: quotedWords lists a word with ANY quoting, so a `*` form is looked for in what is left once the quoted spans are removed. `"${a[*]}"` is written `"$*"` first: withoutQuotes cannot read a `${` inside quotes. A line it cannot read counts as unquoted.)
+  // (R2-B1 of #1764: quotedWords lists a word with ANY quoting, so a `*` form is looked for in what is left once the quoted spans are removed. `"${a[*]}"` is written `"$*"` and a plain `${x}` `$x` first (#1776): withoutQuotes cannot read a `${` inside quotes. A line it cannot read counts as unquoted.)
   const starUnquoted = (c) => {
-    const t = withoutQuotes(c.raw?.replace(/\$\{(?:\*|[A-Za-z_]\w*\[\*\])\}/g, '$*'));
+    const t = withoutQuotes(c.raw?.replace(/\$\{(?:\*|[A-Za-z_]\w*\[\*\])\}/g, '$*').replace(/\$\{([A-Za-z_]\w*)\}/g, '$$$1'));
     return t === null || /\$\{?\*|\[\*\]/.test(t);
   };
   const cpRecurses = (c) => wordsOf(c).slice(1).some((w) => {
     const e = RUNTIME_PART.test(w) ? expandRefs(w, ctx) : w;
     if (e.split(/\s+/).some((p) => /^-[^-tS]*[rRa]/.test(p) || /^--(?:rec|ar)/.test(p))) return true;
-    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (/\$\{?\*|\[\*\]/.test(w) && starUnquoted(c)) || (!c.quotedWords?.has(w) && !pathLike(e)))));
+    return RUN_TIME.test(e) && (e.startsWith('-') || (/^[$`]/.test(e) && (/\$\{?@|\[@\]/.test(w) || (/\$\{?\*|\[\*\]/.test(w) && starUnquoted(c)) || ((!c.quotedWords?.has(w) || ctx.cpPartQuoted.has(w)) && !pathLike(e)))));
   });
   // #1792: a command whose own folder is only known at run time (`git -C "$X"`, `env -C "$X"`, `sudo -D "$X"`) may stand in a folder that holds a link target, or in any folder above one: those are read too (each list is built once, when first needed)
   const foldersAbove = (paths) => { const out = new Set(); for (const p of paths) for (let d = posix.dirname(p); !out.has(d); d = posix.dirname(d)) out.add(d); return [...out]; };
@@ -8246,7 +8253,8 @@ function evaluateBashForFilesFrame(command, opts) {
       // R1-B4: a source only known at run time may be a folder with a trailing slash (an rsync call only: `cp "$f" ~/` is an everyday copy of one file)
       if (name === 'rsync' && RUN_TIME.test(s) && (/[`]|\$\(/.test(s) || RUN_TIME.test(s.slice(s.lastIndexOf('/') + 1)))) return true;
       const b = posix.basename(trimSlashes(s));
-      return b === '.' || ((name === 'rsync' || ds !== null) && b === '..') || /^\.[^/]*[*?[]/.test(b);
+      // #1765: with dot matching (qualified) a wildcard that starts with `*`, `?` or `[` matches dot names too
+      return b === '.' || ((name === 'rsync' || ds !== null) && b === '..') || /^\.[^/]*[*?[]/.test(b) || qualified(s).some(([w, dots]) => dots && /^[*?[]/.test(posix.basename(trimSlashes(w))));
     });
     if (name !== 'rsync') {
       return operandReadings(words, name).some((r) => {
@@ -8266,9 +8274,10 @@ function evaluateBashForFilesFrame(command, opts) {
       for (let ci = r.pos.length - 1; ci >= 1; ci--) {
         if ((r.filesFrom || r.relative) && hit(r.pos[ci])) return true;
         const from = r.expanded.slice(0, ci);
-        const sources = [...from, ...from.map(remoteSource)]; // (R1-B2 of #1726)
+        const sources = [...from, ...from.flatMap(remoteReadings)]; // (R1-B2 of #1726, #1749)
         if (contents([r.pos[ci]], sources)) return true;
-        if (ds !== null && landsOnTarget(r.pos[ci], sources, ds, true)) return true;
+        // (#1749: the run-time name, `$( )`, is judged as a landing only, so only a holder refuses it: `h:my\ notes.txt` into home is no contents merge)
+        if (ds !== null && landsOnTarget(r.pos[ci], from.some(remoteRunTime) ? [...sources, '$(remote)'] : sources, ds, true)) return true;
         if (!r.maybe.has(ci)) break;
       }
       return false;

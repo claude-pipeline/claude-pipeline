@@ -2645,6 +2645,9 @@ test('#1744 an empty rsync word that is surely an option value names no folder; 
     // (what lands as DEST/basename(SRC) is judged from the destination alone, which the empty value must not replace)
     const land = "rsync -a /tmp/backup/.claude ~/ --out-format ''";
     assert.equal(at(land, cwd), 'deny', `${land} (${cwd})`);
+    // (failure caught: a cp's word `a""$X` marked the rsync's quoted `"a$X"` as split, so the `''` was read as the destination and a `.claude` copied into home passed)
+    const afterCp = `cp a""$X b c; rsync -a --exclude "a$X" /tmp/backup/.claude ~/ --out-format ''`;
+    assert.equal(at(afterCp, cwd), 'deny', `${afterCp} (${cwd})`);
   }
   for (const o of ['--frob', '--log-format']) {
     const cmd = `rsync -a --delete /tmp/empty/ ${o} --include --include --exclude '' --timeout 30`;
@@ -3080,6 +3083,18 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a backup:report.txt .setup/', 'rsync -a .setup/memory-sync.sh backup:', // another name; the script is only read
     'cp a:memory-sync.sh .setup/', // (to cp, `a:memory-sync.sh` is a file name)
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1749: failure caught = the other machine may split a path on blanks or expand braces, variables and quotes, so a name that lands was read as part of one long file name
+  for (const cmd of [
+    'rsync -a "h:report.txt memory-sync.sh" .setup/', 'rsync -a "h:report.txt notes/" .setup/',
+    'rsync -a "h:{report.txt,memory-sync.sh}" .setup/', "rsync -a 'h:$F' .setup/", "rsync -a 'h:`cat n`' .setup/", 'rsync -a "h:memory\\-sync.sh" .setup/', `rsync -a "h:'memory-sync.sh'" .setup/`,
+    'rsync -a "h:notes .claude" ~/', 'rsync -a "h:{notes,.claude}" ~/',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'rsync -a h:report.txt .setup/', 'rsync -a "h:report.txt notes.md" .setup/', 'rsync -a "h:{a,b}.txt" /tmp/out/',
+    'rsync -a "report.txt memory-sync.sh" .setup/', // local: one file name
+    'rsync -a "h:my\\ notes.txt" ~/', // an escaped blank in an everyday copy into home
+    'cp "a:report.txt memory-sync.sh" .setup/', // (to cp, one file name)
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // the same name in the plain protected-path check: a link target directly in home has no holder folder
   const inHome = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? '/home/u/memory-sync.sh' : null) };
   assert.equal(bash('rsync -a backup:memory-sync.sh ~/', inHome), 'deny');
@@ -3155,6 +3170,14 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp -r notes/*etup . && echo "(Done)"', // a D in parentheses elsewhere on the line is not this word's qualifier
     'ln -s /tmp/notes.md', 'cd .setup && ln -s /tmp/notes.md', 'cd /tmp/out && ln -sf /tmp/staging/memory-sync.sh', 'ln -s "$F"',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1765: failure caught = with dot matching on (or a zsh D qualifier) `cp -r /tmp/x/* ~/` also merges a staged dot folder into the protected one in home, but only a wildcard written with a dot was read as a merge into home
+  for (const cmd of [
+    'shopt -s dotglob; cp -r /tmp/x/* ~/', 'setopt globdots; cp -r /tmp/x/* ~/', 'cp -r /tmp/x/*(D) ~/', 'cp -r /tmp/x/*(/D) ~/', 'cp -r /tmp/x/?onf(D) ~/', 'shopt -s dotglob; rsync -a /tmp/x/* ~/',
+    'cp -r /tmp/x/.*(N) ~/',
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  for (const cmd of [
+    'cp dir/* ~/', 'cp -r dir/* ~/', 'cp /tmp/x/*(N) ~/', 'shopt -s dotglob; cp -r /tmp/x/* /tmp/out/', 'shopt -s dotglob; cp -r /tmp/x/notes* ~/',
+  ]) assert.equal(bash(cmd), 'allow', cmd);
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
   const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };
   for (const cmd of [
@@ -3163,7 +3186,10 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp $(echo -r /x) backup/job* .', 'cp $(echo ")" /x) backup/job* .', 'cp ${OPTS:-/x} backup/job* .', 'cp -r $SRC/* .', 'cp "${a[@]}"/job* .', // #1748: a `/` inside a substitution makes no path, nor does one after several words
     'cp ${args[*]}/job* .', 'cp $*/job* .', 'cp ${*}/job* .',
     'cp $*/"nightly backup"/job* .', 'cp ${args[*]}"/job"* .', 'cp ""${*}/job* .', // quoting elsewhere in the word leaves the `$*` unquoted
+    'cp $OPTS"" backup/job* .', 'cp ""$OPTS backup/job* .', 'cp ${OPTS}"" backup/job* .', // #1777: failure caught = empty quotes beside an unquoted `$OPTS` made it one plain operand, so a possible -r passed
   ]) assert.equal(bash(cmd, jobs), 'deny', cmd);
+  // #1776: failure caught = a `${name}` inside the quotes made the quoted `$*` beside it look unquoted, refusing a plain copy
+  for (const cmd of ['cp "$*/${subdir}"/job* .', 'cp "$f" backup/job* .', 'cp "${f}" backup/job* .']) assert.equal(bash(cmd, jobs), 'allow', cmd);
   for (const cmd of ['cp $SRC/* .', 'cp $(dirname $x)/job* .', 'cp ${SRC}/job* .', 'cp `dirname $x`/job* .', 'cp "${a[*]}"/job* .', 'cp "$*"/job* .', 'cp $SRC/"my dir"/job* .']) assert.equal(bash(cmd, jobs), 'allow', cmd); // #1748: a path is no option
   for (const cmd of ['cp -r /tmp/x/claude-mem* ~/', 'rsync -a /tmp/x/claude-mem* ~/']) assert.equal(bash(cmd, fake), 'deny', cmd);
   // R2-B1 of #1726: failure caught = GNU's `-rt DIR` (the target directory, inside a cluster) was read as no target, so the copy was checked backwards
