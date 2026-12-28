@@ -3114,6 +3114,19 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     `rsync -a "h:'my notes.txt'" ~/`, 'rsync -a h:report.txt ~/', 'rsync -a "h:{a,b}.txt" ~/', 'X="report.txt"; rsync -a "h:$X" ~/',
     'rsync -a "h:$REMOTE_DIR/report.txt" ~/', 'rsync -a "h:img{1..100}.jpg" ~/', // (a run-time folder, a long number range: everyday fetches)
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1808: failure caught = one file whose name holds a blank was read as several names where rsync keeps it whole (`-s`, or a daemon module), so a harmless fetch was refused
+  for (const cmd of [
+    "rsync -as 'backup:old memory-sync.sh' .setup/", "rsync -a --protect-args 'backup:old memory-sync.sh' .setup/", "rsync -a --secluded-args 'h:notes .claude' ~/",
+    "rsync -a 'backup::archive/old memory-sync.sh' .setup/", "rsync -a 'rsync://backup/archive/old memory-sync.sh' .setup/",
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    "rsync -as 'backup:old/memory-sync.sh' .setup/", "rsync -as 'h:my notes/.claude' ~/", // the name itself still counts
+    "rsync -a 'backup::archive/old archive/memory-sync.sh' .setup/", // a daemon still splits before its own module's name
+    "rsync -as --no-s 'h:old memory-sync.sh' .setup/", "rsync -as --no-protect-args 'h:old memory-sync.sh' .setup/", "rsync -as $OPTS 'h:old memory-sync.sh' .setup/", // -s is not surely in force
+    "rsync -a -e -s 'h:old memory-sync.sh' .setup/", "rsync -a --exclude -s 'h:old memory-sync.sh' .setup/", "rsync -a -- -s 'h:old memory-sync.sh' .setup/", // this -s is a value or a file
+    "echo --no-s | xargs rsync -as 'h:old memory-sync.sh' .setup/", 'rsync -as "h:{old,memory-sync.sh}" .setup/',
+    'X="old memory-sync.sh"; rsync -a h::m/$X .setup/', // (bash splits it: a second, local source)
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // the same name in the plain protected-path check: a link target directly in home has no holder folder
   const inHome = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? '/home/u/memory-sync.sh' : null) };
   assert.equal(bash('rsync -a backup:memory-sync.sh ~/', inHome), 'deny');
@@ -3200,6 +3213,18 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   // #1827: failure caught = `cp -a /tmp/x/sub/.. ~/` copies the CONTENTS of /tmp/x into home, as `/tmp/x/.` does, but a `..` source was counted only for a holder
   for (const cmd of ['cp -a /tmp/x/sub/.. ~/', 'cp -r /tmp/x/sub/.. ~']) assert.equal(bash(cmd), 'deny', cmd);
   assert.equal(bash('cp -a /tmp/x/sub/.. /tmp/y/'), 'allow');
+  // #1848: failure caught = the same copy into home, run from home with the destination written as `$PWD`, was allowed (home was compared with the text `$PWD`)
+  const atHome = { cwd: '/home/u' };
+  for (const cmd of [
+    'cp -a /tmp/x/. "$PWD"', 'cp -a /tmp/x/. "${PWD}/"', 'rsync -a /tmp/x/ "$PWD"', 'cp -a /tmp/x/. "$PWD/.."', 'rsync -a --delete /tmp/x/ $PWD', 'cp -a -t "$PWD" /tmp/x/.',
+    'rm -rf "$PWD"', 'env -C /tmp cp -a /tmp/x/. "$PWD"', // (the shell fills $PWD in before env moves)
+  ]) assert.equal(bash(cmd, atHome), 'deny', cmd);
+  assert.equal(bash('cd ~ && cp -a /tmp/x/. "$PWD"'), 'deny');
+  for (const cmd of [
+    'cp -a /tmp/x/. "$PWD/project"', 'cp /tmp/x/notes.md "$PWD"', 'ls "$PWD"', 'PWD=/tmp/y; cp -a /tmp/x/. "$PWD"', 'cd /tmp/y && cp -a /tmp/x/. "$PWD"',
+    'git status "$PWD"', 'find "$PWD" -name x', 'rsync -a "$PWD/" h:/b/', 'rsync -an --delete /tmp/x/ "$PWD"', // (home is only read, or nothing is written)
+  ]) assert.equal(bash(cmd, atHome), 'allow', cmd);
+  for (const cmd of ['cp -a /tmp/x/. "$PWD"', 'cp -a /tmp/x/. "${PWD}/"', 'rsync -a /tmp/x/ "$PWD"', 'rm -rf "$PWD/dist"']) assert.equal(bash(cmd), 'allow', `in a project: ${cmd}`);
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
   const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };
   for (const cmd of [
@@ -3590,6 +3615,10 @@ test('#1703 a ditto into the folder of a link target, or a folder above it, is r
     'ditto .setup /tmp/backup', 'ditto .setup /tmp/backup --arch arm64', 'ditto -c -k .setup /tmp/a.zip', // the holder is only read
     'ditto notes.md .setup/', 'ditto -V --norsrc notes.md two.md .setup', 'ditto /tmp/notes.md .setup', 'cd .setup && ditto ../notes.md .', 'ls && ditto notes.md .setup/', 'ditto -V -- notes.md .setup/',
   ]) assert.equal(bash(cmd, { ...fake, readText: (p) => fake.readText(p) ?? (p === `${M}/.setup/../notes.md` ? 'x' : null) }), 'allow', cmd);
+  // #1843: failure caught = with no linked script on the machine, a ditto that fills home itself (a staged `.claude` with it) was not checked at all
+  for (const cmd of ['ditto /tmp/x ~', 'ditto /tmp/x /home/u', 'ditto -x -k a.zip ~', 'ditto /tmp/x /home', 'cd ~ && ditto /tmp/x .', 'cd ~ && ditto /tmp/x "$PWD"']) assert.equal(bash(cmd), 'deny', `no links: ${cmd}`);
+  for (const cmd of ['ditto /tmp/x /tmp/y', 'ditto /tmp/x .', 'ditto /tmp/x ~/project', 'ditto ~/project /tmp/x']) assert.equal(bash(cmd), 'allow', `no links: ${cmd}`);
+  assert.equal(bash('ditto /tmp/notes.md ~', { readText: (p) => (p === '/tmp/notes.md' ? 'x' : null) }), 'allow', 'no links: one plain file');
 });
 
 // #1694 #1724: failure caught = `git mv -n` / `git rm --dry-run`, which only report, were refused as the move or removal they preview.

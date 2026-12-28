@@ -3903,15 +3903,15 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
 // The words of cp / rsync / install that name what is written: -t DIR, else the last word (`install -d`: all of them).
 // `sources` are the other words; copying SRC into a directory writes DIR/basename(SRC), which matters when that
 // lands on a protected path (cp -a /tmp/backup/.claude ~/).
-function destsOf(argv, name, expand) {
-  return operandReadings(argv, name, expand).flatMap((r) => r.written);
+function destsOf(argv, name, expand, keepsNames) {
+  return operandReadings(argv, name, expand, keepsNames).flatMap((r) => r.written);
 }
 // R2-B1 (#1726): GNU cp / mv / install / ln read a `t` inside a cluster (`cp -rt DIR`, `-rtDIR`) as the target directory; BSD / macOS has no -t. Where the two differ, BOTH readings are judged. (To rsync, -t is --times.)
 const CLUSTER_TARGET = new Set(['cp', 'mv', 'install', 'ln']);
 // the word a mover only receives into, which no check of what it moves reads: none when the two readings differ
 const onlyDest = (argv, name) => { const [r, other] = operandReadings(argv, name); return other ? undefined : r.written[0]; };
-function operandReadings(argv, name, expand) {
-  const readings = (words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name), expand); return r.clustered ? [r, splitOperands(words, name, false, expand)] : [r]; };
+function operandReadings(argv, name, expand, keepsNames) {
+  const readings = (words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name), expand, keepsNames); return r.clustered ? [r, splitOperands(words, name, false, expand, keepsNames)] : [r]; };
   const moved = withoutLateValues(argv, name);
   return moved ? [...readings(argv), ...readings(moved)] : readings(argv);
 }
@@ -3988,6 +3988,21 @@ const remoteReadings = (s) => {
   const { words, unread } = remoteWords(p);
   return unique([p, ...p.split(/(?<!\\)[ \t\n]+/).flatMap(bracePieces).filter(Boolean), ...words, ...(unread ? ['$(remote)'] : [])]);
 };
+// #1808: a path written out in plain characters is ONE name, its blanks included, where rsync keeps them: with `-s` surely in force (rsyncKeepsNames), or a daemon module's (`h::mod/a b`, `rsync://h/mod/a b`),
+// which a daemon splits only before ` mod/` (rsync's own glob_expand_module). Asked of a word as written only: the shell may have split what a variable holds.
+const RSYNC_KEPT_NAME = /^[\w .,+=@%/-]+$/;
+const RSYNC_PLAIN_MODULE = /^(?:rsync:\/\/[\w.@:-]*\/|[\w.@-]*::)([\w.-]+)\//i;
+const writtenReadings = (s, keepsNames) => {
+  const p = remoteSource(s);
+  if (p === s || !RSYNC_KEPT_NAME.test(p)) return remoteReadings(s);
+  const mod = RSYNC_PLAIN_MODULE.exec(s)?.[1];
+  return keepsNames || (mod && !p.includes(` ${mod}/`)) ? [p] : remoteReadings(s);
+};
+// (an allow-list: every word is a plain operand or an option that surely takes no value and leaves `-s` alone, one of them `-s` itself; an explicit `-s` wins over RSYNC_OLD_ARGS / RSYNC_PROTECT_ARGS)
+const RSYNC_KEEPS_FLAG = /^(?:-[aAcDgHilopPqrsStuvxXz]+|--(?:protect-args|secluded-args|archive|recursive|verbose|quiet|progress|stats|compress|checksum|update|times|perms|links|partial|human-readable|itemize-changes))$/;
+const RSYNC_KEEPS_OPERAND = /^[\w./~:@][\w .,:+=@%/~-]*$/;
+const rsyncKeepsNames = (c) => !c.fanWords && c.argv.slice(1).every((w) => RSYNC_KEEPS_FLAG.test(w) || RSYNC_KEEPS_OPERAND.test(w))
+  && c.argv.slice(1).some((w) => /^(?:-\w*s\w*|--(?:protect|secluded)-args)$/.test(w));
 const remoteRunTime = (s) => { const p = remoteSource(s); return p !== s && /[{}$`\\'"]/.test(p); };
 // #1702: the value of install's -g / -o / -m (--group / --owner / --mode) is no source. It is dropped only while every word before it surely is an install option (BSD stops at the first operand, so after one `-g` is a
 // source; an option not listed may take the next `-g` as its own value), and only as a plain literal (an unquoted `$G` may be several words). BSD install's -D and -T take a value, so they are listed for GNU alone.
@@ -4001,7 +4016,7 @@ function installOption(a, next = '') {
   return INSTALL_LONG.test(a) || new RegExp(`^-(?:[${flags}]+|[${flags}]*[gom][A-Za-z0-9_.,:+=-]+|t(?!-)[A-Za-z0-9_.,:+=\\/-]+)$`).test(a) ? 'flag' : null;
 }
 // (R4 #288: the same split, with the sources too: rsync --remove-source-files deletes them)
-function splitOperands(argv, name, clusterTarget = false, expand = null) {
+function splitOperands(argv, name, clusterTarget = false, expand = null, keepsNames = false) { // (keepsNames: rsync with `-s` surely in force, #1808)
   const args = argv.slice(1);
   const pos = [];
   let target = null;
@@ -4039,7 +4054,7 @@ function splitOperands(argv, name, clusterTarget = false, expand = null) {
   const written = [...dests];
   // (#1813: the other side gets the word with the line's variables filled in, so a remote source is read that way too)
   const filled = (src) => { const x = expand && RUNTIME_PART.test(src) ? expand(src) : src; return x !== src && remoteSource(x) !== x ? remoteReadings(x) : []; };
-  for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), ...(name === 'rsync' ? [remoteSource(toPosix(src)), ...[...remoteReadings(src), ...filled(src)].map(toPosix)] : [])])) {
+  for (const d of dests) for (const src of sources) for (const s of new Set([toPosix(src), ...(name === 'rsync' ? [remoteSource(toPosix(src)), ...[...writtenReadings(src, keepsNames), ...filled(src)].map(toPosix)] : [])])) {
     const b = posix.basename(trimSlashes(s));
     if (b && b !== '.' && b !== '..' && !/[*?[]/.test(b)) written.push(`${trimSlashes(d)}/${b}`);
   }
@@ -8100,9 +8115,11 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return dirOpts === 1;
   };
+  // (shell: the folders the shell itself may stand in, before the command moves with -C or --chdir: what `$PWD` names)
   // (gitDirWords: the -C values of a git command already read by the caller, instead of the ones baseDirsOf finds)
   const dirsOf = (c, gitDirWords = null) => {
-    let cur = withReal(narrowDirs.get(c) ?? dirs);
+    const shell = withReal(narrowDirs.get(c) ?? dirs);
+    let cur = shell;
     let unknown = false;
     const apply = (v, tool = '') => {
       const tl = tool === 'git' ? TOPLEVEL_WORD.exec(v) : null;
@@ -8118,8 +8135,10 @@ function evaluateBashForFilesFrame(command, opts) {
     };
     if (c.chdir === null) unknown = true; else if (typeof c.chdir === 'string') apply(c.chdir);
     if (['git', 'make', 'gmake', 'tar', 'bsdtar', 'gtar'].includes(baseOf(c.argv[0] ?? ''))) for (const v of gitDirWords ?? baseDirsOf(c.argv)) apply(v, baseOf(c.argv[0]));
-    return { ds: cur, unknown };
+    return { ds: cur, unknown, shell };
   };
+  // #1775 #1848: the paths a word that still starts with `$PWD` names; none for any other word
+  const pwdPaths = (w, shell) => { const e = expandRefs(w, ctx); return PWD_HEAD.test(e) ? shell.map((d) => e.replace(PWD_HEAD, () => d)) : []; };
   const NON_PATH_OPTIONS = new Set(['base', 'base-href', 'public-path', 'basename', 'deploy-url']); // (a URL prefix, not a path: `vite build --base=/`)
   const SLASH_NOT_A_PATH = new Set(['expr', 'ssh', 'docker', 'podman', 'kubectl', 'oc', 'scp', 'mosh', 'bc', 'dc', 'curl', 'wget', 'gh']); // (a lone `/` is division, or a path on another machine / in a container)
   // R4-F2: ~u (and ~$USER) is home, ~+ is each directory the command may be in, ~- and any other ~NAME are only known at run time (a hit: this is asked of commands that are not read-only)
@@ -8312,6 +8331,7 @@ function evaluateBashForFilesFrame(command, opts) {
         return contents(r.dests, r.sources.map((s) => (RUNTIME_PART.test(s) ? expandRefs(s, ctx) : s))); // (R1-B4: the source as the shell will pass it)
       });
     }
+    const keepsNames = rsyncKeepsNames(c);
     // R3-F1: bash and zsh read a changed unquoted word differently; each reading that is no dry run is judged, and either one finding a contents merge counts
     return [true, false].some((split) => {
       const r = rsyncOperands(words, ctx, c, split);
@@ -8323,7 +8343,7 @@ function evaluateBashForFilesFrame(command, opts) {
       for (let ci = r.pos.length - 1; ci >= 1; ci--) {
         if ((r.filesFrom || r.relative) && hit(r.pos[ci])) return true;
         const from = r.expanded.slice(0, ci);
-        const sources = [...from, ...from.flatMap(remoteReadings)]; // (R1-B2 of #1726, #1749)
+        const sources = [...from, ...from.flatMap((e, k) => (e === r.pos[k] ? writtenReadings(e, keepsNames) : remoteReadings(e)))]; // (R1-B2 of #1726, #1749, #1808)
         if (contents([r.pos[ci]], sources)) return true;
         // (#1749: the run-time name, `$( )`, is judged as a landing only, so only a holder refuses it: `h:my\ notes.txt` into home is no contents merge)
         if (ds !== null && landsOnTarget(r.pos[ci], from.some(remoteRunTime) ? [...sources, '$(remote)'] : sources, ds, true)) return true;
@@ -8340,24 +8360,31 @@ function evaluateBashForFilesFrame(command, opts) {
       const name = c.argv.length ? baseOf(c.argv[0]) : '';
       if (!name || NOT_WRITERS.has(name) || isReadOnly(c, ctx)) return false;
       const wd = dirsOf(c);
-      const hit = (w) => homeWord(w, wd.ds, name, wd.unknown);
+      const written = (w) => homeWord(w, wd.ds, name, wd.unknown);
+      // #1848: `$PWD` is home when the command runs there. A word made at run time also hides that a command only reads or deletes nothing (`git status "$PWD"`), so that is asked again with the folder filled in.
+      const inPwd = (w) => pwdPaths(w, wd.shell).some(written);
+      const hit = (w) => written(w) || inPwd(w);
+      const filled = () => c.argv.map((w) => pwdPaths(w, wd.shell)[0] ?? w);
       if (DEST_ONLY.has(name)) {
         if (name === 'rsync' && rsyncListsOnly(c)) return false; // (#1733)
         if (mergesContents(c, name, hit)) return true;
         if (name !== 'rsync') return false;
-        const f = rsyncFlags(c.argv, ctx, c);
-        if (!f.del && !f.rm && !f.unknown) return false;
+        const deletes = (argv) => { const f = rsyncFlags(argv, ctx, c); return f.del || f.rm || f.unknown; };
+        if (!deletes(c.argv)) return false;
         // #460: a dry run (both readings of the words agree) deletes nothing at the destination and removes no source
         // (#478 R1-B2 / R1-F2: not when rsyncFlags cannot tell the words (a custom IFS, a run-time word before the -n); R1-F1: nor when a name that makes the flag may not hold it at run time)
         if (rsyncDryRun(c)) return false;
         // R5-F2: --delete removes what the source lacks at the destination, --remove-source-files removes the sources; rsync permutes its options, so the last word can be the value of one
         // (`rsync -a --delete SRC ~/ --timeout 30`): with either flag, known or not, EVERY word (a positional or an option's value) is judged as a possible destination
-        return operandsOf(c).some(hit);
+        if (operandsOf(c).some(written)) return true;
+        const previews = [true, false].every((split) => { const r = rsyncOperands(wordsOf(c), ctx, c, split); return r.dry && r.surely; }); // (as in mergesContents, #1755)
+        return !previews && operandsOf(c).some(inPwd) && deletes(filled());
       }
       if (implicitCwd(c, name) && homeWord('.', wd.ds, name, wd.unknown)) return true;
       // (mv / ln INTO home or a parent writes DIR/basename(SRC), judged below like cp; what they move or link away is a source)
       const dest = MOVERS.has(name) ? onlyDest(wordsOf(c), name) : undefined;
-      return operandsOf(c).some((w) => w !== dest && hit(w));
+      const taken = operandsOf(c).filter((w) => w !== dest);
+      return taken.some(written) || (taken.some(inPwd) && (ctx.shadowed?.has(c) || !isReadOnly({ ...c, argv: filled() }, ctx)));
     });
     if (homeWriter) return deny(`${baseOf(homeWriter.argv[0])} is given the home directory or a directory above it, which holds the protected pipeline files, and is not a read-only command (${PROTECTED_MSG})`);
   }
@@ -8366,7 +8393,7 @@ function evaluateBashForFilesFrame(command, opts) {
       for (const t of wordsOf(c)) {
         checkDeadline(ctx.budget); // (the evaluation deadline)
         if (!maybePath.test(t)) continue;
-        if (m.rawHit(t, dirs) || m.pathHit(t, dirs, true) || (({ ds, unknown }) => homeWord(t, ds, baseOf(c.argv[0] ?? ''), unknown))(dirsOf(c))) return deny('the command line has more than 5,000 words, so it is not scanned word by word, and a word names a protected pipeline file, a directory that holds one, or the home directory; split the command up');
+        if (m.rawHit(t, dirs) || m.pathHit(t, dirs, true) || (({ ds, unknown, shell }) => [t, ...pwdPaths(t, shell)].some((w) => homeWord(w, ds, baseOf(c.argv[0] ?? ''), unknown)))(dirsOf(c))) return deny('the command line has more than 5,000 words, so it is not scanned word by word, and a word names a protected pipeline file, a directory that holds one, or the home directory; split the command up');
       }
     }
   }
@@ -8500,9 +8527,10 @@ function evaluateBashForFilesFrame(command, opts) {
   // is refused. It reads options anywhere, long ones abbreviated or with one dash, so none is known to take no value: a last operand that follows an option word may be its value, and then the operand before it is judged too.
   // Open there: a plain copy of files only, each PROVEN one by reading it (the source as written, so a `..` is read as the kernel does), with no option but the harmless ones and nothing else on the line that could change it.
   const DITTO_FILE_OPT = /^(?:-[vVX]+|--(?:no)?(?:rsrc|extattr|qtn|acl))$/;
+  // #1843: home itself is judged on every machine; a holder exists only where a protected script is a link.
   const dittoFillsHolder = (c) => {
-    if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
-    const { ds, unknown } = dirsOf(c);
+    if (tooMany || opts._writesOnly === true) return false;
+    const { ds, unknown, shell } = dirsOf(c);
     const args = wordsOf(c).slice(1);
     const dash = args.indexOf('--');
     // (#1766: after an option word `--` may be its value (`--bom --`), so the words are then read both ways, with that terminator and with none)
@@ -8516,7 +8544,7 @@ function evaluateBashForFilesFrame(command, opts) {
         && sources.every((k) => { const e = expandRefs(args[k], ctx); return !RUNTIME_NAME.test(args[k]) && ds.every((d) => ctx.readText(isAbs(e) ? e : `${trimSlashes(d)}/${e}`) !== null); });
       for (let j = pos.length - 1; j >= 1; j--) {
         const dest = args[pos[j]];
-        if ((m.pathHit(dest, ds, 'holder') || homeWord(dest, ds, 'ditto', unknown)) && !filesOnly(pos.slice(0, j))) return true;
+        if (((ctx.holders.length > 0 && m.pathHit(dest, ds, 'holder')) || [dest, ...pwdPaths(dest, shell)].some((w) => homeWord(w, ds, 'ditto', unknown))) && !filesOnly(pos.slice(0, j))) return true;
         if (!isOption(pos[j] - 1) || args[pos[j] - 1].includes('=')) break;
       }
       return false;
@@ -8750,7 +8778,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     if (sub === 'rm' && flags.filter((f) => f === '--cached' || f === '--no-cached').pop() === '--cached') return false;
     const before = gitGlobalsRead(args.slice(0, i));
-    const { ds: own, unknown: noFolder } = dirsOf(c, before.dirWords);
+    const { ds: own, unknown: noFolder, shell } = dirsOf(c, before.dirWords);
     const lost = noFolder || before.lost;
     // (a sure preview removes and moves nothing: it is not read in the trees an unknown folder, the line or the repository's config add)
     // (#1824: words after `--` are pathspecs, never options. The text is cut there only when its first ` -- ` is surely that word: no escape, no `--` taken as a value; a cut inside quotes is unreadable to unquotedGlob)
@@ -8760,8 +8788,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const { trees, unknown } = gitWorkTrees(c, args.slice(0, i), own, lost, preview);
     const ds = unique([...own, ...trees]);
     // #1775: the shell fills `$PWD` in before git moves to its `-C` / work-tree folder, so such a word is read from the shell's own folders too
-    const shell = withReal(narrowDirs.get(c) ?? dirs);
-    const fromShell = (w) => { const e = expandRefs(w, ctx); return PWD_HEAD.test(e) ? [w, ...shell.map((d) => e.replace(PWD_HEAD, () => d))] : [w]; };
+    const fromShell = (w) => [w, ...pwdPaths(w, shell)];
     if (unknown && (pos.some((w) => homeWord(w, ds, 'git', true)) || flags.some((f) => /^--pathspec-fr/.test(f)))) return true;
     if (sub === 'rm') {
       const words = pos.flatMap(fromShell);
@@ -8869,7 +8896,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
       if (hitsFromAbove(c, name)) return true; // (#1792)
-      if (destsOf(wordsOf(c), name, (w) => expandRefs(w, ctx)).some(tokenHitAll)) return true;
+      if (destsOf(wordsOf(c), name, (w) => expandRefs(w, ctx), name === 'rsync' && rsyncKeepsNames(c)).some(tokenHitAll)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync' && rsyncFillsHolder(c)) return true; // (#1696)
       if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
