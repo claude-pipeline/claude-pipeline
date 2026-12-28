@@ -694,3 +694,4 @@ full record.
 - 2026-12-28 · #1876 · Guard: three harmless Git commands are no longer refused (#1851 #1852 #1853) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 342 runs (128 high)
 - 2026-12-28 · #1856 · Guard: the output file of xxd and Python's JSON printer is counted right · risk high · rounds 4 · arbiter 4 · merged · Codex 7d: 343 runs (128 high)
 - 2026-12-28 · #1883 · Merge list: a set-aside finding on a sensitive file that Claude files for later is shown to the owner (#1842) · risk high · rounds 2 · arbiter 2 (opus 1) · merged · Codex 7d: 343 runs (128 high)
+- 2026-12-28 · #1890 · Guard: a sync's log or batch file and a backup ending set outside the command can no longer land on a protected script; turning dot matching off is read as off (#1871 #1869 #1810) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 361 runs (135 high)
