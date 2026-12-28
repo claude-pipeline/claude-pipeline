@@ -691,6 +691,12 @@ test('h: commands on the read-only list that write a named file are writers', ()
   denyBoth('sort f.sh --output=n.sh; bash n.sh');
   denyBoth('sort -o n.sh < x.b64; bash n.sh');
   denyBoth('xxd -r x.b64 n.sh; bash n.sh');
+  // xxd: a lone `-` is the input operand, `-i` takes no value, `-R` and `-n` do: the word after the input is the output
+  denyBoth('xxd - n.sh; bash n.sh');
+  denyBoth('xxd -i f.sh n.sh; bash n.sh');
+  denyBoth('xxd -i - n.sh; bash n.sh');
+  denyBoth('xxd -R never f.sh n.sh; bash n.sh');
+  denyBoth('xxd -n nm f.sh n.sh; bash n.sh');
   denyBoth('cat f.sh | less -o n.sh; bash n.sh');
   denyBoth('cat f.sh | less --log-file=n.sh; bash n.sh');
   denyBoth('cat f.sh | more -O n.sh; bash n.sh');
