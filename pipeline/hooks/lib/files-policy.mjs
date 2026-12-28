@@ -8126,10 +8126,10 @@ function evaluateBashForFilesFrame(command, opts) {
     return dirOpts === 1;
   };
   // (shell: the folders the shell itself may stand in, before the command moves with -C or --chdir: what `$PWD` names. A wrapper's `-C` folder and the folders of options are none of them, save for a
-  // command inside a wrapper's script, chdir null, whose shell the wrapper started there)
+  // command inside a wrapper's script, whose shell the wrapper started there: marked inWrapperScript, since a -C of its own replaces the chdir null that says so)
   // (gitDirWords: the -C values of a git command already read by the caller, instead of the ones baseDirsOf finds)
   const dirsOf = (c, gitDirWords = null) => {
-    const shell = withReal(narrowDirs.get(c) ?? (c.chdir === null ? dirs : cwdDirs));
+    const shell = withReal(narrowDirs.get(c) ?? (c.inWrapperScript || c.chdir === null ? dirs : cwdDirs));
     let cur = withReal(narrowDirs.get(c) ?? dirs);
     let unknown = false;
     const apply = (v, tool = '') => {
@@ -8236,10 +8236,10 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // #1775: rsync's words for its flags and dry run, with the shell's folder filled in: it is absolute, so such a word is no option. Only where it surely stays one: the shell stands in one folder
   // (cwdDirs: `dirs` also holds folders a command names, rsync's destination included) with no blank in its name, the line gives no PWD or IFS, and nothing after the folder's spelling is made at run time
-  // (such a part may split the word in two, `$PWD/$NAME`, and the second be an option).
+  // (such a part may split the word in two, `$PWD/$NAME`, and the second be an option). Never in a wrapper's script: its shell stands in the wrapper's folder, which cwdDirs does not hold and two wrappers lose.
   // (The command is not copied: its folders are looked up by identity.)
   const shellFilled = (c, words) => {
-    if (!words.some((w) => RUNTIME_PART.test(w))) return words;
+    if (c.inWrapperScript || !words.some((w) => RUNTIME_PART.test(w))) return words;
     const at = narrowDirs.get(c) ?? cwdDirs;
     if (at.length !== 1 || withReal(at).some((d) => /\s/.test(d)) || lineTouches(['PWD'], cmds, ctx) || ifsMayBeSet(ctx)) return words;
     return words.map((w) => {

@@ -4504,6 +4504,8 @@ class Parser {
     // typed: the words the command was typed with (a quoted string, a substitution and a heredoc body stay one word; comments are not words; leading NAME=value words are not in it), wrappers included. Not enumerable
     if (cmd && seg.typed) Object.defineProperty(cmd, 'typed', { value: seg.typed, enumerable: false });
     if (cmd && chdir !== undefined) Object.defineProperty(cmd, 'chdir', { value: chdir, enumerable: false });
+    // (a command inside a script a wrapper started, whatever -C of its own it carries: its shell may stand in that wrapper's folder)
+    if (cmd && this.ctx.chdirInherit !== undefined) Object.defineProperty(cmd, 'inWrapperScript', { value: true, enumerable: false });
     if (cmd && pathRuns.length) Object.defineProperty(cmd, 'pathRuns', { value: pathRuns, enumerable: false });
     if (cmd && bareRuns.length) Object.defineProperty(cmd, 'bareRuns', { value: bareRuns, enumerable: false });
     if (cmd && wrapperOuts.length) { // (#902: more distinct output files than the guards resolve one by one: refused, with its own reason)

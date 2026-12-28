@@ -2926,6 +2926,16 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   // R1-B2: failure caught = the reverse, `$PWD` read from env's folder refused a copy that lands in the project the shell stands in; a shell that env starts does stand there
   for (const cmd of ['cp -a /tmp/x/. "$PWD/.setup"', 'rsync -a /tmp/x/ "$PWD/.setup/"', 'ditto /tmp/x "$PWD/.setup"']) assert.equal(bash(`env -C ${M} ${cmd}`, fake), 'allow', `env -C ${M} ${cmd}`);
   assert.equal(bash(`env -C ${M} sh -c 'cp -a /tmp/x/. "$PWD/.setup"'`, fake), 'deny');
+  // failure caught = a -C of its own on a command inside a wrapper's script hid the wrapper's folder, so a copy into the holder written as `$PWD` passed
+  for (const cmd of ['cp -a /tmp/x/.', 'rsync -a /tmp/x/', 'ditto /tmp/x']) assert.equal(bash(`env -C ${M} sh -c 'env -C /tmp ${cmd} "$PWD/.setup"'`, fake), 'deny', `nested: ${cmd}`);
+  assert.equal(bash(`env -C /repo sh -c 'env -C /tmp cp -a /tmp/x/. "$PWD/out"'`, fake), 'allow');
+  // failure caught = a wrapper folder only known at run time let a copy or a deletion into the holder through (pin)
+  for (const cmd of ['cp -a /tmp/x/.', 'rsync -a /tmp/x/', 'rsync -a --delete /tmp/x/', 'ditto /tmp/x']) assert.equal(bash(`env -C "$X" sh -c '${cmd} "$PWD/.setup"'`, fake), 'deny', `run-time folder: ${cmd}`);
+  // failure caught = the shell splits a wrapper folder with a blank into an option that takes the `-n`, but rsync was read with the project's folder filled in and passed as a preview
+  for (const wrap of ["env -C '/tmp/a --exclude'", "env -C /tmp env -C '/tmp/a --exclude'"]) {
+    const cmd = `${wrap} sh -c 'rsync -a --delete /tmp/src \${PWD%/} -n ~/'`;
+    assert.equal(bash(cmd), 'deny', cmd);
+  }
   // #1775 #1865: failure caught = an rsync that only reads the shell's folder (or previews into it) was refused where a linked script lives, the folder's word taken for a possible --delete
   for (const cwd of [M, `${M}/.setup`]) {
     for (const pwd of ['$PWD', '$(pwd)', '${PWD%/}']) {
@@ -3257,6 +3267,12 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   for (const cmd of ['cp -a /tmp/x/. "$PWD"', 'cp -a /tmp/x/. "${PWD}/"', 'rsync -a /tmp/x/ "$PWD"', 'rm -rf "$PWD/dist"']) assert.equal(bash(cmd), 'allow', `in a project: ${cmd}`);
   // R1-B2: failure caught = a wrapper's `-C` folder was taken for the shell's, refusing a copy into the project
   for (const cmd of ['cp -a /tmp/x/. "$PWD"', 'ditto /tmp/x "$PWD"', 'rsync -a --delete /tmp/x/ "$PWD"']) assert.equal(bash(`env -C /home/u ${cmd}`), 'allow', `env -C /home/u ${cmd}`);
+  // failure caught = a wrapper inside the script of a wrapper that stands in home hid that folder, so the same copy into home passed
+  for (const cmd of [
+    ...['cp -a /tmp/x/.', 'rsync -a /tmp/x/', 'ditto /tmp/x'].map((c) => `env -C /home/u sh -c 'env -C /tmp ${c} "$PWD"'`),
+    `sudo -D /home/u sh -c 'env -C /tmp cp -a /tmp/x/. "$PWD"'`, `cd /tmp && env -C /home/u sh -c 'env -C /tmp cp -a /tmp/x/. "$PWD"'`,
+    `env -C /home/u sh <<'EOF'\nenv -C /tmp cp -a /tmp/x/. "$PWD"\nEOF`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
   // #1865: failure caught = the same copy into home was allowed with the destination written as `${PWD:-.}`, `${PWD%/}` or `$(pwd)`, other spellings of the folder the shell stands in
   for (const dest of ['"${PWD:-.}"', '"${PWD-/tmp/y}"', '"${PWD%/}"', '"$(pwd)"', '"$(pwd)/"', '"`pwd`"', '"$( pwd -P )"', '"$(pwd -L)"']) {
     assert.equal(bash(`cp -a /tmp/x/. ${dest}`, atHome), 'deny', `home: ${dest}`);
