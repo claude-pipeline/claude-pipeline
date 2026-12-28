@@ -588,7 +588,7 @@ function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
       const numbered = control === null || /^(?:t|numbered|existing|nil|)$/.test(control) || !/^(?:simple|never)$/.test(control);
       const simple = control === null || !/^(?:t|numbered)$/.test(control);
       const sufs = [...optValues(opts, 'S', 'suffix', 'B')];
-      if (!sufs.length) { if (sufEnv === null) return [anywhere(idx)]; sufs.push(sufEnv !== undefined ? sufEnv : '~'); if (name === 'install' && sufEnv === undefined) sufs.push('.old'); }
+      if (!sufs.length) { if (sufEnv === null) return [anywhere(idx)]; sufs.push(sufEnv !== undefined ? sufEnv : '~'); if (name === 'install' && sufEnv === undefined) sufs.push('.old'); if (sufEnv === undefined && io.hookSuffix) sufs.push(io.hookSuffix); } // (io.hookSuffix: the inherited ending, added to the default, which `unset` may bring back)
       if (sufs.some((x) => /[$`*?[{]/.test(x))) return [anywhere(idx)]; // (a suffix only known at run time may be anything: /../ok.sh)
       const bases = srcs.map((src) => src.replace(/\/+$/, '').split('/').pop());
       if (bases.some((b) => /[$`*?[{]/.test(b))) return [anywhere(idx)];
@@ -1315,14 +1315,14 @@ export function writesOf(cmds, io = {}) {
   const gitCfg = cmds.some((c, idx) => {
     const n = commandName(c.argv[0] ?? '');
     if (n === 'git' && ['config', 'init', 'clone', 'remote', 'submodule'].includes(gitSub(c.argv.slice(1))) && !gitPure(c.argv.slice(1))) return true;
-    return [...redirectRecords(c, idx, cmds[idx + 1]), ...(c.argv.length ? argRecords(c, n, idx, lineEnv, {}) ?? [] : [])].some((r) => r.dest === null || CFG_PATH.test(String(r.dest)));
+    return [...redirectRecords(c, idx, cmds[idx + 1]), ...(c.argv.length ? argRecords(c, n, idx, lineEnv, { hookSuffix: io.hookSuffix }) ?? [] : [])].some((r) => r.dest === null || CFG_PATH.test(String(r.dest)));
   });
   io = { ...io, gitCfg };
   cmds.forEach((cmd, idx) => {
     recs.push(...redirectRecords(cmd, idx, cmds[idx + 1]));
     if (!cmd.argv.length) return;
     const name = commandName(cmd.argv[0]);
-    const here = { readProgram: io.readProgram ? (word) => io.readProgram(word, idx) : null, gitCfg }; // (an awk program file is read where this command runs)
+    const here = { readProgram: io.readProgram ? (word) => io.readProgram(word, idx) : null, gitCfg, hookSuffix: io.hookSuffix }; // (an awk program file is read where this command runs)
     const mine = argRecords(cmd, name, idx, lineEnv, here);
     if (mine) recs.push(...mine);
     const inline = Object.hasOwn(INLINE_RUNNERS, name) ? INLINE_RUNNERS[name] : undefined;
@@ -1342,7 +1342,7 @@ export function writesOf(cmds, io = {}) {
       if (at > 0) {
         const inner = { ...cmd, argv: cmd.argv.slice(at) };
         Object.defineProperty(inner, 'streams', { value: cmd.streams, enumerable: false }); // (its stdin is the wrapper's stdin)
-        recs.push(...(argRecords(inner, commandName(inner.argv[0]), idx, lineEnv) ?? []), { idx, dest: null, items: UNKNOWN, loose: true });
+        recs.push(...(argRecords(inner, commandName(inner.argv[0]), idx, lineEnv, { hookSuffix: io.hookSuffix }) ?? []), { idx, dest: null, items: UNKNOWN, loose: true });
       }
     }
     // a modelled writer (and a read-only command) cannot create a file we did not list; anything else may. git is only modelled for the
@@ -1422,7 +1422,7 @@ function placeOf(f, rec) {
 // - isAbs(path), p: the policy's path functions (node:path or node:path.posix), ci: compare names ignoring case
 // - real(path): the path with symlinks followed (a missing tail kept), or null when it cannot be told; omitted: paths are taken as written
 // - stamp(idx) (optional): changes whenever locate() would answer differently for the command at idx (the directory it runs in becomes known); tick() (optional): reads the evaluation's clock and throws when it is past its deadline
-export function newWriteFrame(cmds, { expand, locate, isAbs, p, ci = false, driveRel = false, real = null, readText = null, text = null, stamp = null, tick = null, locateStart = null }) {
+export function newWriteFrame(cmds, { expand, locate, isAbs, p, ci = false, driveRel = false, real = null, readText = null, text = null, stamp = null, tick = null, locateStart = null, hookSuffix }) {
   // an awk program file (-f FILE): the text of every place the word may name; null when it cannot be told (a run-time word, a file we cannot read, a place we do not know)
   const readProgram = readText ? (word, idx) => {
     const e = expand(word);
@@ -1432,7 +1432,7 @@ export function newWriteFrame(cmds, { expand, locate, isAbs, p, ci = false, driv
     const texts = paths.map((x) => readText(x));
     return texts.every((t) => typeof t === 'string') ? texts : null;
   } : null;
-  const w = writesOf(cmds, { readProgram });
+  const w = writesOf(cmds, { readProgram, hookSuffix });
   // Why: a `&` the commands do not show (a trailing one, `( ... ) &`, `{ ...; } &`) makes the whole frame's order unknown (opaque); bgWork: this frame starts something that may outlive it
   const seps = cmds.filter((c) => c.sep === '&').length;
   const loneIn = (t) => (t.match(/(?<![&|<>])&(?![&>])/g) ?? []).length;

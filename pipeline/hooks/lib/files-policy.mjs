@@ -901,7 +901,9 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       const redirects = writeTargetsOf(c, cmds[idx + 1]).filter((r) => fileTarget(r) && !r.dir).flatMap((r) => (r.kind === 'wrapper' && typeof r.chdir === 'string' && !/^[/~]/.test(r.target) ? [r.target, `${r.chdir.replace(/\/+$/, '')}/${r.target}`] : [r.target]));
       const name = c.argv.length > 0 ? baseOf(c.argv[0]) : '';
       const writer = name !== '' && !NOT_WRITERS.has(name) && !isReadOnly(c, ctx);
-      if (!writer && redirects.length === 0) continue;
+      // (R1-B1 of #1890) what rsync's --log-file / --write-batch / --only-write-batch write (a preview's log too): nobody knows that text, and the line's records hold only a loose write for it, which is not read below
+      const blind = new Set(name === 'rsync' ? rsyncWritten(io.wordsOf(c), ctx, c) : []);
+      if (!writer && redirects.length === 0 && blind.size === 0) continue;
       let words = [];
       if (writer && !DELETERS.has(name) && !(name === 'git' && GIT_NO_CONTENT.has(gitSubcommand(c.argv)))) {
         const own = isInterpreterCmd(c.argv) ? [...c.argv, ...Object.values(c.env ?? {})] : io.wordsOf(c); // (R9-F3: an interpreter's `-t VALUE` is a word that can be a target, not prose)
@@ -911,7 +913,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
         const own = io.wordsOf(c);
         words = own.flatMap((w, i) => (w === '--output' && i + 1 < own.length ? [own[i + 1]] : typeof w === 'string' && w.startsWith('--output=') ? [w] : []));
       }
-      words = [...words, ...redirects];
+      words = [...words, ...redirects, ...blind];
       // an option's attached value (`-ofile`, `--output=file`, `of=file`; after a cluster of flags, `-so.claude/x`: every tail of the word, R3-F1)
       words = words.flatMap((w) => (typeof w !== 'string' ? [] : /^--?[A-Za-z][\w-]*=./.test(w) || /^[A-Za-z_]+=./.test(w) ? [w, w.slice(w.indexOf('=') + 1)] : /^-[A-Za-z]./.test(w) ? [w, ...Array.from({ length: w.length - 2 }, (_, i) => w.slice(i + 2))] : [w])).filter((w) => w !== '');
       total += words.length;
@@ -926,16 +928,17 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
         for (const q of frame.locate(e, idx).filter((x) => isAbs(x))) {
           const lex = pathsFor().normalize(q);
           checkDeadline(ctx.budget); // (#1033: the lookup below is per located path)
-          for (const x of new Set([lex, realResolve(lex, ctx.api, 0, ctx.budget)])) if (surfaceKind(x) !== null) found.set(x, { word: q, idx });
+          for (const x of new Set([lex, realResolve(lex, ctx.api, 0, ctx.budget)])) if (surfaceKind(x) !== null) found.set(x, { word: q, idx, blind: blind.has(w) || found.get(x)?.blind });
         }
       }
     }
     if (unpinned.length > 0) return `the command writes ${unpinned[0]}, which can be a file that can declare hooks, at a place only known at run time`;
     for (const [P, at] of found) {
       const w = writtenTo(ctx.frames, P, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: true, genericAsUnknown: true });
-      if (w === null) continue; // nothing on the line writes it (a read, or a command that only names it)
+      if (w === null && !at.blind) continue; // nothing on the line writes it (a read, or a command that only names it)
       const kind = surfaceKind(P);
       if (kind === 'plugin') return `the command writes ${P}, a plugin's hooks file: a hook there could run on the owner's dialogs`;
+      if (at.blind) return `the command writes ${P}, a file that can declare hooks, with content only known when it runs, so it cannot be compared with the file`;
       // (R2-F3) what a copy brings is read from the file as it is on disk: a command the guard does not model that runs before it may have written or rewritten that file
       frame.i = at.idx;
       const unmodelled = unmodelledBefore(ctx.frames);
@@ -7250,6 +7253,7 @@ function evaluateBashForFilesFrame(command, opts) {
     readText: (q) => ctx.readText(q), // (an awk program file is read to see what it writes)
     tick: () => checkDeadline(ctx.budget),
     locateStart: () => dirs, // (#902: a wrapper's own file is judged in every directory the line may be in, as a redirect is)
+    hookSuffix: ctx.env.SIMPLE_BACKUP_SUFFIX, // (R1-B2 of #1890: the backup ending the command inherits, as suffixEnv above reads it)
   });
   ctx.frames.push(frame);
   {

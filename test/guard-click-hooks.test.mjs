@@ -1498,3 +1498,24 @@ test('R31-F2: an Edit of an existing hook surface file the guard cannot read is 
   assert.equal(file('Write', { file_path: S, content: PERMS }, unreadable), 'allow');
   assert.equal(file('Write', { file_path: S, content: HOOKED }, unreadable), 'deny');
 });
+
+// R1-B1 (#1890): failure caught = rsync's log or batch file is a project's plugin manifest (the sync appends its records to it and leaves it unreadable), but only the destination was judged.
+test('a project plugin manifest that an rsync option writes is refused', () => {
+  const M = '/repo/.claude-plugin/plugin.json';
+  const disk = onDisk({ [M]: '{"name":"p"}' });
+  for (const cmd of [
+    'rsync -a --log-file=.claude-plugin/plugin.json src/ /tmp/out/', 'rsync -a --log-file .claude-plugin/plugin.json src/ /tmp/out/',
+    'rsync -a --write-batch=.claude-plugin/plugin.json src/ /tmp/out/', 'rsync -an --log-file=.claude-plugin/plugin.json src/ /tmp/out/',
+  ]) assert.equal(bash(cmd, disk), 'deny', cmd);
+  assert.equal(bash('rsync -a --log-file=sync.log src/ /tmp/out/', disk), 'allow');
+});
+
+// R1-B2 (#1890): failure caught = with SIMPLE_BACKUP_SUFFIX=.json in the hook's environment, `cp -b` over `.claude-plugin/plugin` puts its old text in plugin.json, but the write was recorded with the default `~`.
+test('a backup that an inherited suffix puts over a project plugin manifest is compared with it', () => {
+  const disk = onDisk({ '/repo/.claude-plugin/plugin.json': '{"name":"p"}', '/repo/.claude-plugin/plugin': HOOKED, '/repo/notes.md': 'x' });
+  const inherited = { ...disk, env: { SIMPLE_BACKUP_SUFFIX: '.json' } };
+  const cmd = 'cp -b notes.md .claude-plugin/plugin';
+  assert.equal(bash(cmd, inherited), 'deny');
+  assert.equal(bash(cmd, disk), 'allow', 'no variable');
+  assert.equal(bash(`SIMPLE_BACKUP_SUFFIX=.bak ${cmd}`, inherited), 'allow', "the command's own value comes first");
+});
