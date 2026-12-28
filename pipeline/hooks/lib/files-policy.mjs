@@ -7924,7 +7924,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // R1-B1 (#1726): a merging copy (rsync, cp -r / -a) writes INTO an existing folder of the same name, so there (`merges`) a wildcard that can name a holder folder directly in DEST is judged as that folder, a visible one too.
   // A wildcard only: a run-time name (`cp -r "$F" ~/`, `"${files[@]}"`) is not read so.
   const landsOnTarget = (dest, sources, ds, merges = false) => {
-    const intoHolder = m.pathHit(dest, ds, 'holder');
+    const intoHolder = m.pathHit(dest, ds, 'holder', null, true);
     return sources.some((src) => {
       const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
       const last = posix.basename(trimSlashes(s));
@@ -8081,7 +8081,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const { ds } = dirsOf(c);
     return operandReadings(wordsOf(c), name).some((r) => {
       if (r.written.slice(r.dests.length).some((l) => m.pathHit(l, ds, 'holder'))) return true;
-      if (!r.dests.some((d) => m.pathHit(d, ds, 'holder'))) return false;
+      if (!r.dests.some((d) => m.pathHit(d, ds, 'holder', null, true))) return false; // (`into` here and below: these words are written into, see destHit)
       return r.noTarget || r.sources.some((src) => {
         const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
         const b = posix.basename(trimSlashes(s));
@@ -8152,7 +8152,7 @@ function evaluateBashForFilesFrame(command, opts) {
     if (dest === undefined) return false;
     const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..').map((b) => `${trimSlashes(dest)}/${b}`);
     // (a glob landing may expand to the script's name, so it is judged as written; not as a holder: `git mv notes/* .` would match the holder folder itself)
-    return [dest, ...lands].some((w) => m.rawHit(w, ds) || m.pathHit(w, ds)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
+    return [dest, ...lands].some((w) => m.rawHit(w, ds) || m.pathHit(w, ds, true, null, w === dest)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
       || (ctx.holders.length > 0 && landsOnTarget(dest, srcs, ds)); // (#1695: a run-time name, a dot wildcard)
   };
   // #1606: a DELETING rsync empties the folder that holds a link target, as an rm of it would: --delete (any spelling) clears what the source lacks from the destination folder (which is, or holds, the holder),
@@ -8182,7 +8182,7 @@ function evaluateBashForFilesFrame(command, opts) {
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
       for (let i = r.pos.length - 1; i >= 1; i--) {
-        if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, dirs, 'holder'))) return true;
+        if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, dirs, 'holder', null, true))) return true;
         if (!r.maybe.has(i)) break;
       }
       return false;
@@ -8192,7 +8192,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const rsyncFillsHolder = (c) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
     const { ds } = dirsOf(c);
-    return mergesContents(c, 'rsync', (w) => m.pathHit(w, ds, 'holder'), ds);
+    return mergesContents(c, 'rsync', (w) => m.pathHit(w, ds, 'holder', null, true), ds); // (mergesContents asks it of destination words only)
   };
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {

@@ -2858,7 +2858,7 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   assert.equal(bash('rm /home/u/locked/**/current/*.sh', { ...shut, readlink: fake.readlink }), 'allow', 'the same folder with no link');
   // security scan: failure caught = a dot wildcard as the LAST name of a destination can be `..`, and the copy then writes into the parent folder, which was not judged
   const up = { ...fake, readDir: (d) => (d === '/home/u/.claude/todos' || d === '/home/u/proj' ? [] : dirs[d] ?? null) };
-  for (const cmd of ['cp -R /tmp/x/. /home/u/.claude/todos/.?', 'cp -R /tmp/x/. /home/u/.claude/todos/.?/', 'cp -t /home/u/.claude/todos/.? /tmp/x/a']) assert.equal(bash(cmd, up), 'deny', cmd);
+  for (const cmd of ['cp -R /tmp/x/. /home/u/.claude/todos/.?', 'cp -R /tmp/x/. /home/u/.claude/todos/.?/', 'cp -t /home/u/.claude/todos/.? /tmp/x/a', 'git mv -f /tmp/x /home/u/.claude/todos/.?']) assert.equal(bash(cmd, up), 'deny', cmd);
   // ... a `.*` SOURCE is no destination: decided as before (`rm .*` and `mv .* dest` were refused before this rule and still are, so they show nothing here)
   for (const cmd of ['cp -R .* /tmp/dest/', 'cp -R /home/u/proj/.* /tmp/dest/', 'cp -R /home/u/.claude/todos/.* /tmp/dest/']) assert.equal(bash(cmd, { ...up, cwd: '/home/u/proj' }), 'allow', cmd);
   // R3-B1: failure caught = one large folder listed early spent the whole `**` allowance, so a linked folder or file beside it was never looked at
@@ -2879,6 +2879,14 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
     assert.equal(bash(cmd, beside('team', full, second)), 'deny', cmd);
     assert.equal(bash(cmd, beside('team', full, {})), 'allow', `${cmd}: the same tree with no link`);
   }
+  // security scan: the same last-name `..` when the destination is the folder that HOLDS a link target: the copy writes into it, over the script
+  const sub = { ...fake, readDir: (d) => (d === `${M}/.setup/sub` ? [] : dirs[d] ?? null) };
+  for (const cmd of [
+    `cp -a /tmp/x/. ${M}/.setup/sub/.?`, `cp /tmp/backup/* ${M}/.setup/sub/.?`, `rsync -a /tmp/x/ ${M}/.setup/sub/.?`,
+    `rsync -a --delete /tmp/empty/ ${M}/.setup/sub/.?`, `mv /tmp/backup/* ${M}/.setup/sub/.?`,
+  ]) assert.equal(bash(cmd, sub), 'deny', cmd);
+  // ... a SOURCE written that way is only read, and one plain file of another name may still be put there
+  for (const cmd of [`cp -a ${M}/.setup/sub/.? /tmp/dest/`, `rsync -a ${M}/.setup/sub/.? /tmp/dest/`, `cp /tmp/notes.md ${M}/.setup/sub/.?`]) assert.equal(bash(cmd, sub), 'allow', cmd);
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
