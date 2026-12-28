@@ -2529,6 +2529,9 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
     'cat ~/.claude/settings.json; git commit -q -m "fix: let the reader retry"',
     "cat ~/.claude/settings.json; rg -n '((x))' notes.md; git commit -m 'Update docs' -m '- describe retries'",
     `cat ~/.claude/settings.json; ${heredoc359('body="$(cat', 'let reviewers retry')}\n)"`,
+    // (blanks between `<<` and the quoted delimiter, and a `-C` folder that is one whole quoted literal: the same data)
+    `cat ~/.claude/settings.json; ${heredoc359('body="$(cat', 'let reviewers retry', " 'E'")}\n)"`,
+    `cat ~/.claude/settings.json; git -C '/tmp/my repo' commit -m 'let reviewers retry'`, `cat ~/.claude/settings.json; git -C "/tmp/my repo" commit -m 'let reviewers retry'`,
     ...[`git commit -q -m "fix: let the reader retry"`, `git commit -qm 'let it be'`, `git commit -m 'why?' -m '- let it retry'`, `git commit -q -m '- let reviewers know'`,
       `git commit -m '- let reviewers retry?'`, `[ -f README.md ] && git commit -m 'keep $HOME ((as is))'`, `[ -f README.md ] && git commit -m 'Document $HOME in config((value))'`,
       `git commit --amend --no-edit -m 'let it be'`, `git -C ~/x commit -m 'let it be'`, `git commit -anm 'let it be' --message "let -e" --allow-empty --signoff`,
@@ -2611,6 +2614,8 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     // a commit beside a substituted body, its output leaving the terminal directly or through a variable
     `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" > /tmp/summary.log`, `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" | npx vitest run x`,
     `${R}x=$(cat <<'E'\nlet reviewers know\nE\n); git commit -q -m "$x" > /tmp/summary.log`,
+    // a quoted `-C` folder that the shell expands, or with text glued to it
+    `${R}git -C "$d/my repo" commit -m 'let reviewers retry'`, `${R}git -C '/tmp/a'$X commit -m 'let reviewers retry'`,
     // a real editor or prompt option, after or beside a message
     ...['-m x -e', '-mx -e', '-em x', '-qm x -t /tmp/f.txt', '-m x -p', '-m x -c HEAD', '-m x --edit', '--author -m -e', '--auth -m -e', '-U -m -e'].map((args) => `${data()}\ngit commit ${args}`),
     // a spawn word keeps a body visible wherever it can be program text or the message leaves the terminal
