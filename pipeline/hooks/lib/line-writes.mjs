@@ -291,6 +291,9 @@ export function xxdOperands(args) {
   }
   return args.slice(i);
 }
+// Whether an argument is certainly ONE word of the run command: no `{` (the parser leaves a range like `{1..2}` as it is), and either written literally or with nothing that expands (a plain `~/x` is not in
+// litWords). Quoting proves nothing: `""$F`, "${(f)F}" and "$@" may be several words. An exact operand reading stands only when every word passes; else a cruder count must pass too.
+export const oneWord = (cmd, w) => !w.includes('{') && (cmd.litWords?.has(w) === true || !/[$`*?[(^<]|.[#~]/.test(w));
 // `file` as read from inside `dir`; an absolute, `~`, drive or run-time-led name may be a place of its own and is left as it is
 const underDir = (dir, file) => (dir && !/^(?:[/\\~$`]|[A-Za-z]:)/.test(file) ? `${dir.replace(/\/+$/, '')}/${file}` : file);
 // `name` as read from each of `froms`: a run-time-led name may be relative to one or a place of its own, so both readings are kept (one more per name, never double)
@@ -1164,9 +1167,6 @@ function awkScan(args, env = {}, read = null) {
 }
 export const awkArgsPure = (args, env = {}, read = null) => !awkScan(args, env, read).impure;
 
-// an argument that may be several words: an unquoted glob or expansion (a quoted word stays one, except "$@" / "${a[@]}"; the character test leaves a plain `~/x` alone, which litWords does not list)
-const maySplit = (cmd, w) => !cmd.litWords?.has(w) && /[$`*?[(^<]|.[#~]/.test(w) && (!cmd.quotedWords?.has(w) || cmd.quotedPatternWords?.has(w) || /\$\{?@|\[@\]/.test(w));
-
 function isPure(cmd, name, lineEnv = {}, io = {}) {
   const args = cmd.argv.slice(1);
   if (!cmd.argv.length) return true; // a bare assignment / redirect
@@ -1175,7 +1175,10 @@ function isPure(cmd, name, lineEnv = {}, io = {}) {
   if (name === 'sed' || name === 'gsed') return !args.some((a) => sedInPlaceArg(a) || OUTPUT_LONG.test(a)) && !sedArgsUnsafe(args);
   if (AWK_NAMES.has(name)) return awkArgsPure(args, { ...cmd.env, ...lineEnv }, io.readProgram);
   if (name === 'find') return !args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(a));
-  if (name === 'xxd') { const ops = xxdOperands(args); return !args.includes('-r') && !args.some((w) => maySplit(cmd, w)) && (ops.length <= 1 || ops[1] === '-'); }
+  if (name === 'xxd') { // (a word that may be several: every word that is no option counts as a file too, and one with no quoting at all is never read-only)
+    const ops = xxdOperands(args), open = args.filter((w) => !oneWord(cmd, w));
+    return !args.includes('-r') && (ops.length <= 1 || ops[1] === '-') && (!open.length || (args.filter((a) => !a.startsWith('-')).length <= 1 && open.every((w) => cmd.quotedWords?.has(w))));
+  }
   if (name === 'uniq') { const { pos, bad } = getoptStrict(args, UNIQ_OPTIONS); return !bad && pos.length <= 1; }
   if (name === 'sort') return sortArgsPure(args);
   if (name === 'rg') return !args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a)) && !args.some((a) => OUTPUT_LONG.test(a));
