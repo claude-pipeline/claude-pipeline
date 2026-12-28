@@ -465,6 +465,8 @@ table('read-only', [
   'openssl dgst -sha256 ~/.claude/pipeline/bin/pipeline.mjs',
   'python3 -m json.tool ~/.claude/settings.json',
   'python3 -m json.tool --indent 2 ~/.claude/settings.json',
+  'python3 -m json.tool --sort-keys --indent=2 ~/.claude/settings.json',
+  "xxd -n 'a*' -i ~/.claude/settings.json",
   'python -m json.tool < ~/.claude/settings.json',
   'md5sum ~/.claude/settings.json',
   'cp ~/.claude/settings.json /tmp/bak',
@@ -513,6 +515,13 @@ table('still non-read-only', [
   'python3 -m json.tool -5 ~/.claude/settings.json',
   'python3 -m json.tool - ~/.claude/settings.json',
   'python3 -m json.tool ~/.claude/pipeline/*',
+  // a glob that is an option's value may still be two words, the second of them the input
+  'python3 -m json.tool --indent 2* ~/.claude/settings.json',
+  'xxd -c 1* ~/.claude/settings.json',
+  'xxd --- -c ~/.claude/settings.json', // (`---` ends the options as `--` does)
+  // a dash-led word that is no switch of json.tool is the input file
+  'python3 -m json.tool -1.json ~/.claude/settings.json',
+  "python3 -m json.tool '-a b' ~/.claude/settings.json",
   'python3 -m http.server --directory ~/.claude',
   'cp /tmp/x ~/.claude/settings.json',
   'cp ~/.claude/settings.json ~/.claude/pipeline/x',
