@@ -679,3 +679,4 @@ full record.
 - 2026-12-28 · #1801 · Guard: a sync that only lists files is allowed; a shortened target-folder option is read (#1733 #1763) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 224 runs (86 high)
 - 2026-12-28 · #1801 · Guard: a sync that only lists files is allowed; a shortened target-folder option is read (#1733 #1763) · risk high · rounds 4 · arbiter 4 · merged · Codex 7d: 227 runs (86 high)
 - 2026-12-28 · #1834 · Guard: a variable between git and rm / mv can no longer hide the removal of a protected script's folder (#1804) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 246 runs (94 high)
+- 2026-12-28 · #1820 · Guard: two odd spellings can no longer make a real rsync look like a preview; two harmless syncs are no longer refused (#1800 #1799 #1794 #1665) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 248 runs (95 high)
