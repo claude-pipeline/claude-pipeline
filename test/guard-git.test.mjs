@@ -1545,6 +1545,31 @@ test('GIT_DIR and GH_REPO set before the command are unknown; only a command pre
   assert.deepEqual(v.calls.labels[0].repoArgs, ['-R', 'o/real']);
   // other gh commands do not look at the repository, so the same variable is harmless there
   assert.equal(evaluate('GH_REPO=o/r; GH_REPO=p/q; gh pr view 9').decision, 'allow');
+
+  // gh takes the LAST -R / --repo, so a second one could close the issue somewhere else than where its labels were read
+  // (the labels are empty everywhere here: only the number of selectors can refuse)
+  const twoRepos = [
+    'gh issue close 5 -R a/b -R o/r',
+    'gh issue close 5 --repo a/b --repo=o/r',
+    'gh issue close 5 -Ra/b -R o/r',
+    'gh -R a/b issue close 5 -R o/r',
+    '/opt/homebrew/bin/gh issue close 5 -R a/b -R o/r',
+    'gh issue close 5 "-R" a/b -R o/r',
+    'gh issue close 5 -R o/r -R o/r',
+    'gh issue close 5 -R o/r --repo=',
+    'gh issue delete 5 --yes -R a/b -R o/r',
+    'gh issue transfer 5 x/y -R a/b -R o/r',
+    "gh alias set ic 'issue close'; gh ic 5 -R a/b -R o/r",
+  ];
+  const passed = twoRepos.filter((c) => !/more than one repository/.test(evaluate(c, { labels: [] }).reason ?? ''));
+  assert.deepEqual(passed, []);
+  const oneRepo = [
+    'gh issue close 5 -R o/r',
+    'gh issue close 5 -R o/r --comment "Fixed ABC-Regression, see --repo and -R"',
+    'gh issue close 5 -R o/r -c "-R a/b"',
+    'gh issue list -R o/r --search "--repo"',
+  ];
+  for (const c of oneRepo) assert.equal(evaluate(c, { labels: [] }).decision, 'allow', c);
 });
 
 // Codex round on PR #7: a variable assigned twice is dropped from the known values, so its $NAME text survives expansion.
