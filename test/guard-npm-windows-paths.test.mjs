@@ -50,6 +50,10 @@ test('the marker walk compares native Windows paths (backslashes) as the POSIX o
   assert.equal(pkgMarkersFor(budget, ['D:\\work\\repo'], { p: win, pathExists: () => false }), 'known');
   assert.equal(pkgMarkersFor(budget, ['D:\\work\\repo\\sub'], { p: win, pathExists: () => false }), 'known', 'the package.json of a parent is the project of a subdirectory');
   assert.equal(pkgMarkersFor(budget, ['D:\\elsewhere'], { p: win, pathExists: () => false }), null);
+  // (#1838: the second -S is the suffix, so the target folder is real and the copy lands there)
+  const sfx = {};
+  markPackageState(sfx, [['cp', '-S', '-S', '--target-dir=D:\\work\\repo', 'D:\\tmp\\package.json']], { dirs: ['D:\\work\\repo'], p: win });
+  assert.equal(pkgMarkersFor(sfx, ['D:\\work\\repo'], { p: win, pathExists: () => false }), 'known');
   const nm = {};
   markPackageState(nm, [['rm', '-rf', 'node_modules']], { dirs: ['D:\\work\\repo'], p: win });
   assert.equal(pkgMarkersFor(nm, ['D:\\work\\repo'], { p: win, pathExists: () => false }), 'known');

@@ -19,7 +19,7 @@
 import fs from 'node:fs';
 import { frontmatterHooksValue } from './frontmatter.mjs';
 import { SQL_UNKNOWN_VAR, SQL_CLIENT_NAMES, sqlFamilyOf } from './sql-clients.mjs';
-import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, fullTargetOpt } from './package-scripts.mjs';
+import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, targetReadings } from './package-scripts.mjs';
 import os from 'node:os';
 import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, loopHeadWords, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
 import { readDbRefs } from './db-refs.mjs';
@@ -3904,7 +3904,8 @@ const CLUSTER_TARGET = new Set(['cp', 'mv', 'install', 'ln']);
 // the word a mover only receives into, which no check of what it moves reads: none when the two readings differ
 const onlyDest = (argv, name) => { const [r, other] = operandReadings(argv, name); return other ? undefined : r.written[0]; };
 function operandReadings(argv, name) {
-  const readings = (words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name)); return r.clustered ? [r, splitOperands(words, name)] : [r]; };
+  // (#1838: splitOperands reads the words as each of targetReadings gives them)
+  const readings = (given) => targetReadings(given, name).flatMap((words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name)); return r.clustered ? [r, splitOperands(words, name)] : [r]; });
   const moved = withoutLateValues(argv, name);
   return moved ? [...readings(argv), ...readings(moved)] : readings(argv);
 }
@@ -3958,7 +3959,7 @@ function splitOperands(argv, name, clusterTarget = false) {
   let sure = name === 'install'; // (#1702: every word so far is surely one of install's options)
   const values = [];
   for (let i = 0; i < args.length; i++) {
-    const a = fullTargetOpt(args[i], name, args[i - 1]);
+    const a = args[i];
     if (a === '--') { pos.push(...args.slice(i + 1)); break; }
     if (sure) {
       const kind = installOption(a, args[i + 1]);
@@ -6526,17 +6527,19 @@ function setsSeamForPipeline(cmds) {
 // `ln -s ~ /tmp/h`: a second name for home (or a protected root, or a directory above one) lets later commands reach
 // the protected files through a path that names none of them. Judged by what is LINKED TO, never by the link name.
 function linkTargets(argv) {
-  const pos = [];
-  let dirMode = false;
-  for (let i = 1; i < argv.length; i++) {
-    const a = fullTargetOpt(argv[i], baseOf(argv[0] ?? ''), argv[i - 1]);
-    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
-    if (a === '-t' || a === '--target-directory') { dirMode = true; i++; continue; }
-    if (a.startsWith('--target-directory=') || (/^-t./.test(a) && !a.startsWith('--'))) { dirMode = true; continue; }
-    if (a.length > 1 && a.startsWith('-')) continue;
-    pos.push(a);
-  }
-  return dirMode || pos.length < 2 ? pos : pos.slice(0, -1);
+  return unique(targetReadings(argv, baseOf(argv[0] ?? '')).flatMap((words) => { // (#1838: the targets of every reading)
+    const pos = [];
+    let dirMode = false;
+    for (let i = 1; i < words.length; i++) {
+      const a = words[i];
+      if (a === '--') { pos.push(...words.slice(i + 1)); break; }
+      if (a === '-t' || a === '--target-directory') { dirMode = true; i++; continue; }
+      if (a.startsWith('--target-directory=') || (/^-t./.test(a) && !a.startsWith('--'))) { dirMode = true; continue; }
+      if (a.length > 1 && a.startsWith('-')) continue;
+      pos.push(a);
+    }
+    return dirMode || pos.length < 2 ? pos : pos.slice(0, -1);
+  }));
 }
 
 function linkReachesProtected(cmds, dirs, ctx) {

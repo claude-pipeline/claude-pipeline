@@ -3119,6 +3119,14 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     // (R1-B1 of #1801: failure caught = an option name used as the backup suffix was read as the target option, so the real destination was not judged)
     'cp -b -S --target-dir /tmp/x/notes.md .setup/memory-sync.sh', 'cp --suffix --t /tmp/x/notes.md .setup/memory-sync.sh', 'cp -S .b --target-dir=.setup /tmp/x/memory-sync.sh',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // #1838: failure caught = one word of look-back read the target option as a suffix after `-S -S`, `-S.bS`, `-S --` or a `$X` that may be -S, and a full --target-directory suffix as the option, so the real destination was not judged
+  assert.deepEqual(wrongRows(fake, [
+    'cp -r -S -S --target-dir=/home/u /tmp/x/.', 'cp -r -S.bS --target-dir=/home/u /tmp/x/.', 'cp -r -S -S --target-dir /home/u /tmp/x/.',
+    'mv -S -S --target-dir=.setup /tmp/x/memory-sync.sh', 'install -S.bS --target-dir .setup /tmp/x/memory-sync.sh', 'install -g -S --t=.setup /tmp/x/memory-sync.sh',
+    'ln -f -S -S --target-dir=.setup /tmp/x/memory-sync.sh', 'ln -s -S -S --target-dir /tmp ~',
+    'cp -r -S -- --target-dir=/home/u /tmp/x/.', 'cp -b -S --target-directory /tmp/x/notes.md .setup/memory-sync.sh',
+    'cp $X -S --target-dir=.setup /tmp/x/memory-sync.sh',
+  ], ['cp -S .b --target-dir=/tmp/out .setup/memory-sync.sh', 'cp -r -S -S --target-dir=/tmp/out /tmp/x/.', 'cp -S .b /tmp/a /tmp/b']), []);
   // (R1-B3 of #1801: cp moves no shell, so a later redirect is not read in its shortened target folder)
   assert.equal(bash(`cp --target-dir ${M} /tmp/notes.md; echo x > .setup/memory-sync.sh`, { ...fake, cwd: '/tmp/w' }), 'allow');
   for (const cmd of [
