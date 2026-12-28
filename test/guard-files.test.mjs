@@ -2861,6 +2861,17 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   for (const cmd of ['cp -R /tmp/x/. /home/u/.claude/todos/.?', 'cp -R /tmp/x/. /home/u/.claude/todos/.?/', 'cp -t /home/u/.claude/todos/.? /tmp/x/a']) assert.equal(bash(cmd, up), 'deny', cmd);
   // ... a `.*` SOURCE is no destination: decided as before (`rm .*` and `mv .* dest` were refused before this rule and still are, so they show nothing here)
   for (const cmd of ['cp -R .* /tmp/dest/', 'cp -R /home/u/proj/.* /tmp/dest/', 'cp -R /home/u/.claude/todos/.* /tmp/dest/']) assert.equal(bash(cmd, { ...up, cwd: '/home/u/proj' }), 'allow', cmd);
+  // R3-B1: failure caught = one large folder listed early spent the whole `**` allowance, so a linked folder or file beside it was never looked at
+  const many = Array.from({ length: 8001 }, (_, i) => `f${i}.sh`);
+  const beside = (name, folders, link) => ({ readDir: (d) => ({ '/home/u/big': ['build', name], '/home/u/big/build': many, ...folders })[d] ?? dirs[d] ?? null, readlink: (p) => link[p] ?? fake.readlink(p) });
+  for (const [why, name, folders, link] of [
+    ['a linked folder listed after it', 'current', {}, { '/home/u/big/current': `${M}/.setup` }],
+    ['a linked file in a folder listed after it', 'scripts', { '/home/u/big/scripts': ['x.sh'] }, { '/home/u/big/scripts/x.sh': `${M}/.setup/memory-sync.sh` }],
+    ['a linked folder after a LINK to a large folder', 'current', { '/home/u/elsewhere': many }, { '/home/u/big/build': '/home/u/elsewhere', '/home/u/big/current': `${M}/.setup` }],
+  ]) {
+    assert.equal(bash('rm /home/u/big/**/*.sh', beside(name, folders, link)), 'deny', why);
+    assert.equal(bash('rm /home/u/big/**/*.sh', beside(name, folders, {})), 'allow', `${why}: the same tree with no link`);
+  }
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
