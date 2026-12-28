@@ -8203,13 +8203,13 @@ function evaluateBashForFilesFrame(command, opts) {
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {
     const name = baseOf(c.argv[0] ?? '');
+    if (name === 'rsync' && rsyncListsOnly(c)) return false; // (#1733: it writes no file, wherever it runs (its destination counts as a directory of the line, so insideRoot); its redirects are judged on their own)
     if (insideRoot) return true;
     // (inline interpreter code that writes can build any name there)
     if (opts._writesOnly === true && (impliesCwdWrite(c, ctx) || (runsInlineCode(c, ctx) && WRITE_HINT.test(c.raw ?? c.argv.join(' '))))) return true;
     // (a destination word is never filtered: a writer may create a protected name that does not exist yet)
     if (DEST_ONLY.has(name)) {
       if (usesLast(c)) return true; // (T1.7 b)
-      if (name === 'rsync' && rsyncListsOnly(c)) return false; // (#1733: it writes no file; its redirects are judged on their own)
       if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
       if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
