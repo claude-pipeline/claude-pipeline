@@ -2894,6 +2894,8 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'N=-n; rsync -a --delete $N /tmp/empty/ .setup/',
     // (R1-B2 of #1693: a quoted option value only known at run time cannot undo the preview)
     'rsync -an --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -an --delete --exclude="$PATTERN" /tmp/empty/ .setup/', 'rsync -a --delete --exclude "$PATTERN" -n /tmp/empty/ .setup/',
+    // #1733: failure caught = `--list-only`, which only lists, was refused as the write it names
+    'rsync -a --list-only /tmp/src/ .setup/', 'rsync -a --delete --list-only /tmp/empty/ .setup/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // cp #1668: a source with no trailing slash is synced into DEST/basename(SRC), and --delete clears only inside it, so `rsync -a --delete /tmp/assets .` leaves .setup/ alone
   for (const cmd of [
@@ -2919,6 +2921,8 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -an --delete /tmp/empty/ .setup/ && rsync -a --delete /tmp/empty/ .setup/', // the preview, then the real run
     'rsync -a --delete --exclude "$PATTERN" /tmp/empty/ .setup/', 'rsync -a --delete --exclude $PATTERN -n /tmp/empty/ .setup/', // (no preview; an unquoted value may be no word, so --exclude takes the -n)
     'rsync -a --delete --exclude --exclude "$X" -n /tmp/empty/ .setup/', // (the second --exclude is the value of the first, so "$X" is a word of its own)
+    // (#1733: a --list-only that is a value or stands after --, and a listing followed by the real run, are no preview)
+    'rsync -a --delete --exclude --list-only /tmp/empty/ .setup/', 'rsync -a --delete -- --list-only /tmp/empty/ .setup/', 'rsync -a --list-only /tmp/src/ .setup/ && rsync -a /tmp/src/ .setup/',
     // (R1-B1, R2-B1, R2-B2, R2-F1 of #1693: --delay-updates deletes nothing, but failure caught = without its --del… reading a source that holds a file (or a dangling link) named like the link target, one that an
     // earlier command fills, or a folder synced into home, replaced the protected script. Allowing the harmless ones is #1665.)
     'rsync -a --delay-updates /tmp/src/ .setup/', 'tar -xf b.tar -C /tmp/stage && rsync -a --delay-updates /tmp/stage/ .setup/', 'rsync -a --delay-updates /tmp/claude-memory ~/',
@@ -2965,7 +2969,12 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp /tmp/backup/* .setup/', 'cp -r /tmp/backup/* .setup/', 'cp staging/memory-*.sh .setup/', 'mv -f staging/* .setup/', 'install -m 755 staging/* .setup/', 'cp -t .setup/ staging/*',
     'cp "staging/$F" .setup/', 'mv -f "staging/$F" .setup/', 'cp "$(ls -t staging/x)" .setup/', 'cp "$f" .setup/',
     'cp -r /tmp/x/.* .', `cp -r /tmp/x/.set* ${M}/`, // a dot wildcard can land as the holder
+    // #1763: failure caught = GNU takes any unambiguous prefix of --target-directory, so the destination was dropped and the script overwritten
+    'cp --target-dir=.setup /tmp/x/memory-sync.sh', 'cp --target-dir .setup /tmp/x/memory-sync.sh', 'mv --target=.setup /tmp/x/memory-sync.sh','install --t=.setup /tmp/x/memory-sync.sh',
+    'cp --target-dir {/tmp/out,.setup/memory-sync.sh} /tmp/x/notes.md', // (each word of a brace list is a target)
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // #1763: a later relative word is judged in the shortened target folder too
+  assert.equal(bash(`cp --target-dir ${M} /tmp/notes.md; echo x > .setup/memory-sync.sh`, { ...fake, cwd: '/tmp/w' }), 'deny');
   for (const cmd of [
     'cp /tmp/notes.md .setup/', // one plain file that is not the protected name
     'cp -a /tmp/backup/. /tmp/other/', // a contents copy elsewhere
@@ -2979,6 +2988,8 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp "$f" ~/', // the everyday copy of one file into home
     'cp -r notes/* .', 'rsync -a notes/* .', // a wildcard that starts with `*` never matches the dot-named holder
     'cp "$a" "$b" ~/', 'cp -r "$F" ~/', 'cp -r "$F" .', 'cp -r "${files[@]}" ~/', // a run-time name is no wildcard
+    // #1763: a shortened target folder elsewhere only reads the script; rsync's --t… words are its own options
+    'cp --target-dir=/tmp/out .setup/memory-sync.sh', 'rsync -a --timeout=30 /tmp/notes.md .setup/', 'rsync -a --times /tmp/notes.md .setup/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
   const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };

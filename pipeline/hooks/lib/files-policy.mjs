@@ -19,7 +19,7 @@
 import fs from 'node:fs';
 import { frontmatterHooksValue } from './frontmatter.mjs';
 import { SQL_UNKNOWN_VAR, SQL_CLIENT_NAMES, sqlFamilyOf } from './sql-clients.mjs';
-import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames } from './package-scripts.mjs';
+import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, fullTargetOpt } from './package-scripts.mjs';
 import os from 'node:os';
 import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, loopHeadWords, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
 import { readDbRefs } from './db-refs.mjs';
@@ -1431,7 +1431,8 @@ function braceWordsOf(raw) {
   const words = [];
   toks.forEach((t, k) => {
     if (!t.brace) return;
-    const viaT = /^(?:-t|--target-directory=)/.test(t.text) || /^(?:-t|--target-directory)$/.test(toks[k - 1]?.text ?? '');
+    const long = (s) => (s.startsWith('--ta') ? fullTargetOpt(s, 'cp') : s); // (#1763: no command name here, so only `--ta…` and longer: no other option in play starts so)
+    const viaT = /^(?:-t|--target-directory=)/.test(long(t.text)) || /^(?:-t|--target-directory)$/.test(long(toks[k - 1]?.text ?? ''));
     // (only a later word known to be non-empty makes it a source: `$E`, `$(…)` or `""` may expand to nothing and leave it the destination)
     if (!viaT && toks.slice(k + 1).some((u) => u.text !== '' && !u.text.startsWith('-') && !/[$`]/.test(u.text))) return;
     const r = expandBraceWord(t.text);
@@ -3840,7 +3841,7 @@ function splitOperands(argv, name, clusterTarget = false) {
   let noTarget = false; // (#457: -T / --no-target-directory, GNU cp and install: the destination IS the copy, a folder source lands as its contents)
   const dirMode = name === 'install' && args.some((a) => a === '-d' || a === '--directory');
   for (let i = 0; i < args.length; i++) {
-    const a = args[i];
+    const a = fullTargetOpt(args[i], name);
     if (a === '--') { pos.push(...args.slice(i + 1)); break; }
     if (a === '-t' || a === '--target-directory') { target = args[++i]; continue; }
     if (a.startsWith('--target-directory=')) { target = a.slice('--target-directory='.length); continue; }
@@ -4743,7 +4744,7 @@ function collectDirs(cmds, ctx, cdOnly = false) {
 // The directory words of commands whose other arguments are read relative to them.
 function baseDirsOf(argv) {
   const name = baseOf(argv[0] ?? '');
-  const args = argv.slice(1);
+  const args = argv.slice(1).map((a) => fullTargetOpt(a, name));
   const out = [];
   const flagValue = (short, long) => {
     for (let i = 0; i < args.length; i++) {
@@ -6283,7 +6284,7 @@ function linkTargets(argv) {
   const pos = [];
   let dirMode = false;
   for (let i = 1; i < argv.length; i++) {
-    const a = argv[i];
+    const a = fullTargetOpt(argv[i], baseOf(argv[0] ?? ''));
     if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
     if (a === '-t' || a === '--target-directory') { dirMode = true; i++; continue; }
     if (a.startsWith('--target-directory=') || (/^-t./.test(a) && !a.startsWith('--'))) { dirMode = true; continue; }
