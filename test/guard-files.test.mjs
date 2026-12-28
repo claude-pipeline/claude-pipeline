@@ -2851,6 +2851,11 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   const wide = { readDir: huge, readlink: fake.readlink };
   for (const cmd of ['rm /home/u/huge/**/*.tmp', 'rm -rf /home/u/huge/**/dist', 'rm /home/u/huge/**/lin*/x']) assert.equal(bash(cmd, wide), 'allow', cmd);
   assert.equal(bash('rm /home/u/huge/**/current/*.sh', { ...wide, readlink: (p) => (p === '/home/u/huge/team/current' ? `${M}/.setup` : fake.readlink(p)) }), 'deny', 'a link in the first levels of a huge tree');
+  // R2-B1: failure caught = a folder that can be entered but not listed (search permission only) was read as a plain file, so the names written below it were never judged
+  const locked = { '/home/u/locked': ['team'], '/home/u/locked/team': ['service', 'n.txt'] };
+  const shut = { readDir: (d) => locked[d] ?? dirs[d] ?? null, lexists: (p) => p === '/home/u/locked/team/service/current', readlink: (p) => (p === '/home/u/locked/team/service/current' ? `${M}/.setup` : fake.readlink(p)) };
+  for (const cmd of ['rm /home/u/locked/**/current/*.sh', 'rm /home/u/locked/**/current/memory-sync.sh']) assert.equal(bash(cmd, shut), 'deny', cmd);
+  assert.equal(bash('rm /home/u/locked/**/current/*.sh', { ...shut, readlink: fake.readlink }), 'allow', 'the same folder with no link');
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code

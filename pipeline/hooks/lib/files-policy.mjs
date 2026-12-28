@@ -1894,6 +1894,9 @@ function makeMatchers(ctx) {
     // (every entry looked at, so a big tree costs bounded time) the descent stops and what it collected is judged: a checkout with node_modules is no reason to refuse.
     const below = (top, topLex, topNames, after, depth, dotted) => {
       const queue = [[top, topLex, topNames]];
+      // a failed listing is a plain file, or a folder that may be entered but not listed (search permission only): a name written out next is still reached in the latter
+      const next = after.find((x) => x !== '' && x !== '.');
+      const named = next === undefined || /[*?[]/.test(next) ? null : next;
       inDeep++;
       for (let q = 0; q < queue.length && deepWork <= MAX_DEEP_GLOB; q++) {
         const [dir, text, names] = queue[q];
@@ -1903,10 +1906,10 @@ function makeMatchers(ctx) {
           const child = P.join(dir, e);
           const link = isLink(child);
           const inside = link ? null : listed(child);
-          if (!link && inside === null) continue; // (a plain file holds nothing)
+          if (!link && inside === null && !(named !== null && ctx.api.lexists(`${child}/${named}`))) continue; // (nothing to judge below it)
           if (!link) realMemoPath.set(child, child); // (an entry of a real folder that is no link is where it says: no lookup per folder)
           if (walk(child, P.join(text, e), after, depth + 1, dotted)) return true;
-          if (!link && (ctx.dotGlob === true || !e.startsWith('.'))) queue.push([child, P.join(text, e), inside]);
+          if (!link && inside !== null && (ctx.dotGlob === true || !e.startsWith('.'))) queue.push([child, P.join(text, e), inside]);
         }
       }
       inDeep--;
