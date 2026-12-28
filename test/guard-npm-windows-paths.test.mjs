@@ -50,6 +50,16 @@ test('the marker walk compares native Windows paths (backslashes) as the POSIX o
   assert.equal(pkgMarkersFor(budget, ['D:\\work\\repo'], { p: win, pathExists: () => false }), 'known');
   assert.equal(pkgMarkersFor(budget, ['D:\\work\\repo\\sub'], { p: win, pathExists: () => false }), 'known', 'the package.json of a parent is the project of a subdirectory');
   assert.equal(pkgMarkersFor(budget, ['D:\\elsewhere'], { p: win, pathExists: () => false }), null);
+  // (#1838: the second -S is the suffix, so the target folder is real and the copy lands there)
+  const sfx = {};
+  markPackageState(sfx, [['cp', '-S', '-S', '--target-dir=D:\\work\\repo', 'D:\\tmp\\package.json']], { dirs: ['D:\\work\\repo'], p: win });
+  assert.equal(pkgMarkersFor(sfx, ['D:\\work\\repo'], { p: win, pathExists: () => false }), 'known');
+  // (#1838: the word the target option takes is a folder name even when it spells an option itself)
+  for (const option of ['-t', '--target-dir']) {
+    const lit = {};
+    markPackageState(lit, [['cp', option, '--t', 'D:\\tmp\\package.json']], { dirs: ['D:\\work\\repo'], p: win });
+    assert.equal(pkgMarkersFor(lit, ['D:\\work\\repo\\--t'], { p: win, pathExists: () => false }), 'known', option);
+  }
   const nm = {};
   markPackageState(nm, [['rm', '-rf', 'node_modules']], { dirs: ['D:\\work\\repo'], p: win });
   assert.equal(pkgMarkersFor(nm, ['D:\\work\\repo'], { p: win, pathExists: () => false }), 'known');

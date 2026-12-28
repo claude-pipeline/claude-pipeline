@@ -424,41 +424,71 @@ export const PACKAGE_MARKERS = new Set(['node_modules', 'package.json', 'server.
 const FS_CHANGERS = new Set(['mkdir', 'touch', 'rm', 'rmdir', 'unlink', 'mv', 'cp', 'ln', 'install', 'truncate', 'dd', 'mkfifo', 'shred', 'rename', 'ditto']);
 // (options that take the next word, by command: `ln -s` and `cp -r` are flags, `install -d` creates directories, `touch -r REF` and `truncate -s SIZE` take a value)
 const FS_VALUE_OPTS = { cp: ['-S', '--suffix'], mv: ['-S', '--suffix'], ln: ['-S', '--suffix'], install: ['-S', '--suffix', '-m', '--mode', '-o', '-g'], mkdir: ['-m', '--mode'], mkfifo: ['-m', '--mode'], touch: ['-d', '--date', '-r', '--reference', '-t'], truncate: ['-s', '--size', '-r', '--reference'], dd: [] };
+// #1763: GNU cp / mv / ln / install take any unambiguous prefix of these long options (`--t`, `--target-dir=D`, `--no-t`; install has no other `--n…`): the word with the name written in full. Other commands' words stay as written (to rsync `--t…` is another option).
+const fullTargetOpt = (word, name) => word.replace(/^--[a-z-]+(?==|$)/, (o) => ('--target-directory'.startsWith(o) ? '--target-directory' : o.length >= (name === 'install' ? 3 : 6) && '--no-target-directory'.startsWith(o) ? '--no-target-directory' : o));
+// does `prev`, read alone, take the next word as the backup suffix or install's strip program?
+const takesSuffix = (prev, name) => /^-[^-]*S$/.test(prev) || (prev.length >= 4 && '--suffix'.startsWith(prev)) || (name === 'install' && prev.length >= 9 && '--strip-program'.startsWith(prev));
+// #1838: GNU's reading of an option: is the next word its value? A short letter only as the first value letter of its cluster and its last character (`-S.bS` holds its value), a long name in an accepted prefix.
+const takesValue = (opt, name) => (name === 'install' ? /^-[^-Stmog]*[Stmog]$/ : /^-[^-St]*[St]$/).test(opt) || (opt.length >= 3 && '--target-directory'.startsWith(opt)) || (opt.startsWith('--') && takesSuffix(opt, name)) || (name === 'install' && opt === '--strip-');
+// #1838: whether a word is an option or the value of the word before it cannot always be told, so every possible reading of the words is returned (each with the shortened target options written in full) and any of them may
+// refuse: the word before read alone (what was refused stays refused), a second time with the word after -t / --target-directory left as written (it is the folder's name); the options read in order, a value word being
+// consumed (one that looks like an option is written as a plain flag); and in order with a word only known at run time taking the suffix option after it as its value (`$X -S`: $X may itself be -S).
+export function targetReadings(words, name) {
+  if (!['cp', 'mv', 'ln', 'install'].includes(name)) return [words];
+  const inOrder = (runTime) => {
+    const out = [...words];
+    let value = false;
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (value) { value = false; if (/^-./.test(w)) out[i] = '-v'; }
+      else if (w === '--') break;
+      else { out[i] = fullTargetOpt(w, name); value = takesValue(w, name); }
+      if (runTime && /[$`]/.test(w) && takesSuffix(words[i + 1] ?? '', name)) value = true;
+    }
+    return out;
+  };
+  const alone = (isValue) => words.map((w, i) => (i && !isValue(words[i - 1]) ? fullTargetOpt(w, name) : w));
+  const takesTarget = (prev) => /^-[^-]*t$/.test(prev) || (prev.length >= 3 && '--target-directory'.startsWith(prev));
+  const all = [alone((prev) => takesSuffix(prev, name)), alone((prev) => takesSuffix(prev, name) || takesTarget(prev)), inOrder(false), inOrder(true)];
+  return all.filter((r, i) => !all.slice(0, i).some((o) => o.every((w, k) => w === r[k])));
+}
 // string[] of the paths (a glob stays in the text; UNKNOWN_HEAD + the literal tail when only the directory is unknown), with a `null` for each one only known at run time; undefined when the command is none of these.
 // The array's `gone` is the set of those the command removes or moves away (rm, rmdir, unlink, the source of mv): a node_modules folder only matters when it goes (one that appears hides the package.json above it, which was judged anyway).
-function markerPaths(words, site) {
-  const name = baseName(words[0] ?? '');
+function markerPaths(argv, site) {
+  const name = baseName(argv[0] ?? '');
   if (!FS_CHANGERS.has(name)) return undefined;
   const p = site.p ?? nodePath;
   const dirs = site.dirs ?? null;
-  const pos = [];
-  let target = null;
   const out = [];
   const gone = new Set();
-  for (let i = 1; i < words.length; i++) {
-    const w = words[i];
-    if (w === '--') { pos.push(...words.slice(i + 1)); break; }
-    if (name === 'dd') { if (w.startsWith('of=')) pos.push(w.slice(3)); continue; }
-    if (w === '-t' || w === '--target-directory') { target = words[++i] ?? ''; continue; }
-    if (w.startsWith('--target-directory=')) { target = w.slice(19); continue; }
-    if (/^-t./.test(w) && !w.startsWith('--') && !(name === 'touch' || name === 'rm')) { target = w.slice(2); continue; }
-    if (Object.hasOwn(FS_VALUE_OPTS, name) && FS_VALUE_OPTS[name].includes(w)) { i++; continue; }
-    if (w.startsWith('-') && w !== '-') continue;
-    pos.push(w);
-  }
   const place = (w) => placeWord(site, dirs, w, true);
   const base = (w) => String(w).replace(/\/+$/, '').split('/').pop();
   const add = (list) => { if (list === null) { out.push(null); return; } out.push(...list); };
   const joinTo = (dest, src) => { const d = place(dest); const b = base(site.expand ? site.expand(src) : src); return d === null || /[$`]/.test(b) ? null : d.map((x) => (x.startsWith(UNKNOWN_HEAD) ? x : p.join(x, b))); };
-  if (['cp', 'mv', 'ln', 'install', 'ditto', 'rename'].includes(name)) {
-    const dest = target ?? pos[pos.length - 1];
-    const srcs = target !== null ? pos : pos.slice(0, -1);
-    if (dest === undefined) return [null];
-    // (a destination written as a directory -- `.`, `..`, `dir/` -- is not created or replaced itself: what lands in it is joinTo's)
-    if (!/(?:^|\/)\.{0,2}\/?$/.test(dest)) add(place(dest));
-    for (const src of srcs) add(joinTo(dest, src));
-    if (name === 'mv' || name === 'rename') for (const src of srcs) { const l = place(src); add(l); for (const x of l ?? []) gone.add(x); } // (the source is gone)
-  } else for (const w of pos) { const l = place(w); add(l); if (['rm', 'rmdir', 'unlink', 'shred'].includes(name)) for (const x of l ?? []) gone.add(x); }
+  for (const words of targetReadings(argv, name)) { // (#1838: the paths of every reading)
+    const pos = [];
+    let target = null;
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (w === '--') { pos.push(...words.slice(i + 1)); break; }
+      if (name === 'dd') { if (w.startsWith('of=')) pos.push(w.slice(3)); continue; }
+      if (w === '-t' || w === '--target-directory') { target = words[++i] ?? ''; continue; }
+      if (w.startsWith('--target-directory=')) { target = w.slice(19); continue; }
+      if (/^-t./.test(w) && !w.startsWith('--') && !(name === 'touch' || name === 'rm')) { target = w.slice(2); continue; }
+      if (Object.hasOwn(FS_VALUE_OPTS, name) && FS_VALUE_OPTS[name].includes(w)) { i++; continue; }
+      if (w.startsWith('-') && w !== '-') continue;
+      pos.push(w);
+    }
+    if (['cp', 'mv', 'ln', 'install', 'ditto', 'rename'].includes(name)) {
+      const dest = target ?? pos[pos.length - 1];
+      const srcs = target !== null ? pos : pos.slice(0, -1);
+      if (dest === undefined) { out.push(null); continue; }
+      // (a destination written as a directory -- `.`, `..`, `dir/` -- is not created or replaced itself: what lands in it is joinTo's)
+      if (!/(?:^|\/)\.{0,2}\/?$/.test(dest)) add(place(dest));
+      for (const src of srcs) add(joinTo(dest, src));
+      if (name === 'mv' || name === 'rename') for (const src of srcs) { const l = place(src); add(l); for (const x of l ?? []) gone.add(x); } // (the source is gone)
+    } else for (const w of pos) { const l = place(w); add(l); if (['rm', 'rmdir', 'unlink', 'shred'].includes(name)) for (const x of l ?? []) gone.add(x); }
+  }
   out.gone = gone;
   return out;
 }
