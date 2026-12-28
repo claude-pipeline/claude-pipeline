@@ -8157,19 +8157,22 @@ function evaluateBashForFilesFrame(command, opts) {
     return r.dry && !rsyncFlags([c.argv[0], ...r.own], ctx, c).unknown;
   }) && rsyncNamesSure(cmds, cmds.indexOf(c), ctx);
   const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHSWX]+|-(?:archive|recursive|verbose|quiet|progress|stats|human-readable|itemize-changes|compress|checksum|dry-run|times|perms|links|update|del|delete(?:-before|-during|-delay|-after|-excluded)?|(?:ex|in)clude(?:-from)?(?:=.*)?))$/s;
-  // #1733: an rsync that surely only lists and writes nothing anywhere: every other option a known plain one (a log, batch or remote-shell option is not), no word made at run time but an untouched `$HOME/`, no RSYNC_… variable
-  // (R2-B1 of #1801: in a listing no flag writes: a cluster with no letter that takes a value, a known flag but the daemon's, a `--no-…`, a limit that is a plain number)
+  // #1733: an rsync that surely only lists (#1807: or is a dry run) and writes nothing anywhere: every other option a known plain one (a log, batch or remote-shell option is not), no word made at run time but an untouched `$HOME/`, no RSYNC_… variable
+  // (R2-B1 of #1801: in a preview no flag writes: a cluster with no letter that takes a value, a known flag but the daemon's, a `--no-…`, a limit that is a plain number)
   const RSYNC_LIMIT = /^--(?:timeout|contimeout|bwlimit|max-size|min-size|max-delete|modify-window|port)(?:=[\w.]+)?$/;
   const plainListing = (a) => PLAIN_RSYNC.test(a) || /^-(?:(?![efBTM])[A-Za-z0-9])+$/.test(a) || /^--no-[a-z-]+$/.test(a) || RSYNC_LIMIT.test(a) || (a.startsWith('--') && RSYNC_FLAG_LONG.includes(a.slice(2)) && !/^--(?:daemon|detach)$/.test(a));
-  const rsyncListsOnly = (c) => {
-    if (!c.argv.includes('--list-only')) return false;
+  const rsyncWritesNothing = (c) => {
+    // (#1807: `-n` / `--dry-run` count unless a `--no-n…` / `--no-d…` word could switch the dry run off again; a cluster with a letter that takes a value is no plain word, refused below)
+    const dryStays = !c.argv.some((a) => /^--no-[nd]/.test(a));
+    const previews = (a) => a === '--list-only' || (dryStays && /^(?:--dry-run|-[A-Za-z0-9]*n[A-Za-z0-9]*)$/.test(a));
+    if (!c.argv.some(previews)) return false;
     const oddHome = homeNamed(raw);
     const bare = (s) => (oddHome ? s : noHome(s));
     if (c.fanWords || ctx.shadowed?.has(c) || /RSYNC_/.test(raw) || unquotedGlob(bare(c.raw)) || /[{}]/.test(withoutQuotes(bare(c.raw))) || c.argv.some((a) => /[{}]/.test(bare(a)) || RUNTIME_PART.test(bare(a)) || (a.startsWith('-') && a !== '--' && !plainListing(a)))) return false;
     for (let i = 1; i < c.argv.length && c.argv[i] !== '--'; i++) {
-      if (c.argv[i] === '--list-only') return true;
+      if (previews(c.argv[i])) return true;
       if (/^--(?:ex|in)clude(?:-from)?$/.test(c.argv[i])) i++; // (its value)
-      else if (RSYNC_LIMIT.test(c.argv[i]) && !c.argv[i].includes('=') && !/^\d[\w.]*$/.test(c.argv[++i] ?? '')) return false; // (R3-B2: a limit's separate value is a number; anything else may be the --list-only itself)
+      else if (RSYNC_LIMIT.test(c.argv[i]) && !c.argv[i].includes('=') && !/^\d[\w.]*$/.test(c.argv[++i] ?? '')) return false; // (R3-B2: a limit's separate value is a number; anything else may be the preview flag itself)
     }
     return false;
   };
@@ -8288,7 +8291,7 @@ function evaluateBashForFilesFrame(command, opts) {
       const wd = dirsOf(c);
       const hit = (w) => homeWord(w, wd.ds, name, wd.unknown);
       if (DEST_ONLY.has(name)) {
-        if (name === 'rsync' && rsyncListsOnly(c)) return false; // (#1733)
+        if (name === 'rsync' && rsyncWritesNothing(c)) return false; // (#1733, #1807)
         if (mergesContents(c, name, hit)) return true;
         if (name !== 'rsync') return false;
         const f = rsyncFlags(c.argv, ctx, c);
@@ -8753,7 +8756,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {
     const name = baseOf(c.argv[0] ?? '');
-    if (name === 'rsync' && rsyncListsOnly(c)) return false; // (#1733: it writes no file, wherever it runs (its destination counts as a directory of the line, so insideRoot); its redirects are judged on their own)
+    if (name === 'rsync' && rsyncWritesNothing(c)) return false; // (#1733, #1807: it writes no file, wherever it runs (its destination counts as a directory of the line, so insideRoot); its redirects are judged on their own)
     if (insideRoot) return true;
     // (inline interpreter code that writes can build any name there)
     if (opts._writesOnly === true && (impliesCwdWrite(c, ctx) || (runsInlineCode(c, ctx) && WRITE_HINT.test(c.raw ?? c.argv.join(' '))))) return true;

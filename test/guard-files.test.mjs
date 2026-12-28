@@ -3080,6 +3080,23 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a backup:report.txt .setup/', 'rsync -a .setup/memory-sync.sh backup:', // another name; the script is only read
     'cp a:memory-sync.sh .setup/', // (to cp, `a:memory-sync.sh` is a file name)
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1807: failure caught = a dry run, which writes nothing, was refused as the write it previews
+  for (const cmd of [
+    'rsync -an backup:memory-sync.sh .setup/', 'rsync -a --dry-run backup:memory-sync.sh .setup/', "rsync -anv 'backup:notes memory-sync.sh' .setup/",
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // ... and every word that is no sure preview, or that writes or runs something in a dry run, stays refused
+  for (const cmd of [
+    'rsync -a --exclude -n backup:memory-sync.sh .setup/', 'rsync -a -- -n backup:memory-sync.sh .setup/', 'rsync -a --timeout -n backup:memory-sync.sh .setup/',
+    'rsync -an --no-n backup:memory-sync.sh .setup/', 'rsync -a --dry-run --no-dry-run backup:memory-sync.sh .setup/', 'rsync -an --no-dry backup:memory-sync.sh .setup/',
+    'rsync -an --log-file=.setup/memory-sync.sh backup:memory-sync.sh .setup/', 'rsync -an --write-batch=.setup/x backup:memory-sync.sh .setup/', 'rsync -an --only-write-batch .setup/x backup:memory-sync.sh .setup/',
+    ...['-e /tmp/x.sh', '--rsh=/tmp/x.sh', '--rsync-path=/tmp/x.sh', '-M--log-file=x', '-T .setup', '--daemon'].map((o) => `rsync -an ${o} backup:memory-sync.sh .setup/`),
+    ...['-fn', '-en', '-Tn', '-Bn', '-Mn'].map((o) => `rsync -a ${o} backup:memory-sync.sh .setup/`), // (the n is the value of the letter before it)
+    'rsync -an "$OPT" backup:memory-sync.sh .setup/', 'rsync -an $N backup:memory-sync.sh .setup/', 'rsync -a "$OPT" backup:memory-sync.sh .setup/', 'rsync -a $N backup:memory-sync.sh .setup/',
+    'rsync() { command rsync -a "${@:2}"; }; rsync -n backup:memory-sync.sh .setup/',
+    'rsync -an backup:memory-sync.sh .setup/ && rsync -a backup:memory-sync.sh .setup/', // the preview, then the real run
+    'rsync -an backup:report.txt .setup/ > .setup/memory-sync.sh',
+    'RSYNC_RSH=/tmp/x.sh rsync -an backup:memory-sync.sh .setup/',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // the same name in the plain protected-path check: a link target directly in home has no holder folder
   const inHome = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? '/home/u/memory-sync.sh' : null) };
   assert.equal(bash('rsync -a backup:memory-sync.sh ~/', inHome), 'deny');
