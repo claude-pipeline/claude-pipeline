@@ -7893,13 +7893,17 @@ function evaluateBashForFilesFrame(command, opts) {
   const PLAIN_RSYNC = /^-(?:[acghilnopqrtuvxzADEHSWX]+|-(?:archive|recursive|verbose|quiet|progress|stats|human-readable|itemize-changes|compress|checksum|dry-run|times|perms|links|update|del|delete(?:-before|-during|-delay|-after|-excluded)?|(?:ex|in)clude(?:-from)?(?:=.*)?))$/s;
   // #1733: an rsync that surely only lists and writes nothing anywhere: every other option a known plain one (a log, batch or remote-shell option is not), no word made at run time but an untouched `$HOME/`, no RSYNC_… variable
   // (R2-B1 of #1801: in a listing no flag writes: a cluster with no letter that takes a value, a known flag but the daemon's, a `--no-…`, a limit that is a plain number)
-  const plainListing = (a) => PLAIN_RSYNC.test(a) || /^-(?:(?![efBTM])[A-Za-z0-9])+$/.test(a) || /^--(?:no-[a-z-]+|(?:timeout|contimeout|bwlimit|max-size|min-size|max-delete|modify-window|port)=\w+)$/.test(a) || (RSYNC_FLAG_LONG.includes(a.slice(2)) && !/^--(?:daemon|detach)$/.test(a));
+  const RSYNC_LIMIT = /^--(?:timeout|contimeout|bwlimit|max-size|min-size|max-delete|modify-window|port)(?:=[\w.]+)?$/;
+  const plainListing = (a) => PLAIN_RSYNC.test(a) || /^-(?:(?![efBTM])[A-Za-z0-9])+$/.test(a) || /^--no-[a-z-]+$/.test(a) || RSYNC_LIMIT.test(a) || (a.startsWith('--') && RSYNC_FLAG_LONG.includes(a.slice(2)) && !/^--(?:daemon|detach)$/.test(a));
   const rsyncListsOnly = (c) => {
-    const bare = (s) => (homeNamed(raw) ? s : noHome(s));
+    if (!c.argv.includes('--list-only')) return false;
+    const oddHome = homeNamed(raw);
+    const bare = (s) => (oddHome ? s : noHome(s));
     if (c.fanWords || ctx.shadowed?.has(c) || /RSYNC_/.test(raw) || unquotedGlob(bare(c.raw)) || /[{}]/.test(withoutQuotes(bare(c.raw))) || c.argv.some((a) => /[{}]/.test(bare(a)) || RUNTIME_PART.test(bare(a)) || (a.startsWith('-') && a !== '--' && !plainListing(a)))) return false;
     for (let i = 1; i < c.argv.length && c.argv[i] !== '--'; i++) {
       if (c.argv[i] === '--list-only') return true;
       if (/^--(?:ex|in)clude(?:-from)?$/.test(c.argv[i])) i++; // (its value)
+      else if (RSYNC_LIMIT.test(c.argv[i]) && !c.argv[i].includes('=') && !/^\d[\w.]*$/.test(c.argv[++i] ?? '')) return false; // (R3-B2: a limit's separate value is a number; anything else may be the --list-only itself)
     }
     return false;
   };
