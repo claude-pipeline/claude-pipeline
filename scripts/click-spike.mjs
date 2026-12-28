@@ -15,7 +15,7 @@
 // Run it from your OWN terminal, not inside a Claude Code session: Claude Code will not start nested, and the script does not unset CLAUDECODE or CLAUDE_CODE_* for
 // the child (only the owner may unset CLAUDECODE); started inside a session it prints that and exits 2.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -254,6 +254,71 @@ export function headlessVerdict(r) {
   return { ok: true, text: `claude -p exited 0; AskUserQuestion ${how}` };
 }
 
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const atLeast = (build, min) => { const [x, y] = [build, min].map((v) => v.split('.').map(Number)); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return true; };
+// A dialog that was answered (not cancelled) runs the PostToolUse hooks, so the hook inputs of its case must hold that event.
+const isAnswered = (entries) => entries?.[2]?.toolUseResult?.answers !== undefined && blocks(entries[2]).some((b) => b?.type === 'tool_result' && b.is_error !== true);
+const lacksPostToolUse = (entries, inputs) => isAnswered(entries) && !(Array.isArray(inputs) && inputs.some((i) => i?.event === 'PostToolUse'));
+
+// One finished case -> what the run record keeps of it (result; result.fixtureText is the fixture to write, when there is one) and the line to print.
+// r: what runCase returns.
+export function caseResult(c, r, { build, scratch }) {
+  const mark = (ok) => (ok ? 'ok  ' : 'FAIL');
+  if (c.headless) {
+    // Not a fixture: what matters is that a headless run finishes by itself and never reaches AskUserQuestion (so it cannot leave an entry the recorder takes for a terminal click).
+    const h = headlessVerdict(r);
+    return { result: { name: c.name, headless: true, ok: h.ok, text: h.text, offered: r.offered, inputs: r.inputs }, line: `${mark(h.ok)} ${c.name}: ${h.text}` };
+  }
+  const result = { name: c.name, ok: false, sent: r.sent, inputs: r.inputs };
+  if (!r.fixture) return { result, line: `FAIL ${c.name}: no AskUserQuestion result in ${r.transcript} (see ${join(scratch, `${c.name}.tty`)})` };
+  const version = r.fixture[1].version;
+  if (version !== build) return { result, line: `FAIL ${c.name}: transcript says version ${version}, not ${build}` };
+  const j = judge(c, r.fixture, { sent: r.sent });
+  const noInput = lacksPostToolUse(r.fixture, r.inputs);
+  Object.assign(result, { ok: j.ok && !noInput, seen: j.seen, fixtureText: `${r.fixture.map((e) => JSON.stringify(e)).join('\n')}\n` });
+  return { result, line: `${mark(result.ok)} ${c.name}: expected ${c.expect}; saw ${JSON.stringify(j.seen)}${noInput ? '; answered, but the scratch hook recorded no PostToolUse input' : ''}` };
+}
+
+// (#526) The record of the run itself, committed beside the fixtures as <out>/run.json: what was run, how each case came out, the keys that were sent, what the hooks received and which bytes each
+// fixture had. Null for a partial run: a record stands for the whole matrix only.
+// results: [{ name, headless?, ok, inputs, then headless: text, offered; otherwise: seen, sent, fixtureText (the fixture as written, absent when none was) }]
+export function runRecord({ build, startedAt, scriptSha256, exitCode, results }) {
+  if (!CASES.every((c) => results.some((r) => r.name === c.name))) return null;
+  // the headless text can quote a spawn error: no session id and no path goes into the committed file
+  const scrub = (s) => s.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<session>').replace(/(?:[A-Za-z]:)?[\\/][^\s"']+/g, '<path>');
+  const cases = Object.fromEntries(results.map((r) => [r.name, r.headless
+    ? { ok: r.ok, text: scrub(r.text), offered: r.offered, inputs: r.inputs }
+    : { ok: r.ok, seen: r.seen, sent: r.sent, inputs: r.inputs, ...(r.fixtureText === undefined ? {} : { fixtureSha256: sha256(r.fixtureText) }) }]));
+  return { v: 1, build, startedAt, scriptSha256, exitCode, cases };
+}
+
+// What keeps a run record from standing for the fixtures beside it (empty = good). fixtures: { <case name>: the fixture file's bytes }. Every case is judged again, with the run's key log.
+export function runRecordProblems(record, { build, fixtures }) {
+  if (record?.v !== 1 || typeof record.cases !== 'object' || record.cases === null) return ['not a v 1 run record'];
+  const problems = [];
+  if (record.build !== build) problems.push(`the record is of build ${record.build}, not ${build}`);
+  if (record.exitCode !== 0) problems.push(`the run exited ${record.exitCode}, not 0`);
+  for (const c of CASES.filter((x) => x.since === undefined || atLeast(build, x.since))) {
+    const r = record.cases[c.name];
+    if (!r) { problems.push(`${c.name}: not in the record`); continue; }
+    if (r.ok !== true) problems.push(`${c.name}: not ok`);
+    if (c.headless) continue;
+    const bytes = fixtures[c.name];
+    if (bytes === undefined) { problems.push(`${c.name}: no fixture file`); continue; }
+    if (r.fixtureSha256 !== sha256(bytes)) problems.push(`${c.name}: the fixture file is not the one this run wrote (sha256 differs)`);
+    if (!Array.isArray(r.sent)) problems.push(`${c.name}: no key log`);
+    let entries;
+    let judged;
+    try {
+      entries = String(bytes).trim().split('\n').map((l) => JSON.parse(l));
+      judged = judge(c, entries, { sent: r.sent });
+    } catch { problems.push(`${c.name}: the fixture cannot be judged`); continue; }
+    if (!judged.ok) problems.push(`${c.name}: judged again it is not ok: ${JSON.stringify(judged.seen)}`);
+    if (lacksPostToolUse(entries, r.inputs)) problems.push(`${c.name}: answered, but no PostToolUse hook input is recorded`);
+  }
+  return problems;
+}
+
 // Types a list of keys one by one, `gapMs` apart. A 'dismiss' key (trust screen, auto-mode tip) is sent only while `asked()` is still false, checked immediately before EACH key: the
 // AskUserQuestion call can be made while the list is being typed (the old code checked once, so DOWN+ENTER could land in the dialog and answer it as "Merge"). Returns how many keys were sent.
 export async function sendKeys(list, { phase, asked, send, sleep: wait, gapMs = 700 }) {
@@ -368,28 +433,21 @@ async function main() {
   const { cases, unknown } = selectCases(opt.only);
   if (unknown.length > 0) { console.error(`unknown case(s) in --only: ${unknown.join(', ')} (cases: ${CASES.map((c) => c.name).join(', ')})`); process.exit(2); }
   console.log(`build ${build}: recording ${cases.length} case(s) into ${out} (scratch ${scratch})`);
+  const startedAt = new Date().toISOString();
+  const scriptSha256 = sha256(readFileSync(fileURLToPath(import.meta.url)));
   const runs = await Promise.all(cases.map((c) => runCase(c, { claude: opt.claude, scratch })));
   mkdirSync(out, { recursive: true });
-  let bad = 0;
-  for (const [i, c] of cases.entries()) {
-    const r = runs[i];
-    if (r.headless) {
-      // Not a fixture: what matters is that a headless run finishes by itself and never reaches AskUserQuestion (so it cannot leave an entry the recorder takes for a terminal click).
-      const h = headlessVerdict(r);
-      if (!h.ok) bad++;
-      console.log(`${h.ok ? 'ok  ' : 'FAIL'} ${c.name}: ${h.text}`);
-      continue;
-    }
-    if (!r.fixture) { bad++; console.log(`FAIL ${c.name}: no AskUserQuestion result in ${r.transcript} (see ${join(scratch, `${c.name}.tty`)})`); continue; }
-    const version = r.fixture[1].version;
-    if (version !== build) { bad++; console.log(`FAIL ${c.name}: transcript says version ${version}, not ${build}`); continue; }
-    writeFileSync(join(out, `${c.name}.jsonl`), `${r.fixture.map((e) => JSON.stringify(e)).join('\n')}\n`);
-    const j = judge(c, r.fixture, { sent: r.sent });
-    if (!j.ok) bad++;
-    console.log(`${j.ok ? 'ok  ' : 'FAIL'} ${c.name}: expected ${c.expect}; saw ${JSON.stringify(j.seen)}`);
-  }
+  const results = cases.map((c, i) => {
+    const { result, line } = caseResult(c, runs[i], { build, scratch });
+    if (result.fixtureText !== undefined) writeFileSync(join(out, `${c.name}.jsonl`), result.fixtureText);
+    console.log(line);
+    return result;
+  });
+  const bad = results.filter((r) => !r.ok).length;
   if (!opt.keep && bad === 0) rmSync(scratch, { recursive: true, force: true });
   const fin = verdict({ build, ran: cases.length, total: CASES.length, bad });
+  const record = runRecord({ build, startedAt, scriptSha256, exitCode: fin.code, results });
+  if (record) writeFileSync(join(out, 'run.json'), `${JSON.stringify(record, null, 2)}\n`);
   console.log(fin.text);
   process.exit(fin.code);
 }

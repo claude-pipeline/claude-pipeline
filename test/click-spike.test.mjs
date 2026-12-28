@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CASES, DOWN, ENTER, HOLD_MS, HOOK, PARTIAL_EXIT, PREFILL_LABEL, WAITS_MIN_MS, headlessVerdict, judge, offeredIn, selectCases, sendKeys, trim, verdict } from '../scripts/click-spike.mjs';
+import { CASES, DOWN, ENTER, HOLD_MS, HOOK, PARTIAL_EXIT, PREFILL_LABEL, WAITS_MIN_MS, caseResult, headlessVerdict, judge, offeredIn, runRecord, runRecordProblems, selectCases, sendKeys, trim, verdict } from '../scripts/click-spike.mjs';
 import { CLICK_BUILDS, HUMAN_DECISION } from '../pipeline/hooks/lib/owner-go-click.mjs';
 
 const FIX = new URL('./fixtures/click/', import.meta.url);
@@ -55,6 +55,83 @@ test('judge: the human stamp is the whole permissionDecision (an answer stamped 
   assert.equal(judge(human, forged).ok, false);
   assert.equal(judge(CASES.find((c) => c.name === 'pretooluse-ask-prefill'), forged).ok, true, 'and a "waits" case passes on an answer that is not exactly the human stamp');
   assert.equal(judge(CASES.find((c) => c.name === 'pretooluse-ask-prefill'), fixture).ok, false, 'a real click is not what a "waits" case expects');
+});
+
+// A full run as main() hands it to runRecord, replayed from the committed 2.1.323 recordings (the cases added since 2.1.332 have none there and count as passed without a fixture).
+function replayRun(build = '2.1.323') {
+  return CASES.map((c) => {
+    if (c.headless) return caseResult(c, { code: 0, fixture: null, offered: false, inputs: [] }, { build, scratch: '/s' }).result;
+    if (!fixtureExists(build, c.name)) return { name: c.name, ok: true, sent: [], inputs: [] };
+    const fixture = load(build, c.name);
+    const resultAt = Date.parse(fixture[2].timestamp);
+    const sent = c.keys.length > 0
+      ? c.keys.map((key, k) => ({ key, at: resultAt - 50 - 700 * (c.keys.length - 1 - k), phase: 'case' }))
+      : [{ key: '\x1b', at: resultAt - 20, phase: 'exit' }];
+    const answered = fixture[2].toolUseResult?.answers !== undefined;
+    const inputs = [{ event: 'PreToolUse', input: {} }, ...(answered ? [{ event: 'PostToolUse', input: {} }] : [])];
+    return caseResult(c, { fixture, sent, inputs }, { build, scratch: '/s' }).result;
+  });
+}
+const fixtureBytes = (build) => Object.fromEntries(CASES.filter((c) => !c.headless && fixtureExists(build, c.name)).map((c) => [c.name, readFileSync(new URL(`${build}/${c.name}.jsonl`, FIX))]));
+const replayRecord = (over = {}) => runRecord({ build: '2.1.323', startedAt: '2026-01-01T00:00:00.000Z', scriptSha256: 'abc', exitCode: 0, results: replayRun(), ...over });
+
+test('#526: the record of a full run holds no record of a partial one, and what it says of its fixtures is clean', () => {
+  assert.equal(replayRecord({ results: replayRun().slice(1) }), null, 'a partial run (--only) must not write a record');
+  const record = replayRecord();
+  assert.deepEqual(Object.keys(record.cases).sort(), CASES.map((c) => c.name).sort());
+  assert.deepEqual(Object.keys(record.cases['headless-p']).sort(), ['inputs', 'offered', 'ok', 'text']);
+  assert.match(record.cases['genuine-click'].fixtureSha256, /^[0-9a-f]{64}$/);
+  assert.deepEqual(runRecordProblems(JSON.parse(JSON.stringify(record)), { build: '2.1.323', fixtures: fixtureBytes('2.1.323') }), [], 'and a cancelled dialog needs no PostToolUse input');
+});
+
+test('#526: the headless text of the record holds no path and no session id (the file is committed)', () => {
+  const results = replayRun();
+  const at = results.findIndex((r) => r.name === 'headless-p');
+  results[at] = { ...results[at], text: 'could not run claude -p: spawn /Users/someone/bin/claude ENOENT (session 0f9e8d7c-1111-2222-3333-444455556666)' };
+  const { text } = replayRecord({ results }).cases['headless-p'];
+  assert.ok(!/someone|0f9e8d7c/.test(text), text);
+  assert.match(text, /could not run claude -p/);
+});
+
+test('#526: runRecordProblems names each way a record does not stand for the fixtures beside it', () => {
+  const fixtures = fixtureBytes('2.1.323');
+  const only = (wanted, edit, { build = '2.1.323', files = fixtures } = {}) => {
+    const record = replayRecord();
+    edit(record);
+    const problems = runRecordProblems(record, { build, fixtures: files });
+    assert.ok(problems.some((p) => wanted.test(p)), `${wanted}: ${JSON.stringify(problems)}`);
+  };
+  only(/of build 2\.1\.999/, (r) => { r.build = '2.1.999'; });
+  only(/exited 1/, (r) => { r.exitCode = 1; });
+  only(/genuine-click: not in the record/, (r) => { delete r.cases['genuine-click']; });
+  only(/headless-p: not ok/, (r) => { r.cases['headless-p'].ok = false; });
+  only(/genuine-click: the fixture file is not the one/, () => {}, { files: { ...fixtures, 'genuine-click': `${fixtures['genuine-click']}\n` } });
+  only(/genuine-click: no fixture file/, () => {}, { files: { ...fixtures, 'genuine-click': undefined } });
+  only(/genuine-click: no key log/, (r) => { delete r.cases['genuine-click'].sent; });
+  only(/genuine-click: judged again it is not ok/, (r) => { r.cases['genuine-click'].sent.push({ key: DOWN, at: Date.parse(load('2.1.323', 'genuine-click')[1].timestamp), phase: 'dismiss' }); });
+  only(/genuine-click: answered, but no PostToolUse/, (r) => { r.cases['genuine-click'].inputs = [{ event: 'PreToolUse', input: {} }]; });
+  only(/not a v 1 run record/, (r) => { r.v = 2; });
+});
+
+test('#526: an answered case whose hook recorded no PostToolUse input fails in the run itself, not only later', () => {
+  const fixture = load('2.1.323', 'genuine-click');
+  const resultAt = Date.parse(fixture[2].timestamp);
+  const sent = [{ key: ENTER, at: resultAt - 50, phase: 'case' }];
+  const run = (inputs) => caseResult(byName('genuine-click'), { fixture, sent, inputs }, { build: '2.1.323', scratch: '/s' });
+  assert.equal(run([{ event: 'PostToolUse', input: {} }]).result.ok, true);
+  const missing = run([]);
+  assert.equal(missing.result.ok, false);
+  assert.match(missing.line, /^FAIL genuine-click: .*PostToolUse/);
+});
+
+// builds from here on must carry the record of the run that made their fixtures
+const RUN_RECORD_SINCE = '2.1.332';
+test('every allowlisted build: its committed run record is clean, and from RUN_RECORD_SINCE on there is one', () => {
+  for (const build of CLICK_BUILDS) {
+    const file = new URL(`${build}/run.json`, FIX);
+    if (!existsSync(file)) { assert.ok(!atLeast(build, RUN_RECORD_SINCE), `${build}: no run.json (record it with scripts/click-spike.mjs)`); continue; }
+    assert.deepEqual(runRecordProblems(JSON.parse(readFileSync(file, 'utf8')), { build, fixtures: fixtureBytes(build) }), [], build);
+  }
 });
 
 test('trim keeps the prompt, the AskUserQuestion tool_use and its result; neutral cwd; drops usage; null without a result', () => {
