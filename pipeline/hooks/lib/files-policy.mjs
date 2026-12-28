@@ -8354,12 +8354,32 @@ function evaluateBashForFilesFrame(command, opts) {
     const from = holderDirs(c, dirs);
     return operandsOf(c).some((w) => w !== dest && m.pathHit(w, from, 'holder'));
   };
-  // #1792: under a wrapper folder only known at run time (`env -C "$X" rm -rf pipeline`), what rm / mv removes and cp / install / mv / ln / rsync writes is also read from the folders above the protected roots
+  // every word that may be ditto's destination, each with the words before it as its sources; `plain`: that reading has no option but the harmless ones
+  const DITTO_FILE_OPT = /^(?:-[vVX]+|--(?:no)?(?:rsrc|extattr|qtn|acl))$/;
+  const dittoDests = (c) => {
+    const args = wordsOf(c).slice(1);
+    const dash = args.indexOf('--');
+    // (#1766: after an option word `--` may be its value (`--bom --`), so the words are then read both ways, with that terminator and with none)
+    const before = args[dash - 1] ?? '';
+    const ends = dash >= 0 && /^-./.test(before) && !before.includes('=') && !DITTO_FILE_OPT.test(before) ? [dash, -1] : [dash];
+    return ends.flatMap((end) => {
+      const isOption = (k) => k >= 0 && args[k].length > 1 && args[k][0] === '-' && (end < 0 || k < end);
+      const pos = args.flatMap((a, k) => (isOption(k) || k === end ? [] : [k]));
+      const plain = args.every((a, k) => !isOption(k) || DITTO_FILE_OPT.test(a));
+      const found = [];
+      for (let j = pos.length - 1; j >= 1; j--) {
+        found.push({ dest: args[pos[j]], sources: pos.slice(0, j).map((k) => args[k]), plain });
+        if (!isOption(pos[j] - 1) || args[pos[j] - 1].includes('=')) break;
+      }
+      return found;
+    });
+  };
+  // #1792: under a wrapper folder only known at run time (`env -C "$X" rm -rf pipeline`), what rm / mv removes and cp / install / mv / ln / rsync / ditto writes is also read from the folders above the protected roots
   // (rsync by its own reading of its operands: the destination and where a named source lands in it, and every operand when it removes sources or may; a sure preview writes nothing)
   // (git's own `-C` is no wrapper; a folder that is itself protected is left out, or any new name below it would count)
   let aboveRoots = null;
   const hitsFromAbove = (c, name) => {
-    if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln', 'rsync'].includes(name) || !dirsOf(c).unknown) return false;
+    if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln', 'rsync', 'ditto'].includes(name) || !dirsOf(c).unknown) return false;
     const from = (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
     if (name === 'rsync') {
       if (rsyncDryRun(c)) return false;
@@ -8380,7 +8400,8 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     const dest = name === 'mv' ? onlyDest(wordsOf(c), name) : undefined;
     const removed = ['rm', 'rmdir', 'mv'].includes(name) ? operandsOf(c).filter((w) => w !== dest) : [];
-    const written = name === 'rm' || name === 'rmdir' ? [] : destsOf(wordsOf(c), name);
+    // (#1839: ditto merges a folder's contents into DEST, so no source lands there by name)
+    const written = name === 'rm' || name === 'rmdir' ? [] : name === 'ditto' ? dittoDests(c).map((d) => d.dest) : destsOf(wordsOf(c), name);
     return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, false));
   };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
@@ -8403,28 +8424,13 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1703: macOS ditto always merges the CONTENTS of a source folder into DEST (`ditto /tmp/backup .setup` replaces the script; `-x` unpacks into it), so a DEST that is a holder, or a folder above one (home and up included),
   // is refused. It reads options anywhere, long ones abbreviated or with one dash, so none is known to take no value: a last operand that follows an option word may be its value, and then the operand before it is judged too.
   // Open there: a plain copy of files only, each PROVEN one by reading it (the source as written, so a `..` is read as the kernel does), with no option but the harmless ones and nothing else on the line that could change it.
-  const DITTO_FILE_OPT = /^(?:-[vVX]+|--(?:no)?(?:rsrc|extattr|qtn|acl))$/;
   const dittoFillsHolder = (c) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
     const { ds, unknown } = dirsOf(c);
-    const args = wordsOf(c).slice(1);
-    const dash = args.indexOf('--');
-    // (#1766: after an option word `--` may be its value (`--bom --`), so the words are then read both ways, with that terminator and with none)
-    const before = args[dash - 1] ?? '';
-    const ends = dash >= 0 && /^-./.test(before) && !before.includes('=') && !DITTO_FILE_OPT.test(before) ? [dash, -1] : [dash];
-    return ends.some((end) => {
-      const isOption = (k) => k >= 0 && args[k].length > 1 && args[k][0] === '-' && (end < 0 || k < end);
-      const pos = args.flatMap((a, k) => (isOption(k) || k === end ? [] : [k]));
-      const filesOnly = (sources) => !unknown && !c.fanWords && args.every((a, k) => !isOption(k) || DITTO_FILE_OPT.test(a))
-        && cmds.every((x) => x === c || !x.argv.length || NOT_WRITERS.has(baseOf(x.argv[0])) || isReadOnly(x, ctx))
-        && sources.every((k) => { const e = expandRefs(args[k], ctx); return !RUNTIME_NAME.test(args[k]) && ds.every((d) => ctx.readText(isAbs(e) ? e : `${trimSlashes(d)}/${e}`) !== null); });
-      for (let j = pos.length - 1; j >= 1; j--) {
-        const dest = args[pos[j]];
-        if ((m.pathHit(dest, ds, 'holder') || homeWord(dest, ds, 'ditto', unknown)) && !filesOnly(pos.slice(0, j))) return true;
-        if (!isOption(pos[j] - 1) || args[pos[j] - 1].includes('=')) break;
-      }
-      return false;
-    });
+    const filesOnly = (sources) => !unknown && !c.fanWords
+      && cmds.every((x) => x === c || !x.argv.length || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0]))) || isReadOnly(x, ctx)) // (#1839: `source` / `.` run what they read)
+      && sources.every((a) => { const e = expandRefs(a, ctx); return !RUNTIME_NAME.test(a) && ds.every((d) => ctx.readText(isAbs(e) ? e : `${trimSlashes(d)}/${e}`) !== null); });
+    return dittoDests(c).some(({ dest, sources, plain }) => (m.pathHit(dest, holderDirs(c), 'holder') || homeWord(dest, ds, 'ditto', unknown)) && !(plain && filesOnly(sources)));
   };
   // #1697: `git rm` also reads magic at the head of a pathspec, long (`:(top,icase)x`) or short (`:/x`, `:!x`): top = from the repository's top folder, exclude = selects nothing, icase = any case. A list read from a file is
   // not read: it may name anything in the repository, as `:/` does. -> { magic: Set | null (a plain path), rest }

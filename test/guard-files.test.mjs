@@ -3509,6 +3509,7 @@ test('#1703 a ditto into the folder of a link target, or a folder above it, is r
     'rm notes.md && mv /tmp/backup notes.md && ditto notes.md .setup/', 'echo x | xargs -I notes.md ditto notes.md .setup/',
     'D=.setup; ditto /tmp/backup "$D"', 'cd "$X" && ditto /tmp/backup .',
     'ditto /tmp/backup --bom -- .setup --arch arm64', 'ditto /tmp/backup --bom -- .setup', // `--` is the value of --bom, not the end of the options
+    '. /tmp/prep.sh && ditto notes.md .setup/', 'source /tmp/prep.sh && ditto notes.md .setup/', // #1839: a sourced script may turn the proven file into a folder
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   for (const cmd of [
     'ditto /tmp/backup /tmp/other', 'ditto /tmp/backup notes', 'ditto /tmp/backup .setup/backup', 'ditto -x -k /tmp/a.zip /tmp/out', 'cd /tmp/staging && ditto /tmp/template .',
@@ -3633,7 +3634,11 @@ test('#1792 a command folder only known at run time may be any folder above a li
     'git -C "$X" rm "$F"', 'git -C "$X" rm memory-sync.sh', 'git -C "$X" mv memory-sync.sh x', 'env -C "$X" rsync -a /tmp/t/ pipeline/', 'env -C "$X" rsync -a --delete /tmp/t/ pipeline',
     'X=; env -C "$D" rsync -a --exclude "$X" /tmp/src pipeline', 'env -C "$X" rsync -a --remove-source-files pipeline/ /tmp/backup/',
     'env -C "$X" rsync -a /tmp/pipeline .', 'env -C "$X" rsync -a host:/tmp/pipeline .',
+    // #1839: ditto merges a folder's contents into its destination, wherever its options stand
+    'env -C "$X" ditto /tmp/backup .setup', 'env -C "$X" ditto /tmp/backup pipeline',
+    'env -C "$X" ditto /tmp/backup .setup --arch arm64', 'env -C "$X" ditto /tmp/backup pipeline --arch arm64',
   ], [
+    'env -C "$X" ditto /tmp/backup out', 'env -C "$X" ditto .setup /tmp/backup', 'env -C "$X" ditto pipeline /tmp/backup',
     // #1823: --delete alone clears only the destination. #1826: a named source lands as DEST/basename, a trailing slash or a preview lands none
     'env -C "$X" rsync -a --delete pipeline/ /tmp/backup/', 'env -C "$X" rsync -a /tmp/t .', 'env -C "$X" rsync -a /tmp/pipeline/ out', 'env -C "$X" rsync -an /tmp/pipeline .',
     'git -C "$X" status', 'git -C "$X" rm notes.md', 'git -C "$X" rm -r scripts', 'git -C "$X" mv a b', 'git -C "$X" rm -r --cached .setup', 'git -C "$X" add .setup',
