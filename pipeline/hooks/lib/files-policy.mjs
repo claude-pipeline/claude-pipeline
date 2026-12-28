@@ -8304,7 +8304,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (rsyncDryRun(c)) return false;
       const f = rsyncFlags(c.argv, ctx, c.raw);
       return [true, false].some((split) => {
-        const { pos, maybe } = rsyncOperands(wordsOf(c), ctx, c.quotedWords, split);
+        const { pos, maybe } = rsyncOperands(wordsOf(c), ctx, c, split);
         if (f.del || f.rm || f.unknown) return pos.some((w) => m.pathHit(w, from));
         for (let i = pos.length - 1; i >= 1; i--) {
           if (m.pathHit(pos[i], from, false)) return true;
