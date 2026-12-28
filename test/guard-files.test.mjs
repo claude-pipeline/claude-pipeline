@@ -2514,7 +2514,8 @@ test('#1642 #1649 a quoted let word in a search under $HOME/ is prose; another e
 // cp #359 PR B: the lines below name a protected file (READ_359) and hold `((`, `let` or `-lt` in text. A heredoc is written by `heredoc359`.
 const READ_359 = 'cat ~/.codex/sessions/2026/11/20/a.jsonl; ';
 const CLI_359 = 'node ~/.claude/pipeline/bin/pipeline.mjs';
-const heredoc359 = (head, body, q = "'E'") => `${head} <<${q}\n${body}\nE`;
+// `tail`: what follows the delimiter on the first line (a pipe, a redirect)
+const heredoc359 = (head, body, q = "'E'", tail = '') => `${head} <<${q}${tail}\n${body}\nE`;
 const message359 = (body = 'let reviewers retry') => `"$(cat <<'E'\n${body}\nE\n)"`;
 const arithRefused = (command) => {
   const r = evaluateBashForFiles(command, { ...LINUX, cwd: '/repo' });
@@ -2623,7 +2624,7 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     `${R}${heredoc359('cat > /tmp/f.mjs', 'import "./x.mjs";\nlet a = ((1))')}\nnode /tmp/f.mjs`, `${R}${heredoc359('cat > /tmp/f.test.mjs', 'import { test } from "node:test";\nlet a = ((1))')}\nnode --test /tmp/f.test.mjs`,
     `${R}${heredoc359('cat > /tmp/f.mjs', 'import v from "vm";\nlet a = ((1))')}`,
     // program text the guard does not see: piped in, expanded, written by another command, or run by the other interpreter
-    `${R}${heredoc359('cat', 'let a = ((1))').replace("\n", " | node\n")}`, `${data('/tmp/f.mjs', 'let a = ((1))')}\necho 'x' | node`, `${data('/tmp/f.mjs', 'let a = ((1))')}\nnode -e "$x"`,
+    `${R}${heredoc359('cat', 'let a = ((1))', "'E'", ' | node')}`, `${data('/tmp/f.mjs', 'let a = ((1))')}\necho 'x' | node`, `${data('/tmp/f.mjs', 'let a = ((1))')}\nnode -e "$x"`,
     `${data('/tmp/f.mjs', 'let a = ((1))')}\necho 'x' > /tmp/g.mjs; node /tmp/g.mjs`, `${R}cat <<'E' | tr a b > /tmp/f.mjs\nlet a = ((1))\nE\nnpx vitest run x`,
     `${data('/tmp/f.py', 'require("vm") // ((1))')}\nnode /tmp/f.py`, `${data('/tmp/f.mjs', 'let a = ((1))')}\npython3 /tmp/f.mjs`,
     // an expansion that assigns
@@ -2635,8 +2636,8 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     // a command named like a read-only one in another folder is the repository's own program
     ...['./tools/cat --version', './script/test', './bin/git status'].map((own) => `${R}${own}; git commit -q -m 'let the reader retry'`),
     // a `cat` body that goes down a pipe or into a program's argument, with that program on the line
-    ...['node /tmp/x.mjs', 'python3 /tmp/tool.py', 'npm run build'].map((to) => `${R}${heredoc359('cat', '(( x ))').replace('\n', ` | ${to}\n`)}`),
-    `${R}node /tmp/x.mjs "$(cat <<'E'\n(( x ))\nE\n)"`, `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))').replace('\n', ' | node /tmp/x.mjs\n')}`,
+    ...['node /tmp/x.mjs', 'python3 /tmp/tool.py', 'npm run build'].map((to) => `${R}${heredoc359('cat', '(( x ))', "'E'", ` | ${to}`)}`),
+    `${R}node /tmp/x.mjs "$(cat <<'E'\n(( x ))\nE\n)"`, `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))', "'E'", ' | node /tmp/x.mjs')}`,
     // a commit beside a substituted body, its output leaving the terminal directly or through a variable
     `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" > /tmp/summary.log`, `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" | npx vitest run x`,
     `${R}x=$(cat <<'E'\nlet reviewers know\nE\n); git commit -q -m "$x" > /tmp/summary.log`,
@@ -2645,7 +2646,7 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     // a real editor or prompt option, after or beside a message
     ...['-m x -e', '-mx -e', '-em x', '-qm x -t /tmp/f.txt', '-m x -p', '-m x -c HEAD', '-m x --edit', '--author -m -e', '--auth -m -e', '-U -m -e'].map((args) => `${data()}\ngit commit ${args}`),
     // a spawn word keeps a body visible wherever it can be program text or the message leaves the terminal
-    `${R}${heredoc359('git commit -q -F -', 'let the system retry')}\nnpm test`, `${R}${heredoc359('git commit -q -F -', 'let the system retry').replace('\n', ' > /tmp/summary.log\n')}`,
+    `${R}${heredoc359('git commit -q -F -', 'let the system retry')}\nnpm test`, `${R}${heredoc359('git commit -q -F -', 'let the system retry', "'E'", ' > /tmp/summary.log')}`,
     data('/tmp/f.txt', 'let the system retry'), `${R}git commit -q -m "$(cat <<'E'\nlet the system retry\nE\n)"`,
     // an unquoted word that can vanish or split shifts every option after it
     ...['-m $unset -m -e', '-m $(true) -m -e', '$x -m -t/tmp/f.txt', '-m `true` -m -e', '-m x$y -m -e', '-m ~x -m -e', '-m *.none -m -e', '-m ? -m -e', '-m [z] -m -e', '-m {,} -m -e',
