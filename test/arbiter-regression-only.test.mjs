@@ -245,8 +245,9 @@ test('second review prompt: the bar block and the scope / effect questions only 
   assert.doesNotMatch(plain, /\n- (scope|effect):|false-refusal/);
 });
 
-// Failure caught: the Codex path asking without the scoped schema, or dropping the two answers on the way to the state, so a refusal the base already has is forced to a must-fix every round (#1815).
-test('second-review: a finding parked because its line is near a change, answered ACCEPT + same-on-base + false-refusal, is not forced; claude-ruling records FOLLOW-UP', (t) => {
+// A round-1 finding parked by a near-line contradiction, then `second-review` answered ACCEPT + same-on-base + false-refusal. `before` changes the checkout before the call; `during` is a shell command
+// run while "Codex is thinking".
+function secondOnNearLine(t, { before, during } = {}) {
   const w = world(t, { baseYml: `${yml()}owner_approval: chat\n` });
   assertExit(w.apply(w.round1(), { rulings: [], findings: [finding({ bucket: 'SUGGESTION', category: 'bug', line: 14 })] }), 0);
   const parkedFinal = w.state().rounds[0].items[0].final;
@@ -256,8 +257,15 @@ test('second-review: a finding parked because its line is near a change, answere
   const capture = join(scratch, `${w.head}-capture.jsonl`);
   t.after(() => { rmSync(out, { force: true }); rmSync(capture, { force: true }); });
   writeFileSync(out, JSON.stringify({ items: [{ id: 'R1-F1', decision: 'ACCEPT', confidence: 'high', reasoning: 'the base refuses it too', scope: 'same-on-base', effect: 'false-refusal' }] }));
-  const r = w.cli(['triage', 'second-review', '--round', '1', '--ids', 'R1-F1', '--pr', '7'], { FAKE_CODEX_OUTPUT: out, FAKE_CODEX_CAPTURE: capture });
+  before?.(w);
+  const r = w.cli(['triage', 'second-review', '--round', '1', '--ids', 'R1-F1', '--pr', '7'], { FAKE_CODEX_OUTPUT: out, FAKE_CODEX_CAPTURE: capture, ...(during ? { FAKE_CODEX_DURING: during(w) } : {}) });
   assertExit(r, 0, r.stdout + r.stderr);
+  return { w, r, parkedFinal, capture };
+}
+
+// Failure caught: the Codex path asking without the scoped schema, or dropping the two answers on the way to the state, so a refusal the base already has is forced to a must-fix every round (#1815).
+test('second-review: a finding parked because its line is near a change, answered ACCEPT + same-on-base + false-refusal, is not forced; claude-ruling records FOLLOW-UP', (t) => {
+  const { w, r, parkedFinal, capture } = secondOnNearLine(t);
   const call = JSON.parse(readFileSync(capture, 'utf8').trim());
   assert.match(call.argv[call.argv.indexOf('--output-schema') + 1], /second-review-scoped\.schema\.json$/);
   assert.deepEqual(r.json.forcedAccept, []);
@@ -272,3 +280,19 @@ test('second-review: a finding parked because its line is near a change, answere
   assert.equal(ruled.json.final.decision, 'FOLLOW-UP');
   assert.match(triageComment(w.state()), /ACCEPT, same on base, counted as FOLLOW-UP, high/, 'the comment says what the second review answered');
 });
+
+// Failure caught: "same on base" read off a tree that is not the reviewed content (the guard put back to the base version without a commit, or another commit checked out), deferring a finding about the PR's code.
+const UNREVIEWED_TREE = {
+  'an uncommitted edit of the cited file': { before: (w) => w.repo.write('src/a.js', aFile(false)) },
+  'HEAD is not the round\'s reviewed head': { before: (w) => { w.repo.write('src/later.js', 'export const later = 1;\n'); w.repo.commit('later'); } },
+  'an edit undone while Codex runs (dirty when asked)': { before: (w) => w.repo.write('src/a.js', aFile(false)), during: (w) => `git -C "${w.repo.dir}" checkout -- src/a.js` },
+  'an edit made while Codex runs (dirty when recorded)': { during: (w) => `echo // edited>> "${join(w.repo.dir, 'src', 'a.js')}"` },
+};
+for (const [name, change] of Object.entries(UNREVIEWED_TREE)) {
+  test(`second-review: no relief when the second reviewer did not read the reviewed content (${name}): the ACCEPT is forced`, (t) => {
+    const { w, r } = secondOnNearLine(t, change);
+    assert.deepEqual(r.json.forcedAccept, ['R1-F1']);
+    const item = w.state().rounds[0].items[0];
+    assert.deepEqual([item.final.decision, item.final.forcedBy, item.secondReview.decision, item.secondReview.answered], ['ACCEPT', 'second-review', 'ACCEPT', undefined]);
+  });
+}

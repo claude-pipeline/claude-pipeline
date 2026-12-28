@@ -120,7 +120,7 @@ export const meta = {
     '  -> only with owner_approval: chat; each id must be an item of round R that waits for a human (final.needsHuman) with a cause that is not a judge/arbiter malfunction, is not implemented, is not a round-limit deferral and has no second review yet: anything else refuses the whole call naming the id (exit 1, state untouched)',
     '     (ONE second review per item: a second call refuses). Codex ACCEPT sets the final ACCEPT at once (final.forcedBy second-review; fix it); a dismissal leaves the final as it was: at high confidence claude-ruling may dismiss it (the stricter of the two stands), below high only ACCEPT (or the owner\'s typed ruling) is possible',
     '     One exception, Codex only (its packet with the regression-only bar also asks scope and effect; a substitute cannot read the merge base, so it is not asked and its answer may not hold them): the arbiter ruled FOLLOW-UP same-on-base at high confidence, only a change near the cited line contradicted it, the category is not security / data, and the second review says ACCEPT, high, same-on-base, false-refusal:',
-    '     nothing is forced, the verdict is stored as FOLLOW-UP (answered: ACCEPT), the item still waits and claude-ruling may record FOLLOW-UP',
+    '     nothing is forced, the verdict is stored as FOLLOW-UP (answered: ACCEPT), the item still waits and claude-ruling may record FOLLOW-UP. Only when the checkout is clean at the round\'s reviewed head, both when asked and when recorded (run it before the round\'s fixes are built); else ACCEPT is forced',
     '  -> the check runs under the review lock, Codex runs outside it, then the state is read again under the lock: nothing is recorded (exit 1) when HEAD moved, an item\'s final or finding text changed, or a verdict appeared meanwhile',
     '  -> exit 1 {ok:false, reason} for an answer that is not exactly one valid verdict per requested id (or no usable answer after Codex exited 0): nothing is stored, so run it again. exit 3 {ok:false, unavailable:true, reason: quota|auth|unavailable|error|github} when Codex or GitHub could not deliver: state untouched, the PR waits (review-loop.md rule 2)',
     '  -> the prompt and the raw answer are kept as .review/round-R/second-review-<first id>.md and .json; the result is published like a Claude ruling (published / publishError / next as for claude-ruling); it writes review state format version 2 (a state already at a higher version keeps it); env PIPELINE_CODEX_TIMEOUT_MS as for codex-review',
@@ -685,6 +685,15 @@ async function secondReview(rest, ctx) {
     return refuse('a second review is run only with owner_approval: chat in pipeline.yml; in label mode the owner clears needs-human by label');
   }
   const o = { cwd: root };
+  // #1815: the relief takes "same on base" from what the second reviewer read, so it counts only when that is the reviewed content: a clean checkout at the round's reviewed head, when the question
+  // is asked AND when the verdict is recorded. Otherwise (a git failure too) the verdict is recorded without `scope` / `effect`: an ACCEPT is forced. Nothing else about the second review changes.
+  const atReviewedHead = (round) => {
+    try {
+      return typeof round.toHead === 'string' && isClean(o, round.toHead);
+    } catch {
+      return false;
+    }
+  };
   refreshTrustedDefault(root, config); // the trusted model is read at the fork point from origin/<the remote's default branch>: best effort, a failed fetch keeps the cached ref
   const sub = routeConfigFor(root, config); // the stricter of the working tree's and the trusted base config's review.substitute
   const model = sub.codexModel; // the trusted model (the base config's, else the built-in default), never the working tree's (#389)
@@ -706,7 +715,7 @@ async function secondReview(rest, ctx) {
     const maxRisk = maxRiskOf(state);
     return {
       head: headSha(o), repo: state.repo, risk: state.risk, maxRisk, agent: secondReviewAgentFor(state, round), items: items.map(packetItem), snapshot: askedSnapshot(items),
-      fableRound: round.fableRequired === true && round.baseOnly !== true, trustedConfigSha: round.trustedConfigSha, forkPoint: round.forkPoint,
+      fableRound: round.fableRequired === true && round.baseOnly !== true, trustedConfigSha: round.trustedConfigSha, forkPoint: round.forkPoint, askedReviewed: atReviewedHead(round),
     };
   }, pr);
   if (asked.exitCode !== undefined) return asked;
@@ -848,9 +857,10 @@ async function secondReview(rest, ctx) {
       seedBaseline({ ctx, root, pr, state });
       const ranAt = new Date().toISOString();
       const byId = new Map(answer.items.map((e) => [e.id, e]));
+      const readReviewed = asked.askedReviewed && atReviewedHead(round);
       const settled = items.map((item) => {
         const e = byId.get(item.id);
-        return settleSecondReview(item, { decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), ...scopeFields(e), model, effort: SECOND_REVIEW_EFFORT, inputDigest, ranAt });
+        return settleSecondReview(item, { decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), ...(readReviewed ? scopeFields(e) : {}), model, effort: SECOND_REVIEW_EFFORT, inputDigest, ranAt });
       });
       // Format version 2 at least: an older pipeline must not read a state that holds a second-review verdict (state.mjs SUPPORTED_STATE_VERSION); a higher version stays.
       const saved = withStateVersion(updateItems(state, n, settled), STATE_VERSION_CLAUDE);
