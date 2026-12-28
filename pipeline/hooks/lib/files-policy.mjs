@@ -8400,6 +8400,26 @@ function evaluateBashForFilesFrame(command, opts) {
     if (name === 'cp' && cpRecurses(c) && (operandReadings(wordsOf(c), name).some((r) => r.written.slice(r.dests.length).some((w) => m.pathHit(w, from))) || mergesContents(c, name, (w) => m.pathHit(w, from)))) return true;
     return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, false));
   };
+  // #1840: the other writers, read from the same folders: a creator by its operands, an editor only by a file that is there (a folder above a root counts for find and a recursive ch…).
+  // Not read here: an output named by an option (`sort -o`, `curl -o`), an archive extractor, a redirect inside `sh -c`.
+  const editsFromAbove = (c, name) => {
+    if (tooMany || opts._writesOnly === true || !dirsOf(c).unknown) return false;
+    const words = operandsOf(c).filter((w) => !w.startsWith('-'));
+    if (['tee', 'touch', 'truncate'].includes(name)) return words.some((w) => m.pathHit(w, rootParents(), false));
+    if (name === 'dd') return words.some((w) => w.startsWith('of=') && m.pathHit(w.slice(3), rootParents(), false));
+    const args = wordsOf(c).slice(1);
+    const find = name === 'find' && args.some((a) => FIND_UNSAFE.test(a));
+    if (!(find || ['chmod', 'chown', 'chgrp', 'chflags', 'shred', 'unlink'].includes(name) || (['sed', 'gsed'].includes(name) && args.some(inPlaceFlag))
+      || (['perl', 'ruby'].includes(name) && args.some((a) => /^-[acFlnpsSwW0-9]*i/.test(a))))) return false;
+    let targets = words;
+    if (find) { // (only its start folders, after a leading -H / -L / -P)
+      const rest = args.slice(args.findIndex((a) => !/^-[HLP]+$/.test(a)));
+      const end = rest.findIndex((a) => /^[-(!]/.test(a));
+      targets = end < 0 ? rest : rest.slice(0, end);
+    }
+    const above = find || (name.startsWith('ch') && args.some((a) => /^-[A-Za-z]*R|^--rec/.test(a)));
+    return targets.some((w) => m.pathHit(w, rootParents(), above, (full) => ctx.api.existsSync(full)));
+  };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
   // and a destination folder is no holder to the check of what is written, so it is judged here: a source `.` / `…/.` / `…/..` (the folder's contents), a trailing slash on macOS (BSD cp copies the contents), or -T (the source IS the
   // destination). A named folder that lands AS the holder (`cp -r /tmp/x/.setup .`, DEST/basename) is refused too; one that lands inside it (`cp -r /tmp/backup .setup/`) is not. Paths are read from the command's own directory
@@ -8779,7 +8799,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name);
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name) || editsFromAbove(c, name);
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
