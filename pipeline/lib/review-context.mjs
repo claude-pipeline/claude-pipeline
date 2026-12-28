@@ -12,7 +12,7 @@ import { LockTimeoutError, withLock } from './locks.mjs';
 import { parseRemote } from './remote-url.mjs';
 import { hashBranch, trustedDefaultBranch } from './risk.mjs';
 import { loadState } from './state.mjs';
-import { RULING_TEXT_KEY, SCOPE_CONTRADICTED_REASON, STAND_IN, needsHumanCause, rulingTextStamp } from './triage.mjs';
+import { RULING_TEXT_KEY, SCOPE_CONTRADICTED_REASON, STAND_IN, fablePendingRounds, needsHumanCause, rulingTextStamp } from './triage.mjs';
 export { STAND_IN };
 
 export const EXCERPT_RADIUS = 20;
@@ -368,7 +368,8 @@ export function historyDiff(local, published) {
 /**
  * Do the item decisions of `local` match the PUBLISHED ones? The history comparison above ignores them on purpose (a publication is for changing them); a waiver that rests on the local decisions
  * (review-round.mjs#isCatchUp: no item waits for a ruling or a fix) must not rest on ones the PR's triage comment does not hold. Compared per (round, item id) over both sides: the final decision, who
- * must still look at it, whether it was implemented and whether an ACCEPT came from the cache (an ACCEPT from the cache is not a new accept: triage.mjs#isNewAccept; provenance of a dismissal does not matter). -> { same, differing: ['R1-B1', ...] } (an item only one side holds differs).
+ * must still look at it, whether it was implemented and whether an ACCEPT came from the cache (an ACCEPT from the cache is not a new accept: triage.mjs#isNewAccept; provenance of a dismissal does not matter). A round BOTH sides hold must also agree on whether it still owes its Fable pass
+ * (triage.mjs#fablePendingRounds; a round only one side holds is the history check's business). -> { same, differing: ['R1-B1', 'R2', ...] } (an item only one side holds differs; 'R<n>' is such a round).
  */
 export function decisionsDiff(local, published) {
   const key = (r, i) => `${r.n}:${i.id}`;
@@ -377,6 +378,10 @@ export function decisionsDiff(local, published) {
   const mine = index(local);
   const theirs = index(published);
   const differing = [...new Set([...mine.keys(), ...theirs.keys()])].filter((k) => mine.get(k)?.view !== theirs.get(k)?.view).map((k) => (mine.get(k) ?? theirs.get(k)).id);
+  // #1657: a pass proven in one copy only can still gain ACCEPTs from the other, although neither holds an item yet.
+  const [owedHere, owedThere] = [local, published].map((st) => new Set(fablePendingRounds(st)));
+  const held = new Set((published?.rounds ?? []).map((r) => r.n));
+  differing.push(...(local?.rounds ?? []).filter((r) => held.has(r.n) && owedHere.has(r.n) !== owedThere.has(r.n)).map((r) => `R${r.n}`));
   return { same: differing.length === 0, differing };
 }
 

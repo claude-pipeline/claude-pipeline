@@ -68,8 +68,8 @@ export const checkPublished = ({ gh, pr, state, flags }) => {
   }
 };
 
-// The catch-up waiver also rests on the local item decisions (isCatchUp reads no accepted or unruled item); a copy whose decisions are not the PR's published ones (another checkout ruled meanwhile) cannot prove that,
-// so its round counts (false). GhError is exit 3, as checkPublished.
+// The catch-up and test-only waivers also rest on the local item decisions (no accepted or unruled item, no Fable pass owed); a copy whose decisions or proven passes are not the PR's published ones (another checkout ruled meanwhile,
+// or a pass proven here is not published) cannot prove that, so its round counts (false). GhError is exit 3, as checkPublished.
 export const decisionsPublished = ({ gh, pr, state }) => {
   try {
     return decisionsArePublished({ gh, pr, state });

@@ -177,6 +177,21 @@ test('codex-review: a small test-only round is not free while an earlier round s
   assert.equal(r.json.error, 'round-cap', 'round 1 still owes its Fable pass: not free');
 });
 
+// Failure caught (#1657): round 1's Fable pass was proven here but not published, so the copy on the PR still owed it (another checkout could add ACCEPTs to round 1), yet the test-only round was saved as free.
+test('codex-review: a small test-only round is not free while the published copy of an earlier round still owes its Fable pass', (t) => {
+  const w = worldIgnoringReview(t, { yml: `${SENSITIVE_YML}  max_rounds: 1\n` });
+  assertExit(w.codex(1, findingsOf()), 0);
+  const published = w.state();
+  assertExit(w.cli(['arbiter', 'needed', '--round', '1']), 0);
+  assertExit(arbiterRun(w, { text: fenced(FABLE_CLEAN) }), 0);
+  assert.deepEqual(w.cli(['state', 'outcome']).json.fablePending, [], 'precondition: proven in this checkout');
+  w.setGh([...GH, commentsEntry([triageNote(published)])]);
+  w.repo.write('src/x.test.js', testLines(2, 'a'));
+  const r = w.codex(2, findingsOf(), { from: w.head, to: w.repo.commit('add tests') });
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'round-cap', 'the pass is not published: not free');
+});
+
 test('codex-review: a test-only round of 41 lines, or one that also touches a non-test file, stays counted (round-cap at the cap)', (t) => {
   const big = worldIgnoringReview(t, { yml: MAX1 });
   assertExit(big.codex(1, findingsOf()), 0);
