@@ -2612,6 +2612,7 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
 // cp #1744: failure caught = `rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/` from home refused because the empty option value was read as the current folder. Deny side: an empty word that is an operand, or
 // that only may be a value (the option before it is itself a value, unknown, or only known at run time), is still the current folder. An unknown option can shift every later pair, so no word after one is a sure value.
 // A value that no name follows is no destination either: the word before it still is.
+// cp #1799: failure caught = `-{e}` (zsh BRACE_CCL) or a word xargs fills with `-e` took `--out-format` as its value, so the empty word that was passed over was the destination.
 test('#1744 an empty rsync word that is surely an option value names no folder; an empty operand is still the current folder', () => {
   const S = '/home/u/.claude/scripts';
   const M = '/home/u/claude-memory';
@@ -2621,12 +2622,15 @@ test('#1744 an empty rsync word that is surely an option value names no folder; 
     "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/", "rsync -a --delete -f '' /tmp/src/ /tmp/dst/", "rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/ -v",
     "rsync -a --delete /tmp/src/ /tmp/dst/ --out-format ''", "rsync -a --delete --log-format '' /tmp/src/ /tmp/dst/",
     "rsync -a --delete --exclude '*.tmp' --out-format '' /tmp/src/ /tmp/dst/",
+    "timeout 60 rsync -a --delete --out-format '' /tmp/src/ /tmp/dst/", // (#1799: a wrapper that changes no word)
   ]) assert.equal(at(cmd, '/home/u'), 'allow', cmd);
   // (an earlier word the shell may change can take the option before the empty word, which is then the destination)
-  for (const word of ['-[e]', '-?', '-{e,v}', '-{e..e}', '--exclude *.tmp', '[-]e']) {
+  for (const word of ['-[e]', '-?', '-{e,v}', '-{e..e}', '--exclude *.tmp', '[-]e', '-{e}']) {
     const cmd = `rsync -a --delete /tmp/empty/ ${word} --out-format ''`;
     assert.equal(at(cmd, '/home/u'), 'deny', cmd);
   }
+  const filled = "echo x | xargs -I X rsync -a --delete /tmp/empty/ X --out-format ''"; // (#1799: X may be `-e`)
+  assert.equal(at(filled, '/home/u'), 'deny', filled);
   for (const [cwd, setup] of [['/home/u', 'claude-memory/.setup/'], [M, '.setup/']]) {
     for (const cmd of [
       "rsync -a --delete /tmp/src/ ~/ --out-format ''", `rsync -a --delete /tmp/src/ ${setup} --out-format ''`, `rsync -a /tmp/memory-sync.sh ${setup} --out-format ''`,

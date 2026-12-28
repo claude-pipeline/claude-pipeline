@@ -4005,16 +4005,13 @@ function rsyncOperands(words, ctx, c, split = true) {
   let after = false;
   let rest = false;
   const globWord = (word) => (RUNTIME_PART.test(word) ? !oneWord(word) || patterns?.has(word) : patterns?.has(word) || (!quoted?.has(word) && !literal?.has(word)));
-  let rawBraces; // (read once: is a brace group left in the command's text outside its quotes, or can the text not be read?)
-  const braced = (w) => {
-    if (!BRACE_GROUP.test(dropNames(w)) || SURE_START.test(w)) return false;
-    if (!quoted?.has(w)) return true;
-    if (rawBraces === undefined) { const t = withoutQuotes(typeof c.raw === 'string' ? dropNames(c.raw) : c.raw); rawBraces = t === null || BRACE_GROUP.test(t); }
-    return rawBraces;
-  };
+  let bare; // (the command's text without its quotes and `${NAME}`s, null when it cannot be read; read once)
+  const bareText = () => (bare === undefined ? (bare = withoutQuotes(typeof c.raw === 'string' ? dropNames(c.raw) : null)) : bare);
+  // (does the word hold an unquoted brace of this form? One with ANY quoting may still (`"-"{e..e}`): there the command's text tells)
+  const unquotedBrace = (w, form) => form.test(dropNames(w)) && (!quoted?.has(w) || bareText() === null || form.test(bareText()));
   // #1800 #1799: before `--`, a word the shell can turn into an option that takes the next word (it starts with a glob, or a brace makes it: `[-]e`, `-{e..e}`): no later -n is sure
   const noteShift = ([w, e, n]) => {
-    if (braced(words[n + 1]) || (e[0] !== '-' && globWord(w) && GLOB_IN_WORD.test(e) && !harmlessGlob(e))) loose = Math.min(loose, n);
+    if ((!SURE_START.test(words[n + 1]) && unquotedBrace(words[n + 1], BRACE_GROUP)) || (e[0] !== '-' && globWord(w) && GLOB_IN_WORD.test(e) && !harmlessGlob(e))) loose = Math.min(loose, n);
   };
   for (let i = 0; i < items.length; i++) {
     const [w, e] = items[i];
@@ -4073,12 +4070,13 @@ function rsyncOperands(words, ctx, c, split = true) {
   const unread = words.slice(1).findIndex((w, n) => holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))));
   const surely = dryAt < (unread < 0 ? Infinity : unread);
   // #1744: an empty word that is surely an option's value. An allow-list: every word before it is plain, or surely one literal or quoted word, so no shell can change which option takes it.
+  // (#1799: an unquoted brace may still be expanded (`-{e}`), and xargs / parallel can fill a word with anything, `-e` included)
   const emptyValues = new Set();
-  for (const [n, w] of mayHoldBraces(c.raw) ? [] : words.slice(1).entries()) {
+  for (const [n, w] of c.fanWords || mayHoldBraces(c.raw) ? [] : words.slice(1).entries()) {
     if (w === '') { if (!optionValues.has(n)) break; emptyValues.add(n); continue; }
     if (RSYNC_PLAIN_WORD.test(w)) continue;
     const one = (literal?.has(w) || quoted?.has(w)) && !patterns?.has(w) && !ctx.partQuoted?.has(w) && !RSYNC_LIST_WORD.test(w);
-    if (!one || (holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))))) break;
+    if (!one || unquotedBrace(w, /[{}]/) || (holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))))) break;
   }
   return { pos, expanded, dry, surely, emptyValues, filesFrom, relative, maybe, own };
 }
