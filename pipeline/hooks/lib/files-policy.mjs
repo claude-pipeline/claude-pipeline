@@ -1972,7 +1972,8 @@ function makeMatchers(ctx) {
     };
     const root = ((drivePaths && /^\/\/[^/*?[]+\/[^/*?[]+\//.exec(raw)) || /^(?:[A-Za-z]:)?\//.exec(raw))?.[0]; // (Windows: a `//server/share/` root is one piece, as drivePosix reads it)
     // (R3-F1: each reading has the descent allowance to itself: the literal `*.sh(N)` must not use up what `*.sh` needs)
-    const over = root !== undefined && withoutQualifier(raw).some((q) => { deepWork = 0; return walk(root, root, q.slice(root.length).split('/'), 0); });    const got = over ? null : [...readings];
+    const over = root !== undefined && withoutQualifier(raw).some((q) => { deepWork = 0; return walk(root, root, q.slice(root.length).split('/'), 0); });
+    const got = over ? null : [...readings];
     linkGlobMemo.set(memoKey, got);
     return got;
   };
