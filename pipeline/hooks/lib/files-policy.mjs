@@ -2153,14 +2153,14 @@ function loopTextHeaders(text, cmds) {
 }
 // (#359, owner decision 2026-12-18, option (a) "literal quotes only") Is EVERY bad header the text pass found inside a provably literal quoted argument? One linear scan of `m` (the text the check read):
 // outside quotes a backslash, a backtick, `$(` `${` `$'` `$"`, a heredoc `<<`, a process substitution `<(` `>(` `=(` or a `#` that starts a word (a comment: the quotes after it are no quotes) is doubt, and
-// inside a double-quoted span a backslash, a backtick, `$(` or `${` is; the span holding the header is single-quoted (any content) or double-quoted with no `$`, backtick or backslash in it at all, and
+// inside a double-quoted span a backslash before `$`, a backtick, `"`, `\` or a newline, a backtick, `$(` or `${` is; the span holding the header is single-quoted (any content) or double-quoted with no `$`, backtick or such backslash in it at all (#1937: a backslash before any other character is two literal characters and cannot move the closing quote), and
 // closes before the end of the text; every quoted span up to it is a whole word (opens where a word starts, closes where one ends: `a'b'`, `'x''y'` (zsh RC_QUOTES) and `{a,'b'}` are doubt). Any doubt
 // before a header, or a header outside such a span, keeps the refusal. A header the shell reads as code in ANOTHER frame (`bash -c '…'`, `eval '…'`, a script the line writes and runs) is judged again there,
 // unquoted, and refused there.
 function loopHeadersLiteral({ m, heads, long }) {
   if (long || heads.length === 0) return false;
   const n = m.length;
-  const spans = []; // [open, close, whole word, double-quoted with a `$`, backtick or backslash]
+  const spans = []; // [open, close, whole word, double-quoted with a `$`, backtick or escaping backslash]
   let doubt = Infinity;
   const wordStart = (k) => k === 0 || ' \t\n;|&()'.includes(m[k - 1]);
   const wordEnd = (k) => k >= n || ' \t\n;|&()<>'.includes(m[k]);
@@ -2173,7 +2173,7 @@ function loopHeadersLiteral({ m, heads, long }) {
       for (let j = i + 1; j < n; j++) {
         if (m[j] === ch) { close = j; break; }
         if (ch === '"') {
-          if (m[j] === '\\' || m[j] === '`') { dirty = true; doubt = Math.min(doubt, j); }
+          if (m[j] === '`' || (m[j] === '\\' && (j + 1 >= n || '$`"\\\n'.includes(m[j + 1])))) { dirty = true; doubt = Math.min(doubt, j); }
           else if (m[j] === '$') { dirty = true; if (m[j + 1] === '(' || m[j + 1] === '{') doubt = Math.min(doubt, j); }
         }
       }
