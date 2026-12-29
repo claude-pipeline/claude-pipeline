@@ -5772,11 +5772,11 @@ function checkoutRootOf(dir, ctx) {
 
 // #1937: a search or a print that only names the file: `git grep` with no option that runs a program (`-O` / `--open-files-in-pager`, in any spelling git takes), a print-only `sed` (no in-place, `w`, `e` or `-f`)
 // and a `gh` read (`search` too). Only as a bare, unwrapped command with no env prefix or redefined name, and nothing built at run time outside single quotes (it could become such an option).
-// Not when a command naming the installer writes a file: the shell opens (and truncates) a redirect target before the read starts.
+// Not when any command of the line writes a file: the shell opens (and truncates) a redirect target before the read starts, and a file with another name can be the installer (a hard link).
 const GH_NAMING_PRINTERS = { ...GH_PRINTERS, search: ['code', 'issues', 'prs', 'commits', 'repos'] };
-function installerSearchIsSafe(c, ctx, naming) {
+function installerSearchIsSafe(c, ctx, cmds) {
   const name = bareName(c.argv[0]);
-  if (naming.some((x) => writeTargetsOf(x).some(fileTarget))) return false;
+  if (cmds.some((x, i) => writeTargetsOf(x, cmds[i + 1]).some(fileTarget))) return false;
   if (ctx.psHazard || c.wrapped || c.spawn || c.viaRunner || c.fanWords || ctx.shadowed?.has(c) || Object.keys(c.env ?? {}).length) return false;
   const unquoted = c.raw.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, (q) => (q[0] === "'" ? '' : q));
   if (/[$`]/.test(unquoted) || mayHoldBraces(c.raw) || unquotedGlob(c.raw)) return false;
@@ -5786,7 +5786,7 @@ function installerSearchIsSafe(c, ctx, naming) {
 }
 
 // `node install.mjs --check` (or `./install.sh --check`) exactly, or a command that only reads the file.
-function installerNamingIsSafe(c, ctx, naming) {
+function installerNamingIsSafe(c, ctx, cmds) {
   // backslashes are lost from argv (C:\\x\\install.mjs), so a Windows-style command is read from its raw words
   const a = c.raw.includes('\\') ? c.raw.trim().split(/\s+/).map((w) => w.replace(/^["']|["']$/g, '')) : c.argv;
   if (!a.length) return true;
@@ -5794,7 +5794,7 @@ function installerNamingIsSafe(c, ctx, naming) {
   const isInst = (w) => typeof w === 'string' && INSTALLER_FILE.test(toPosix(w));
   if ((a.length === 2 && isInst(a[0]) && a[1] === '--check') || (a.length === 3 && (name === 'node' || name === 'nodejs') && isInst(a[1]) && a[2] === '--check')) return true;
   if (name === 'git' && (gitReadOnly(a.slice(1)) || GIT_NAMING_SAFE.has(a.slice(1).find((w) => !w.startsWith('-'))))) return true;
-  return NAMING_SAFE.has(name) || installerSearchIsSafe(c, ctx, naming);
+  return NAMING_SAFE.has(name) || installerSearchIsSafe(c, ctx, cmds);
 }
 
 function scriptsReferenceInstaller(name, scripts, depth, seen) {
@@ -5856,7 +5856,7 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
   const refuse = (what) => (unfollowed ? `${msg(what)}; this line moves through more directories than the guard follows (${MAX_LINE_DIRS}), so the folder a relative installer path is read from cannot be told: use one absolute cd` : msg(what));
   if (cmds.truncated || cmds.dynamic) return refuse('a command line too complex to check that names the installer, which');
   const naming = cmds.filter((c) => namesInstaller(expandRefs(c.raw, ctx)) || namesInstaller(c.raw));
-  const unsafe = naming.find((c) => !installerNamingIsSafe(c, ctx, naming));
+  const unsafe = naming.find((c) => !installerNamingIsSafe(c, ctx, cmds));
   if (unsafe) return refuse(`${unsafe.argv.length ? baseOf(unsafe.argv[0]) : 'a command'} naming the installer`);
   if (!naming.length) return refuse('a command naming the installer'); // inside a heredoc or program text the parser cut up
   // something that reads the script from a pipe: cat install.sh | bash

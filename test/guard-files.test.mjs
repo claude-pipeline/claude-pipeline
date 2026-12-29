@@ -404,6 +404,7 @@ test('#1937 git grep, a print-only sed and a gh read that name the installer are
     'gh pr diff 1 | grep install.mjs',
     'gh issue view 1 --json body --jq .body | grep install.mjs; gh pr view 1 -R o/r --json title -q install.mjs',
     "sed -n '1,40p' install.mjs 2>/dev/null", 'git grep -n WORD -- install.mjs 2>&1 | head', 'gh search code install.mjs >/dev/null 2>&1',
+    'sed -n 1p install.mjs 2>/dev/null | head -3',
   ]) {
     const v = evaluateBashForFiles(cmd, { ...LINUX, ...inCheckout });
     assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason}`);
@@ -419,6 +420,8 @@ test('#1937 git grep, a print-only sed and a gh read that name the installer are
     'sed -n 1p install.mjs > install.mjs', 'sed -n 1p install.mjs >> install.mjs', 'git grep -h x -- install.mjs > install.mjs', 'git grep -h x -- install.mjs >> install.mjs',
     'gh search code install.mjs > install.mjs', 'gh search code install.mjs >> install.mjs', 'sed -n 1p install.mjs | tee install.mjs', 'sed -n 1p install.mjs | cat > install.mjs',
     'sed -n 1p install.mjs | cat >> install.mjs', '{ sed -n 1p install.mjs; } > install.mjs', '(sed -n 1p install.mjs) > install.mjs',
+    // a stage that does not name the installer can still write a file that is it (a hard link)
+    'sed -n 1p install.mjs | cat > preview.txt', 'git grep -n x -- install.mjs; echo y > notes.txt',
   ]) assert.equal(bash(cmd, inCheckout), 'deny', cmd);
 });
 
