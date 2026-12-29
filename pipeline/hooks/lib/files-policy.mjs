@@ -3024,7 +3024,8 @@ function quoteSpans(s) {
 }
 // #1810: a command that surely switches dot matching OFF is no mention of the option, so it is blanked before the line is searched for one. Only a whole, literal simple command: at the line's start or after `;`, `&`
 // or a newline (none escaped or part of a redirect), ending at one of those or at the end of the line, outside quotes (and never on a line with a heredoc). Every other mention still counts as on: no order or scope is read.
-const DOT_OFF = /(^|(?<![\\<>])[;&\n])[ \t]*(?:shopt[ \t]+-u[ \t]+dotglob|unsetopt[ \t]+(?:glob_?dots|dotglob)|setopt[ \t]+no_?glob_?dots)(?=[ \t]*(?:[;&\n]|$))/g;
+// zsh's option names are read in any case with any underscores, `dotglob` as `globdots` (#1874 #1899); bash's `shopt` name is not.
+const DOT_OFF = /(^|(?<![\\<>])[;&\n])[ \t]*(?:shopt[ \t]+-u[ \t]+dotglob|(?:unsetopt[ \t]+|setopt[ \t]+[nN]_*[oO]_*)(?:[gG]_*[lL]_*[oO]_*[bB]_*[dD]_*[oO]_*[tT]_*[sS]|[dD]_*[oO]_*[tT]_*[gG]_*[lL]_*[oO]_*[bB]))(?=[ \t]*(?:[;&\n]|$))/g;
 function withoutDotOff(raw) {
   const spans = raw.includes('<<') ? null : quoteSpans(raw);
   if (!spans) return raw;
