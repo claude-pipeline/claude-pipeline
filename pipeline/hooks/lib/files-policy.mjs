@@ -9006,14 +9006,27 @@ function evaluateBashForFilesFrame(command, opts) {
     if (name === 'cp' && cpRecurses(c) && (operandReadings(wordsOf(c), name).some((r) => r.written.slice(r.dests.length).some((w) => m.pathHit(w, from))) || mergesContents(c, name, (w) => m.pathHit(w, from)))) return true;
     return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, name === 'ditto'));
   };
+  // #1859: the value of a separate reference option is only read. Passed over only behind valueless flags and such pairs: BSD reads no option after the first operand, and chmod's -r is a mode
+  const REF_FLAGS = { touch: [/^-[acfhm]+$/, /^-[acfhm]*r$/], truncate: [/^-[co]+$/, /^-[co]*r$/], chmod: [/^-[RfvcHLPh]+$/], chown: [/^-[RfvcHLPh]+$/], chgrp: [/^-[RfvcHLPh]+$/] };
+  const pastReferences = (c, name, args) => {
+    const [flag, short] = (!c.fanWords && Object.hasOwn(REF_FLAGS, name) && REF_FLAGS[name]) || [];
+    let k = 0;
+    while (flag && k < args.length) {
+      if ((short?.test(args[k]) || (args[k].length >= 5 && '--reference'.startsWith(args[k]))) && /^(?!~)[^$`{}()[\]*?<>^#|]+$/.test(args[k + 1] ?? '')) k += 2;
+      else if (flag.test(args[k])) k++;
+      else break;
+    }
+    return k;
+  };
   // #1840: the other writers, read from the same folders: a creator by its operands, an editor only by a file that is there (a folder above a root counts for find and a recursive ch…).
   // Not read here: an output named by an option (`sort -o`, `curl -o`), an archive extractor, a redirect inside `sh -c`.
   const editsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !dirsOf(c).unknown) return false;
-    const words = operandsOf(c).filter((w) => !w.startsWith('-'));
+    const args = wordsOf(c).slice(1);
+    const past = pastReferences(c, name, args);
+    const words = (past ? args.slice(past) : operandsOf(c)).filter((w) => !w.startsWith('-'));
     if (['tee', 'touch', 'truncate'].includes(name)) return words.some((w) => m.pathHit(w, rootParents(), false));
     if (name === 'dd') return words.some((w) => w.startsWith('of=') && m.pathHit(w.slice(3), rootParents(), false));
-    const args = wordsOf(c).slice(1);
     const find = name === 'find' && args.some((a) => FIND_UNSAFE.test(a));
     if (!(find || ['chmod', 'chown', 'chgrp', 'chflags', 'shred', 'unlink'].includes(name) || (['sed', 'gsed'].includes(name) && args.some(inPlaceFlag))
       || (['perl', 'ruby'].includes(name) && args.some((a) => /^-[acFlnpsSwW0-9]*i/.test(a))))) return false;
@@ -9120,13 +9133,19 @@ function evaluateBashForFilesFrame(command, opts) {
   // -c core.pager= runs a program on what is printed); git is named as git, with no prefix assignment or wrapper, and the line sets nothing its tools or its configuration lookup read; every word up to `--` /
   // `--end-of-options` is literal to the shell (a wildcard, variable, substitution or brace may become --no-dry-run; a literal `$HOME/` or `~/` is no such part). Of -n, --dry-run and --no-dry-run (short clusters and
   // git's abbreviations count; a shortened --no- is read as the last) the last one wins; the value of --pathspec-from-file is no option. A pager already exported is no concern: without -p these do not page.
+  // #1786: the files another command of a preview's line may keep its output in (never one that git or a shell reads)
+  const DATA_FILE = /^(?:~\/)?[\w ./@%+,=:-]+\.(?:txt|log|out|json|csv|md|diff|patch)$/;
   const gitDryRun = (c, args, sub) => {
     // (_depth: inside a script or a held command line, the line that receives the output is not seen here)
     // (ctx.shadowed: an earlier alias or PATH move; `$"…"` is translated as it runs; an escape in `$'…'` may be a NUL, where the shell ends the word and this reading does not)
     if (opts._depth || c.fanWords || c.wrapped || c.spawn || c.viaRunner || Object.keys(c.env ?? {}).length || ctx.shadowed.has(c) || cmds.redef === true || cmds.fns?.has('git') || /\$(?:"|'[^']*\\)/.test(c.raw.replace(/\\\n/g, ''))) return false;
     if (!/^(?:\/(?:usr\/|usr\/local\/|opt\/homebrew\/)?bin\/)?git(?:\.exe)?$/.test(c.argv[0])) return false;
-    // #1766 R1-F1: a preview prints runnable `rm '…'` lines: not sure unless every other command is a non-writer or read-only (`source` / `.` run what they read) and no stdout on the line goes to a file, as on main
-    if (!cmds.every((x) => !(x.redirects ?? []).some(stdoutToFile) && (x === c || !x.argv.length || isReadOnly(x, ctx) || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0])))))) return false;
+    // #1766 R1-F1: a preview prints runnable `rm '…'` lines: not sure unless every other command is a non-writer or read-only (`source` / `.` run what they read) and no stdout on the line goes to a file
+    // #1786: ... except an earlier command's, into a data file, on a line with no group, loop or function, whose redirect would take the preview too
+    const flat = !/[(){}`]|\$['"]|\b(?:exec|eval|coproc|function|do|then|case)\b/.test(raw.replace(/\\\n/g, ''));
+    const at = cmds.indexOf(c);
+    const keepsData = (x, i) => flat && i < at && !['', 'source', '.', 'exec'].includes(baseOf(x.argv[0] ?? '')) && x.redirects.filter(stdoutToFile).every((r) => ['>', '>>', '>|'].includes(r.op) && DATA_FILE.test(r.target));
+    if (!cmds.every((x, i) => (!(x.redirects ?? []).some(stdoutToFile) || keepsData(x, i)) && (x === c || !x.argv.length || isReadOnly(x, ctx) || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0])))))) return false;
     if (lineTouches(GIT_MOVERS.filter((n) => n !== 'PATH'), cmds, ctx) || toolEnvTouched(c, { ...ctx, env: {} }, GIT_TOOL_ENV)) return false; // (the line's own settings only; a moved PATH is ctx.shadowed's)
     const oddHome = homeNamed(raw);
     const bare = (w) => (oddHome ? w : noHome(w));
@@ -9137,7 +9156,8 @@ function evaluateBashForFilesFrame(command, opts) {
     // #1734: `"staging/$F"`, wholly in double quotes wherever it stands, is one word and, behind a literal folder that does not start with `-`, no option. Only plain `$NAME` / `${NAME}` after the folder, and no other kind of
     // `$` or backtick in the whole command: quotes inside a `$(…)`, `${…:-…}` or backticks would mislead the reading of which words are quoted (#1734 R1-F1). (`(?!\w)`: a name is read in one way only, so a long one is scanned once)
     const inPlace = /`|\$(?![A-Za-z_]|\{[A-Za-z_]\w*\})/.test(c.raw) ? () => false : quotedInPlace(c, ctx, (l) => l === '');
-    const oneWord = (w) => /^(?!-)[\w.@%+,= -]+\/(?:[\w./@%+,= -]|\$(?:[A-Za-z_]\w*(?!\w)|\{[A-Za-z_]\w*\}))*$/.test(w) && inPlace(w);
+    // #1907: the folder may be absolute (nothing before the first `/`) and hold letters, marks and digits of any script, but no other Unicode
+    const oneWord = (w) => /^(?!-)[\p{L}\p{M}\p{N}_.@%+,= -]*\/(?:[\p{L}\p{M}\p{N}_./@%+,= -]|\$(?:[A-Za-z_]\w*(?!\w)|\{[A-Za-z_]\w*\}))*$/u.test(w) && inPlace(w);
     for (let k = 0; k < sub; k++) {
       if (args[k] === '-C' && literal(args[k + 1] ?? '')) k++;
       else if (!/^--(?:no-pager|(?:literal|glob|noglob|icase)-pathspecs)$/.test(args[k])) return false; // (R3-B2: these only change how git reads names)
