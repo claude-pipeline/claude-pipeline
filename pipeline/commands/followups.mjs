@@ -1,6 +1,7 @@
 // Turns the review's FOLLOW-UP decisions into GitHub issues (label `agent-suggestion`) so a good idea that is out of
 // scope for this PR is not lost. Each issue is recorded in the state as soon as it exists, so a failure half-way (or a
 // re-run) never files the same suggestion twice.
+import { shownText } from '../lib/ruling-rows.mjs';
 import { EXIT, OutboundScanBlocked, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { defuseMarkdown } from '../lib/codex.mjs';
 import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
@@ -66,13 +67,13 @@ export function issueBody(item, pr) {
   const deferral = item.roundCapDeferral;
   const decidedBy = item.final?.by === 'owner' || isOwnerDeferral(item) ? 'Owner' : deferral ? 'Claude (round limit)' : item.arbiter && item.final?.by === 'arbiter' ? 'Arbiter' : 'Judge';
   const lines = [
-    String(item.detail ?? '').trim(),
+    String(shownText(item.detail) ?? '').trim(),
     '',
     item.source === 'fable'
-      ? `**Raised by the ${item.arbiter?.reviewer === 'opus' ? 'Opus' : 'Fable'} review:** ${String(item.arbiter?.reasoning ?? '').trim()}`
-      : `**Codex reasoning:** ${String(item.codexReasoning ?? '').trim()}`,
+      ? `**Raised by the ${item.arbiter?.reviewer === 'opus' ? 'Opus' : 'Fable'} review:** ${String(shownText(item.arbiter?.reasoning) ?? '').trim()}`
+      : `**Codex reasoning:** ${String(shownText(item.codexReasoning) ?? '').trim()}`,
     '',
-    `**${decidedBy} (why this is a follow-up, not part of the PR):** ${String(item.final?.reason ?? item.judge?.reason ?? '').trim()}`,
+    `**${decidedBy} (why this is a follow-up, not part of the PR):** ${String(shownText(item.final?.reason ?? item.judge?.reason) ?? '').trim()}`,
     '',
   ];
   // An ACCEPT the owner deferred (also a cached copy of it): a fix was accepted, and it is left out of this PR by the owner's typed ruling.
@@ -173,7 +174,7 @@ export const run = guarded(async (argv, ctx) => {
           omitted = false;
           const have = findFiled(item);
           if (have.length === 0) {
-            const fields = { title: clip(`${TITLE_PREFIX}${oneLine(item.title)}`, TITLE_MAX), body: issueBody(item, state.pr) };
+            const fields = { title: clip(`${TITLE_PREFIX}${oneLine(shownText(item.title))}`, TITLE_MAX), body: issueBody(item, state.pr) };
             try {
               issue = gh.issueCreate({ ...fields, labels: [FOLLOWUP_LABEL] });
             } catch (err) {

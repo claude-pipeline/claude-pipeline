@@ -6,6 +6,7 @@
 // finding can never forge or close a marker the pipeline looks for, and "@" becomes the fullwidth
 // commercial at (U+FF20) so it can never notify anyone (it looks the same, also inside code).
 // Single-line values are flattened, and pipes in table cells become &#124;.
+import { shownText } from './ruling-rows.mjs'; // a redacted copy's stand-in is shown without its fingerprint
 import { encodeForComment, secondReviewerOf } from './state.mjs';
 import { skipOf } from './verify-steps.mjs';
 
@@ -28,7 +29,7 @@ export const clip = (s, max) => {
   return chars.length > max ? `${chars.slice(0, max - 1).join('').trimEnd()}…` : s;
 };
 // One line of prose for a list item.
-export const line = (s, max = Infinity) => defuse(clip(flat(s), max));
+export const line = (s, max = Infinity) => defuse(clip(flat(shownText(s)), max));
 // One markdown table cell.
 export const cell = (s, max = Infinity) => line(s, max).replace(/\|/g, '&#124;');
 
@@ -39,7 +40,7 @@ const TRIAGE_HEADER = '| Round | ID | Bucket | Finding | Decision | By | Conf. |
 // An owner ruling shows the owner's own words (the cell is longer than the usual 120 so the quote is not cut off).
 const OWNER_REASON_MAX = 360;
 const ownerReason = (final, omitFindings) => (typeof final?.ownerQuote === 'string' && final.ownerQuote !== ''
-  ? `owner (chat): ${final.ownerQuote}${final.reason && !omitFindings ? ` — ${final.reason}` : ''}`
+  ? `owner (chat): ${final.ownerQuote}${final.reason && !omitFindings ? ` — ${shownText(final.reason)}` : ''}`
   : null);
 
 // What stands in for the reviewers' free text (finding titles and files, reasoning) when `omitFindings` is set (#1424): the ids, bucket, decision and confidence stay.

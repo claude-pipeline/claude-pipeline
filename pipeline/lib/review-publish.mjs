@@ -2,9 +2,9 @@
 // Why: the triage comment is what survives the machine and what the owner-go / merge checks compare the local state with. Two checkouts of one
 // PR can both reach "the same revision number" with different decisions, so a counter proves nothing; what is compared is the CONTENT of every round.
 //   reviewContentHash(state)   sha256 of the canonical JSON of the whole `rounds` array.
-//   .review/published-baseline.json {pr, hash}   (local only, not part of the state) what THIS copy last published or restored.
+//   .review/published-baseline.json {pr, hash, key?}   (local only, not part of the state) what THIS copy last published or restored.
 //   readPublished(gh, pr)      what the PR holds: the newest viewer-authored triage state, its hash, and the facts the merge check needs.
-//   publishTriage(...)         under the review lock: publish only when the PR holds nothing, holds what this copy last saw (baseline), or already
+//   publishTriage(...)         under the review lock: publish only when the PR holds nothing, holds what this copy last saw (seenByThisCopy), or already
 //                              holds this very copy (a retry after a crash between the upsert and the baseline write; a restored redacted copy whose
 //                              own rounds the PR holds under another claim adopts that claim, #1469). Otherwise refuse
 //                              `stale-publication`: another checkout published since, and publishing would erase its work.
@@ -21,7 +21,7 @@ import { fieldsOfJson } from './github.mjs';
 import { MARKERS, triageComment } from './render.mjs';
 import { SUPPORTED_STATE_VERSION, decodeFromComment, loadState, newerFormatInComment, saveState } from './state.mjs';
 import { REVIEW_COMPLETE_MARKER, latestReviewComment } from './review-marker.mjs';
-import { canonicalJson, compareHistory, decisionsDiff, historyDiff, historyPreserved, redactRound, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
+import { STAND_IN, canonicalJson, comparableRounds, compareHistory, decisionsDiff, historyDiff, historyPreserved, holdsStandIn, redactRound, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
 
 const roundsHash = (state) => sha256(canonicalJson(state?.rounds ?? []));
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -35,13 +35,16 @@ export const reviewContentHash = (state) => {
 
 // The same review as what the PR holds: equal hashes AND, when either side is a redacted copy (its hash is a self-declared `fullHash`), equal redacted projections of the rounds: the claim of a hand-edited state.json
 // cannot make other rounds look equal (hash equality means round equality again).
-// No stamps: the row digests only feed the rulings digest, which is compared on its own. Round-level paths are projected away (#1460) only for a round the PR really holds without them (the marker on a round
-// that still names a path counts for nothing), and only for a copy whose OWN rounds hash to what the PR stands for: that hash covers its paths. A copy that merely claims the hash must hold the very paths the PR shows.
-const holdsNoPaths = (r) => r.pathsOmitted === true && canonicalJson(redactRound(r, { stamp: false, omitPaths: true })) === canonicalJson(redactRound(r, { stamp: false }));
+// No stamps: the row digests only feed the rulings digest, which is compared on its own. A PLAIN path stand-in (published before fingerprints, #1460) matches any path only for a copy whose OWN rounds hash to
+// what the PR stands for: that hash covers its paths. A copy that merely claims the hash must hold the very paths the PR shows.
 const sameProjection = (published, state) => {
-  const omitted = new Set(roundsHash(state) === published.hash ? (published.state.rounds ?? []).filter(holdsNoPaths).map((r) => r.n) : []);
-  const hash = (s) => roundsHash({ rounds: (s?.rounds ?? []).map((r) => redactRound(r, { stamp: false, omitPaths: omitted.has(r.n) })) });
-  return hash(state) === hash(published.state);
+  const plainPaths = roundsHash(state) === published.hash;
+  const [mine, theirs] = [state?.rounds ?? [], published.state.rounds ?? []];
+  const bare = (r) => canonicalJson(redactRound(r, { stamp: false }));
+  return mine.length === theirs.length && mine.every((r, i) => {
+    const [a, b] = comparableRounds(r, theirs[i], { legacy: true, plainPaths });
+    return bare(a) === bare(b);
+  });
 };
 export const sameAsPublished = (published, state) => published?.state != null && published.hash === reviewContentHash(state)
   && ((published.state.redacted !== true && state?.redacted !== true) || sameProjection(published, state));
@@ -95,21 +98,51 @@ export function readPublished(gh, pr) {
 
 // ---- the local baseline ---------------------------------------------------------------------------------------------------------------
 
+// What a review says apart from the grant metadata: every round redacted (hidden text by its fingerprint, paths too), so a full copy and a copy restored from it give the same key. null when a PLAIN stand-in is in
+// it: that text is unknown, so only the hash can say two such reviews are the same.
+export const contentKey = (state) => {
+  const rounds = (state?.rounds ?? []).map((r) => {
+    const { ownerGrant: _g, admission: _a, ...rest } = redactRound(r, { stamp: false, omitPaths: true });
+    return rest;
+  });
+  return holdsStandIn(rounds, (v) => v === STAND_IN) ? null : sha256(canonicalJson(rounds));
+};
+
 const baselineFile = (root) => path.join(reviewDir(root), 'published-baseline.json');
 
-// The hash this copy last published or restored for PR `pr`; null when there is no baseline file, it is unreadable, or it is for another PR.
-export function readBaseline(root, pr) {
+// { hash, key? } of what this copy last published or restored for PR `pr`; null when there is no baseline file, it is unreadable, or it is for another PR.
+function baselineRecord(root, pr) {
   try {
     const b = JSON.parse(readFileSync(baselineFile(root), 'utf8'));
-    return b && b.pr === pr && typeof b.hash === 'string' && /^[0-9a-f]{64}$/.test(b.hash) ? b.hash : null;
+    return b && b.pr === pr && typeof b.hash === 'string' && HEX64.test(b.hash) ? b : null;
   } catch {
     return null;
   }
 }
+export const readBaseline = (root, pr) => baselineRecord(root, pr)?.hash ?? null;
 
-export function writeBaseline(root, pr, hash) {
+// `state`: what the PR holds under `hash`; its content key is recorded beside the hash.
+export function writeBaseline(root, pr, hash, state) {
   mkdirSync(reviewDir(root), { recursive: true });
-  writeJson(baselineFile(root), { pr, hash });
+  const key = state === undefined ? null : contentKey(state);
+  writeJson(baselineFile(root), { pr, hash, ...(key === null ? {} : { key }) });
+}
+
+// The admission of a round with no owner grant is not in the content key and no grant decides it: this copy must hold the PR's.
+const sameAdmissions = (published, state) => {
+  const mine = new Map((state?.rounds ?? []).map((r) => [r.n, r]));
+  return (published.rounds ?? []).every((p) => (p.ownerGrant ?? mine.get(p.n)?.ownerGrant ?? null) !== null || (mine.get(p.n)?.admission ?? null) === (p.admission ?? null));
+};
+
+/**
+ * Has the PR NOT moved off what this copy last saw? `published` is a readPublished() result. It holds the hash the baseline recorded, or (another checkout changed only grant metadata, or the hash claim) the same
+ * content key with the same admissions on the rounds that carry no grant. False with no baseline.
+ */
+export function seenByThisCopy(root, pr, published, state) {
+  const base = baselineRecord(root, pr);
+  if (base === null || published?.state == null) return false;
+  if (published.hash === base.hash) return true;
+  return typeof base.key === 'string' && contentKey(published.state) === base.key && sameAdmissions(published.state, state);
 }
 
 /**
@@ -122,7 +155,7 @@ export function establishBaseline({ gh, root, pr, state, published }) {
   if (readBaseline(root, pr) !== null) return false; // checked first: with a baseline there is nothing to establish, so no GitHub read
   published ??= readPublished(gh, pr);
   if (!sameAsPublished(published, state)) return false;
-  writeBaseline(root, pr, published.hash);
+  writeBaseline(root, pr, published.hash, published.state);
   return true;
 }
 
@@ -210,6 +243,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   let result;
   let findingsOmitted = false;
   let baseline = mine;
+  let held = published.state; // what the PR holds once this returns: the baseline records its content key
   if (sameAsPublished(published, state)) {
     result = { action: 'unchanged' };
     baseline = reviewContentHash(state); // a claim adopted by the check above changed what this copy hashes as
@@ -218,6 +252,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
     const chosen = candidate ?? pickCandidate();
     const { body, omitted } = chosen;
     baseline = reviewContentHash(chosen.state);
+    held = chosen.state;
     findingsOmitted = omitted;
     let r;
     if (published.targetId != null && typeof gh.updateComment === 'function') r = gh.updateComment(published.targetId, MARKERS.triage, body);
@@ -226,7 +261,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
     result = { action: r.action, url: r.url, id: r.id, ...(findingsOmitted ? { findingsOmitted: true } : {}) };
     if (published.state === null || roundsHash(published.state) === roundsHash(chosen.state)) adoptWrittenClaim(root, state, chosen.state);
   }
-  writeBaseline(root, pr, baseline);
+  writeBaseline(root, pr, baseline, held);
   return result;
 }
 
@@ -267,8 +302,7 @@ function checkPublication({ published, root, pr, state, replaceGrants }) {
       adoptWrittenClaim(root, state, published.state);
       if (sameAsPublished(published, state)) return;
     }
-    const baseline = readBaseline(root, pr);
-    const allowed = baseline !== null ? published.hash === baseline : stateExtends(state, published.state);
+    const allowed = readBaseline(root, pr) !== null ? seenByThisCopy(root, pr, published, state) : stateExtends(state, published.state);
     if (!allowed) {
       throw new Fail(EXIT.FAILED, {
         ok: false, error: 'stale-publication',

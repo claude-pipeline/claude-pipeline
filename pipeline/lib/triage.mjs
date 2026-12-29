@@ -9,7 +9,7 @@ import { RISK_LEVELS, isSubstituteRound, maxRiskOf, secondReviewerOf } from './s
 import { wholePrOwed } from './review-route.mjs';
 import { proofEfforts } from './substitute-proof.mjs';
 import { RULING_WHY } from '../hooks/lib/owner-go-click.mjs';
-import { ROW_SEP, STAND_IN, heldRowEntry, removedTextDigest, rowDigestOf, rowTextOf } from './ruling-rows.mjs';
+import { ROW_SEP, STAND_IN, heldRowEntry, isStandIn, removedTextDigest, rowDigestOf, rowTextOf, shownText, standInFor } from './ruling-rows.mjs';
 
 // The recommendation texts of the ruling dialog (cp #771) are installed code of the click verifier; the command and the tests read them here.
 export { RULING_WHY };
@@ -1350,19 +1350,19 @@ const byIdAsc = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 // fields and `rowTextDigest`, the digest of the text parts: content digest, title cell, why cell), hashed together. A redacted copy carries each ruling item's text digest as a stamp, so a restored copy
 // gives the same rulingsRowDigest as the full state it was made from. `rulingsDigest` itself is unchanged (markers recorded before this still match on the machine that has the full state); the final gate
 // compares the row digest only for a restored redacted copy that carries stamps. Id, decision, bucket, category and who ruled are read from the copy, so a changed ruling still changes it.
-export { STAND_IN }; // what review-context.mjs#redactRound puts where a reviewer's free text was (defined in ruling-rows.mjs, which reads it from a shown row)
+export { STAND_IN, isStandIn, shownText, standInFor }; // the placeholder of a redacted copy (review-context.mjs#redactRound; defined in ruling-rows.mjs, which reads it from a shown row)
 export const RULING_TEXT_KEY = 'rulingText';
 const HEX64 = /^[0-9a-f]{64}$/;
 const isRulingItem = (i) => (i.final?.decision === 'REJECT' || i.final?.decision === 'FOLLOW-UP') && i.final.needsHuman !== true && (isCriticalItem(i) || isRoundCapDeferral(i) || isPostMaxFinal(i) || isOwnerDeferral(i) || isSameOnBase(i));
-export const textGone = (i) => [i.title, i.file, i.detail, i.codexReasoning, i.arbiter?.reasoning, i.final?.reason].every((v) => v === undefined || v === null || v === '' || v === STAND_IN);
+export const textGone = (i) => [i.title, i.file, i.detail, i.codexReasoning, i.arbiter?.reasoning, i.final?.reason].every((v) => v === undefined || v === null || v === '' || isStandIn(v));
 // The stamp is read only for an item of a REDACTED state whose free text is actually gone: a full state (or an item that still has its text) always recomputes, so a hand-set stamp cannot spoof a row.
 const stampOf = (item, redacted) => (redacted === true && typeof item[RULING_TEXT_KEY] === 'string' && HEX64.test(item[RULING_TEXT_KEY]) && textGone(item) ? item[RULING_TEXT_KEY] : null);
 // What redaction removes from a row, and only that: the content digest, the title cell and, when the why cell is the final's own reason, that reason. A why the CLI wrote from retained fields (issue number, who
 // accepted, round, limit, fix head) is not in it: the row digest hashes it from the live item, so a copy that changes one of them changes the digest. (The hashing itself is lib/ruling-rows.mjs, shared with the
 // reader of a shown row, cp #1556.)
 const contentCellOf = (item) => `content ${rulingContentDigest([item])}`;
-const titleCellOf = (item) => `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`;
-const removedText = (item) => removedTextDigest(contentCellOf(item), titleCellOf(item), whyIsReason(item) ? `why: ${asciiLine(item.final.reason, WHY_MAX)}` : null);
+const titleCellOf = (item) => `"${asciiLine(String(shownText(item.title) ?? '').replace(/"/g, "'"), TITLE_MAX)}"`;
+const removedText = (item) => removedTextDigest(contentCellOf(item), titleCellOf(item), whyIsReason(item) ? `why: ${asciiLine(shownText(item.final.reason), WHY_MAX)}` : null);
 const rowTextDigest = (item, redacted) => rowTextOf(stampOf(item, redacted) ?? removedText(item), whyIsReason(item) ? null : asciiLine(rowWhy(item), WHY_MAX));
 // What redactRound writes on an item before its text is replaced: the digest of the text redaction removes from a ruling item, undefined for any other (an item that is already redacted keeps the stamp it carries).
 export const rulingTextStamp = (item) => (isRulingItem(item) ? (stampOf(item, true) ?? removedText(item)) : undefined);
@@ -1391,7 +1391,7 @@ function inventoryEntries(state) {
     const stamp = stampOf(item, state?.redacted);
     return {
       item, id,
-      row: [...head, stamp === null ? contentCellOf(item) : `text ${stamp}`, titleCellOf(item), `why: ${asciiLine(rowWhy(item), WHY_MAX)}`].join(ROW_SEP),
+      row: [...head, stamp === null ? contentCellOf(item) : `text ${stamp}`, titleCellOf(item), `why: ${asciiLine(shownText(rowWhy(item)), WHY_MAX)}`].join(ROW_SEP),
       stamped: stamp !== null,
       digest: rowDigestOf(head, rowTextDigest(item, state?.redacted)),
     };

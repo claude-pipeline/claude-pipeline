@@ -12,7 +12,7 @@ import { LockTimeoutError, withLock } from './locks.mjs';
 import { parseRemote } from './remote-url.mjs';
 import { hashBranch, trustedDefaultBranch } from './risk.mjs';
 import { loadState } from './state.mjs';
-import { RULING_TEXT_KEY, SCOPE_CONTRADICTED_REASON, STAND_IN, fablePendingRounds, needsHumanCause, rulingTextStamp } from './triage.mjs';
+import { RULING_TEXT_KEY, SCOPE_CONTRADICTED_REASON, STAND_IN, fablePendingRounds, isStandIn, needsHumanCause, rulingTextStamp, standInFor } from './triage.mjs';
 export { STAND_IN };
 
 export const EXCERPT_RADIUS = 20;
@@ -281,7 +281,7 @@ function redactDeep(value, parent = '') {
   if (Array.isArray(value)) return value.map((v) => redactDeep(v, parent));
   if (value === null || typeof value !== 'object') return value;
   const kept = parent === 'final' || parent === 'overruled' ? readByRules(value) : {};
-  return { ...Object.fromEntries(Object.entries(value).map(([k, v]) => [k, typeof v === 'string' && v !== '' && (FREE_TEXT_KEYS.has(k) || (k === 'evidence' && parent === 'test')) ? STAND_IN : redactDeep(v, k)])), ...kept };
+  return { ...Object.fromEntries(Object.entries(value).map(([k, v]) => [k, typeof v === 'string' && v !== '' && (FREE_TEXT_KEYS.has(k) || (k === 'evidence' && parent === 'test')) ? standInFor(v) : redactDeep(v, k)])), ...kept };
 }
 export const redactItem = (item) => redactDeep(item);
 // A round without its free text: the items as above, and the arbiter failure's cause and advice (written from the arbiter's own output). Idempotent: a redacted round redacts to itself.
@@ -297,18 +297,20 @@ export function redactRound(round, { stamp = true, omitPaths = false } = {}) {
   };
   const out = { ...round, ...(Array.isArray(round.items) ? { items: round.items.map(item) } : {}) };
   const f = round.arbiter?.failure;
-  if (f !== null && typeof f === 'object') out.arbiter = { ...round.arbiter, failure: { ...f, ...(typeof f.cause === 'string' && f.cause !== '' ? { cause: STAND_IN } : {}), ...(typeof f.advice === 'string' && f.advice !== '' ? { advice: STAND_IN } : {}) } };
+  if (f !== null && typeof f === 'object') out.arbiter = { ...round.arbiter, failure: { ...f, ...(typeof f.cause === 'string' && f.cause !== '' ? { cause: standInFor(f.cause) } : {}), ...(typeof f.advice === 'string' && f.advice !== '' ? { advice: standInFor(f.advice) } : {}) } };
   return omitPaths ? withoutPaths(out) : out;
 }
 
-// The round's file paths as STAND_IN: sensitivePaths, the 'sensitive path: ...' Fable reason (its prefix stays: arbiter.mjs#reviewSection reads it), conflicted, blocks[].path and, in records, every
+// The round's file paths as stand-ins: sensitivePaths, the 'sensitive path: ...' Fable reason (its prefix stays: arbiter.mjs#reviewSection reads it), conflicted, blocks[].path and, in records, every
 // `path` and `messages` line. Lengths, counts, block numbers, modes, object ids, types and shas stay. A round where something was replaced says so (`pathsOmitted`), which tells the comparisons to
 // project the other side the same way; an older installation ignores the key. Idempotent. ensureReviewBase uses `conflicted` for an attribute check only and accepts only the recorded tree id.
 const SENSITIVE_REASON = /^(?:[a-z ]+: )*?sensitive path: /; // after its evaluation labels, if any ('default branch range: ', 'base config: ', risk.mjs#rateBranch), which stay
 function withoutPaths(round) {
   let replaced = false;
-  const hide = (v, to = STAND_IN) => {
-    if (typeof v !== 'string' || v === '' || v === to) return v;
+  const hide = (v, lead = '') => {
+    if (typeof v !== 'string' || v === '') return v;
+    const to = lead + standInFor(v.slice(lead.length));
+    if (v === to) return v;
     replaced = true;
     return to;
   };
@@ -320,20 +322,59 @@ function withoutPaths(round) {
   };
   const out = { ...round };
   for (const k of ['sensitivePaths', 'conflicted']) if (out[k] !== undefined) out[k] = each(out[k], (v) => hide(v));
-  if (out.fableReasons !== undefined) out.fableReasons = each(out.fableReasons, (r) => { const lead = SENSITIVE_REASON.exec(r)?.[0]; return lead === undefined ? r : hide(r, lead + STAND_IN); });
+  if (out.fableReasons !== undefined) out.fableReasons = each(out.fableReasons, (r) => { const lead = SENSITIVE_REASON.exec(r)?.[0]; return lead === undefined ? r : hide(r, lead); });
   for (const k of ['blocks', 'records']) if (out[k] !== undefined) out[k] = deep(out[k]);
   return replaced ? { ...out, pathsOmitted: true } : out;
 }
 
-// How a LOCAL round is compared with PUBLISHED round `p`: a REDACTED published state (`redacted: true`) is sticky, but only the rounds that were redacted lack their text (a restored copy publishes a later round in full),
-// so the stand-in view is applied to the local round only where `p` is itself redacted (redacting it changes nothing); a round published in full is compared with its text.
-// The local round is stamped only when the published one is (a copy published before the stamp existed compares as it was); the published stamp itself is part of what is compared.
-export const viewOfPublishedRound = (published, p) => {
-  if (published?.redacted !== true) return (r) => r;
-  const stamp = (p.items ?? []).some((i) => i?.[RULING_TEXT_KEY] !== undefined);
-  const view = (r) => redactRound(r, { stamp, omitPaths: p.pathsOmitted === true }); // #1460: paths are projected away only for a round published without them
-  return canonicalJson(view(p)) === canonicalJson(p) ? view : (r) => r;
+// A placeholder string as [lead, stand-in] (the lead is the 'sensitive path: ' of a Fable reason), or null.
+const standInParts = (v) => {
+  if (isStandIn(v)) return ['', v];
+  const lead = typeof v === 'string' ? SENSITIVE_REASON.exec(v)?.[0] : undefined;
+  return lead !== undefined && isStandIn(v.slice(lead.length)) ? [lead, v.slice(lead.length)] : null;
 };
+// Does the value hold a placeholder anywhere (one `match` accepts)?
+export const holdsStandIn = (v, match = () => true) => {
+  if (v !== null && typeof v === 'object') return Object.values(v).some((x) => holdsStandIn(x, match));
+  const parts = standInParts(v);
+  return parts !== null && match(parts[1]);
+};
+// LEGACY: where both leaves are stand-ins and one is the plain form (published before fingerprints: the hidden text is unknown), both become the plain form, so an unknown text matches. Items are matched by id.
+function forgetUnknown(a, b) {
+  const [x, y] = [standInParts(a), standInParts(b)];
+  if (x !== null && y !== null && x[0] === y[0] && (x[1] === STAND_IN || y[1] === STAND_IN)) return [x[0] + STAND_IN, x[0] + STAND_IN];
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return [a, b];
+  const [left, right] = Array.isArray(a) ? [[...a], [...b]] : [{ ...a }, { ...b }];
+  const at = Array.isArray(a) ? new Map(b.map((v, i) => [v?.id ?? i, i])) : null;
+  for (const k of Object.keys(a)) {
+    const j = at === null ? k : at.get(a[k]?.id ?? Number(k));
+    if (j !== undefined && Object.hasOwn(b, j)) [left[k], right[j]] = forgetUnknown(a[k], b[j]);
+  }
+  return [left, right];
+}
+
+// How a LOCAL round `r` is compared with PUBLISHED round `p`: -> [r', p'], to compare with each other. With no stand-in on either side both are unchanged. Otherwise both are redacted, so hidden text is compared by its
+// fingerprint, field by field: a full copy, a copy restored from a redacted publication and the publication give the same rounds, and a changed hidden text a different one. No ruling stamp is compared, except that
+// two DIFFERENT stamps (the published item carries one; the local item's is carried, or computed from its text) stay on both: a plain stand-in says nothing about the text, the stamp still does.
+// `legacy`: whether plain stand-ins match any text (by default only for a published round that itself holds stand-ins: a round published in full keeps its text). `plainPaths`: whether that also holds for the round's own file paths.
+export function comparableRounds(r, p, { legacy = holdsStandIn(p), plainPaths = true } = {}) {
+  if (!holdsStandIn(r) && !holdsStandIn(p)) return [r, p];
+  const omitPaths = r.pathsOmitted === true || p.pathsOmitted === true; // #1460
+  const [a, b] = [r, p].map((round) => redactRound(round, { stamp: false, omitPaths }));
+  if (legacy) {
+    for (const k of Object.keys(a)) {
+      if (Object.hasOwn(b, k) && (plainPaths || k === 'items' || k === 'arbiter')) [a[k], b[k]] = forgetUnknown(a[k], b[k]);
+    }
+  }
+  const mine = new Map((r.items ?? []).map((i) => [i.id, i]));
+  for (const item of p.items ?? []) {
+    const theirs = item[RULING_TEXT_KEY];
+    const ours = theirs === undefined || !mine.has(item.id) ? undefined : rulingTextStamp(mine.get(item.id));
+    if (ours === undefined || ours === theirs) continue;
+    for (const [round, stamp] of [[a, ours], [b, theirs]]) round.items = round.items.map((i) => (i.id === item.id ? { ...i, [RULING_TEXT_KEY]: stamp } : i));
+  }
+  return [a, b];
+}
 
 // The part of a round that records what was DECIDED: one definition, used to tell a local state that merely continues the
 // published one from one that disagrees with it. Items are compared by id, in id order.
@@ -347,13 +388,14 @@ export function decidedItemsKey(round) {
 
 // True when `local` strictly extends `published`: every published round is present locally with the same n, toHead,
 // contentHashAtToHead, testOnly flag and decided items. Extra local rounds (an unpublished, maybe incomplete, trailing one) are fine.
-// A round the PR holds REDACTED is compared with the local one redacted the same way (viewOfPublishedRound): the text differs, never the decisions.
+// A round the PR holds REDACTED is compared with the local one redacted the same way (comparableRounds): hidden text counts by its fingerprint.
 export function stateExtends(local, published) {
   const mine = new Map((local.rounds ?? []).map((r) => [r.n, r]));
   return (published.rounds ?? []).every((p) => {
     const r0 = mine.get(p.n);
-    const r = r0 === undefined ? undefined : viewOfPublishedRound(published, p)(r0);
-    return r !== undefined && r.toHead === p.toHead && r.contentHashAtToHead === p.contentHashAtToHead && (r.testOnly === true) === (p.testOnly === true) && decidedItemsKey(r) === decidedItemsKey(p);
+    if (r0 === undefined) return false;
+    const [r, q] = comparableRounds(r0, p);
+    return r.toHead === q.toHead && r.contentHashAtToHead === q.contentHashAtToHead && (r.testOnly === true) === (q.testOnly === true) && decidedItemsKey(r) === decidedItemsKey(q);
   });
 }
 

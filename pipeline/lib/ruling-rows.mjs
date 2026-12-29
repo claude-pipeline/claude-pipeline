@@ -10,8 +10,14 @@ import { createHash } from 'node:crypto';
 export const ROW_SEP = ' · ';
 export const STAMPED = 'stamped:'; // tags the candidates of a SHORTENED row (cp #1556 R1-B1): a live row lists the tagged digest too only where the PR itself holds the item without text
 export const STAMPED_EMPTY = 'stamped-empty:'; // the tag of a stamped row whose own-reason why cell is EMPTY (cp #1556 R2-B1): a withheld reason shown as empty, or the reverse, is a different candidate
-export const STAND_IN = '(left out)'; // what review-context.mjs#redactRound puts where a reviewer's free text was (lib/triage.mjs re-exports it)
+export const STAND_IN = '(left out)'; // what review-context.mjs#redactRound puts where a reviewer's free text was, as a reader sees it (lib/triage.mjs re-exports it)
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
+// A redacted copy stores the stand-in WITH a fingerprint of the text it hides (#1459), so two placeholders say whether they hide the same text, wherever a writer moves them. Letters only (the digits of the
+// hex are written g-p): a run of digits could read as a phone or ID number to the outbound scan, and a refused placeholder would make the comment unpublishable. The plain form (copies published before) stays valid.
+const FINGERPRINTED = /^\(left out #[a-p]{16}\)$/;
+export const isStandIn = (v) => v === STAND_IN || (typeof v === 'string' && FINGERPRINTED.test(v));
+export const standInFor = (text) => (isStandIn(text) ? text : `(left out #${sha256(text).slice(0, 16).replace(/[0-9]/g, (d) => 'ghijklmnop'[d])})`);
+export const shownText = (v) => (isStandIn(v) ? STAND_IN : v); // for DISPLAY: the fingerprint is never shown
 
 // The digest of the text a redacted copy removes from a row: its content cell, title cell and why cell (null when the why is CLI-written, not the final's own reason).
 export const removedTextDigest = (contentCell, titleCell, whyCell) => sha256(JSON.stringify([contentCell, titleCell, whyCell]));

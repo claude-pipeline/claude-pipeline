@@ -347,20 +347,20 @@ test('withStateVersion raises the version and never lowers it', () => {
   assert.equal(base.version, 1, 'the argument is not changed');
 });
 
-test('SUPPORTED_STATE_VERSION 18 (18, an open same-on-base mark, is the newest): a newer state is refused by loadState and decodeFromComment; 1, 2 (Claude ruling), 3 (deferral), 4 (substitute) 5 (out-of-model final), 6 (post-max final), 7 (owner deferral), 8 (click dialog) and 9 (same-on-base) and 10 (cap-low deferral) and 11 (conflict round) and 12 (lowered cap) and 13 (Opus arbiter round) and 14 (catch-up round) and 15 (base-merge item) and 16 (redacted copy) and 17 (free test-only round) load', () => {
-  assert.equal(SUPPORTED_STATE_VERSION, 18);
+test('SUPPORTED_STATE_VERSION 19 (19, text fingerprints in a redacted copy, is the newest): a newer state is refused by loadState and decodeFromComment; 1, 2 (Claude ruling), 3 (deferral), 4 (substitute) 5 (out-of-model final), 6 (post-max final), 7 (owner deferral), 8 (click dialog) and 9 (same-on-base) and 10 (cap-low deferral) and 11 (conflict round) and 12 (lowered cap) and 13 (Opus arbiter round) and 14 (catch-up round) and 15 (base-merge item) and 16 (redacted copy) and 17 (free test-only round) load', () => {
+  assert.equal(SUPPORTED_STATE_VERSION, 19);
   const dir = mkdtempSync(join(tmpdir(), 'cp-state-version-'));
   try {
     const base = emptyState({ repo: 'a/b', pr: 7, branch: 'x' });
     assert.equal(base.version, 1, 'ordinary states stay at 1');
-    for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]) {
+    for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]) {
       saveState(dir, { ...base, version });
       assert.equal(loadState(dir).version, version);
       assert.equal(decodeFromComment(encodeForComment({ ...base, version })).version, version);
     }
-    saveState(dir, { ...base, version: 19 });
-    assert.throws(() => loadState(dir), /version 19.*supports.*18/);
-    assert.equal(decodeFromComment(encodeForComment({ ...base, version: 19 })), null);
+    saveState(dir, { ...base, version: 20 });
+    assert.throws(() => loadState(dir), /version 20.*supports.*19/);
+    assert.equal(decodeFromComment(encodeForComment({ ...base, version: 20 })), null);
     mkdirSync(join(dir, '.review'), { recursive: true });
     writeFileSync(join(dir, '.review', 'state.json'), JSON.stringify({ ...base, version: 99 }));
     assert.throws(() => loadState(dir), /newer/);

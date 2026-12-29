@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { assertExit } from './helpers/assert-exit.mjs';
+import { PLANTED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 import { roundWorld } from './helpers/round-world.mjs';
 import { cleanupAtExit, ownerApprovesPast, ownerGrants, pastRoundRequest, roundRequest } from './helpers/owner-go.mjs';
 import { addRound, decodeFromComment, emptyState, lowerCapTo, saveState } from '../pipeline/lib/state.mjs';
@@ -490,4 +491,28 @@ test('lowerCapTo: a present but malformed capLoweredFrom is kept as it is, so th
   const fresh = lowerCapTo({ ...base, maxRounds: 3 }, 2);
   assert.equal(fresh.capLoweredFrom, 3);
   assert.equal(verifyOwnerGrants(fresh, ctx).ok, true);
+});
+
+test('past-round-grant: a reason changed under the redaction by another checkout is refused BEFORE the claim, and the PR keeps it (#1459)', (t) => {
+  // Catches: the stand-ins comparing equal, so the baseline follows the PR and the approval's publication replaces the other checkout's reason with this copy's old one.
+  const item = { id: 'R1-B1', round: 1, bucket: 'BLOCKING', category: 'bug', title: `x ${PLANTED}`, file: 'src/a.js', line: 1, detail: 'd', fingerprint: 'f'.repeat(40), final: { decision: 'ACCEPT', by: 'judge', needsHuman: false, reason: 'r' } };
+  const spec = (reason) => SPEC.map((r) => (r.n === 1 ? { ...r, items: [{ ...item, final: { ...item.final, reason } }] } : r));
+  const w = world(t, { spec: spec('r'), publish: false });
+  writeScanConfig(w.fake.scanHome, { [w.slug]: { command: makeScanner(join(w.repo.dir, '.review', 'scan'), 'scan').command } });
+  const publish = () => {
+    const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.equal(r.json.findingsOmitted, true, 'published redacted');
+  };
+  publish();
+  const files = ['state.json', 'published-baseline.json'].map((f) => join(w.repo.dir, '.review', f));
+  const mine = files.map((f) => readFileSync(f, 'utf8'));
+  // the other checkout holds the same text, changes a reason and publishes; then this copy's files are back
+  saveState(w.repo.dir, build(w.slug, spec('reworded')));
+  publish();
+  files.forEach((f, i) => writeFileSync(f, mine[i]));
+  const rec = w.approve(3);
+  const r = unchanged(w, [rec], () => w.grant(3));
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'stale-publication');
 });
