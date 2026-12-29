@@ -7095,6 +7095,11 @@ function lineVarWordAt(w, ctx, cmds, raw) {
 }
 // #746 D': the refusal of a name that is a loop name AND assigned plainly says how to rewrite it (ctx.loopPlain: those names of the line; the words a refusal is about are looked at for them)
 const loopHintIn = (ctx, words) => (ctx.loopPlain?.size && words.some((w) => [...String(w ?? '').matchAll(/\$\{?(\w+)/g)].some((m) => ctx.loopPlain.has(m[1]) && (ctx.unknownVars.has(m[1]) || ctx.pickUnknown.has(m[1])))) ? LOOP_NAME_HINT : '');
+// #1937: zsh reads `$B:lib/a.ts` as `$B` with the `:l` modifier, so the refusal of such a word names the braced spelling
+const modifierHintIn = (ctx, words) => {
+  const n = [...zshModifiedNames(words.map((w) => String(w ?? '')))].find((k) => ctx.unknownVars.has(k) && words.some((w) => String(w ?? '').includes(`$${k}:`)));
+  return n === undefined ? '' : `. zsh reads \`$${n}:\` and a letter as a modifier: where the text after the colon is meant literally (a Git \`rev:path\`), write \`\${${n}}:path\``;
+};
 function judgeCandidateScripts(sf, dirs, ctx, opts, scanRaw) {
   const joinPath = (d, r) => (isAbs(r) ? pathsFor().normalize(r) : pathsFor().join(d, r));
   const lines = execLinesOf(sf, (w) => expandRefs(w, ctx), ctx.assigned);
@@ -8290,7 +8295,7 @@ function evaluateBashForFilesFrame(command, opts) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
       const refs = (w) => [...String(w).matchAll(/\$\{?(\w+)/g)].some((x) => ctx.unknownVars.has(x[1]) || snaps[ci]?.unknownV.has(x[1]));
       if (writeTargetsOf(c, cmds[ci + 1]).some((r) => refs(r.target ?? '') || (typeof r.chdir === 'string' && refs(r.chdir))) || (c.argv.length && !['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0])) && !isReadOnly(c, ctx) && (c.argv.some(refs) || Object.values(c.env ?? {}).some(refs)))) {
-        return deny('the command writes through a variable whose value is only known at run time (a width or integer attribute, a loop word and another value on the line, or a binder such as `export $N=…` / `printf -v $N` / `${(P)N::=…}` whose name is only known at run time), so the file it reaches cannot be checked; write the path out' + loopHintIn(ctx, [...writeTargetsOf(c, cmds[ci + 1]).flatMap((r) => [r.target, r.chdir]), ...c.argv, ...Object.values(c.env ?? {})]));
+        return deny('the command writes through a variable whose value is only known at run time (a width or integer attribute, a loop word and another value on the line, or a binder such as `export $N=…` / `printf -v $N` / `${(P)N::=…}` whose name is only known at run time), so the file it reaches cannot be checked; write the path out' + loopHintIn(ctx, [...writeTargetsOf(c, cmds[ci + 1]).flatMap((r) => [r.target, r.chdir]), ...c.argv, ...Object.values(c.env ?? {})]) + modifierHintIn(ctx, [...c.argv, ...Object.values(c.env ?? {})]));
       }
     }
   }
