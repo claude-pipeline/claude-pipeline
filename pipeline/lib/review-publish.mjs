@@ -35,7 +35,7 @@ export const reviewContentHash = (state) => {
 
 // The same review as what the PR holds: equal hashes AND, when either side is a redacted copy (its hash is a self-declared `fullHash`), equal redacted projections of the rounds: the claim of a hand-edited state.json
 // cannot make other rounds look equal (hash equality means round equality again).
-// No stamps: the row digests only feed the rulings digest, which is compared on its own. A PLAIN path stand-in (published before fingerprints, #1460) matches any path only for a copy whose OWN rounds hash to
+// No stamps: the row digests only feed the rulings digest, which is compared on its own. A PLAIN path stand-in on the PR (published before fingerprints, #1460) matches any path only for a copy whose OWN rounds hash to
 // what the PR stands for: that hash covers its paths. A copy that merely claims the hash must hold the very paths the PR shows.
 const sameProjection = (published, state) => {
   const plainPaths = roundsHash(state) === published.hash;

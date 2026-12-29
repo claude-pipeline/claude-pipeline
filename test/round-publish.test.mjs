@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +12,7 @@ import { publishSteps } from '../pipeline/commands/round.mjs';
 import { decodeFromComment, requiredStateVersion } from '../pipeline/lib/state.mjs';
 import { reviewContentHash, sameAsPublished } from '../pipeline/lib/review-publish.mjs';
 import { canonicalJson, comparableRounds, decisionsDiff, redactItem, redactRound, sha256, stateExtends } from '../pipeline/lib/review-context.mjs';
-import { SCOPE_CONTRADICTED_REASON, needsHumanCause, ownerRulingRefusal, rulingsInventory, shownText } from '../pipeline/lib/triage.mjs';
+import { SCOPE_CONTRADICTED_REASON, applyClaudeRuling, applyOwnerRuling, needsHumanCause, ownerRulingRefusal, rulingsInventory, shownText, standInFor } from '../pipeline/lib/triage.mjs';
 import { triageComment } from '../pipeline/lib/render.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
 import { reviewCompletionCheck } from '../pipeline/lib/finalgate.mjs';
@@ -656,6 +656,19 @@ const mark = (w) => w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-S
 const reword = (w, reason) => w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-S1').final.reason = reason; });
 const GRANT = { grantId: 'a'.repeat(16), k: 2, quote: 'extra round', ownerTs: '2026-11-01T00:00:00.000Z' };
 const marked = (w) => published(w).rounds[0].items.find((i) => i.id === 'R1-S1').implemented === true;
+const first = (state) => state.rounds[0].items.find((i) => i.id === 'R1-S1');
+// Puts `state` in the triage comment; legacyPublication: what the PR holds as a pipeline from before fingerprints wrote it (-> that state).
+const post = (w, state) => {
+  const gh = JSON.parse(readFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, 'utf8'));
+  gh.comments[0].body = triageComment(state, { omitFindings: true });
+  writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify(gh));
+};
+const legacyPublication = (w) => {
+  const old = plain(published(w));
+  old.redactedHash = sha256(canonicalJson(old.rounds));
+  post(w, old);
+  return old;
+};
 
 for (const [who, other] of [['that holds the text', () => {}], ['restored from the PR', restoredCopy]]) {
   test(`publish: an unpublished mark survives another checkout ${who} publishing only an owner grant (#1459)`, (t) => {
@@ -741,28 +754,121 @@ test('state show: a full copy that differs only in a hidden text no decision com
 test('publish: a review published with plain stand-ins stays local for the full and the restored copy, both publish, and a changed one is still refused', (t) => {
   // Catches: copies published before fingerprints quarantined or locked out after the update, or two plain publications taken for the same review.
   const { w, a } = redactedPublication(t);
-  const old = plain(published(w));
-  old.redactedHash = sha256(canonicalJson(old.rounds));
-  const post = (state) => {
-    const gh = JSON.parse(readFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, 'utf8'));
-    gh.comments[0].body = triageComment(state, { omitFindings: true });
-    writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify(gh));
-  };
-  post(old);
+  const old = legacyPublication(w);
   use(w, [a[0], JSON.stringify({ pr: 7, hash: old.fullHash })]);
   const full = show(w);
   assert.deepEqual([full.source, full.warnings], ['local', undefined]);
   mark(w);
   publishes(w);
-  post(old);
+  post(w, old);
   const c = restoredCopy(w);
   assert.equal(show(w).source, 'local');
   mark(w);
   publishes(w);
   use(w, c);
   mark(w);
-  post({ ...old, fullHash: 'd'.repeat(64) }); // another plain publication: its text is unknown
+  post(w, { ...old, fullHash: 'd'.repeat(64) }); // another plain publication: its text is unknown
   refusedStale(w);
+});
+
+for (const [kind, baseline] of [['a baseline with a content key', (b) => b], ['a baseline without one', ({ key: _key, ...b }) => b]]) {
+  test(`state show: an admission another checkout corrected on a round without a grant is not published back, with ${kind} (#1459)`, (t) => {
+    // Catches: the baseline following the PR with nothing adopted, so this copy's next publication writes its old admission over the corrected one.
+    const w = scannedWorld(t, { cleanTitles: true });
+    w.edit((s) => { s.rounds[0].admission = 'auto-extra'; });
+    publishes(w);
+    const a = snapshot(w);
+    assert.ok(JSON.parse(a[1]).key);
+    restoredCopy(w);
+    w.edit((s) => { s.rounds[0].admission = 'normal'; });
+    publishes(w);
+    use(w, [a[0], JSON.stringify(baseline(JSON.parse(a[1])))]);
+    show(w);
+    refusedStale(w);
+    assert.equal(published(w).rounds[0].admission, 'normal');
+  });
+}
+
+test('state show: a copy holding plain stand-ins does not take a reason another copy changed for the one it saw (#1459)', (t) => {
+  // Catches: the old copy's baseline following the PR, so its next publication puts the plain stand-in over the new reason.
+  const { w, a } = redactedPublication(t);
+  const old = legacyPublication(w);
+  const c = restoredCopy(w);
+  use(w, [a[0], JSON.stringify({ pr: 7, hash: old.fullHash })]);
+  reword(w, 'reworded');
+  publishes(w);
+  const reworded = first(published(w)).final.reason;
+  use(w, c);
+  show(w);
+  mark(w);
+  triage(w); // refused, or publishes the copy state show restored
+  assert.equal(first(published(w)).final.reason, reworded);
+});
+
+const WAITS = { decision: 'REJECT', by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence' };
+const ruledAt = '2026-11-01T00:00:00.000Z';
+for (const [what, published0, rule, by] of [
+  ['owner deferral', null, (i) => applyOwnerRuling(i, { decision: 'FOLLOW-UP', reason: 'not now', ownerQuote: 'R1-S1: follow-up', ruledAt }), 'owner'],
+  ['Claude ruling', WAITS, (i) => applyClaudeRuling(i, { decision: 'ACCEPT', reason: 'real', ruledAt }), 'claude'],
+]) {
+  test(`publish: an interrupted ${what} over a publication with plain stand-ins stays local and publishes (#1459)`, (t) => {
+    // Catches: the replaced final keeps its fingerprint inside 'overruled' while the published one is plain, so state show quarantines the unpublished ruling.
+    const w = scannedWorld(t);
+    if (published0) w.edit((s) => { first(s).final = published0; });
+    publishes(w);
+    const a = snapshot(w);
+    const old = legacyPublication(w);
+    use(w, [a[0], JSON.stringify({ pr: 7, hash: old.fullHash })]);
+    w.edit((s) => { s.rounds[0].items = s.rounds[0].items.map((i) => (i.id === 'R1-S1' ? rule(i) : i)); });
+    assert.equal(show(w).source, 'local-ahead');
+    publishes(w);
+    assert.equal(first(published(w)).final.by, by);
+  });
+}
+
+test('state show: rounds held in another order than the PR\'s do not move the baseline (#1459)', (t) => {
+  // Catches: the next publication writing the reversed order, which changes the counted ordinal an owner grant was approved for.
+  const w = scannedWorld(t, { cleanTitles: true });
+  w.edit((s) => { s.rounds.push({ ...s.rounds[0], n: 2, toHead: 'b'.repeat(40), contentHashAtToHead: 'c'.repeat(64), items: [] }); });
+  publishes(w);
+  w.edit((s) => { s.rounds.reverse(); });
+  writeFileSync(reviewFiles(w)[1], JSON.stringify({ pr: 7, hash: 'd'.repeat(64) }));
+  show(w);
+  refusedStale(w);
+  assert.deepEqual(published(w).rounds.map((r) => r.n), [1, 2]);
+});
+
+test('redaction: the fingerprint is keyed, so a reader cannot test a guess; with no usable key the stand-in is plain (#1459)', (t) => {
+  // Catches: a short withheld text (a path, a name) confirmed from the public comment by hashing guesses, or the unkeyed hash as a fallback.
+  const dir = mkdtempSync(join(tmpdir(), 'cp-key-'));
+  const before = process.env.PIPELINE_TEXT_KEY_FILE;
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (before === undefined) delete process.env.PIPELINE_TEXT_KEY_FILE;
+    else process.env.PIPELINE_TEXT_KEY_FILE = before;
+  });
+  const under = (...file) => { process.env.PIPELINE_TEXT_KEY_FILE = join(dir, ...file); return standInFor('src/pay.js'); };
+  const unkeyed = `(left out #${sha256('src/pay.js').slice(0, 16).replace(/[0-9]/g, (d) => 'ghijklmnop'[d])})`;
+  const [a, b] = [under('a'), under('b')];
+  assert.match(a, /^\(left out #[a-p]{16}\)$/);
+  assert.equal(new Set([a, b, unkeyed]).size, 3);
+  assert.equal(under('a'), a);
+  if (process.platform !== 'win32') assert.equal(statSync(join(dir, 'a')).mode & 0o777, 0o600);
+  writeFileSync(join(dir, 'bad'), 'not a key');
+  assert.deepEqual([under('bad'), under('bad', 'below-a-file')], ['(left out)', '(left out)']);
+  assert.equal(readFileSync(join(dir, 'bad'), 'utf8'), 'not a key', 'a malformed file is not overwritten');
+});
+
+test('publish: the fingerprint key reaches neither the PR, the state nor the output (#1459)', (t) => {
+  // Catches: the key published, which gives a reader the guess test back.
+  const w = scannedWorld(t);
+  const file = join(w.scratch, 'text-key');
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage'], { PIPELINE_TEXT_KEY_FILE: file });
+  assertExit(r, 0, r.stdout + r.stderr);
+  const key = readFileSync(file, 'utf8').trim();
+  assert.match(key, /^[0-9a-f]{64}$/);
+  const out = [w.fake.comments()[0].body, JSON.stringify(published(w)), w.stateText(), r.stdout, r.stderr].join('\n');
+  assert.ok(!out.includes(key));
 });
 
 test('redaction: fingerprints lift the state to version 19 only in a redacted copy, and a Rulings row never shows one', () => {

@@ -339,10 +339,11 @@ export const holdsStandIn = (v, match = () => true) => {
   const parts = standInParts(v);
   return parts !== null && match(parts[1]);
 };
-// LEGACY: where both leaves are stand-ins and one is the plain form (published before fingerprints: the hidden text is unknown), both become the plain form, so an unknown text matches. Items are matched by id.
+// LEGACY: where both leaves are stand-ins and the PUBLISHED one (`b`) is the plain form (published before fingerprints, or with no key: the hidden text is unknown), the local one is read as plain too, so an unknown
+// text matches. One-sided on purpose: a plain LOCAL stand-in against a published fingerprint is DIFFERENT (another copy republished it; this copy does not know the text). Items are matched by id.
 function forgetUnknown(a, b) {
   const [x, y] = [standInParts(a), standInParts(b)];
-  if (x !== null && y !== null && x[0] === y[0] && (x[1] === STAND_IN || y[1] === STAND_IN)) return [x[0] + STAND_IN, x[0] + STAND_IN];
+  if (x !== null && y !== null && x[0] === y[0] && y[1] === STAND_IN) return [b, b];
   if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return [a, b];
   const [left, right] = Array.isArray(a) ? [[...a], [...b]] : [{ ...a }, { ...b }];
   const at = Array.isArray(a) ? new Map(b.map((v, i) => [v?.id ?? i, i])) : null;
@@ -353,10 +354,13 @@ function forgetUnknown(a, b) {
   return [left, right];
 }
 
+// Is the local value `mine` the published `theirs`, a plain published stand-in matching any hidden text? For a value a writer MOVED (a final into `overruled`), which comparableRounds cannot pair by its place.
+export const matchesPublished = (mine, theirs) => canonicalJson(forgetUnknown(mine, theirs)[0]) === canonicalJson(theirs);
+
 // How a LOCAL round `r` is compared with PUBLISHED round `p`: -> [r', p'], to compare with each other. With no stand-in on either side both are unchanged. Otherwise both are redacted, so hidden text is compared by its
 // fingerprint, field by field: a full copy, a copy restored from a redacted publication and the publication give the same rounds, and a changed hidden text a different one. No ruling stamp is compared, except that
 // two DIFFERENT stamps (the published item carries one; the local item's is carried, or computed from its text) stay on both: a plain stand-in says nothing about the text, the stamp still does.
-// `legacy`: whether plain stand-ins match any text (by default only for a published round that itself holds stand-ins: a round published in full keeps its text). `plainPaths`: whether that also holds for the round's own file paths.
+// `legacy`: whether a plain stand-in of the published round matches any hidden text (by default only for a published round that itself holds stand-ins: a round published in full keeps its text). `plainPaths`: whether that also holds for the round's own file paths.
 export function comparableRounds(r, p, { legacy = holdsStandIn(p), plainPaths = true } = {}) {
   if (!holdsStandIn(r) && !holdsStandIn(p)) return [r, p];
   const omitPaths = r.pathsOmitted === true || p.pathsOmitted === true; // #1460
