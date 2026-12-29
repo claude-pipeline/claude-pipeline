@@ -8501,8 +8501,6 @@ function evaluateBashForFilesFrame(command, opts) {
     if (name === 'cp' && cpRecurses(c) && (operandReadings(wordsOf(c), name).some((r) => r.written.slice(r.dests.length).some((w) => m.pathHit(w, from))) || mergesContents(c, name, (w) => m.pathHit(w, from)))) return true;
     return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, name === 'ditto'));
   };
-  // #1840: the other writers, read from the same folders: a creator by its operands, an editor only by a file that is there (a folder above a root counts for find and a recursive ch…).
-  // Not read here: an output named by an option (`sort -o`, `curl -o`), an archive extractor, a redirect inside `sh -c`.
   // #1859: the value of a separate reference option is only read. Passed over only behind valueless flags and such pairs: BSD reads no option after the first operand, and chmod's -r is a mode
   const REF_FLAGS = { touch: [/^-[acfhm]+$/, /^-[acfhm]*r$/], truncate: [/^-[co]+$/, /^-[co]*r$/], chmod: [/^-[RfvcHLPh]+$/], chown: [/^-[RfvcHLPh]+$/], chgrp: [/^-[RfvcHLPh]+$/] };
   const pastReferences = (c, name, args) => {
@@ -8515,6 +8513,8 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return k;
   };
+  // #1840: the other writers, read from the same folders: a creator by its operands, an editor only by a file that is there (a folder above a root counts for find and a recursive ch…).
+  // Not read here: an output named by an option (`sort -o`, `curl -o`), an archive extractor, a redirect inside `sh -c`.
   const editsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !dirsOf(c).unknown) return false;
     const args = wordsOf(c).slice(1);
