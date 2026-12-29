@@ -689,6 +689,19 @@ test('state show: over a REDACTED publication, a grant-only advance keeps anothe
     assert.equal(show(w).source, 'quarantined', 'R1-B1: the PR holds a reason this copy never saw');
   });
 
+  await t.test('full copy with a trailing round, a reason changed under the redaction next to a grant: the baseline stays and publishing is refused (R2-B1)', (t2) => {
+    // Catches: the grant adoption moving the baseline on a stand-in comparison, so publishing the trailing round replaces the other checkout's reason with this copy's old one.
+    const w = fullCopies(t2);
+    saveState(w.A, mk([it('R2-B1')], { n: 2, base: s0 })); // A's unpublished trailing round
+    publish(w, w.B, change(granted, 'R1-B1', reworded));
+    const theirs = w.pub();
+    assert.deepEqual(show(w).grantsRestored, [1]);
+    const r = w.comment(w.A);
+    assertExit(r, 1, r.stdout + r.stderr);
+    assert.equal(r.json.error, 'stale-publication');
+    assert.deepEqual(w.pub(), theirs, 'the PR still holds B\'s publication');
+  });
+
   await t.test('a comment recreated redacted under the same full hash, then a grant: kept (R1-B3)', (t2) => {
     // Catches: a baseline left describing the rounds of the deleted comment.
     const w = world(t2);

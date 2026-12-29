@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { roundWorld } from './helpers/round-world.mjs';
 import { cleanupAtExit, ownerApprovesPast, ownerGrants, pastRoundRequest, roundRequest } from './helpers/owner-go.mjs';
+import { PLANTED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 import { addRound, decodeFromComment, emptyState, lowerCapTo, saveState } from '../pipeline/lib/state.mjs';
 import { triageComment } from '../pipeline/lib/render.mjs';
 import { roundOutcome } from '../pipeline/lib/triage.mjs';
@@ -402,6 +403,47 @@ test('past-round-grant: a stale copy that lacks a published round-level proof is
   assert.equal(r.json.error, 'stale-publication');
   assert.match(r.json.message, /state show --pr 7/);
   assert.deepEqual(w.published().rounds.find((x) => x.n === 2).modelProof, proof);
+});
+
+test('past-round-grant: a reason changed under the redaction by another checkout is refused BEFORE the claim, and the PR keeps it (R2-F1)', (t) => {
+  // Catches: the stand-in comparison passing, so the baseline follows the PR and the approval's publication replaces the other checkout's reason with this copy's old one.
+  const item = { id: 'R1-B1', round: 1, bucket: 'BLOCKING', category: 'bug', title: `x ${PLANTED}`, file: 'src/a.js', line: 1, detail: 'd', fingerprint: 'f'.repeat(40), final: { decision: 'ACCEPT', by: 'judge', needsHuman: false, reason: 'r' } };
+  const spec = SPEC.map((r) => (r.n === 1 ? { ...r, items: [item] } : r));
+  const w = world(t, { spec, publish: false });
+  writeScanConfig(w.fake.scanHome, { [w.slug]: { command: makeScanner(join(w.repo.dir, '.review', 'scan'), 'scan').command } });
+  const publish = () => {
+    const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.equal(r.json.findingsOmitted, true, 'published redacted');
+  };
+  publish();
+  const files = ['state.json', 'published-baseline.json'].map((f) => join(w.repo.dir, '.review', f));
+  const mine = files.map((f) => readFileSync(f, 'utf8'));
+  // the other checkout holds the same text, changes a reason and publishes; then this copy's files are back
+  saveState(w.repo.dir, build(w.slug, SPEC.map((r) => (r.n === 1 ? { ...r, items: [{ ...item, final: { ...item.final, reason: 'reworded' } }] } : r))));
+  publish();
+  files.forEach((f, i) => writeFileSync(f, mine[i]));
+  const rec = w.approve(3);
+  const r = unchanged(w, [rec], () => w.grant(3));
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'stale-publication');
+});
+
+test('state show: a copy a crash left with the adopted grant, a trailing round and the older baseline gets its baseline on the next run, and publishes (R2-B2)', (t) => {
+  // Catches: the baseline written only while a grant is being adopted, so after a crash between the two writes publication answers stale-publication for ever.
+  const grant = { grantId: 'a'.repeat(16), k: 3, quote: 'approve round', ownerTs: '2026-11-01T00:00:00.000Z', past: true };
+  const w = world(t);
+  const before = build(w.slug);
+  const theirs = { ...before, rounds: withProof(before.rounds).map((r) => (r.n === 3 ? { ...r, ownerGrant: grant, admission: 'owner' } : r)) };
+  w.fake.addComment({ body: triageComment(theirs) });
+  saveState(w.repo.dir, { ...theirs, rounds: [...theirs.rounds, build(w.slug, [...SPEC, { n: 7 }]).rounds.at(-1)] });
+  writeBaseline(w.repo.dir, 7, reviewContentHash(before), before.rounds); // from before the proof and the grant were published
+  const show = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(show, 0, show.stderr + show.stdout);
+  assert.deepEqual([show.json.source, show.json.grantsRestored], ['local', undefined]);
+  const pub = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(pub, 0, pub.stderr + pub.stdout);
+  assert.ok(w.published().rounds.some((r) => r.n === 7), 'the trailing round is published');
 });
 
 test('state show: a local-only grant that verifies is KEPT (no grantsDropped), and the retried past-round-grant publishes it without a new claim', (t) => {
