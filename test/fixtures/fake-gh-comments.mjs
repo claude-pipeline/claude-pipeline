@@ -1,8 +1,8 @@
 // A stand-in for `gh` that remembers the PR's comments, for the publication tests (test/review-publish.test.mjs, test/cli-triage-claude.test.mjs).
 // Same script format and call log as fake-gh.mjs (PIPELINE_FAKE_GH_SCRIPT, PIPELINE_FAKE_GH_LOG) plus a state file (PIPELINE_FAKE_GH_STATE):
-//   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed>, lostAnswer?: true, emptyAnswer?: true, hideReads?: <n>, noUrl?: true, rival?: true, relist?: "<stderr>", edited?: true }, frozen?: [comments] }
+//   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed>, lostAnswer?: true, emptyAnswer?: true, hideReads?: <n>, noUrl?: true, rival?: true, relist?: "<stderr>", edited?: true, getById?: "<stderr>", filedMeanwhile?: [issues] }, frozen?: [comments] }
 // `frozen`: the listing answers THIS list (a stale read) while writes still land on the live comments: a writer that read before another one wrote.
-// Routes: `api user` (the viewer), GET .../issues/N/comments --paginate, POST .../issues/N/comments, PATCH .../issues/comments/ID. Anything else is
+// Routes: `api user` (the viewer), GET .../issues/N/comments --paginate, GET .../issues/comments/ID, POST .../issues/N/comments, PATCH .../issues/comments/ID. Anything else is
 // answered by the script. A state file shared by two checkouts is how two worktrees of one PR see each other's publications.
 // The state is written atomically (temp file + rename, retried on Windows' transient EPERM/EACCES/EBUSY) and read with a bounded retry, so a process that
 // starts while another is mid-write never sees an empty or partial file (#998). The routes that change the state (POST, PATCH) run under an exclusive
@@ -90,6 +90,15 @@ if (/^api user/.test(joined)) {
     writeState(JSON.stringify(state));
     out((state.frozen ?? state.comments).filter((c) => c.id !== hide.id));
   } else out(state.frozen ?? state.comments);
+} else if (/^api repos\/[^/]+\/[^/]+\/issues\/comments\/\d+$/.test(joined)) {
+  // fail.getById: reading one comment fails with this text; fail.noUrl: it answers without a URL, as the POST did
+  const c = state.comments.find((x) => String(x.id) === /comments\/(\d+)$/.exec(joined)[1]);
+  if (state.fail?.getById) out(undefined, 1, state.fail.getById);
+  else if (!c) out(undefined, 1, 'gh: Not Found (HTTP 404)');
+  else out(state.fail?.noUrl ? { ...c, html_url: undefined } : c);
+} else if (state.fail?.filedMeanwhile && state.writes > 0 && /^api repos\/[^/]+\/[^/]+\/issues\?creator=/.test(joined)) {
+  // fail.filedMeanwhile: once a comment write was attempted, the listing of our issues shows these (another machine filed them)
+  out(state.fail.filedMeanwhile);
 } else if (/^api -X POST repos\/[^/]+\/[^/]+\/issues\/\d+\/comments/.test(joined)) {
   if (!writable()) {
     outSaved(undefined, 1, 'gh: Server Error (HTTP 502)');

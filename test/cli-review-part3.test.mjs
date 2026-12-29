@@ -1101,26 +1101,53 @@ test('followups.collect: the comments are read again after a post, and an unknow
   assertExit(limited, 3, limited.stderr + limited.stdout);
   assert.deepEqual([posts(w).length, w.item('R1-W1').followupIssue ?? null], [0, null], 'nothing is filed while the outcome is unknown');
 
+  // Posted, but not readable by its id: nothing is recorded or filed, and the rerun finds it in the listing.
+  for (const getById of ['gh: Server Error (HTTP 502)', 'gh: You have exceeded a secondary rate limit (HTTP 403)']) {
+    const r = run({ getById }, { PIPELINE_GH_RETRY_MS: '0' });
+    assertExit(r, 3, `${getById}: ${r.stderr}${r.stdout}`);
+    assert.match(r.stderr + r.stdout, /on issue #373 was posted but could not be confirmed/);
+    assert.deepEqual([posts(w).length, w.item('R1-W1').followupIssue ?? null, w.comments().length], [0, null, 1], getById);
+    w.resetComments({}, w.comments());
+    assertExit(w.create(), 0);
+    assert.deepEqual([w.item('R1-W1').followupIssue, w.comments().length, posts(w).length], [w.comments()[0].html_url, 1, 0], getById);
+  }
 });
 
-// Failure caught: a finding edited out of the new comment before it was read again was recorded as collected there, so it was listed nowhere and no rerun filed it.
-test('followups.collect: the comment just posted counts as the read shows it, and as it was sent when the read does not show it', (t) => {
+// A run over two findings of one comment, from a clean slate.
+function twoFindings(t) {
   const w = collectWorld(t, [idea('First', 'src/a.js'), idea('Second', 'src/a.js')]);
-  const run = (fail) => {
+  w.run = (fail) => {
     w.resetComments(fail);
     editState(w, (s) => { for (const i of s.rounds[0].items) delete i.followupIssue; });
     const r = w.create();
     assertExit(r, 0, r.stderr + r.stdout);
-    const url = w.comments()[0].html_url;
-    return { json: r.json, url, links: [w.item('R1-W1').followupIssue, w.item('R1-W2').followupIssue] };
+    return { json: r.json, url: w.comments()[0]?.html_url, links: [w.item('R1-W1').followupIssue, w.item('R1-W2').followupIssue] };
   };
-  const hidden = run({ edited: true, hideReads: 1 });
-  assert.deepEqual([hidden.json.collected.map((c) => c.id), hidden.json.created, hidden.links], [['R1-W1', 'R1-W2'], [], [hidden.url, hidden.url]]);
+  return w;
+}
 
-  const shown = run({ edited: true });
-  assert.deepEqual([shown.json.collected.map((c) => c.id), shown.json.created.map((c) => c.id)], [['R1-W1'], ['R1-W2']]);
-  assert.deepEqual(shown.links, [shown.url, 'https://github.com/acme/widgets/issues/50']);
-  assert.match(shown.json.warnings.join(), /#373 exists but no longer lists the follow-up\(s\) R1-W2/);
+// Failure caught: a finding edited out of the new comment, or a comment deleted at once, was recorded as collected there: listed nowhere, and no rerun filed it.
+test('followups.collect: the comment just posted counts as GitHub shows it by its id', (t) => {
+  const w = twoFindings(t);
+  const issue50 = 'https://github.com/acme/widgets/issues/50';
+  // A listing that does not show the new comment yet changes nothing.
+  for (const fail of [{ edited: true }, { edited: true, hideReads: 1 }]) {
+    const r = w.run(fail);
+    assert.deepEqual([r.json.collected.map((c) => c.id), r.json.created.map((c) => c.id), r.links], [['R1-W1'], ['R1-W2'], [r.url, issue50]], JSON.stringify(fail));
+    assert.match(r.json.warnings.join(), /#373 no longer lists the follow-up\(s\) R1-W2/);
+  }
+  const gone = w.run({ getById: 'gh: Not Found (HTTP 404)' });
+  assert.deepEqual([gone.json.collected, gone.json.created.map((c) => c.id), gone.links], [[], ['R1-W1', 'R1-W2'], [issue50, issue50]]);
+});
+
+// Failure caught: the fallback used the issue lookup made before the comment was posted, and filed a second issue for a finding another machine had filed since.
+test('followups.collect: a finding that falls back to an issue reuses one filed since the post', (t) => {
+  const w = twoFindings(t);
+  const theirs = issue(60, `<!-- claude-pipeline:followup pr=7 fp=${w.item('R1-W2').fingerprint} -->\nbody`);
+  for (const [fail, created] of [[{ edited: true }, []], [{ write: true }, ['R1-W1']]]) {
+    const r = w.run({ ...fail, filedMeanwhile: [theirs] });
+    assert.deepEqual([r.json.reused.map((x) => x.id), r.json.created.map((c) => c.id), r.links[1]], [['R1-W2'], created, theirs.html_url], JSON.stringify(fail));
+  }
 });
 
 // Failure caught: a PR could reroute its own findings away from the issue list by editing the config it is reviewed with.
