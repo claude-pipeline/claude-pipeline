@@ -3022,18 +3022,14 @@ function quoteSpans(s) {
   }
   return spans;
 }
-// #1810: a command that surely switches dot matching OFF is no mention of the option, so it is blanked before the line is searched for one. Only a whole, literal simple command: at the line's start or after `;`, `&`
-// or a newline (none escaped or part of a redirect), ending at one of those or at the end of the line, outside quotes (and never on a line with a heredoc). Every other mention still counts as on: no order or scope is read.
+// #1810 #1917: only a switch-off that surely ran, in this shell, before anything else on the line is no mention of the option: it is stepped over from the start of the text, as is a `cd` to a plain word ended by `;`
+// or a newline (after `&&` the rest might not run). Every other mention still counts as on.
 // zsh's option names are read in any case with any underscores, `dotglob` as `globdots` (#1874 #1899); bash's `shopt` name is not.
-const DOT_OFF = /(^|(?<![\\<>])[;&\n])[ \t]*(?:shopt[ \t]+-u[ \t]+dotglob|(?:unsetopt[ \t]+|setopt[ \t]+[nN]_*[oO]_*)(?:[gG]_*[lL]_*[oO]_*[bB]_*[dD]_*[oO]_*[tT]_*[sS]|[dD]_*[oO]_*[tT]_*[gG]_*[lL]_*[oO]_*[bB]))(?=[ \t]*(?:[;&\n]|$))/g;
+const DOT_OFF = /[ \t\n]*(?:cd[ \t]+[\w./~][\w./~-]*[ \t]*[;\n]|(?:shopt[ \t]+-u[ \t]+dotglob|(?:unsetopt[ \t]+|setopt[ \t]+[nN]_*[oO]_*)(?:[gG]_*[lL]_*[oO]_*[bB]_*[dD]_*[oO]_*[tT]_*[sS]|[dD]_*[oO]_*[tT]_*[gG]_*[lL]_*[oO]_*[bB]))[ \t]*(?:;|\n|&&|$))/y;
 function withoutDotOff(raw) {
-  const spans = raw.includes('<<') ? null : quoteSpans(raw);
-  if (!spans) return raw;
-  let k = 0; // (the matches and the spans are both in order: one pass over each)
-  return raw.replace(DOT_OFF, (all, sep, at) => {
-    while (k < spans.length && spans[k][1] < at) k++;
-    return k < spans.length && spans[k][0] < at ? all : sep;
-  });
+  let from = 0;
+  for (DOT_OFF.lastIndex = 0; DOT_OFF.test(raw);) from = DOT_OFF.lastIndex;
+  return raw.slice(from);
 }
 function maskQuotedLet(raw, cmds, ctx) {
   if (raw.search(QUOTED_WORD) < 0 || /<<|[<>]\(/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
