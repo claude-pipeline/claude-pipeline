@@ -243,7 +243,8 @@ export const run = guarded(async (argv, ctx) => {
       }
 
       // An item that needs an open issue may link to one this command closed (an earlier run or round). Only a closed issue that
-      // still carries the label counts; reopening it here takes the label off, so a later close by hand is left alone.
+      // still carries the label counts; reopening it here takes the label off, so a later close by hand is left alone. Reopen first,
+      // then remove only that label: a failure in between leaves the issue open, and labels changed meanwhile are not overwritten.
       const reopened = [];
       if (globs.length > 0) {
         const leftOpen = new Set(created.filter((c) => !c.collected).map((c) => c.url));
@@ -260,13 +261,23 @@ export const run = guarded(async (argv, ctx) => {
               if (String(issue?.html_url).toLowerCase() !== url.toLowerCase()) return false;
               const labels = (issue?.labels ?? []).map((l) => l.name);
               if (issue?.state !== 'closed' || !labels.includes(COLLECTED_LABEL)) return false;
-              gh.issueUpdate(number, { state: 'open', labels: labels.filter((l) => l !== COLLECTED_LABEL) });
+              gh.issueUpdate(number, { state: 'open' });
               return true;
             });
-            if (done) reopened.push({ id, number, url });
+            if (!done) continue;
+            reopened.push({ id, number, url });
           } catch (err) {
             if (!(err instanceof GhError) || !/HTTP 4(?:04|10)\b/.test(err.stderr)) throw err;
             warnings.push(`the follow-up issue of ${id} (${url}) no longer exists, so it could not be checked or reopened`); // gone for good: failing would block every rerun
+            continue;
+          }
+          // Its own step: a retry of the reopen above would find the issue open and never get here.
+          try {
+            gh.retrying(() => gh.deleteLabel(number, COLLECTED_LABEL));
+          } catch (err) {
+            if (!(err instanceof GhError)) throw err;
+            if (/HTTP 404\b/.test(err.stderr)) continue; // the label is already gone
+            warnings.push(`the follow-up issue of ${id} (${url}) was reopened but still carries the label ${COLLECTED_LABEL}: ${oneLine(err.message).slice(0, 200)}`);
           }
         }
       }

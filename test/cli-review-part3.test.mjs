@@ -1037,9 +1037,16 @@ test('followups.collect: an item that needs an open issue reopens the collected 
   w.setGh(collectGh({ reads: [readIssue(50, 'closed', ['agent-suggestion', 'agent-collected'])] }));
   assert.deepEqual(['reopened' in w.create(), patches(w).length, deletes()], [false, 1, []], 'a link to another repository');
   link(filed(50).html_url);
-  w.setGh(collectGh({ reads: [readIssue(50, 'closed', ['agent-suggestion', 'agent-collected', 'kept'])] }));
+  const unlabel = 'api -X DELETE repos/acme/widgets/issues/50/labels/agent-collected';
+  const reads = (removal) => [readIssue(50, 'closed', ['agent-suggestion', 'agent-collected', 'kept']), { match: `^${unlabel}$`, ...removal }];
+  w.setGh(collectGh({ reads: reads({ stdoutJson: [] }) }));
   assert.deepEqual(w.create().reopened, [{ id: 'R1-W2', number: 50, url: filed(50).html_url }]);
-  assert.deepEqual(patches(w)[1], ['50', { state: 'open', labels: ['agent-suggestion', 'kept'] }]);
+  // Only the state is sent and only the one label is removed: a label a maintainer changes meanwhile survives.
+  assert.deepEqual([patches(w)[1], deletes()], [['50', { state: 'open' }], [unlabel]]);
+  w.setGh(collectGh({ reads: reads({ code: 1, stderr: 'HTTP 502' }) }));
+  const stuck = w.create();
+  assert.deepEqual(stuck.reopened.map((x) => x.id), ['R1-W2']);
+  assert.match(stuck.warnings.join('\n'), /R1-W2.*issues\/50.*reopened.*still.*agent-collected/);
 
   const same = collectWorld(t, ['src/a.js', 'src/a.js']);
   editState(same, (s) => {
