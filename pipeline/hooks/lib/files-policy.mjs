@@ -3584,10 +3584,10 @@ function gitReadOnly(args, cmd, orig) {
   }
   if (!GIT_READ_ONLY.has(args[i]) && !(cmd && (args[i] === 'grep' || args[i] === 'check-ignore'))) return false;
   if (args[i] === 'grep') {
-    // grep's -O / --open-files-in-pager runs a program on the matches: refused anywhere in the words, also after a `--`, which an option before it can take as its value (`-e -- -Oless`, `-e nomatch* -- -Oless`).
+    // grep's -O / --open-files-in-pager runs a program on the matches, and --textconv the converters the git config names: refused anywhere in the words, also after a `--`, which an option before it can take as its value (`-e -- -Oless`, `-e nomatch* -- -Oless`).
     const dashes = args.findIndex((a, k) => k > i && a === '--' && !args[k - 1].startsWith('-'));
     const end = dashes < 0 ? args.length : dashes;
-    if (args.slice(i + 1).some((a) => /^-(?!-).*O/.test(a) || (a.startsWith('--o') && '--open-files-in-pager'.startsWith(a.split('=')[0])))) return false;
+    if (args.slice(i + 1).some((a) => a.startsWith('--textc') || /^-(?!-).*O/.test(a) || (a.startsWith('--o') && '--open-files-in-pager'.startsWith(a.split('=')[0])))) return false;
     if (globOptionRisky('git grep', args.slice(0, end), cmd.raw, orig.slice(0, end), cmd.litWords)) return false; // (`[-]Oless`: an unquoted glob that can become an option)
   }
   return !args.slice(i + 1).some((a) => a === '--output' || a.startsWith('--output=') || a === '--ext-diff');
