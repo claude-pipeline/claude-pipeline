@@ -3725,6 +3725,7 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'set -- -4; cp -r staging/* .', 'set -x -- -4; cp -r staging/* .', // #1874: after `--`, -4 is a positional argument
     'cp -r notes/*etup . && echo "(Done)"', // a D in parentheses elsewhere on the line is not this word's qualifier
     'ln -s /tmp/notes.md', 'cd .setup && ln -s /tmp/notes.md', 'cd /tmp/out && ln -sf /tmp/staging/memory-sync.sh', 'ln -s "$F"',
+    'unsetopt DOT_GLOB; cp -r staging/* .', // #1874 #1899: zsh's other spelling switches it off too
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // #1765: failure caught = with dot matching on (or a zsh D qualifier) `cp -r /tmp/x/* ~/` also merges a staged dot folder into the protected one in home, but only a wildcard written with a dot was read as a merge into home
   for (const cmd of [
@@ -3735,6 +3736,10 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp dir/* ~/', 'cp -r dir/* ~/', 'cp /tmp/x/*(N) ~/', 'shopt -s dotglob; cp -r /tmp/x/* /tmp/out/', 'shopt -s dotglob; cp -r /tmp/x/notes* ~/',
     // #1810: failure caught = a command that switches dot matching OFF was read as switching it on, so an everyday copy into home was refused
     'shopt -u dotglob; cp -r /tmp/x/* ~/', 'unsetopt globdots && cp -r /tmp/x/* ~/', 'cd /tmp\nsetopt no_glob_dots\ncp -r /tmp/x/* ~/',
+    // #1874 #1899: zsh reads an option name in any case, with any underscores, and `dotglob` as `globdots`
+    'unsetopt GLOB_DOTS; cp -r /tmp/x/* ~/', 'setopt NO_GLOB_DOTS; cp -r /tmp/x/* ~/', 'setopt No_Dot_Glob; cp -r /tmp/x/* ~/', 'unsetopt glob__dots; cp -r /tmp/x/* ~/',
+    'cd /tmp; unsetopt GLOB_DOTS; cp -r /tmp/x/* ~/', 'unsetopt GLOB_DOTS && cp -r /tmp/x/* ~/', 'shopt -u dotglob\ncp -r /tmp/x/* ~/',
+    'unsetopt GLOB_DOTS && cp -r /tmp/x/* ~/ 2>&1', 'unsetopt GLOB_DOTS; true & cp -r /tmp/x/* ~/',
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // #1827: failure caught = `cp -a /tmp/x/sub/.. ~/` copies the CONTENTS of /tmp/x into home, as `/tmp/x/.` does, but a `..` source was counted only for a holder
   for (const cmd of ['cp -a /tmp/x/sub/.. ~/', 'cp -r /tmp/x/sub/.. ~']) assert.equal(bash(cmd), 'deny', cmd);
@@ -3780,6 +3785,14 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   for (const cmd of [
     'shopt -u dotglob; shopt -s dotglob; cp -r /tmp/x/* ~/', 'shopt -s dotglob; shopt -u dotglob; cp -r /tmp/x/* ~/', 'shopt -$X dotglob; cp -r /tmp/x/* ~/', 'shopt -u -s dotglob; cp -r /tmp/x/* ~/',
     'shopt -s \\\nshopt -u dotglob; cp -r /tmp/x/* ~/', 'shopt -s x >&shopt -u dotglob; cp -r /tmp/x/* ~/', 'v=";shopt -u dotglob;"; shopt -s ${v:10:7}; cp -r /tmp/x/* ~/',
+    // #1874 #1899: still on, or maybe on: a disable of the negated name, an enable beside the disable, a name not fully literal, and bash's own case-sensitive spellings
+    'unsetopt NO_GLOB_DOTS; cp -r /tmp/x/* ~/', 'unsetopt nodotglob; cp -r /tmp/x/* ~/', 'setopt DOT_GLOB; cp -r /tmp/x/* ~/', 'unsetopt GLOB_DOTS; setopt GLOB_DOTS; cp -r /tmp/x/* ~/',
+    'setopt GLOB_DOTS; unsetopt GLOB_DOTS; cp -r /tmp/x/* ~/', 'unsetopt GLOB_DOTS$X; cp -r /tmp/x/* ~/', 'shopt -u DOTGLOB; cp -r /tmp/x/* ~/', 'UNSETOPT GLOB_DOTS; cp -r /tmp/x/* ~/',
+    // #1810 #1917: failure caught = a switch-off after the copy, in the background, in a pipe, behind a condition or disguised was discounted, so the copy was judged with dot matching off
+    'cp -r /tmp/x/* ~/; unsetopt GLOB_DOTS', 'cp -r /tmp/x/* ~/; unsetopt globdots', 'cp -r /tmp/x/* ~/ && shopt -u dotglob', 'unsetopt GLOB_DOTS & cp -r /tmp/x/* ~/',
+    'false && unsetopt GLOB_DOTS; cp -r /tmp/x/* ~/', 'cd /nope && unsetopt GLOB_DOTS; cp -r /tmp/x/* ~/', 'unsetopt GLOB_DOTS | true; cp -r /tmp/x/* ~/', 'if false; then\nunsetopt GLOB_DOTS\nfi; cp -r /tmp/x/* ~/',
+    'unsetopt() { setopt "$@"; }; unsetopt globdots; cp -r /tmp/x/* ~/', 'a=(\nshopt -u dotglob\n); shopt -s "${a[2]}"; cp -r /tmp/x/* ~/', ': # "\nv=";shopt -u dotglob;"; shopt -s ${v:10:7} #"\ncp -r /tmp/x/* ~/',
+    'unsetopt GLOB_DOTS && true & cp -r /tmp/x/* ~/', 'cd /tmp; unsetopt globdots && true & cp -r /tmp/x/* ~/', // (`a && b &` runs the whole list in a subshell)
   ]) assert.equal(bash(cmd), 'deny', cmd);
   assert.equal(bash('shopt -u dotglob; cp -r /tmp/x/* ~/', { env: { BASHOPTS: 'dotglob' } }), 'deny', 'BASHOPTS still counts as on');
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
@@ -4232,6 +4245,8 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'git mv -n "/home/u/claude-memory/staging/$F" .setup/', 'git mv -n "résumés/$F" .setup/', 'git rm -n -r .setup "/home/u/docs/${F}.md"',
     // #1786: an earlier command may keep its own output in a data file
     'git status --short > /tmp/status.txt && git rm -n -r .setup', 'git status --short > /tmp/status.txt; git rm -n -r .setup', 'git log --oneline >> /tmp/log.txt; git mv -n .setup x',
+    // #1914: the braces of a plain `${NAME}` are no shell group, so both of the above may stand on one line
+    'git status --short > /tmp/status.txt && git rm -n -r .setup "/home/u/docs/${F}.md"', 'git status --short > /tmp/status.txt; git mv -n "staging/${F}" .setup/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   for (const cmd of [
     // #1734: without -n it is the move itself, and the last of -n / --no-dry-run still decides
@@ -4284,6 +4299,9 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'for i in 1; do git status > /tmp/s.txt; git rm -n -r .setup; done > /tmp/p.txt', 'for i in 1; d\\\no git status > /tmp/s.txt; git rm -n -r .setup; done > /tmp/p.txt',
     'git status > /tmp/s.txt; git rm -n -r .setup > /tmp/p.txt', 'git status > /tmp/s.txt; git rm -r .setup', 'echo x > /tmp/bin/git; git rm -n -r .setup',
     'git status > "$X"; git rm -n -r .setup', "git status > $'/tmp/bin/git\\0.txt'; git rm -n -r .setup", 'git status > .setup/memory-sync.sh; git rm -n -r .setup',
+    // #1914: a real group beside a `${NAME}`, a target held in a variable, an expansion that is not plain, no -n, an unquoted name
+    '{ git status; git rm -n -r .setup "docs/${F}"; } > /tmp/p.txt', 'git status > "/tmp/${F}.txt"; git rm -n -r .setup', 'git status > /tmp/s.txt; git rm -n -r .setup "docs/${F:-x}"',
+    'git status > /tmp/s.txt; git rm -r .setup "docs/${F}"', 'git status > /tmp/s.txt; git rm -n -r .setup ${F}',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // a pager the session already exports does not page `git rm` / `git mv` without -p
   assert.equal(bash('git rm -n -r .setup', { ...fake, env: { PAGER: 'sh', GIT_PAGER: 'delta' } }), 'allow');

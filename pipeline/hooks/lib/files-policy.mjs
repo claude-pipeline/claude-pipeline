@@ -3039,17 +3039,15 @@ function quoteSpans(s) {
   }
   return spans;
 }
-// #1810: a command that surely switches dot matching OFF is no mention of the option, so it is blanked before the line is searched for one. Only a whole, literal simple command: at the line's start or after `;`, `&`
-// or a newline (none escaped or part of a redirect), ending at one of those or at the end of the line, outside quotes (and never on a line with a heredoc). Every other mention still counts as on: no order or scope is read.
-const DOT_OFF = /(^|(?<![\\<>])[;&\n])[ \t]*(?:shopt[ \t]+-u[ \t]+dotglob|unsetopt[ \t]+(?:glob_?dots|dotglob)|setopt[ \t]+no_?glob_?dots)(?=[ \t]*(?:[;&\n]|$))/g;
+// #1810 #1917: only a switch-off that surely ran, in this shell, before anything else on the line is no mention of the option: it is stepped over from the start of the text, as is a `cd` to a plain word ended by `;`
+// or a newline (after `&&` the rest might not run). One ended by `&&` does not count when a single `&` may put its list in the background (a subshell). Every other mention still counts as on.
+// zsh's option names are read in any case with any underscores, `dotglob` as `globdots` (#1874 #1899); bash's `shopt` name is not.
+const DOT_OFF = /[ \t\n]*(?:cd[ \t]+[\w./~][\w./~-]*[ \t]*[;\n]|(?:shopt[ \t]+-u[ \t]+dotglob|(?:unsetopt[ \t]+|setopt[ \t]+[nN]_*[oO]_*)(?:[gG]_*[lL]_*[oO]_*[bB]_*[dD]_*[oO]_*[tT]_*[sS]|[dD]_*[oO]_*[tT]_*[gG]_*[lL]_*[oO]_*[bB]))[ \t]*(?:;|\n|&&|$))/y;
 function withoutDotOff(raw) {
-  const spans = raw.includes('<<') ? null : quoteSpans(raw);
-  if (!spans) return raw;
-  let k = 0; // (the matches and the spans are both in order: one pass over each)
-  return raw.replace(DOT_OFF, (all, sep, at) => {
-    while (k < spans.length && spans[k][1] < at) k++;
-    return k < spans.length && spans[k][0] < at ? all : sep;
-  });
+  const backgrounds = /(?<![&<>])&(?![&>])/.test(raw); // (a quoted `&` counts too: that only refuses)
+  let from = 0;
+  for (DOT_OFF.lastIndex = 0; DOT_OFF.test(raw) && !(backgrounds && raw.startsWith('&&', DOT_OFF.lastIndex - 2));) from = DOT_OFF.lastIndex;
+  return raw.slice(from);
 }
 function maskQuotedLet(raw, cmds, ctx) {
   if (raw.search(QUOTED_WORD) < 0 || /<<|[<>]\(/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
@@ -9345,7 +9343,8 @@ function evaluateBashForFilesFrame(command, opts) {
     if (!/^(?:\/(?:usr\/|usr\/local\/|opt\/homebrew\/)?bin\/)?git(?:\.exe)?$/.test(c.argv[0])) return false;
     // #1766 R1-F1: a preview prints runnable `rm '…'` lines: not sure unless every other command is a non-writer or read-only (`source` / `.` run what they read) and no stdout on the line goes to a file
     // #1786: ... except an earlier command's, into a data file, on a line with no group, loop or function, whose redirect would take the preview too
-    const flat = !/[(){}`]|\$['"]|\b(?:exec|eval|coproc|function|do|then|case)\b/.test(raw.replace(/\\\n/g, ''));
+    // #1914: the braces of a plain `${NAME}` (the same as `$NAME`) are no group
+    const flat = !/[(){}`]|\$['"]|\b(?:exec|eval|coproc|function|do|then|case)\b/.test(raw.replace(/\\\n/g, '').replace(/\$\{[A-Za-z_]\w*\}/g, ''));
     const at = cmds.indexOf(c);
     const keepsData = (x, i) => flat && i < at && !['', 'source', '.', 'exec'].includes(baseOf(x.argv[0] ?? '')) && x.redirects.filter(stdoutToFile).every((r) => ['>', '>>', '>|'].includes(r.op) && DATA_FILE.test(r.target));
     if (!cmds.every((x, i) => (!(x.redirects ?? []).some(stdoutToFile) || keepsData(x, i)) && (x === c || !x.argv.length || isReadOnly(x, ctx) || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0])))))) return false;
