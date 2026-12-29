@@ -8965,8 +8965,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // R1-B1 (#1660): the second look (quotes stripped) is skipped when the parse is complete and EVERY command is a no-evaluator (the same test maskQuotedLet applies): `rg -w 'let' "$HOME/…"` gives the mask up on the `$`, but no command can run the word, so it is data. eval / bash -c / a quoted `let` command word are never no-evaluators, so they keep the look.
   // R2-B1: the `<<` / `<(` / `>(` test looks only OUTSIDE quoted spans (`rg -F -e 'let' -e '<<' DIR` searches for the literal text, quoteSpans); an unpaired quote (quoteSpans null) keeps the gate off, so it fails closed.
   // R3-B1: a raw line with no such marker at all never runs the scan (#1672: quoteSpans is escape-aware now, so `rg -F -e 'let' -e \" DIR` pairs up; the shortcut stays, it saves the scan and an ANSI-C `$'` null can never switch the gate off for a line with no marker).
-  const quotedSpans = /<<|[<>]\(/.test(raw) ? quoteSpans(raw) : [];
-  const outsideQuotes = quotedSpans && quotedSpans.reduceRight((s, [a, b]) => s.slice(0, a) + ' ' + s.slice(b + 1), raw);
+  const outsideQuotes = /<<|[<>]\(/.test(raw) ? blankQuoted(raw) : raw; // (#1769: one pass, whatever the number of quoted spans)
   const fullyParsed = outsideQuotes != null && !/<<|[<>]\(/.test(outsideQuotes) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0;
   const noEvaluators = fullyParsed && cmds.every((c) => evaluatesNoText(c, ctx));
   // #1669: on a fully parsed line with no heredoc / process substitution outside quotes the second look reads each command that can evaluate its words on its OWN text (c.raw, with the node -e program rewrite of arithView), not the whole line: `rg -w 'let' DIR || true` and `… | awk -F: '{print $1}'` hold the prose word only in a no-evaluator's text.
