@@ -8,7 +8,7 @@ when_to_use: Onboarding any git repo (any stack) to the autonomous pipeline, re-
 
 `P` = `node ~/.claude/pipeline/bin/pipeline.mjs`. Templates live in
 `~/.claude/pipeline/templates/`. The onboarding PR touches pipeline files, so it is a hard-stop
-by definition: it ends `needs-human` and the owner merges it. Never push to `main`.
+by definition: only the owner decides its merge ("Also", at the end). Never push to `main`.
 
 ## a. Audit (changes nothing in the repo yet)
 
@@ -65,13 +65,18 @@ Use implementer subagents for the file work; give each the exact template path +
 
 ### c. `.claude/pipeline.yml`
 
-From `templates/pipeline.yml`: verify commands and `verify.expected_steps` (the step names of
+From `templates/pipeline.yml`: `owner_approval: chat` (the owner's choice: no approval labels; hard-stop and test-integrity items wait
+for the owner's "merge" in chat. The template's default is `label`, where the owner adds `human-approved` / `test-change-approved` in
+GitHub instead: use it only when the owner asks for labels); verify commands and `verify.expected_steps` (the step names of
 `STEPS` in order, so final-gate holds the report to YOUR list, not the one the report declares), and
 `verify.skippable_steps` only if a step may be skipped by a `skipIf` in `verify.mjs` (the owner's list: final-gate refuses any other skipped step);
 `merge.command` (must contain `{pr}` and
 `{sha}`; reuse an existing merge gate if the repo has one, with flags that refuse branch
 updates and pin the head); `ci.required_checks` (your CI job names; `Test integrity` and `Hard-stop scan` are required on top of
-them unless you set `ci.guard_checks: false`, only for a repo that does not run `pipeline-guards.yml`) and
+them unless you set `ci.guard_checks: false`, only for a repo that does not run `pipeline-guards.yml`. The template
+lists those two by name: take them out of the list in the ONBOARDING PR. Their workflow runs from the base branch, which does not have it
+yet, so they never report on that PR, and `P merge --owner-go` refuses a listed check that is missing. Branch protection (step d) requires
+them anyway; if the plan cannot protect the branch, list them again in the next PR) and
 `ci.approvers` (GitHub logins whose approval labels count: REQUIRED when the repo is owned by an
 organization, otherwise every approval fails closed with `org-repo-needs-ci.approvers`; ask the owner for
 the logins); preview (environment name in GitHub
@@ -81,7 +86,7 @@ posts the production smoke result on the merged PR); `smoke_checks` (GET-only, u
 `patterns` / `auth_calls` (project extras on top of the universal list); `hard_stops.disable_rules: [R6-sensitive]` only when
 sensitive-data words are routine for the domain (an HR/payroll/medical app; nothing else can be switched off — ask the owner
 first); `hard_stops.report_only_rules` / `report_only_paths` downgrade non-database rules to report-only (listed, never blocking, no
-`human-approved` needed; allowed: `R1-data-write` (app `.from().delete/upsert`), `R2-auth`, `R2-auth-removed`, `R3-secrets`, `R4-config`
+owner approval needed; allowed: `R1-data-write` (app `.from().delete/upsert`), `R2-auth`, `R2-auth-removed`, `R3-secrets`, `R4-config`
 (CLAUDE.md / AGENTS.md, markdown under `.github`, local git hooks, a new plain package.json script), `R5-major-dep`, `R6-sensitive`,
 `P-pattern`; database rules, raw destructive SQL and `R4-pipeline` (the guard core) always block) — ask the owner which; review settings.
 Validate: `P config` (it prints `warnings`: read them, e.g. a missing guard context).
@@ -146,8 +151,8 @@ A repo that turns the queue on AND has a custom `merge.command` (it runs the PR 
 ### f. CODEOWNERS
 
 `templates/CODEOWNERS` → `.github/CODEOWNERS`. Replace `{{OWNER}}` with the repo owner's handle
-(`@login`) and the `{{HARD_STOP_LINES}}` line with one line per project hard-stop path (same owner). (With a single GitHub identity this documents ownership; approval happens via the
-`human-approved` label.)
+(`@login`) and the `{{HARD_STOP_LINES}}` line with one line per project hard-stop path (same owner). (With a single GitHub identity this documents ownership; approval is the owner's
+"merge" in chat, or the `human-approved` label with `owner_approval: label`.)
 
 ### g. `.claude/settings.json`
 
@@ -161,7 +166,7 @@ that runs `stop-verify` (an older onboarding), remove that entry: vendor deletes
 
 Insert `templates/CLAUDE-block.md` (all work through `review` unless the user opts out; never push
 to main; never claim done without verify evidence; agents never apply migrations or touch
-production data; hard-stop PRs wait for the owner's `human-approved`). Respect any structure
+production data; hard-stop PRs wait for the owner's approval, as `owner_approval` says). Respect any structure
 checker the repo has for CLAUDE.md.
 
 ### Also
@@ -170,8 +175,15 @@ checker the repo has for CLAUDE.md.
   must be ignored or the agent worktrees show up as untracked files). Create `docs/agent-log.md` from the template.
 - `P labels ensure`.
 - Commit in logical steps, push `agent/pipeline-setup`, open the PR with the audit summary,
-  verify evidence, and the protection command; label `needs-human`; `P comment --pr N --kind needs-human
-  --reason "Onboarding PR: it adds pipeline files, a hard-stop by definition. Review, add human-approved, merge."`
-  (`--reason` is required). Tell the owner: review, add `human-approved`, merge; then ask Claude to "apply
+  verify evidence, and the protection command.
+- **Merging the onboarding PR with `owner_approval: chat`:** no `needs-human` label. When its CI is green, run
+  `P merge --pr N --dry-run --owner-go` from the setup worktree (it reads the PR's own `pipeline.yml`, so a base branch without one is
+  fine), tell the owner to review the PR and say "merge", and end the reply with the `ownerStep.closing` lines it prints. After their
+  "merge": `P merge --pr N --owner-go`.
+- **With `owner_approval: label`:** `P merge` refuses this PR (its hard-stops block, and the base branch has no guard workflow yet to
+  record a label), so the owner merges it by hand in GitHub: label `needs-human`; `P comment --pr N --kind needs-human
+  --reason "Onboarding PR: it adds pipeline files, a hard-stop by definition. Review it and merge it in GitHub."`
+  (`--reason` is required).
+- Either way, after the merge the owner asks Claude to "apply
   pipeline branch protection" (needs a session started with `PIPELINE_ADMIN=1`).
 - After protection is applied: `P preflight` must report `enforcement.mode: "github"`.

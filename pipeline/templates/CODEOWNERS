@@ -1,6 +1,6 @@
-# Hard-stop paths: changes here never auto-merge. The pipeline labels such PRs needs-human and
-# the owner approves by adding the `human-approved` label (single GitHub identity, so this file
-# documents ownership rather than enforcing reviews).
+# Hard-stop paths: changes here never auto-merge. The owner approves such a PR by saying "merge" in chat
+# (owner_approval: chat in .claude/pipeline.yml) or by adding the `human-approved` label (owner_approval: label).
+# Single GitHub identity, so this file documents ownership rather than enforcing reviews.
 # pipeline-setup fills the two placeholders: {{OWNER}} = the repo owner's handle (e.g. @your-login), and the
 # {{HARD_STOP_LINES}} line below is replaced by one line per project hard-stop path:  /supabase/migrations/  @your-login
 # {{HARD_STOP_LINES}}

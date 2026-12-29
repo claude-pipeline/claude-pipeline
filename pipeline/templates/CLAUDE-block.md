@@ -6,13 +6,15 @@
   (`PIPELINE_OFF=1 claude`, or says "don't use the pipeline").
 - **Never push to `main`** and never force-push. Merges happen only when the owner says "merge"
   (the pipeline's merge command), never by the agent.
-- **Never claim something is done without `verify` evidence**: the verify report table, the new
-  tests that cover the change, and screenshots for UI changes.
+- **Never claim something is done without `verify` evidence**: the verify report table, the
+  tests the `verify` test rules call for, and screenshots for UI changes.
 - **Agents never apply database migrations to production, never use production data, keys or
   URLs, and never run prod-writing scripts.** Migrations ship as files in a PR; the owner applies
   them after approval.
 - **Hard-stop PRs** (migrations, auth/RLS/permissions, secrets/env, pipeline files, major
   dependency upgrades, sensitive personal data, and the project extras in
-  `.claude/pipeline.yml`) end as `needs-human`. Only the owner adds `human-approved`.
+  `.claude/pipeline.yml`) wait for the owner: with `owner_approval: chat` in that file they merge only
+  after the owner says "merge"; with `label` they end as `needs-human` and only the owner adds
+  `human-approved`.
 - Synthetic test data only.
 <!-- claude-pipeline:end -->
