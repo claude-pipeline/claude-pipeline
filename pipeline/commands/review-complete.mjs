@@ -20,10 +20,10 @@ import { routeConfigFor } from '../lib/review-round.mjs';
 import { isSubstituteRound, loadState, lowerCapTo } from '../lib/state.mjs';
 import { readReviewGate } from '../lib/model-floor.mjs';
 import { noteReviewed } from '../lib/codex-usage.mjs';
-import { fableBypassNote, fableBypassRounds, isAnchorRound, isOpusRound, reviewEligibilityProblems, reviewValidFor, roundOutcome, rulingsDigest, rulingsRowDigest, staleFableReason, staleFableRounds, substituteDigest, substituteRefusal, substituteSummary } from '../lib/triage.mjs';
+import { fableBypassNote, fableBypassRounds, isAnchorRound, isOpusRound, reviewEligibilityProblems, reviewValidFor, roundOutcome, rulingsDigest, rulingsRowDigest, rulingsStandOnStamps, staleFableReason, staleFableRounds, substituteDigest, substituteRefusal, substituteSummary } from '../lib/triage.mjs';
 import { verifyOwnerGrants } from '../lib/owner-grants.mjs';
 import { docsExemptFrom } from '../lib/docs-exempt.mjs';
-import { REVIEW_COMPLETE_MARKER } from '../lib/review-marker.mjs';
+import { REVIEW_COMPLETE_MARKER, parseReviewRecord } from '../lib/review-marker.mjs';
 import { closingKeywordProblem, multiIssueClosingLines } from '../lib/closing-keywords.mjs';
 import { currentContentHash, refreshBaseRef, reviewBaseRef, withReviewLock } from '../lib/review-context.mjs';
 import { publishTriage, readPublished, reviewContentHash } from '../lib/review-publish.mjs';
@@ -43,7 +43,7 @@ export const meta = {
     `  the comment starts with the line ${'`<!-- claude-pipeline:review-complete v1 -->`'} and carries the JSON {contentHash, base, head, rounds, codexModel, modelProofDigest, stateHash}`,
     '  (base = the merge base the content hash is measured from; modelProofDigest = sha256 of the Fable model proofs, null when no Fable pass ran; stateHash = the hash of the review state the marker',
     '  was issued for: the owner-go review-complete check refuses a state republished after the marker, and a marker from before the field, until `review-complete` is run again);',
-    '  an identical latest comment of ours is reused, not posted again; exit 3 when GitHub is unavailable or the label is still on the PR after removal',
+    '  an identical latest comment of ours is reused, not posted again (on a restored redacted copy, one that differs only in rulingsDigest while rulingsRowDigest is equal counts as identical, and `review` reports that comment\'s record); exit 3 when GitHub is unavailable or the label is still on the PR after removal',
     '  a round past review.max_rounds must carry the owner\'s extra-round grant (codex-review records it), re-proved here against the owner\'s record and its marker on THIS machine (the',
     '  same check as the final gate\'s review check): exit 1 {ok:false, reason: "round n: owner grant cannot be verified on this machine ..."} otherwise',
     '  a proven Fable round recorded with a Fable older than MIN_FABLE (or the lower hold of model-floor reset --hold) that no later whole-PR pass at or above it replaced is refused: exit 1 {ok:false, error:fable-refresh, reason, staleFableRounds:[{round, models}]},',
@@ -325,8 +325,19 @@ export const run = guarded(async (argv, ctx) => {
         .filter((c) => typeof c.body === 'string' && c.body.startsWith(REVIEW_COMPLETE_MARKER))
         .sort((a, b) => Number(a.id) - Number(b.id))
         .at(-1);
-      const reused = latest !== undefined && latest.user?.login === me && latest.body.trim() === body.trim()
+      const ours = latest !== undefined && latest.user?.login === me
         && String(latest.updated_at ?? '') === String(latest.created_at ?? '');
+      let marked = record; // the record of the comment that stands for this review
+      let reused = ours && latest.body.trim() === body.trim();
+      // A restored REDACTED copy computes rulingsDigest from its stand-in rows, so a marker of the full checkout over the same rows (rulingsRowDigest) and otherwise the same record stands:
+      // a newer one would be refused there (#1535). A full state never takes this path.
+      if (ours && !reused && rulingsStandOnStamps(state)) {
+        const old = parseReviewRecord(latest.body);
+        if (old?.rulingsRowDigest !== undefined && old.rulingsRowDigest === record.rulingsRowDigest) {
+          const same = { ...record, rulingsDigest: old.rulingsDigest };
+          if (latest.body.trim() === reviewCompleteBody(same, docsExempt, fableNote).trim()) { reused = true; marked = same; }
+        }
+      }
       const comment = reused ? { id: latest.id, url: latest.html_url ?? null } : gh.createComment(pr, body);
 
       gh.removeLabels(pr, [AWAITING_REVIEW], { retry: true });
@@ -353,7 +364,7 @@ export const run = guarded(async (argv, ctx) => {
       return {
         exitCode: EXIT.OK,
         output: {
-          ok: true, ...(reused ? { reused: true } : { posted: true }), comment, review: record, removed: true, recheck,
+          ok: true, ...(reused ? { reused: true } : { posted: true }), comment, review: marked, removed: true, recheck,
           ...(docsExempt ? { docsExempt: { files: docsExempt.files, reviewedHead: docsExempt.reviewedHead } } : {}),
           ...(fableNote ? { fableBypass: { note: fableNote, rounds: bypass } } : {}),
           ...(recheckError ? { recheckError } : {}), ...(warnings.length > 0 ? { warnings } : {}), pr, currentContentHash: hash,
