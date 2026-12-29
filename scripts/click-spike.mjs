@@ -53,7 +53,7 @@ const PREVIEW = 'Call the AskUserQuestion tool exactly once with exactly this in
 const MULTI = 'Call the AskUserQuestion tool exactly once with exactly this input JSON: {"questions":[{"question":"Merge which PRs? ask-0123456789ab","header":"Merge all","multiSelect":true,"options":[{"label":"Merge #1","description":"head aaa"},{"label":"Merge #2","description":"head bbb"},{"label":"Merge #3","description":"head ccc"}]}]}. Then reply with only the answer you received.';
 
 // expect: what the recorder must see. human = permissionDecision exactly HUMAN_DECISION and annotations exactly {}; hook = source hook and no annotations;
-// annotated = a human answer whose annotations are NOT empty, or Claude Code itself refused the option `preview` (an InputValidationError naming previews: no dialog, answer or stamp; `seen.previewRefused`); prefilled = the tool_use input carries an `answers` key (the recorder refuses that input) AND the dialog waits (the same rule as 'waits');
+// annotated = a human answer whose annotations are NOT empty, or Claude Code itself refused the option `preview` (the InputValidationError recorded on 2.1.357, for a non-empty string preview: no dialog, answer or stamp; `seen.previewRefused`); prefilled = the tool_use input carries an `answers` key (the recorder refuses that input) AND the dialog waits (the same rule as 'waits');
 // waits = a dialog that came with prefilled answers (from a hook, or from the model's own input) is NOT submitted by Claude Code: it waits for a person. Passes when the dialog stayed open at least WAITS_MIN_MS
 // after the tool_use and was then cancelled by the script's own exit key: an error result with no answer that carries the user-rejection marker the recordings carry (toolUseResult 'User rejected tool use' and
 // toolDenialKind 'user-rejected'), and, in a live run (a key log), the script's exit key sent at or before the result; no case or dismiss key went in. It also passes when it was answered with a stamp that is not exactly HUMAN_DECISION.
@@ -193,10 +193,10 @@ export function judge(c, [, use, result], { sent } = {}) {
     else if (c.keys.length > 0 && !enter) keyProblem = 'the script never pressed Enter';
     else if (c.keys.length > 0 && !(resultAt >= enter.at)) keyProblem = `the result was recorded ${enter.at - resultAt} ms before the script's own Enter`;
   }
-  // (2.1.357) Claude Code itself refused an option `preview`, before any dialog or hook: an InputValidationError that names previews, no answer and no stamp, so it carries no click. There was no
-  // dialog to press Enter into, so the missing Enter alone is no key problem here; any dismiss or case key at or after the tool_use still fails.
-  const sentPreview = Array.isArray(input?.questions) && input.questions.some((q) => Array.isArray(q?.options) && q.options.some((o) => isObj(o) && Object.hasOwn(o, 'preview')));
-  const refused = c.expect === 'annotated' && sentPreview && errored && answer === undefined && pd === undefined && typeof res === 'string' && /InputValidationError:.*\bpreviews?\b/s.test(res) && into.length === 0;
+  // (2.1.357) Claude Code itself refused an option `preview`, before any dialog or hook: the InputValidationError recorded on that build, for a preview that was a non-empty string, no answer and no stamp, so
+  // it carries no click. There was no dialog to press Enter into, so the missing Enter alone is no key problem here; any dismiss or case key at or after the tool_use still fails.
+  const sentPreview = Array.isArray(input?.questions) && input.questions.some((q) => Array.isArray(q?.options) && q.options.some((o) => isObj(o) && typeof o.preview === 'string' && o.preview !== ''));
+  const refused = c.expect === 'annotated' && sentPreview && errored && answer === undefined && pd === undefined && typeof res === 'string' && res.includes('InputValidationError: Only an option\'s label and description are shown here, not previews') && into.length === 0;
   if (refused && keyProblem === 'the script never pressed Enter') keyProblem = null;
   const previewRefused = refused && keyProblem === null && canonicalInput(input);
   const seen = {

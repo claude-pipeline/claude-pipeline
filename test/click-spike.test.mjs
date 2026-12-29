@@ -208,6 +208,13 @@ test('a build that refuses an option preview itself passes the preview case; any
   const plain = structuredClone(refusal(NAMED));
   for (const o of plain[1].message.content.find((b) => b.type === 'tool_use').input.questions[0].options) delete o.preview;
   assert.equal(judge(c, plain, { sent }).ok, false, 'no option carried a preview');
+  // a preview value that was never valid says nothing about whether the build takes a valid one
+  const nulled = structuredClone(refusal('InputValidationError: preview must be a string'));
+  for (const o of nulled[1].message.content.find((b) => b.type === 'tool_use').input.questions[0].options) o.preview = null;
+  assert.equal(judge(c, nulled, { sent }).ok, false, 'preview: null with a type error');
+  nulled[2] = refusal(NAMED)[2];
+  assert.equal(judge(c, nulled, { sent }).ok, false, 'preview: null is not a preview, whatever the error says');
+  assert.equal(judge(c, refusal('InputValidationError: preview is longer than 2000 characters'), { sent }).ok, false, 'a preview-length error');
   const cancelled = refusal(NAMED);
   Object.assign(cancelled[2], { toolUseResult: 'User rejected tool use', toolDenialKind: 'user-rejected' });
   assert.equal(judge(c, cancelled, { sent }).ok, false, 'a cancel');
