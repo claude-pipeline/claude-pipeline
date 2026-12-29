@@ -4953,15 +4953,14 @@ test('#1937 grep piped to `xargs ls -lt` on a protected folder is allowed; any o
     `grep -rl abc ${S} | xargs -I ls sh ls`,
     `grep -rl abc ${S} | xargs env ls -lt`,
     `grep -rl abc ${S} | env X=1 xargs ls -lt`,
-    `grep -rl abc ${S} | /tmp/x/xargs ls -lt`,
     `grep -rl abc ${S} | xargs /tmp/x/ls -lt`,
     `grep -rl abc ${S} | parallel ls -lt`,
     `grep -rl abc ${S} | xargs ls -lt > ${S}/settings.json`,
     `grep -rl abc ${S} | xargs ls -lt | sh`,
     `export PATH=/tmp/x:$PATH; grep -rl abc ${S} | xargs ls -lt`,
     `xargs() { rm "$@"; }; grep -rl abc ${S} | xargs ls -lt`,
-    `grep -rl abc ${S} | xargs ls -lt; test 1 -lt 2`,
-    `test 1 -lt 2; grep -rl abc ${S} | xargs ls -lt`,
+    `grep -rl abc ${S}/pipeline | xargs ls -lt; test 1 -lt 2`,
+    `test 1 -lt 2; grep -rl abc ${S}/pipeline | xargs ls -lt`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 

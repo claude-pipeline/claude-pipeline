@@ -3444,6 +3444,7 @@ const NPM_CACHE_CHILDREN = ['_logs', '_cacache', '_npx', '_tuf', '_update-notifi
 // (#618: a quote opens a word too: `env -S 'xargs rm'`, `rg --pre 'xargs rm'`, `git -c core.pager='xargs rm'` hand the quoted text to a shell)
 const LOG_WRAPPERS = new Set(['script', 'time', 'screen']); // (#902 R4-8: the wrappers whose own file the hooks-mention rule counts as a write)
 const FAN_OUT_RE = /(?:^|[\s;&|(`'"])(?:xargs|parallel)(?=\s|$)/;
+const XARGS_LS = /^\s*xargs\s+ls(?:\s+-[A-Za-z0-9]+)*(?:\s+2>\s*\/dev\/null)?\s*$/; // (#1937: see listsGrepMatches)
 
 // #610 #617 #624: the ONLY quoted operands removed from a command's text before FAN_OUT_RE looks at it: values of options that are data, named exactly (a closed list), never a general "data head".
 // A value is removed only when it has no `$`, backtick, backslash or quote character, its quoted needle (`-e 'v'`, `--grep="v"` ...) occurs EXACTLY ONCE in the command text and stands between blanks;
@@ -9714,7 +9715,11 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   const runsText = (c) => !knownNonRunner(c) || runsInlineCode(c, ctx) || WRAPPER_CMDS.has(rawHead(c)) || runWords(c).some((w) => WRAPPER_CMDS.has(baseOf(w))) || rawHead(c) !== baseOf(c.argv[0] ?? '') || runWords(c).some((w) => SHELL_NAMES.has(baseOf(w))) || runWords(c).some((w) => INTERPRETERS.test(baseOf(w)) && !INLINE_RUNNERS.test(baseOf(w))) || (baseOf(c.argv[0] ?? '') === 'find' && c.argv.some((w) => /^-(?:exec|execdir|ok|okdir)$/.test(w)));
   const fansOut = (c) => FAN_OUT_RE.test(runsText(c) ? withoutDataOperands(c, trustedCall(c)) : (withoutLiteralText(c.raw, { dqData: true }) ?? c.raw));
-  if (cmds.some((c) => fansOut(c) || (SHELL_NAMES.has(baseOf(c.argv[0] ?? '')) && !isReadOnly(c, ctx)))) return deny('the command refers to a protected pipeline file and hands work to xargs or a shell, which could modify it');
+  // (#1937: one fan-out stage is let through, `grep … | xargs ls -lt` (the matches, newest first): a plain `xargs ls` with flag words (and `2>/dev/null`), the command before it a grep, on a line where every command only
+  // reads and no name is redefined. Any other program, xargs option, wrapper or path keeps the refusal; so does `find … | xargs ls`, which #1505 pins.)
+  const listsGrepMatches = (c, k) => XARGS_LS.test(c.raw) && c.argv[0] === 'ls' && baseOf(cmds[k - 1]?.argv[0] ?? '') === 'grep'
+    && cmds.redef !== true && !(cmds.fns?.size > 0) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.every((x) => isReadOnly(x, ctx));
+  if (cmds.some((c, k) => (fansOut(c) && !listsGrepMatches(c, k)) || (SHELL_NAMES.has(baseOf(c.argv[0] ?? '')) && !isReadOnly(c, ctx)))) return deny('the command refers to a protected pipeline file and hands work to xargs or a shell, which could modify it');
 
   const pool = unaccounted ? cmds.filter((c) => c.argv.length) : mentioning;
   const harmless = assignmentOnlyHarmless(cmds, ctx, ctx.frames.indexOf(frame) === 0);
