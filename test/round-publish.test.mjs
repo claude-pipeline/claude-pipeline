@@ -11,8 +11,8 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { publishSteps } from '../pipeline/commands/round.mjs';
 import { decodeFromComment, requiredStateVersion } from '../pipeline/lib/state.mjs';
 import { reviewContentHash, sameAsPublished } from '../pipeline/lib/review-publish.mjs';
-import { canonicalJson, decisionsDiff, redactItem, redactRound, sha256, stateExtends } from '../pipeline/lib/review-context.mjs';
-import { SCOPE_CONTRADICTED_REASON, needsHumanCause, ownerRulingRefusal, rulingsInventory } from '../pipeline/lib/triage.mjs';
+import { canonicalJson, comparableRounds, decisionsDiff, redactItem, redactRound, sha256, stateExtends } from '../pipeline/lib/review-context.mjs';
+import { SCOPE_CONTRADICTED_REASON, needsHumanCause, ownerRulingRefusal, rulingsInventory, shownText } from '../pipeline/lib/triage.mjs';
 import { triageComment } from '../pipeline/lib/render.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
 import { reviewCompletionCheck } from '../pipeline/lib/finalgate.mjs';
@@ -248,7 +248,7 @@ test('publish: a hand-edited state that claims a redacted copy\'s hashes does no
   const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
   assertExit(r, 0, r.stdout + r.stderr);
   assert.equal(r.json.action, 'updated', 'three self-declared fields do not make other rounds equal');
-  assert.equal(decoded.version, 16, 'a redacted marker needs a reader that knows it');
+  assert.equal(decoded.version, 19, 'a redacted marker needs a reader that knows it');
 });
 
 test('redaction: the codes the rules read survive (final.evidence test, the legacy test-confirmed reason, secondReview.evidence, the scope reason); free text does not (#1424)', () => {
@@ -260,7 +260,7 @@ test('redaction: the codes the rules read survive (final.evidence test, the lega
     assert.ok(!JSON.stringify(copy).includes(PLANTED));
     assert.notEqual(ownerRulingRefusal(copy, 'R1-B1', 1, 'FOLLOW-UP'), null, 'a restored copy still refuses the owner deferral of a test-confirmed ACCEPT');
   }
-  assert.equal(cached.test.evidence, '(left out)');
+  assert.equal(shownText(cached.test.evidence), '(left out)');
   const scope = redactItem(item({ by: 'arbiter', decision: 'FOLLOW-UP', needsHuman: true, reason: SCOPE_CONTRADICTED_REASON }));
   assert.equal(scope.final.scopeContradicted, true);
   const model = redactItem(item({ by: 'arbiter', reason: 'r' }, { secondReview: { by: 'substitute-opus', evidence: 'model', codexModelRefused: 'gpt-x', reason: `why ${PLANTED}` } }));
@@ -458,11 +458,16 @@ test('review-complete: a rerun on a restored redacted copy reuses the full check
   await passes('full copy over a restored copy\'s marker');
 });
 
+// The same value as a pipeline from before fingerprints published it.
+const plain = (v) => JSON.parse(JSON.stringify(v).replace(/\(left out #[a-p]{16}\)/g, '(left out)'));
+
 test('compare: the stand-in view applies only to published rounds that are themselves redacted (a round published in full keeps its text) (#1424)', () => {
   const round = (n, reason) => ({ n, toHead: String(n).repeat(40), contentHashAtToHead: String(n).repeat(64), items: [{ id: `R${n}-S1`, title: 't', final: { decision: 'ACCEPT', by: 'arbiter', needsHuman: false, reason } }] });
   const published = { redacted: true, rounds: [redactRound(round(1, 'old text')), round(2, 'newer text')] };
-  assert.equal(stateExtends({ rounds: [round(1, 'any text'), round(2, 'newer text')] }, published), true, 'the redacted round compares without text, the full one with it');
-  assert.equal(stateExtends({ rounds: [round(1, 'any text'), round(2, 'an older reason')] }, published), false, 'a stale reason of a full round is a real conflict');
+  assert.equal(stateExtends({ rounds: [round(1, 'old text'), round(2, 'newer text')] }, published), true, 'the hidden text is the same');
+  assert.equal(stateExtends({ rounds: [round(1, 'any text'), round(2, 'newer text')] }, published), false, 'another hidden text is a real conflict (#1459)');
+  assert.equal(stateExtends({ rounds: [round(1, 'any text'), round(2, 'newer text')] }, plain(published)), true, 'a plain stand-in (published before fingerprints) says nothing about the text');
+  for (const p of [published, plain(published)]) assert.equal(stateExtends({ rounds: [round(1, 'old text'), round(2, 'an older reason')] }, p), false, 'a stale reason of a full round is a real conflict');
 });
 
 test('compare: a redacted copy published before the ruling stamp existed still compares as the same decisions against a full local round (#1458)', () => {
@@ -488,7 +493,7 @@ test('redaction: a legacy malfunction reason (no cause yet) keeps its cause, als
   const final = { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, reason: 'invalid judge output' };
   assert.equal(needsHumanCause({ final }), 'invalid-judge');
   const copy = redactItem({ id: 'R1-S1', final });
-  assert.equal(copy.final.reason, '(left out)');
+  assert.equal(shownText(copy.final.reason), '(left out)');
   assert.equal(needsHumanCause(copy), 'invalid-judge');
   const ruled = redactItem({ id: 'R1-S2', final: { decision: 'ACCEPT', by: 'claude', needsHuman: false, reason: 'ok', claude: { overruled: { ...final } } } });
   assert.equal(ruled.final.claude.overruled.cause, 'invalid-judge', 'the overruled final keeps it too');
@@ -530,12 +535,13 @@ test('publish: a refused file path at round level is left out by the second fall
   const copy = published(w);
   assert.ok(!w.fake.comments()[0].body.includes(PLANTED) && !JSON.stringify(copy).includes(PLANTED));
   const [round] = copy.rounds;
+  const seen = plain(round);
   assert.equal(round.pathsOmitted, true);
-  assert.deepEqual(round.fableReasons, ['high risk', 'sensitive path: (left out)', 'default branch range: base config: sensitive path: (left out)']);
-  assert.deepEqual(round.blocks, [{ path: '(left out)', block: 1, droppedTheirs: 2 }]);
-  assert.deepEqual([round.conflicted, round.records[0].stages[1].oid, round.records[0].heads], [['(left out)'], 'a'.repeat(40), [{ path: '(left out)', absent: true }]]);
+  assert.deepEqual(seen.fableReasons, ['high risk', 'sensitive path: (left out)', 'default branch range: base config: sensitive path: (left out)']);
+  assert.deepEqual(seen.blocks, [{ path: '(left out)', block: 1, droppedTheirs: 2 }]);
+  assert.deepEqual([seen.conflicted, seen.records[0].stages[1].oid, seen.records[0].heads], [['(left out)'], 'a'.repeat(40), [{ path: '(left out)', absent: true }]]);
   assert.deepEqual(redactRound(round, { omitPaths: true }), round, 'idempotent');
-  assert.equal(canonicalJson(viewOfPublishedRound(copy, round)(w.state().rounds[0])), canonicalJson(round), 'the comparison state uses');
+  assert.equal(...comparableRounds(w.state().rounds[0], round).map(canonicalJson), 'the comparison state uses');
   assert.equal(triage(w).json.action, 'unchanged');
   const shown = w.cli(['state', 'show', '--pr', '7']);
   assert.equal(shown.json.source, 'local', shown.stdout + shown.stderr);
@@ -735,7 +741,6 @@ test('state show: a full copy that differs only in a hidden text no decision com
 test('publish: a review published with plain stand-ins stays local for the full and the restored copy, both publish, and a changed one is still refused', (t) => {
   // Catches: copies published before fingerprints quarantined or locked out after the update, or two plain publications taken for the same review.
   const { w, a } = redactedPublication(t);
-  const plain = (s) => JSON.parse(JSON.stringify(s).replace(/\(left out #[a-p]{16}\)/g, '(left out)'));
   const old = plain(published(w));
   old.redactedHash = sha256(canonicalJson(old.rounds));
   const post = (state) => {

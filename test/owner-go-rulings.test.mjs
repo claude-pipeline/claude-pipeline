@@ -366,8 +366,10 @@ test('review-complete (owner-go site): a proven Opus round with no earlier Fable
 
 // #1458: a fresh checkout restores the REDACTED copy of the review (the outbound scan refused the findings' text). Its rows are stand-ins, so only the row digest review-complete records beside
 // rulingsDigest can show the marker covers it. Catches: the owner's merge refused on such a checkout although nothing changed; and, the other way, a full state passing on the new field.
-const restoredOf = (full) => {
-  const rounds = full.rounds.map((r) => redactRound(r));
+// `plain`: as a pipeline from before fingerprints published it (`(left out)` with nothing about the text, #1459).
+const restoredOf = (full, { plain = false } = {}) => {
+  const redacted = full.rounds.map((r) => redactRound(r));
+  const rounds = plain ? JSON.parse(JSON.stringify(redacted).replace(/\(left out #[a-p]{16}\)/g, '(left out)')) : redacted;
   return { ...full, redacted: true, fullHash: reviewContentHash(full), redactedHash: sha256(canonicalJson(rounds)), rounds };
 };
 const covers = (w, over = {}) => w.published({ state: over.state ?? w.st, marker: { digest: rulingsDigest(w.st), rowDigest: rulingsRowDigest(w.st), ...over.marker } });
@@ -435,21 +437,24 @@ test('review-complete: a local item that keeps its file path but has another tit
 // Catches: a restored stamped copy whose stand-in title was rewritten (redactedHash recomputed, fullHash kept) passing with a re-issued marker that shows the rewritten rows; the genuine full-text checkout must still pass.
 test('review-complete: a local item with text that does not hash to the stamp the PR holds is refused; the genuine full checkout passes', async () => {
   const w = await checkWorld({ items: [claudeItem()] });
-  const restored = restoredOf(w.st);
-  const rewritten = structuredClone(restored);
-  rewritten.rounds[0].items[0].title = 'a rewritten title';
-  rewritten.redactedHash = sha256(canonicalJson(rewritten.rounds));
-  saveState(w.repo.dir, rewritten);
-  refusal(await w.check(gh(covers(w, { state: restored, marker: { digest: rulingsDigest(rewritten), rowDigest: rulingsRowDigest(rewritten), stateHash: reviewContentHash(rewritten) } }))), /holds a different text or stamp than the PR for R1-B1/);
-  saveState(w.repo.dir, w.st);
-  const ok = await w.check(gh(covers(w, { state: restored })));
-  assert.equal(ok.ok, true, ok.detail);
+  // With a fingerprint the two reviews already differ; a plain stand-in says nothing about the text, so there the stamp is what refuses it.
+  for (const [plain, reason] of [[false, /differs from the one published on the PR/], [true, /holds a different text or stamp than the PR for R1-B1/]]) {
+    const restored = restoredOf(w.st, { plain });
+    const rewritten = structuredClone(restored);
+    rewritten.rounds[0].items[0].title = 'a rewritten title';
+    rewritten.redactedHash = sha256(canonicalJson(rewritten.rounds));
+    saveState(w.repo.dir, rewritten);
+    refusal(await w.check(gh(covers(w, { state: restored, marker: { digest: rulingsDigest(rewritten), rowDigest: rulingsRowDigest(rewritten), stateHash: reviewContentHash(rewritten) } }))), reason);
+    saveState(w.repo.dir, w.st);
+    const ok = await w.check(gh(covers(w, { state: restored })));
+    assert.equal(ok.ok, true, ok.detail);
+  }
 });
 
 // Catches: a copy published before stamps existed (stand-ins, no stamp) whose stand-in title was rewritten locally (redactedHash recomputed, fullHash kept) passing with a re-issued marker; the genuine full checkout passes.
 test('review-complete: a local item with text against an unstamped redacted copy passes only when the local rounds are the full state it was made from', async () => {
   const w = await checkWorld({ items: [claudeItem()] });
-  const legacy = restoredOf(w.st);
+  const legacy = restoredOf(w.st, { plain: true });
   delete legacy.rounds[0].items[0].rulingText;
   legacy.redactedHash = sha256(canonicalJson(legacy.rounds));
   const rewritten = structuredClone(legacy);
