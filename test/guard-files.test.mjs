@@ -3103,6 +3103,20 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   // cp #1896: failure caught = each value word of an old-style bundle with `C` was also judged alone, so a relative second `C` was read from the folder the command starts in, though tar applies it below the first
   assert.equal(bash('tar xfCC /tmp/a.tar /tmp/stage .', inHolder), 'allow', 'both directory changes end in /tmp/stage');
   assert.equal(bash(`tar xfCC /tmp/u.tar ${M} .setup`, inHolder), 'deny', 'the second directory change ends in the holder');
+  // cp #1845: failure caught = a linked folder below a HIDDEN folder, which the shell never expands `**` or `*` into, got an ordinary `rm` refused
+  const hid = { '/home/u/hid': ['team', '.cache'], '/home/u/hid/team': ['.cache', 'a.tmp'], '/home/u/hid/team/.cache': ['current'], '/home/u/hid/.cache': ['current'] };
+  const tucked = { readDir: (d) => hid[d] ?? dirs[d] ?? null, readlink: (p) => (/^\/home\/u\/hid\/(?:team\/)?\.cache\/current$/.test(p) ? `${M}/.setup` : fake.readlink(p)), typedLine: true };
+  for (const cmd of ['rm /home/u/hid/**/current/*.sh', 'rm /home/u/hid/*/current/*.sh', 'cd /home/u && chmod +x hid/**/current/*.sh && echo done']) assert.equal(bash(cmd, tucked), 'allow', cmd);
+  // ... a hidden name that IS written, a line that switches dot matching on, and a pattern a PROGRAM expands itself (its `*` matches dot names) stay refused
+  for (const cmd of [
+    'rm /home/u/hid/**/.cache/current/*.sh', 'rm /home/u/hid/.c*/current/*.sh', 'rm /home/u/hid/{.cache,x}/current/*.sh', 'rm /home/u/hid/\\.c*/current/*.sh',
+    'shopt -s dotglob; rm /home/u/hid/**/current/*.sh', 'shopt -s dot\'\'glob; rm /home/u/hid/**/current/*.sh', 'setopt globdots; rm /home/u/hid/*/current/*.sh', 'rm /home/u/hid/**/current/*.sh(D)',
+    "find -L /home/u/hid -path '/home/u/hid/**/current/*.sh' -delete", "find -L /home/u/hid -path '/home/u/hid/*/current/*.sh' -delete",
+    'echo "$(find -L /home/u/hid -path \'/home/u/hid/*/current/*.sh\' -delete)"', "find -L /home/u/hid -path '/home/u/hid/*/current/*.sh' | xargs rm", "git rm '/home/u/hid/*/current/*.sh'",
+    "bash -O dotglob -c 'rm /home/u/hid/**/current/*.sh'", "pwsh -c 'rm /home/u/hid/*/current/*.sh'",
+  ]) assert.equal(bash(cmd, tucked), 'deny', cmd);
+  // ... and so does a text that is not the Bash tool's own command (a script, a PowerShell line)
+  for (const opts of [{ typedLine: false }, { typedLine: false, shell: 'powershell' }]) assert.equal(bash('rm /home/u/hid/*/current/*.sh', { ...tucked, ...opts }), 'deny', JSON.stringify(opts));
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
