@@ -7,7 +7,6 @@ import { accountHome } from './paths.mjs';
 import { compareSemver, installedVersion, runningVersion } from './claude-code-version.mjs';
 import { FLOOR_DIR_ENV, MIN_FABLE, allowedIds, checkFloor, compareVersions, parseModelId, raiseFloor, readFloor, withFloorLock } from './model-floor.mjs';
 import { holdsLock } from './locks.mjs';
-import { pipelineLayout, versionsRoot } from './installer.mjs';
 import { isInstalledCopy, pipelineRoot, seamValue } from './seams.mjs';
 
 // Test-only seams (a repo checkout honours them, an installed copy ignores them, like PIPELINE_TEST_MODE):
@@ -118,31 +117,17 @@ export const floorBypass = (judged) => (judged?.applies && judged.ok && (judged.
 const real = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } };
 const inside = (child, parent) => child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
 
-// Did a finished install make this version folder? Its manifest says complete AND the folder has the name the installer gives that commit (install.mjs#swapInPipeline: <sha12 or 'local'>-<timestamp>): a copy
-// of a version under a name of its own carries the manifest along, not the name. A folder whose manifest a later no-change install rewrote to another commit is refused too: the floor then waits for the next apply.
-const installFinished = (dir) => {
-  try {
-    const m = JSON.parse(fs.readFileSync(path.join(dir, 'INSTALLED.json'), 'utf8'));
-    const [id, stamp, ...rest] = path.basename(dir).split('-');
-    return m?.complete === true && id === (m.sourceSha ?? 'local').slice(0, 12) && /^\d{8}T\d{6}Z$/.test(stamp ?? '') && rest.length === 0;
-  } catch { return false; }
-};
-
 // May this apply raise the floor? Only without --projects-dir, only for a transcript under the account's own projects root (realpath compare;
-// the passwd home, never $HOME), and only from the installed copy at <home>/.claude/pipeline (on the versioned layout, #1525, also a version folder of it that the
-// link has since left: a command still running there, #1571) or a checkout whose floor folder is redirected by the seam. -> { ok: true } | { ok: false, why }. A fixture transcript, a steered $HOME or a stray checkout can never push the real floor up.
+// the passwd home, never $HOME), and only from the installed copy at <home>/.claude/pipeline or a checkout whose floor folder is redirected by the
+// seam. -> { ok: true } | { ok: false, why }. A fixture transcript, a steered $HOME or a stray checkout can never push the real floor up.
 export function mayRaiseFloor({ transcript, projectsDirGiven, env, home = accountHome(), root = pipelineRoot() } = {}) {
   if (projectsDirGiven) return { ok: false, why: '--projects-dir was given' };
   const installed = isInstalledCopy(root);
   const seamOpts = { root };
   if (installed) {
     const here = real(root);
-    const claudeHome = path.join(home, '.claude');
-    const expected = real(path.join(claudeHome, 'pipeline'));
-    // 'ours' says pipeline-versions/ is a real directory of this home and the stable link leads into it. installFinished: isInstalledCopy goes by the location alone,
-    // which a copy placed beside the versions (or an install that died before the link moved) has too.
-    const retained = () => pipelineLayout(claudeHome).kind === 'ours' && path.dirname(here) === real(versionsRoot(claudeHome)) && installFinished(here);
-    if (here === null || expected === null || (here !== expected && !retained())) return { ok: false, why: 'this is not the installed copy at <home>/.claude/pipeline' };
+    const expected = real(path.join(home, '.claude', 'pipeline'));
+    if (here === null || expected === null || here !== expected) return { ok: false, why: 'this is not the installed copy at <home>/.claude/pipeline' };
   } else if (!seamValue(FLOOR_DIR_ENV, env, seamOpts)) {
     return { ok: false, why: 'a repo checkout raises only a floor redirected by PIPELINE_MODEL_FLOOR_DIR' };
   }
