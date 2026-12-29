@@ -6385,7 +6385,29 @@ function writeHintIn(text, interp, file) {
 const INLINE_NODE_WORDS = /[`$]|[)\]]\s*\(|\?\.\s*\(|\b(?:new|import|process|Reflect|globalThis|global|this|vm|binding|eval|Function|child_process)\b/;
 const INLINE_NODE_BARE = new Set(['require', 'readFileSync', 'existsSync', 'readdirSync', 'String', 'Number', 'Boolean', 'if', 'for', 'while', 'switch', 'catch']);
 const INLINE_NODE_QUALIFIED = new Set(['JSON.parse', 'JSON.stringify', 'console.log', 'console.error', 'Object.keys', 'Object.values', 'Object.entries', 'Array.isArray']);
-const INLINE_NODE_METHODS = new Set(['readFileSync', 'existsSync', 'readdirSync', 'map', 'filter', 'find', 'some', 'every', 'forEach', 'reduce', 'sort', 'flat', 'join', 'split', 'slice', 'includes', 'startsWith', 'endsWith', 'trim', 'match', 'test', 'toFixed', 'padStart', 'padEnd']);
+const INLINE_NODE_METHODS = new Set(['readFileSync', 'existsSync', 'readdirSync', 'map', 'filter', 'find', 'some', 'every', 'forEach', 'reduce', 'sort', 'flat', 'join', 'split', 'slice', 'includes', 'startsWith', 'endsWith', 'trim', 'match', 'test', 'toFixed', 'padStart', 'padEnd', 'replace', 'indexOf', 'lastIndexOf', 'concat', 'matchAll', 'push', 'pop', 'has', 'add', 'get', 'set']);
+// #359 part C: exact written forms that only read are replaced by inert text, and inlineNodeReadOnly's scans then run on the result. No pattern reaches across a quote, `;` or `(` that is not part of its form, so a replacement cannot swallow a call.
+// Every form starts where it is written: the lookbehind `(?<![\p{L}\p{N}_$]|\.\s*)` means not the tail of a longer name and not a member of something else.
+// `process.argv[<digits>]` as data: not called, indexed, read from or assigned, and no `/` next (a comment before `(` hides the call from the call scan). `process.exit()` likewise.
+// (the leading lookahead keeps the lookbehind from being tried at every position of a long run of blanks)
+const INLINE_ARGV = /(?=process)(?<![\p{L}\p{N}_$]|\.\s*)process\.argv\[\d+\](?!\s*(?:[(.[/]|\?\.|=(?!=)))/gu;
+const INLINE_EXIT = /(?=process)(?<![\p{L}\p{N}_$]|\.\s*)process\.exit\(\d*\)(?!\s*[(/])/gu;
+// `require('PATH.json')`, or a path joined by `+` from literals and plain names that ends in a `.json` literal: the words of a path (`-move-`, `-save-`) are not program words
+const INLINE_REQUIRE_JSON = /(?=require)(?<![\p{L}\p{N}_$]|\.\s*)require\((?:(?:'[\w./~@ -]*'|"[\w./~@ -]*"|[A-Za-z_]\w*)\+)*(['"])[\w./~@ -]*\.json\1\)/gu;
+// the `of` of a real `for (const x of (` (a name or one flat pattern), which the call scan would read as a call `of (`
+const INLINE_FOR_OF = /(?=for)(?<![\p{L}\p{N}_$]|\.\s*)(for\s*\(\s*(?:const|let|var)(?:\s+[A-Za-z_]\w*\s+|\s*\[[\w\s,]*\]\s*|\s*\{[\w\s,]*\}\s*))of(?=\s*\()/gu;
+// `new Set` / `new Map`, only while every `Set` / `Map` word of the program follows `new ` (otherwise the name may be bound to anything). A spread keeps its `...`, which readFileSyncArgsPlain refuses; its `0,` lets the call scan read `Number(` as a bare call.
+function inlineSetMapInert(prog) {
+  const words = [...prog.matchAll(/(?<![\p{L}\p{N}_$])(?:Set|Map)(?![\p{L}\p{N}_$])/gu)];
+  if (!words.every((w) => /(?:^|[^\p{L}\p{N}_$])new $/u.test(prog.slice(Math.max(0, w.index - 5), w.index)))) return prog;
+  return prog.replace(/(?<![\p{L}\p{N}_$])(\.\.\.)?new (?:Set|Map)(?![\p{L}\p{N}_$])(?=\s*(?:[(;,)\]}]|$))/gu, (_, spread) => (spread ? '...0,Number' : 'Number'));
+}
+// `oneSingleQuoted`: the program is one whole single-quoted word, so the shell expands no `$` in it and `$/`, `$|` are regex end anchors (`$//` and `$/*` start a comment, which would hide a call)
+function inlineNodeInert(prog, oneSingleQuoted) {
+  let out = prog.replace(INLINE_ARGV, '_argv').replace(INLINE_EXIT, '_exit').replace(INLINE_REQUIRE_JSON, 'require($1x.json$1)').replace(INLINE_FOR_OF, '$1=');
+  if (oneSingleQuoted) out = out.replace(/\$(?=\||\/(?![/*]))/g, '');
+  return inlineSetMapInert(out);
+}
 // R1-B1 (#737): readFileSync(PATH) or readFileSync(PATH, 'encoding'): the second argument, when there is one, is a plain string literal. An options object (inline, held in a variable, spread in) can carry `flag: 'w+'`, which truncates the file it
 // reads. `args` is the text after the opening parenthesis; a closing parenthesis that never comes, a spread, or an unquoted `/` (a regex literal the scan could misread) is not read-only.
 function readFileSyncArgsPlain(args) {
@@ -6411,9 +6433,11 @@ function readFileSyncArgsPlain(args) {
   }
   return false;
 }
-function inlineNodeReadOnly(prog) {
-  if (/\\u/i.test(prog)) return false; // (R2-F1: an identifier escape, `fs` for `fs`, hides a name from every word scan below; `'\n'` and other escapes stay allowed)
-  if (INLINE_NODE_WORDS.test(prog) || WRITE_HINT.test(prog.replace(/[<>=]/g, ' '))) return false; // (a write name is refused even as a callback: .map(fs.unlinkSync))
+function inlineNodeReadOnly(written, oneSingleQuoted) {
+  if (/\\u/i.test(written)) return false; // (R2-F1: an identifier escape, `fs` for `fs`, hides a name from every word scan below; `'\n'` and other escapes stay allowed)
+  const prog = inlineNodeInert(written, oneSingleQuoted);
+  if (INLINE_NODE_WORDS.test(prog) || WRITE_HINT.test(prog.replace(/(?<!\.)\.replace\(/g, '.(').replace(/[<>=]/g, ' '))) return false; // (a write name is refused even as a callback: .map(fs.unlinkSync); `.replace(` is the string method)
+  if (/\bhttps?\b/.test(prog) && /\bget\s*\(/.test(prog)) return false; // (`get` is admitted as an in-memory method; node -e predefines http / https, whose get sends a request)
   if (/\brequire\b(?!\s*\(\s*(?:'[^'\\]*'|"[^"\\]*")\s*\))/.test(prog)) return false; // (every `require` is a call with one plain string)
   for (const r of prog.matchAll(/\brequire\s*\(\s*(?:'([^'\\]*)'|"([^"\\]*)")\s*\)/g)) {
     const mod = r[1] ?? r[2];
@@ -9589,12 +9613,14 @@ function evaluateBashForFilesFrame(command, opts) {
   const pool = unaccounted ? cmds.filter((c) => c.argv.length) : mentioning;
   const harmless = assignmentOnlyHarmless(cmds, ctx, ctx.frames.indexOf(frame) === 0);
   // Item 5 (guard false refusals): `node -e / -p PROGRAM` that can only read is not judged as a command that may write (an ALLOWLIST, inlineNodeReadOnly). The command is exactly `node -e|-p PROGRAM`: no other option, argument, `--`, env-prefix
-  // assignment, wrapper (env, command, npx ...: the raw text starts with node) or write redirect, no NODE_OPTIONS anywhere on the line. Anything else is judged as before.
-  const readsInlineNode = (c) => /^node$/.test(c.argv[0] ?? '') && /^(?:-e|-p)$/.test(c.argv[1] ?? '') && c.argv.length === 3 && /^node\s/.test(c.raw.trimStart())
-    && writeTargetsOf(c).length === 0 && Object.keys(c.env ?? {}).length === 0 && !/NODE_OPTIONS/.test(raw)
+  // assignment, wrapper (env, command, npx ...: the raw text starts with node) or redirect to a file, no NODE_OPTIONS anywhere on the line. Anything else is judged as before.
+  // (#359 C: words may follow a program that reads process.argv[n] when the first of them is written out as a plain word, after which node reads no option)
+  const readsInlineNode = (c) => /^node$/.test(c.argv[0] ?? '') && /^(?:-e|-p)$/.test(c.argv[1] ?? '') && /^node\s/.test(c.raw.trimStart())
+    && (c.argv.length === 3 || (/^[A-Za-z0-9_./~]/.test(c.argv[3] ?? '') && c.argv[2].search(INLINE_ARGV) >= 0))
+    && !writeTargetsOf(c).some(fileTarget) && Object.keys(c.env ?? {}).length === 0 && !/NODE_OPTIONS/.test(raw)
     && !/\$['"]/.test(c.raw) // (an ANSI-C or locale word is decoded by the shell into text the raw word does not show)
-    && !/\.claude|\.codex|CLAUDE_CONFIG_DIR/i.test(c.argv[2]) // (a program that names a config folder keeps the #128 rule: refused whatever it does)
-    && inlineNodeReadOnly(c.argv[2]);
+    && !/\.claude|\.codex(?![a-z])|CLAUDE_CONFIG_DIR/i.test(c.argv[2]) // (a program that names a config folder keeps the #128 rule: refused whatever it does)
+    && inlineNodeReadOnly(c.argv[2], /^node\s+-[ep]\s+'[^']*'(\s|$)/.test(c.raw.trimStart()));
   // Item 7b (guard false refusals): `out=$(node ~/.claude/pipeline/bin/pipeline.mjs job wait …)`: an assignment that gives plain lower-case names (no shell variable the shell reads: PATH, IFS, the zsh `path` family ...) nothing but ONE whole
   // command substitution is judged as the command inside it, which is a command of the line like any other (judged above and below: `out=$(rm …)` is still refused as rm). A value with any other text, a redirect, and every other name keep the rule above.
   // (zsh's documented special lower-case parameters, and the families by name: the `*_functions` hook arrays, `zsh*`, `zle*` and `dis_*`)

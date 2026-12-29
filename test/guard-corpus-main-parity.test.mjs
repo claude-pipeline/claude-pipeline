@@ -214,6 +214,13 @@ const BOTH = [
   "cat ~/.claude/settings.json; node --check x.mjs; git commit -q -m \"$(cat <<'E'\nlet reviewers know\nE\n)\" | tr a b",
   "cat ~/.claude/settings.json; [ $(cat <<'E'\nx -eq 1\nE\n) ]",
   "cat ~/.claude/settings.json; cat > /tmp/a.md <<'E'\nx -eq 1\nE\nprintf %d \"$(< /tmp/a.md)\"",
+  // (#359 part C) beside the read-only inline forms: a write through an argument, an option as the first trailing word, a loaded argument, a hidden call, a redirect to a file
+  "node -e 'require(\"fs\").writeFileSync(process.argv[1],\"x\")' ~/.claude/settings.json",
+  "node -e 'console.log(require(\"/home/u/.review/state.json\"),process.argv[1])' -r ./evil.js",
+  "node -e 'console.log(require(process.argv[1]))' /home/u/.review/state.json",
+  "node -e 'process.argv[1]/**/(require(\"/home/u/.review/state.json\"))' x",
+  "node -e 'const s=new Set([1]);require(\"fs\").unlinkSync(\"/home/u/.review/state.json\")'",
+  "node -e 'console.log(require(\"/home/u/.review/state.json\"))' > /home/u/.review/state.json",
   "cat ~/.claude/settings.json; [ -f a ] && printf %d 'a[$(cp /tmp/p ~/.claude/settings.json)]'; git commit -q -m '((x))'",
   "cat ~/.claude/settings.json; git status > /tmp/status.txt; git commit --author=$x -m \"$(cat <<'E'\nlet -e\nE\n)\" -m -e",
 ];
