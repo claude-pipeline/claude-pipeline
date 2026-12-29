@@ -5996,7 +5996,10 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
       const from = cd === undefined ? dirs : dirs.map((d) => (isAbs(cd ?? '') ? cd : pathsFor().join(d, cd ?? '.')));
       const unknown = ctx.dirsFull === true || cd === null || /[$`]/.test(cd ?? '');
       const lands = isAbs(t) ? [pathsFor().normalize(t)] : from.map((d) => pathsFor().join(d, t));
-      if ((!isAbs(t) && unknown) || lands.some((p) => checkoutRootOf(pathsFor().dirname(p), ctx))) return 'a redirect or output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
+      const inCheckout = (p) => checkoutRootOf(pathsFor().dirname(p), ctx);
+      // (a landing path that is a link to a checkout's installer: the shell follows it)
+      const linked = (p) => { const real = realResolve(p, ctx.api, 0, ctx.budget); return installerTarget.test(real) && inCheckout(real); };
+      if ((!isAbs(t) && unknown) || lands.some((p) => inCheckout(p) || linked(p))) return 'a redirect or output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
     }
   }
 

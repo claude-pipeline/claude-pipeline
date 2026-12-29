@@ -434,6 +434,10 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     `${named} | uniq -c - install.mjs`, `${named}; uniq in out`, `${named} | uniq -- -f install.mjs`, `${named} | sort -o install.mjs`, `${named} | sort --outp=x`,
     'git grep -n "$X" -- install.mjs', 'git grep -n {a,b} -- install.mjs',
   ]) assert.equal(bash(cmd, inCheckout), 'deny', cmd);
+  // an outside path that is a file symlink to the checkout's installer: the shell follows it and empties the source
+  const link = '/tmp/staging/install.mjs';
+  const linked = { cwd: CHECKOUT, existsSync: (p) => p === GUARD_IN_CHECKOUT || p === link, realpath: (p) => (p === link ? `${CHECKOUT}/install.mjs` : p) };
+  assert.equal(bash(`cat install.mjs > ${link}`, linked), 'deny');
 });
 
 test('bash: an install.* script elsewhere is not a claude-pipeline installer', () => {
