@@ -705,3 +705,4 @@ full record.
 - 2026-12-29 · #1877 · Guard: other spellings of the current folder, a .. source, quoted remote names and find / sed outputs can no longer hide a protected file (#1775 #1827 #1813 #1848 #1843 #1808 #1865 #1866 #1860) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 387 runs (147 high)
 - 2026-12-29 · #1919 · Fix rounds: the implementer checks its own fix before committing it (#1060) · risk low · rounds 2 · arbiter 0 · awaiting-owner-merge · Codex 7d: 391 runs (147 high)
 - 2026-12-29 · #1922 · Guard: a long command with many quoted pieces is checked in one pass (#1769) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 392 runs (147 high)
+- 2026-12-29 · #1920 · Guard: a tar naming two folders is allowed, and a size-limit refusal says so (#1785 #1896) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 394 runs (147 high)
