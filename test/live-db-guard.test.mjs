@@ -894,7 +894,7 @@ test('auto: a Cyrillic comment that only looks like marker words is refused for 
 
 test('auto: a file the go path refuses for its characters gets that reason, not the non-ASCII "takes the owner\'s go" one (#1502)', async (t) => {
   // Failure caught: a file with a bidirectional-text control or U+FFFD is told "it takes the owner's go" though the go path refuses it ("the owner applies it"), so the owner is pointed at a go that cannot work.
-  for (const [query, want] of [[`-- a ‮ b\n${SQL}`, /bidirectional-text character/], [`-- a � b\n${SQL}`, /not valid UTF-8/]]) {
+  for (const [query, want] of [[`-- a \u202E b\n${SQL}`, /bidirectional-text character/], [`-- a \uFFFD b\n${SQL}`, /not valid UTF-8/]]) {
     const s = await autoScene(t);
     s.answer = () => ghBase({ text: query });
     const r = apply(s, { query });

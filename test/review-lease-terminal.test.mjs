@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -484,6 +484,52 @@ test('updated-while-starting: an unchanged install runs the command; a command t
   assert.equal(unleased.code, 0);
   assert.equal(unleased.reads.length, 0);
   assert.deepEqual(files(t), []);
+});
+
+// readInstalledStamp as an installed copy reads it: a child loads it through <home>/pipeline, reads, lets an "install" happen (the manifest rewritten behind that path, then
+// the link moved to `next`, if one is given) and reads again. -> [before, after]
+function stampsAroundAnInstall(home, next = '') {
+  const script = `
+    import { writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { pathToFileURL } from 'node:url';
+    const [home, next] = process.argv.slice(1);
+    const load = (name) => import(pathToFileURL(join(home, 'pipeline', 'lib', name)).href);
+    const { readInstalledStamp } = await load('review-lease-wiring.mjs');
+    const { switchLink } = await load('installer.mjs');
+    const before = await readInstalledStamp();
+    writeFileSync(join(home, 'pipeline', 'INSTALLED.json'), '{"version":"2","files":{}}');
+    if (next) switchLink(home, next);
+    console.log(JSON.stringify([before, await readInstalledStamp()]));
+  `;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script, home, next], { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+function installedInto(dir, version = '1') {
+  cpSync(join(here, '..', 'pipeline'), dir, { recursive: true });
+  writeFileSync(join(dir, 'INSTALLED.json'), JSON.stringify({ version, files: {} }));
+  return dir;
+}
+
+// #1571: failure caught = a command on the versioned layout refused with updated-while-starting because an install moved the link (or rewrote the manifest) while it
+// started, although it keeps loading its own folder's files.
+test('updated-while-starting: a copy running from its version folder reads the same identity after the link has moved', () => {
+  const home = scratch();
+  const own = installedInto(join(home, 'pipeline-versions', 'aaa-1'));
+  const next = installedInto(join(home, 'pipeline-versions', 'bbb-2'), '3');
+  symlinkSync(own, join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
+  const [before, after] = stampsAroundAnInstall(home, next);
+  assert.equal(typeof before, 'string');
+  assert.equal(after, before);
+});
+
+// Failure caught: the version-folder shortcut reaching the old layout, where an install swaps the files in place and the command must still be refused.
+test('updated-while-starting: on the old layout (a real pipeline/ directory) a changed manifest still changes the identity', () => {
+  const home = scratch();
+  installedInto(join(home, 'pipeline'));
+  const [before, after] = stampsAroundAnInstall(home);
+  assert.notEqual(after, before);
 });
 
 // ---- the installer never runs a leased command under admission -------------------------------------------------------------------------------

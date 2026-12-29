@@ -4496,6 +4496,26 @@ test('#1840 under an unknown command folder the other writers are read from the 
     'find /tmp/a -fprint /tmp/out.txt', 'sed -n \'w /tmp/out.txt\' /tmp/x', 'find -O3 build -name x', 'find -D tree build -delete', 'sed -n p settings.json', 'sed s/w/x/ settings.json',
     'find pipeline -fprint /tmp/out.txt', // (#1860: the start folder of an output-only find is only read)
   ])), []);
+  // #1878: failure caught = there `rsync -a "h:notes skills" .` writes ./skills: the far side reads two names in one remote path, and only the whole text was compared
+  assert.deepEqual(wrongRows(protectedFake(), inUnknownDir([
+    'rsync -a "h:notes skills" .', 'rsync -a "h:{notes,skills}" .', 'rsync -a "h:notes pipeline" .', 'rsync -a "h:{notes,pipeline}" .',
+  ]), inUnknownDir(['rsync -a "h:notes docs" .', 'rsync -as "h:notes skills" .', 'rsync -a h:docs .', 'rsync -a "h:$F" out'])), []);
+  // #1878: failure caught = there `F=-i; sed $F …`, `D=-delete; find pipeline $D` or `sed -$F …` edits the installed files: the options were read as written, so one a variable holds (or one nobody gives) was none
+  const held = (file, found, moded) => [['F=-i', `sed $F s/a/b/ ${file}`, `sed -$F s/a/b/ ${file}`], ['D=-delete', `find ${found} $D`, `find ${found} -$D`],
+    ['R=-R', `chmod $R a+w ${moded}`, `chmod -$R a+w ${moded}`], ['P=-fprint', `find /tmp/a $P ${file}`, `find /tmp/a -$P ${file}`]]
+    .flatMap(([set, cmd, dashed]) => [`${set}; env -C "$X" ${cmd}`, `env -C "$X" ${cmd}`, `env -C "$X" ${dashed}`]);
+  assert.deepEqual(wrongRows(protectedFake(), [
+    ...held('settings.json', 'pipeline', 'skills'),
+    'D=\'pipeline -delete\'; env -C "$X" find $D', 'W=\'w settings.json\'; env -C "$X" sed -n "$W" /tmp/x',
+  ], [
+    // (unprotected targets; one never given stays refused there by the home-folder check, as before)
+    'F=-i; env -C "$X" sed $F s/a/b/ hooks/useThing.ts', 'D=-delete; env -C "$X" find build $D', 'R=-R; env -C "$X" chmod $R a+w docs', 'P=-fprint; env -C "$X" find /tmp/a $P /tmp/out.txt',
+    'env -C "$X" sed -$F s/a/b/ hooks/useThing.ts', 'env -C "$X" find build -$D',
+    'F=-n; env -C "$X" sed $F p settings.json', 'env -C "$X" chmod a+w skills',
+    // (a run-time value of a known option is no option, and a quoted `$p` is sed's own text)
+    'N=x; env -C "$X" find pipeline -name "$N"', 'env -C "$X" find pipeline -name "-$N"', 'S=p; env -C "$X" sed -n -e "$S" settings.json', 'env -C "$X" sed -n -e "-$S" settings.json',
+    'env -C "$X" sed -n -e"$S" settings.json', 'env -C "$X" sed -n \'$p\' settings.json', 'env -C "$X" sed -n -- "-$S" settings.json',
+  ]), []);
 });
 
 // #1795: failure caught = `env -C sub env -C C:/Users/u/.claude rm -rf pipeline` passes on Windows: the parser read the drive path as a folder it cannot know
@@ -4532,6 +4552,15 @@ test("#1796 git rm and git mv read their paths in the work tree the repository's
     ['O=--no-pager; ./export; ', 'git "$O"'], // a script with the name of the shell's own command
   ]) check(set, meta, [`${set}${run} rm -r .setup`, `${set}${run} mv .setup x`], [`${set}${run} rm notes.md`]);
   check('loop', meta, [`for i in 1 2; do ${rm}; git config core.worktree ${M}; done`], [`for i in 1 2; do ${still}; git config core.worktree ${M}; done`]);
+  // #1891: failure caught = `O=--no-pager; git "$O" init; git rm -r .setup` is refused although nothing ran before `init`, so the line's own harmless option is all it got
+  const opt = 'O=--no-pager; ';
+  const then = 'git "$O" init';
+  const set = `git $SUB core.worktree ${M}`;
+  check('init first', holderFake(), [
+    `${opt}sh setup.sh; ${then}; ${rm}`, `${opt}${set}; ${then}; ${rm}`, `git "$X" init; ${rm}`, `O=--work-tree=${M}; ${then}; ${rm}`, `${opt}for i in 1 2; do ${then}; ${rm}; done`,
+    // (written after `init`, yet run before it: a group's redirect, a function called later, a substitution)
+    `${opt}{ ${then}; } < <(${set}); ${rm}`, `${opt}( ${then} ) > "$(${set})"; ${rm}`, `${opt}f() { ${then}; }; ${set}; f; ${rm}`, `${opt}${then} "$(${set})"; ${rm}`,
+  ], [`${opt}${then}; ${rm}`, `${opt}${then}; git mv .setup x`, `git \${V:+--noglob-pathspecs} init; ${rm}`, `git \${V:+--noglob-pathspecs} init; git mv .setup x`, `${opt}git \${O} init; ${rm}`]);
   // no other tree: nothing named, an include (git ignores it here), the user's own config, a tree that is not a holder; a read or another key sets nothing
   check('nothing set', holderFake(), [], [rm, still, `git config user.name x; ${rm}`, `git config user.name "$N"; ${rm}`, `git config --get core.worktree; ${rm}`]);
   const userFile = { '/home/u/.gitconfig': `[include]\n\tpath = x\n${tree(M)}` };

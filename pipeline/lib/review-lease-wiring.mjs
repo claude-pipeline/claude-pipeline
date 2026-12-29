@@ -48,7 +48,7 @@
 // the admission wait (checkout only, like PIPELINE_LOCK_WAIT_MS; it can only make a command give up sooner, which is the closed direction).
 import path from 'node:path';
 import { EXIT } from './cli.mjs';
-import { isInstalledCopy, seamValue } from './seams.mjs';
+import { isInstalledCopy, pipelineRoot, seamValue, stablePipelineRoot } from './seams.mjs';
 import { claudeCodeAncestorPid } from './claude-ancestry.mjs';
 
 export const LEASED_COMMANDS = new Set([
@@ -279,8 +279,12 @@ export async function releaseHeldLease(held, ctx = {}) {
 
 // Fingerprint of the installed copy (the manifest the installer writes last), or null for a checkout / nothing readable. Cheap on purpose: it is read twice per
 // leased command and must not hash the install (lib/identity.mjs installedIdentity does, for `version`). Two reads that differ mean an update ran in between.
+// #1571: from a version folder (#1525) the stamp is the folder itself. This process keeps loading that folder's files, and no install changes them: a new build goes
+// into a NEW folder and the link moves. The one file an install does rewrite in an existing folder is INSTALLED.json, so the manifest is not the stamp there.
 export async function readInstalledStamp() {
   if (!isInstalledCopy()) return null;
+  const root = pipelineRoot();
+  if (stablePipelineRoot(root) !== root) return root; // only a version folder has a stable spelling other than itself
   try {
     const [{ readManifest }, { claudeHomeOf }] = await Promise.all([import('./installer.mjs'), import('./seams.mjs')]);
     const { manifest } = readManifest(claudeHomeOf());

@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -165,12 +165,16 @@ for (const [name, signal] of Object.entries(SIGNALS)) {
   });
 }
 
-test('a dead lease does not defer; a clean machine installs, verifies itself and lets go of admission', async () => {
-  const w = world();
+// A TTL-only lease renewed 7 hours ago: past the 6 h limit, so dead.
+function deadLease(w) {
   mkdirSync(w.leases, { recursive: true });
-  // a TTL-only lease renewed 7 hours ago: past the 6 h limit, so dead
   const old = new Date(Date.now() - 7 * 3600_000).toISOString();
   writeFileSync(join(w.leases, 'ttl-gone.json'), JSON.stringify({ version: 1, sessionId: 'ttl-gone', pid: null, pidStart: null, ttlOnly: true, leases: { [join(w.root, 'wt')]: { repoId: 'a/b', pr: 1, generation: 'g', openedAt: old, renewedAt: old } } }));
+}
+
+test('a dead lease does not defer; a clean machine installs, verifies itself and lets go of admission', async () => {
+  const w = world();
+  deadLease(w);
   const r = run(w, ['--require-no-live-reviews']);
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.equal(r.json.ok, true);
@@ -509,6 +513,35 @@ test('with <home>/pipeline already our link into pipeline-versions/, a running j
   assert.notEqual(realpathSync(join(w.home, 'pipeline')), before, 'the link moved to a new version folder');
   assert.equal(existsSync(join(w.home, 'pipeline', 'newer-1525.txt')), true);
   assert.equal(existsSync(join(before, 'INSTALLED.json')), true, 'the folder a running process loads from is still there');
+  assert.equal(await admissionFree(w), true);
+});
+
+// Failure caught (#1570): the sweep sat behind the layout check, so on the versioned layout nothing removed the files of ended sessions and they piled up.
+test('with the versioned layout the unattended install still sweeps a dead lease file, keeps the live ones and does not wait for them', async () => {
+  const w = world();
+  assert.equal(run(w, []).status, 0);
+  await armRunningCommand(w);
+  const live = readdirSync(w.leases).filter((n) => n.endsWith('.json')).sort();
+  assert.equal(live.length, 2, 'a session entry and its running command');
+  deadLease(w);
+  changeSource(w, 'newer-1570.txt');
+  const r = run(w, ['--require-no-live-reviews']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(existsSync(join(w.home, 'pipeline', 'newer-1570.txt')), true);
+  assert.deepEqual(readdirSync(w.leases).filter((n) => n.endsWith('.json')).sort(), live);
+});
+
+// Failure caught (#1570): the sweep is housekeeping on this layout; letting its error out would stop every unattended update over one bad lock folder.
+test('with the versioned layout a sweep that fails is a warning, not a failed install', async () => {
+  const w = world();
+  assert.equal(run(w, []).status, 0);
+  deadLease(w);
+  mkdirSync(join(w.leases, 'lease-ttl-gone.lock', 'owner.json'), { recursive: true }); // reading that lock's owner throws EISDIR
+  changeSource(w, 'newer-1570.txt');
+  const r = run(w, ['--require-no-live-reviews']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.match(r.stderr, /could not sweep finished review leases/);
+  assert.equal(existsSync(join(w.home, 'pipeline', 'newer-1570.txt')), true);
   assert.equal(await admissionFree(w), true);
 });
 

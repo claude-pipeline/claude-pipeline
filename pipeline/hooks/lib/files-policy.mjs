@@ -9253,16 +9253,19 @@ function evaluateBashForFilesFrame(command, opts) {
   const rootParents = () => (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
   // #1826 #1829: what a source lands as below DEST: '' = DEST itself (a contents copy, or a path that cannot be told), none for a basename that may be any name.
   // With -R it keeps its own path (after a `/./`); that reading stands alone only when -R is surely in force, else both are judged.
-  const rsyncLands = (src, { relative, filesFrom }, sure) => {
+  // #1878: a source on another machine lands under every name the far side may read in it, as for a contents copy (`asWritten`: no variable changed the word, see writtenReadings).
+  const rsyncLands = (src, asWritten, keepsNames, { relative, filesFrom }, sure) => {
     if (filesFrom) return [''];
-    const s = remoteSource(toPosix(src));
-    const b = posix.basename(s);
-    const plain = s.endsWith('/') || b === '.' || b === '..' ? [''] : GLOB_CHARS.test(b) || RUN_TIME.test(b) ? [] : [b];
-    if (!relative) return plain;
-    const cut = s.indexOf('/./');
-    const p = cut < 0 ? s.replace(/^(?:[A-Za-z]:)?\/*(?:\.\/+)*/, '') : s.slice(cut + 3);
-    const kept = /(?:^|\/)\.\.(?:\/|$)/.test(p) || GLOB_CHARS.test(p) || RUN_TIME.test(p) ? '' : p;
-    return sure ? [kept] : [kept, ...plain];
+    const names = unique([remoteSource(toPosix(src)), ...(asWritten ? writtenReadings(src, keepsNames) : remoteReadings(src)).map(toPosix)]);
+    return names.flatMap((s) => {
+      const b = posix.basename(s);
+      const plain = s.endsWith('/') || b === '.' || b === '..' ? [''] : GLOB_CHARS.test(b) || RUN_TIME.test(b) ? [] : [b];
+      if (!relative) return plain;
+      const cut = s.indexOf('/./');
+      const p = cut < 0 ? s.replace(/^(?:[A-Za-z]:)?\/*(?:\.\/+)*/, '') : s.slice(cut + 3);
+      const kept = /(?:^|\/)\.\.(?:\/|$)/.test(p) || GLOB_CHARS.test(p) || RUN_TIME.test(p) ? '' : p;
+      return sure ? [kept] : [kept, ...plain];
+    });
   };
   const hitsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln', 'rsync', 'ditto'].includes(name) || !dirsOf(c).unknown) return false;
@@ -9274,12 +9277,13 @@ function evaluateBashForFilesFrame(command, opts) {
       const f = rsyncFlags(c.argv, ctx, c);
       // (an R in a short cluster is read as the harmless `a`; a brace or an appended word can bring a --no-R)
       const sure = !c.fanWords && !mayHoldBraces(c.raw) && wordsOf(c).every((w) => !w.startsWith('-') || w === '--relative' || PLAIN_RSYNC.test(w.replace(/^-[^-]+$/, (o) => o.replaceAll('R', 'a'))));
+      const keepsNames = rsyncKeepsNames(c);
       return [true, false].some((split) => {
         const r = rsyncOperands(wordsOf(c), ctx, c, split);
         const { pos, expanded, maybe } = r;
         if (f.rm || f.unknown) return pos.some((w) => m.pathHit(w, from));
         for (let i = pos.length - 1; i >= 1; i--) {
-          const lands = expanded.slice(0, i).flatMap((s) => rsyncLands(s, r, sure)).map((p) => (p ? `${trimSlashes(pos[i])}/${trimSlashes(p)}` : pos[i]));
+          const lands = expanded.slice(0, i).flatMap((s, k) => rsyncLands(s, s === pos[k], keepsNames, r, sure)).map((p) => (p ? `${trimSlashes(pos[i])}/${trimSlashes(p)}` : pos[i]));
           // (#1832: where a source lands, a folder above a root counts; #1823: for the destination word only when --delete clears it)
           if (lands.some((w) => m.pathHit(w, from)) || m.pathHit(pos[i], from, f.del)) return true;
           if (!maybe.has(i)) break;
@@ -9309,19 +9313,46 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // #1840: the other writers, read from the same folders: a creator by its operands, an editor only by a file that is there (a folder above a root counts for find and a recursive ch…).
   // Not read here: an output named by an option (`sort -o`, `curl -o`), an archive extractor, a redirect inside `sh -c`.
+  // #1878: the options of these writers that take a value, as the next word (first) or attached (second): a run-time word there is no option
+  const SED_VALUES = [/^(?:-[Enarsuz]*[ef]|--(?:expression|file))$/, /^(?:-[Enarsuz]*[ef]|--(?:expression|file)=)/];
+  const PERL_VALUES = [/^-[acnpsSwW]*[eEIMmr]$/, /^-[acnpsSwW]*[eEIMmr]/];
+  const CH_VALUES = [/^--(?:reference|from)$/, /^--(?:reference|from)=/];
+  const FIND_VALUES = [/^-(?:i?(?:name|path|wholename|regex|lname)|[ac]?newer(?:[aBcm][aBcmt])?|[acmB](?:min|time)|size|user|group|uid|gid|perm|x?type|(?:max|min)depth|inum|links|samefile|used|fstype|context|regextype|printf|fprint0?|fprintf|fls|D)$/];
+  const EDIT_VALUES = { sed: SED_VALUES, gsed: SED_VALUES, perl: PERL_VALUES, ruby: PERL_VALUES, chmod: CH_VALUES, chown: CH_VALUES, chgrp: CH_VALUES, chflags: CH_VALUES, find: FIND_VALUES };
+  // #1878: where a word only known at run time may be an option (`$F`, `-$F`). A literal `$p`, the value of a known option and a word after `--` (find reads on) are none
+  const openOptions = (c, name, args) => {
+    const [value, attached] = Object.hasOwn(EDIT_VALUES, name) ? EDIT_VALUES[name] : [];
+    const at = new Set();
+    for (let k = 0; value && k < args.length; k++) {
+      const a = args[k];
+      if (a === '--' && name !== 'find') break;
+      if (value.test(a)) k += a === '-fprintf' ? 2 : 1;
+      else if (/^[-$`]/.test(a) && RUN_TIME.test(a) && !c.litWords?.has(a) && !attached?.test(a)) at.add(k);
+    }
+    return at;
+  };
   const editsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !dirsOf(c).unknown) return false;
-    const args = wordsOf(c).slice(1);
+    const written = wordsOf(c).slice(1);
+    if (editsAs(c, name, written, operandsOf(c), new Set())) return true;
+    // #1878: and with the line's variables filled in, whole and split on blanks as in rsyncOperands: an option a variable holds is one, and one still only known at run time counts as the dangerous one
+    const fill = (w) => (RUNTIME_PART.test(w) && !c.litWords?.has(w) ? expandRefs(w, ctx) : w);
+    const whole = written.map(fill);
+    const split = written.flatMap((w) => { const e = fill(w); return e === w ? [w] : e.split(/[ \t\n]+/).filter(Boolean); });
+    return [whole, split].some((args) => editsAs(c, name, args, args, openOptions(c, name, args)));
+  };
+  const editsAs = (c, name, args, operands, open) => {
     const past = pastReferences(c, name, args);
-    const words = (past ? args.slice(past) : operandsOf(c)).filter((w) => !w.startsWith('-'));
+    const words = (past ? args.slice(past) : operands).filter((w) => !w.startsWith('-'));
     if (['tee', 'touch', 'truncate'].includes(name)) return words.some((w) => m.pathHit(w, rootParents(), false));
     if (name === 'dd') return words.some((w) => w.startsWith('of=') && m.pathHit(w.slice(3), rootParents(), false));
     // #1866: the files a find action or sed's `w` command writes are created, as tee creates them
-    const outputs = name === 'find' ? args.filter((a, i) => /^-(?:fprint0?|fprintf|fls)$/.test(args[i - 1] ?? '')) : ['sed', 'gsed'].includes(name) ? sedWriteTargets(args) : [];
+    // (#1878: a find word nobody can tell may be -fprint, so the word after it is created, or -delete)
+    const outputs = name === 'find' ? args.filter((a, i) => /^-(?:fprint0?|fprintf|fls)$/.test(args[i - 1] ?? '') || open.has(i - 1)) : ['sed', 'gsed'].includes(name) ? sedWriteTargets(args) : [];
     if (outputs.some((w) => m.pathHit(w, rootParents(), false))) return true;
-    const find = name === 'find' && args.some((a) => /^-(?:delete|exec|execdir|ok|okdir)$/.test(a)); // (#1860: the other actions leave the start folders only read)
-    if (!(find || ['chmod', 'chown', 'chgrp', 'chflags', 'shred', 'unlink'].includes(name) || (['sed', 'gsed'].includes(name) && args.some(inPlaceFlag))
-      || (['perl', 'ruby'].includes(name) && args.some((a) => /^-[acFlnpsSwW0-9]*i/.test(a))))) return false;
+    const find = name === 'find' && (open.size > 0 || args.some((a) => /^-(?:delete|exec|execdir|ok|okdir)$/.test(a))); // (#1860: the other actions leave the start folders only read)
+    if (!(find || ['chmod', 'chown', 'chgrp', 'chflags', 'shred', 'unlink'].includes(name) || (['sed', 'gsed'].includes(name) && (open.size > 0 || args.some(inPlaceFlag)))
+      || (['perl', 'ruby'].includes(name) && (open.size > 0 || args.some((a) => /^-[acFlnpsSwW0-9]*i/.test(a)))))) return false;
     let targets = words;
     if (find) { // (only its start folders, after a leading -H / -L / -P, -O<level> and `-D VALUE`)
       let k = 0;
@@ -9330,7 +9361,7 @@ function evaluateBashForFilesFrame(command, opts) {
       const end = rest.findIndex((a) => /^[-(!]/.test(a));
       targets = end < 0 ? rest : rest.slice(0, end);
     }
-    const above = find || (name.startsWith('ch') && args.some((a) => /^-[A-Za-z]*R|^--rec/.test(a)));
+    const above = find || (name.startsWith('ch') && (open.size > 0 || args.some((a) => /^-[A-Za-z]*R|^--rec/.test(a))));
     return targets.some((w) => m.pathHit(w, rootParents(), above, (full) => ctx.api.existsSync(full)));
   };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,
@@ -9514,7 +9545,7 @@ function evaluateBashForFilesFrame(command, opts) {
     // (#1852: the subcommand is looked for as for git rm / git mv, at every place it may stand: `$O` or a word only known at run time before it hides no `config` / `init`)
     return gitSubPlaces(d, args).some((at) => {
       // (a global only known at run time before `init` may itself be --work-tree=DIR)
-      if (args[at] === 'init') return gitGlobalsRead(d, args.slice(0, at)).lost || namedTrees(d, args.slice(0, at)).named.some((v) => v !== undefined);
+      if (args[at] === 'init') return gitGlobalsRead(d, args.slice(0, at), runsFirst).lost || namedTrees(d, args.slice(0, at)).named.some((v) => v !== undefined);
       if (args[at] !== 'config') return false;
       // (the key is written only when a value follows it; an option or word that reads or unsets counts only before the key)
       const rest = args.slice(at + 1);
@@ -9578,21 +9609,24 @@ function evaluateBashForFilesFrame(command, opts) {
   // Why: an earlier command may point the repository at another work tree in a way this text does not show, so `$O` and `${V:+--noglob-pathspecs}` are trusted only where c is the one command of the typed line
   // that runs anything (every other entry assigns, with no redirect: a bare assignment, or the shell's own `export` …; `./export` is a script)
   let runners = null;
+  const runnersOf = () => (runners ??= cmds.filter((d) => d.redirects?.length || (d.argv.length && (d.wrapped || !SURE_BINDERS.has(d.argv[0])))));
   const onlyRunner = (c) => {
     if (opts._depth) return false; // (inside a nested text the outer line is not seen)
-    runners ??= cmds.filter((d) => d.redirects?.length || (d.argv.length && (d.wrapped || !SURE_BINDERS.has(d.argv[0]))));
-    return runners.length === 1 && runners[0] === c;
+    return runnersOf().length === 1 && runnersOf()[0] === c;
   };
-  const harmlessOrNothing = (w, c) => {
+  // #1891: for `init` only what this git itself was given counts, which nothing run after it can change: nothing runs before it. It is the first runner, in no loop, on a line with no group, subshell,
+  // function or substitution (there a command written later may run earlier: a group's redirect, a function called further on)
+  const runsFirst = (c) => !opts._depth && !c.loops?.length && !/[(){}`]/.test(raw.replace(/\$\{[A-Za-z_]\w*(?::?\+-[\w-]+)?\}/g, '')) && runnersOf()[0] === c;
+  const harmlessOrNothing = (w, c, alone = onlyRunner) => {
     if (ctx.shell === 'powershell') return false;
     const alt = /^\$\{[A-Za-z_]\w*:?\+(-[\w-]+)\}$/.exec(w)?.[1];
     if (HARMLESS_GIT_OPTS.has(alt)) return true;
-    if (!onlyRunner(c)) return false;
+    if (!alone(c)) return false;
     if (NOTHING_OPTS.has(alt)) return true;
     if (!/^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})$/.test(w) || !NOTHING_OPTS.has(expandRefs(w, ctx))) return false;
     return rsyncNamesSure(cmds, cmds.indexOf(c), ctx, [w]);
   };
-  const opaqueGlobal = (w, c) => RUNTIME_PART.test(w.startsWith('-') ? w.split('=')[0] : w) && !harmlessOrNothing(w, c);
+  const opaqueGlobal = (w, c, alone) => RUNTIME_PART.test(w.startsWith('-') ? w.split('=')[0] : w) && !harmlessOrNothing(w, c, alone);
   // #1851: long options of `git grep` that git itself does not have, their `--no-…` spellings included. A listed set, not "any long option git lacks": a global missing from that would fail open, an entry missing here only stays refused.
   const GREP_ONLY_LONG = new Set(('--text --textconv --ignore-case --word-regexp --invert-match --full-name --extended-regexp --basic-regexp --perl-regexp --fixed-strings --line-number --column '
     + '--files-with-matches --files-without-match --name-only --open-files-in-pager --null --only-matching --count --all-match --quiet --max-depth --recursive --color --break --heading '
@@ -9617,11 +9651,11 @@ function evaluateBashForFilesFrame(command, opts) {
     return places;
   };
   // #1837 #1836: the words before the subcommand: the -C values among them, also behind a word only known at run time; lost: such a word may itself name another folder or work tree
-  const gitGlobalsRead = (c, globals) => {
+  const gitGlobalsRead = (c, globals, alone) => {
     const dirWords = [];
     let lost = false;
     for (let k = 0; k < globals.length; k++) {
-      if (opaqueGlobal(globals[k], c)) lost = true;
+      if (opaqueGlobal(globals[k], c, alone)) lost = true;
       else if (GIT_VALUE_GLOBALS.has(globals[k])) { if (globals[k] === '-C' && k + 1 < globals.length) dirWords.push(globals[k + 1]); k++; }
     }
     return { dirWords, lost };
