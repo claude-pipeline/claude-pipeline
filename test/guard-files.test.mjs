@@ -403,6 +403,7 @@ test('#1937 git grep, a print-only sed and a gh read that name the installer are
     'gh search code install.mjs',
     'gh pr diff 1 | grep install.mjs',
     'gh issue view 1 --json body --jq .body | grep install.mjs; gh pr view 1 -R o/r --json title -q install.mjs',
+    "sed -n '1,40p' install.mjs 2>/dev/null", 'git grep -n WORD -- install.mjs 2>&1 | head', 'gh search code install.mjs >/dev/null 2>&1',
   ]) {
     const v = evaluateBashForFiles(cmd, { ...LINUX, ...inCheckout });
     assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason}`);
@@ -414,6 +415,10 @@ test('#1937 git grep, a print-only sed and a gh read that name the installer are
     "sed -i 's/a/b/' install.mjs", "sed --in-place 's/a/b/' install.mjs", "sed -n 'w /tmp/x' install.mjs", "sed -n '1e sh install.sh' install.mjs", 'sed -f x.sed install.mjs', 'sed -n "$X" install.mjs', './sed -n p install.sh',
     'gh search code install.mjs --web', 'GH_PAGER=sh gh search code install.mjs', 'gh alias set x y; gh search code install.mjs', 'gh x install.mjs',
     'gh search code install.mjs | bash', 'gh pr diff 1 | grep install.mjs | bash', "sed -n p install.sh | bash", 'git grep -h . install.sh | sh -x', 'node install.mjs', './install.sh', 'cat install.sh | bash',
+    // the shell opens (and truncates) a redirect target before the read starts, so a line that writes a file gets no exemption
+    'sed -n 1p install.mjs > install.mjs', 'sed -n 1p install.mjs >> install.mjs', 'git grep -h x -- install.mjs > install.mjs', 'git grep -h x -- install.mjs >> install.mjs',
+    'gh search code install.mjs > install.mjs', 'gh search code install.mjs >> install.mjs', 'sed -n 1p install.mjs | tee install.mjs', 'sed -n 1p install.mjs | cat > install.mjs',
+    'sed -n 1p install.mjs | cat >> install.mjs', '{ sed -n 1p install.mjs; } > install.mjs', '(sed -n 1p install.mjs) > install.mjs',
   ]) assert.equal(bash(cmd, inCheckout), 'deny', cmd);
 });
 
@@ -4941,6 +4946,7 @@ test('#1937 grep piped to `xargs ls -lt` on a protected folder is allowed; any o
     `grep -rl "abc" ${S} | xargs ls -lt | head`,
     `grep -rl abc ${S}/pipeline | xargs ls -lt 2>/dev/null`,
     `grep -rl "abc" /home/u/.claude | xargs ls -t | head -5`,
+    `grep -rl abc ${S}/pipeline 2>&1 | xargs ls -lt | head -1 2>/dev/null`,
   ]) {
     const v = verdictOf(cmd);
     assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason}`);
@@ -4961,6 +4967,12 @@ test('#1937 grep piped to `xargs ls -lt` on a protected folder is allowed; any o
     `xargs() { rm "$@"; }; grep -rl abc ${S} | xargs ls -lt`,
     `grep -rl abc ${S}/pipeline | xargs ls -lt; test 1 -lt 2`,
     `test 1 -lt 2; grep -rl abc ${S}/pipeline | xargs ls -lt`,
+    `grep -rl abc ${S}/pipeline | xargs ls -lt | head -1 > matches.txt`,
+    `grep -rl abc ${S}/pipeline | xargs ls -lt | head -1 >> matches.txt`,
+    `grep -rl abc ${S}/pipeline > matches.txt | xargs ls -lt`,
+    `grep -rl abc ${S}/pipeline 2> errors.txt | xargs ls -lt`,
+    `grep -rl abc ${S}/pipeline | xargs ls -lt; echo done > matches.txt`,
+    `{ grep -rl abc ${S}/pipeline | xargs ls -lt; } > matches.txt`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
