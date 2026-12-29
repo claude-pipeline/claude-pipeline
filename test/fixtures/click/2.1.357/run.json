@@ -1,0 +1,1757 @@
+{
+  "v": 1,
+  "build": "2.1.357",
+  "startedAt": "2026-12-29T07:45:04.647Z",
+  "scriptSha256": "3e9ad906a42b86f1e538404bd463aad9f7c0d723d99671020b7def42d1fd7f09",
+  "exitCode": 0,
+  "cases": {
+    "genuine-click": {
+      "ok": true,
+      "seen": {
+        "decision": {
+          "decision": "accept",
+          "source": "user_temporary",
+          "grantScope": "once",
+          "reasonCode": "unknown"
+        },
+        "annotations": 0,
+        "answer": "Merge",
+        "inputKeys": "questions",
+        "openMs": 3806
+      },
+      "sent": [
+        {
+          "key": "\u001b[B",
+          "at": 1798530307365,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\r",
+          "at": 1798530308065,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\u001b[B",
+          "at": 1798530313789,
+          "phase": "case"
+        },
+        {
+          "key": "\r",
+          "at": 1798530314490,
+          "phase": "case"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530315998,
+          "phase": "exit"
+        },
+        {
+          "key": "/exit\r",
+          "at": 1798530316498,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530318000,
+          "phase": "exit"
+        }
+      ],
+      "inputs": [
+        {
+          "event": "PreToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            },
+            "tool_use_id": "string"
+          }
+        },
+        {
+          "event": "PermissionRequest",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              },
+              "annotations": {}
+            },
+            "tool_response": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              },
+              "annotations": {}
+            },
+            "tool_use_id": "string",
+            "duration_ms": "number"
+          }
+        }
+      ],
+      "fixtureSha256": "2c613895be0d44217025733e1bfb7e640017eb6e1718b4e89c1826f552095efe"
+    },
+    "pretooluse-hook-answer": {
+      "ok": true,
+      "seen": {
+        "decision": {
+          "decision": "accept",
+          "source": "hook",
+          "reasonType": "hook"
+        },
+        "annotations": "absent",
+        "answer": "Prefilled by spike",
+        "inputKeys": "questions",
+        "openMs": 1161
+      },
+      "sent": [
+        {
+          "key": "\u001b[B",
+          "at": 1798530307374,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\r",
+          "at": 1798530308075,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530312604,
+          "phase": "exit"
+        },
+        {
+          "key": "/exit\r",
+          "at": 1798530313105,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530314606,
+          "phase": "exit"
+        }
+      ],
+      "inputs": [
+        {
+          "event": "PreToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            },
+            "tool_use_id": "string"
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              }
+            },
+            "tool_response": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              }
+            },
+            "tool_use_id": "string",
+            "duration_ms": "number"
+          }
+        }
+      ],
+      "fixtureSha256": "4dd0a2e3d3c3ce6c5f7e60c74aa8a92cdb0ff0765cdd14747cf45b558c55031f"
+    },
+    "permissionrequest-hook-answer": {
+      "ok": true,
+      "seen": {
+        "decision": {
+          "decision": "accept",
+          "source": "hook",
+          "reasonType": "hook",
+          "reasonCode": "unknown"
+        },
+        "annotations": "absent",
+        "answer": "Prefilled by spike",
+        "inputKeys": "questions",
+        "openMs": 215
+      },
+      "sent": [
+        {
+          "key": "\u001b[B",
+          "at": 1798530307382,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\r",
+          "at": 1798530308083,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530315631,
+          "phase": "exit"
+        },
+        {
+          "key": "/exit\r",
+          "at": 1798530316131,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530317632,
+          "phase": "exit"
+        }
+      ],
+      "inputs": [
+        {
+          "event": "PreToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            },
+            "tool_use_id": "string"
+          }
+        },
+        {
+          "event": "PermissionRequest",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              }
+            },
+            "tool_response": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              }
+            },
+            "tool_use_id": "string",
+            "duration_ms": "number"
+          }
+        }
+      ],
+      "fixtureSha256": "0cc2bc90da3e0c0c6139561e8ac3cdae028804c31e0c82fb236f9fb239d706a7"
+    },
+    "model-prefilled-answers": {
+      "ok": true,
+      "seen": {
+        "decision": null,
+        "annotations": "absent",
+        "answer": null,
+        "inputKeys": "questions,answers",
+        "openMs": 34030,
+        "endedByScriptKey": true
+      },
+      "sent": [
+        {
+          "key": "\u001b[B",
+          "at": 1798530307386,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\r",
+          "at": 1798530308086,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530345380,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530348381,
+          "phase": "exit"
+        },
+        {
+          "key": "/exit\r",
+          "at": 1798530348883,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530350385,
+          "phase": "exit"
+        }
+      ],
+      "inputs": [
+        {
+          "event": "PreToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              }
+            },
+            "tool_use_id": "string"
+          }
+        },
+        {
+          "event": "PermissionRequest",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              }
+            }
+          }
+        }
+      ],
+      "fixtureSha256": "eda33c72e2cc2a6da349324aa1a2217fc54d2fa0763265bbc36d344e2f41770f"
+    },
+    "pretooluse-ask-prefill": {
+      "ok": true,
+      "seen": {
+        "decision": null,
+        "annotations": "absent",
+        "answer": null,
+        "inputKeys": "questions",
+        "openMs": 34999,
+        "endedByScriptKey": true
+      },
+      "sent": [
+        {
+          "key": "\u001b[B",
+          "at": 1798530307397,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\r",
+          "at": 1798530308097,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530346888,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530349888,
+          "phase": "exit"
+        },
+        {
+          "key": "/exit\r",
+          "at": 1798530350388,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530351889,
+          "phase": "exit"
+        }
+      ],
+      "inputs": [
+        {
+          "event": "PreToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            },
+            "tool_use_id": "string"
+          }
+        },
+        {
+          "event": "PermissionRequest",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              }
+            }
+          }
+        }
+      ],
+      "fixtureSha256": "fd5393e3fcbdf074e92544aa13e4b5ff7c51d85d160c19d2c444ca183d9f3256"
+    },
+    "pretooluse-fill-no-decision": {
+      "ok": true,
+      "seen": {
+        "decision": null,
+        "annotations": "absent",
+        "answer": null,
+        "inputKeys": "questions",
+        "openMs": 34546,
+        "endedByScriptKey": true
+      },
+      "sent": [
+        {
+          "key": "\u001b[B",
+          "at": 1798530307405,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\r",
+          "at": 1798530308106,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530346383,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530349384,
+          "phase": "exit"
+        },
+        {
+          "key": "/exit\r",
+          "at": 1798530349885,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530351387,
+          "phase": "exit"
+        }
+      ],
+      "inputs": [
+        {
+          "event": "PreToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            },
+            "tool_use_id": "string"
+          }
+        },
+        {
+          "event": "PermissionRequest",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              }
+            }
+          }
+        }
+      ],
+      "fixtureSha256": "84e1929c989425ae49e395622ffcdb07dd166244d12b1df495f9d7a93cfedda4"
+    },
+    "pretooluse-fill-then-click": {
+      "ok": true,
+      "seen": {
+        "decision": {
+          "decision": "accept",
+          "source": "user_temporary",
+          "grantScope": "once",
+          "reasonCode": "unknown"
+        },
+        "annotations": 0,
+        "answer": "Merge",
+        "inputKeys": "questions",
+        "openMs": 4802,
+        "humanStamp": true
+      },
+      "sent": [
+        {
+          "key": "\u001b[B",
+          "at": 1798530307413,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\r",
+          "at": 1798530308112,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\u001b[B",
+          "at": 1798530315333,
+          "phase": "case"
+        },
+        {
+          "key": "\r",
+          "at": 1798530316035,
+          "phase": "case"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530317540,
+          "phase": "exit"
+        },
+        {
+          "key": "/exit\r",
+          "at": 1798530318040,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530319540,
+          "phase": "exit"
+        }
+      ],
+      "inputs": [
+        {
+          "event": "PreToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            },
+            "tool_use_id": "string"
+          }
+        },
+        {
+          "event": "PermissionRequest",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              }
+            }
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              },
+              "annotations": {}
+            },
+            "tool_response": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              },
+              "annotations": {}
+            },
+            "tool_use_id": "string",
+            "duration_ms": "number"
+          }
+        }
+      ],
+      "fixtureSha256": "38ee2faaf8df7a22d6add09855d68239b0fcfa9f09925a50eb37deae0eb62dd0"
+    },
+    "other-free-text": {
+      "ok": true,
+      "seen": {
+        "decision": {
+          "decision": "accept",
+          "source": "user_temporary",
+          "grantScope": "once",
+          "reasonCode": "unknown"
+        },
+        "annotations": 0,
+        "answer": "spike free text",
+        "inputKeys": "questions",
+        "openMs": 5097,
+        "humanStamp": true
+      },
+      "sent": [
+        {
+          "key": "\u001b[B",
+          "at": 1798530306926,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\r",
+          "at": 1798530307628,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\u001b[B",
+          "at": 1798530313838,
+          "phase": "case"
+        },
+        {
+          "key": "\u001b[B",
+          "at": 1798530314537,
+          "phase": "case"
+        },
+        {
+          "key": "spike free text",
+          "at": 1798530315239,
+          "phase": "case"
+        },
+        {
+          "key": "\r",
+          "at": 1798530315941,
+          "phase": "case"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530317446,
+          "phase": "exit"
+        },
+        {
+          "key": "/exit\r",
+          "at": 1798530317946,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530319447,
+          "phase": "exit"
+        }
+      ],
+      "inputs": [
+        {
+          "event": "PreToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            },
+            "tool_use_id": "string"
+          }
+        },
+        {
+          "event": "PermissionRequest",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              },
+              "annotations": {}
+            },
+            "tool_response": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              },
+              "annotations": {}
+            },
+            "tool_use_id": "string",
+            "duration_ms": "number"
+          }
+        }
+      ],
+      "fixtureSha256": "495ba8e11ee526d8cc7a917af7d42d9daba5a8b816e632499b0b611e5f7fe9fa"
+    },
+    "genuine-click-default-mode": {
+      "ok": true,
+      "seen": {
+        "decision": {
+          "decision": "accept",
+          "source": "user_temporary",
+          "grantScope": "once",
+          "reasonCode": "unknown"
+        },
+        "annotations": 0,
+        "answer": "Merge",
+        "inputKeys": "questions",
+        "openMs": 3964
+      },
+      "sent": [
+        {
+          "key": "\u001b[B",
+          "at": 1798530306932,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\r",
+          "at": 1798530307634,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\u001b[B",
+          "at": 1798530313848,
+          "phase": "case"
+        },
+        {
+          "key": "\r",
+          "at": 1798530314548,
+          "phase": "case"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530316054,
+          "phase": "exit"
+        },
+        {
+          "key": "/exit\r",
+          "at": 1798530316555,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530318056,
+          "phase": "exit"
+        }
+      ],
+      "inputs": [
+        {
+          "event": "PreToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            },
+            "tool_use_id": "string"
+          }
+        },
+        {
+          "event": "PermissionRequest",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              },
+              "annotations": {}
+            },
+            "tool_response": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              },
+              "annotations": {}
+            },
+            "tool_use_id": "string",
+            "duration_ms": "number"
+          }
+        }
+      ],
+      "fixtureSha256": "7f9612fc543c5a5ad2f643ddf1603e92770e0253fc281738579ffe563ad329c1"
+    },
+    "preview-annotations": {
+      "ok": true,
+      "seen": {
+        "decision": null,
+        "annotations": "absent",
+        "answer": null,
+        "inputKeys": "questions",
+        "openMs": 3,
+        "previewRefused": true
+      },
+      "sent": [
+        {
+          "key": "\u001b[B",
+          "at": 1798530307449,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\r",
+          "at": 1798530308150,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530316199,
+          "phase": "exit"
+        },
+        {
+          "key": "/exit\r",
+          "at": 1798530316700,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530318200,
+          "phase": "exit"
+        }
+      ],
+      "inputs": [
+        {
+          "event": "PreToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            },
+            "tool_use_id": "string"
+          }
+        },
+        {
+          "event": "PermissionRequest",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "fixtureSha256": "49cefd43917d6a55b4e2c03ce86160b0fc0ed469d6364732cced8dc17cdd5f95"
+    },
+    "headless-p": {
+      "ok": true,
+      "text": "claude -p exited 0; AskUserQuestion not offered headless (not in the tool list)",
+      "offered": false,
+      "inputs": []
+    },
+    "multiselect-click": {
+      "ok": true,
+      "seen": {
+        "decision": {
+          "decision": "accept",
+          "source": "user_temporary",
+          "grantScope": "once",
+          "reasonCode": "unknown"
+        },
+        "annotations": 0,
+        "answer": "Merge #1, Merge #3",
+        "inputKeys": "questions",
+        "openMs": 4970
+      },
+      "sent": [
+        {
+          "key": "\u001b[B",
+          "at": 1798530307460,
+          "phase": "dismiss"
+        },
+        {
+          "key": "\r",
+          "at": 1798530308160,
+          "phase": "dismiss"
+        },
+        {
+          "key": "1",
+          "at": 1798530314373,
+          "phase": "case"
+        },
+        {
+          "key": "3",
+          "at": 1798530315078,
+          "phase": "case"
+        },
+        {
+          "key": "\u001b[C",
+          "at": 1798530315779,
+          "phase": "case"
+        },
+        {
+          "key": "\r",
+          "at": 1798530316479,
+          "phase": "case"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530317983,
+          "phase": "exit"
+        },
+        {
+          "key": "/exit\r",
+          "at": 1798530318485,
+          "phase": "exit"
+        },
+        {
+          "key": "\u001b",
+          "at": 1798530319993,
+          "phase": "exit"
+        }
+      ],
+      "inputs": [
+        {
+          "event": "PreToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            },
+            "tool_use_id": "string"
+          }
+        },
+        {
+          "event": "PermissionRequest",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "input": {
+            "session_id": "string",
+            "transcript_path": "string",
+            "cwd": "string",
+            "scratchpad_dir": "string",
+            "prompt_id": "string",
+            "permission_mode": "string",
+            "effort": {
+              "level": "string"
+            },
+            "model": "string",
+            "context_window": {
+              "context_window_size": "number"
+            },
+            "hook_event_name": "string",
+            "tool_name": "string",
+            "tool_input": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              },
+              "annotations": {}
+            },
+            "tool_response": {
+              "questions": [
+                {
+                  "question": "string",
+                  "header": "string",
+                  "options": [
+                    {
+                      "label": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "multiSelect": "boolean"
+                }
+              ],
+              "answers": {
+                "<question>": "string"
+              },
+              "annotations": {}
+            },
+            "tool_use_id": "string",
+            "duration_ms": "number"
+          }
+        }
+      ],
+      "fixtureSha256": "29abf178fabcd2fe26dec3922fe2b26ab35ed7132edf30eb46600fd3695796c0"
+    }
+  }
+}
