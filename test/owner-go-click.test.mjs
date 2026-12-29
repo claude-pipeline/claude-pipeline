@@ -595,6 +595,18 @@ test('R1-F4: an ask file with a relabelled dialog (\'Skip #58 for now?\', Yes =>
   }
   // issueAsk itself refuses a dialog that is not one of the installed ones
   assert.match(issueAsk({ ...relabelled, home: mkdtempSync(join(tmpdir(), 'owner-go-click-')) }).error, /unknown-dialog/);
+  // a ready line with a condition on it is no installed dialog: the parser keeps only the PR number of a line with no hold, so a click would approve the merge without the condition
+  for (const ending of ['— only after CI passes', '— say "merge" once CI passes']) {
+    const conditional = mergeAsk({ repo: REPO, pr: 58, closing: mergeRequest(58, HEAD, ITEMS, REPO).replace(/— say "merge"$/, ending) });
+    assert.match(issueAsk({ ...conditional, home: mkdtempSync(join(tmpdir(), 'owner-go-click-')) }).error ?? 'issued', /unknown-dialog/, ending);
+    const forged = world(t, { parts: conditional, forge: true });
+    assert.equal(readAsk(forged.askId, { home: forged.home }).reason, 'invalid', ending);
+  }
+  // both forms the pipeline writes are issued: the plain one above, and the one that lifts a hold
+  const held = `Hold LE_1 by octo-owner at 2026-11-05T09:00:00Z\nHead ${HEAD.slice(0, 12)} · items ${ITEMS} · hold LE_1 · repo ${REPO}\n🔀 Ready to merge #58 and lift its needs-human hold — say "merge"`;
+  const liftHome = mkdtempSync(join(tmpdir(), 'owner-go-click-'));
+  const lift = issueAsk({ ...mergeAsk({ repo: REPO, pr: 58, closing: held }), home: liftHome, now: () => 1 });
+  assert.equal(readAsk(lift.askId, { home: liftHome }).ok, true, lift.error);
 });
 
 test('canonicalDialog: fixed key order, multiSelect defaults to false, no preview, no unknown keys', () => {

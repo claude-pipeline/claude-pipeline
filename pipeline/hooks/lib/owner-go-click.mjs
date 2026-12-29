@@ -29,7 +29,7 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdi
 import path from 'node:path';
 import { isTranscriptFile } from '../../lib/paths.mjs';
 import {
-  MAX_AGE_MS, SESSION_RE, accountHome, appendRecord, approvalBinding, grantIdOf, markCoveredGrant, ownerGoDir, presentedRequests, readGrantMarker, readRecords, realDirChain, replyBeforeToolUse, repoKey, roundBinding, rulingBinding, rulingsIn, scanBackwards,
+  MAX_AGE_MS, SESSION_RE, accountHome, appendRecord, approvalBinding, grantIdOf, markCoveredGrant, ownerGoDir, presentedRequests, readGrantMarker, readRecords, readyLine, realDirChain, replyBeforeToolUse, repoKey, roundBinding, rulingBinding, rulingsIn, scanBackwards,
 } from './owner-go.mjs';
 import { LIVE_DB_KIND, SQL_NOT_SHOWN, parseGo, verifyBlock } from './live-db-go.mjs';
 import { readRepoMoves, sameRepo } from './repo-moves.mjs';
@@ -379,6 +379,9 @@ function installedParts(ask, home) {
       done = lines.shift();
     }
     if (lines.some((l) => l.startsWith(MERGE_DONE_PREFIX))) return null;
+    // The last line is installed text too: the canonical ready line for this PR, plain or lifting its hold (which of the two fits the block is presentedRequests' call). The parser keeps only the PR number of a
+    // line with no hold, so any other wording (a condition) would be shown and then dropped.
+    if (![readyLine([pr]), readyLine([pr], { lift: true })].includes(lines.at(-1))) return null;
     const rows = lines.filter((l) => l.startsWith(RECOMMENDS));
     const v = MERGE_VARIANTS[variant];
     if (rows.length > 1 || (rows.length === 1 && (v.pick === null || lines[0] !== rows[0] || !new RegExp(`^${RECOMMENDS}${v.pick} because [\\x20-\\x7e]+\\.$`).test(rows[0]))) || (rows.length === 0 && v.row === 'required')) return null;
