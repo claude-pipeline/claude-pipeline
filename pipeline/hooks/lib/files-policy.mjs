@@ -4680,7 +4680,7 @@ const rsyncWritten = (words, ctx, c) => unique([true, false].flatMap((split) => 
 const rsyncBackups = (words, ctx, c) => unique([true, false].flatMap((split) => rsyncOperands(words, ctx, c, split).backups.names));
 // (#1887) with -b / --backup / --backup-dir rsync renames a file it replaces to DEST + suffix (DEST/basename(SRC) when DEST is a folder), or moves it below DIR under its relative path; a relative DIR is below the
 // destination folder, which is DEST or the folder a file DEST is in. The suffix defaults to `~`, to none with a DIR; rsync refuses one with a `/` and reads no SIMPLE_BACKUP_SUFFIX. `dirs`: the DIR readings.
-// (#1946) with -R surely in force the relative path is the source's own (after a `/./`), never its basename: that reading is dropped only for a RSYNC_PLAIN_PATH source (literal, local, no `..`); in doubt both stand
+// (#1946) with -R surely in force the relative path is the source's own (after a `/./`), never its basename: that reading is dropped only for a RSYNC_PLAIN_PATH source (literal, local, no `..`) with no contents source beside it; in doubt both stand
 const RSYNC_FOLDER = /(?:^|\/)\.{1,2}\/*$|\/$|^~$/; // (a word that can only be a folder, or a source copied as its contents)
 const RSYNC_PLAIN_PATH = /^(?![~=])(?!.*(?:^|\/)\.\.(?:\/|$))[\w./=@,+%-]*$/;
 function rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
@@ -4690,8 +4690,15 @@ function rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, { 
   for (let at = pos.length - 1; at >= 1; at--) {
     const d = trimSlashes(pos[at]);
     const sources = expanded.slice(0, at).map((s) => remoteSource(toPosix(s)));
-    const folder = RSYNC_FOLDER.test(pos[at]) || sources.some((src) => RSYNC_FOLDER.test(src)); // (not by the number of sources: a run-time word among them may be no operand at all)
-    const below = sources.flatMap((s, k) => [...(relativeSurely && RSYNC_PLAIN_PATH.test(expanded[k]) ? [] : [posix.basename(trimSlashes(s))]), ...(relative ? [s.slice(s.indexOf('/./') < 0 ? 0 : s.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '')] : [])]).filter((b) => b && b !== '.' && b !== '..');
+    const contents = sources.some((src) => RSYNC_FOLDER.test(src));
+    const folder = RSYNC_FOLDER.test(pos[at]) || contents; // (not by the number of sources: a run-time word among them may be no operand at all)
+    const below = sources.flatMap((s, k) => {
+      const names = relativeSurely && !contents && RSYNC_PLAIN_PATH.test(expanded[k]) ? [] : [posix.basename(trimSlashes(s))]; // (a contents source puts its own names at the top of DIR: every basename stands)
+      if (!relative) return names;
+      const rel = s.slice(s.indexOf('/./') < 0 ? 0 : s.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '');
+      // (rsync also backs up a file it replaces with an implied folder, under that folder's path: every leading folder of the -R path)
+      return [...names, rel, ...[...rel.matchAll(/\//g)].map((m) => rel.slice(0, m.index)).filter((p) => !/(?:^|\/)\.{0,2}$/.test(p))];
+    }).filter((b) => b && b !== '.' && b !== '..');
     let olds;
     if (dir === undefined) olds = [...(folder ? [] : [d]), ...below.map((b) => `${d}/${b}`)];
     else {

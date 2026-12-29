@@ -1541,5 +1541,7 @@ test('a backup that rsync puts over a project plugin manifest is refused', () =>
   for (const cmd of [`rsync -abR ${tail}`, `rsync -ab --relative ${tail}`]) assert.equal(bash(cmd, disk), 'allow', cmd);
   for (const cmd of [
     'rsync -abR --backup-dir=/repo/.claude-plugin /tmp/stage/./plugin.json /tmp/out/', `rsync -abR --no-R ${tail}`, `rsync -abR $O ${tail}`, `rsync -ab --exclude -R ${tail}`,
+    'rsync -abR --suffix=.json --backup-dir=/repo/.claude-plugin plugin/bin/plugin /tmp/out/', // (a file replaced by an implied folder is backed up under that folder's name)
+    'rsync -abR --backup-dir=/repo/.claude-plugin /tmp/release/./ /tmp/metadata/plugin.json /tmp/out/', // (a contents source puts its own names at the top of DIR)
   ]) assert.equal(bash(cmd, disk), 'deny', cmd);
 });
