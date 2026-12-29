@@ -760,6 +760,28 @@ test('#1942 the claim compares the short question with the block in the reply ag
   assert.equal(w.claim().status, 'unverified');
 });
 
+test('#1942 R1-B1 a short question: a reply that lost a space at a line\'s end inside the SQL is refused at the click and at the claim; the exact SQL is claimed', async (t) => {
+  // Failure caught: the reply is the only place the owner saw the SQL, and a literal without the file's trailing space there still let the click apply the file, which writes another value.
+  const sql = `${LONG_SQL}insert into t (note) values ('first line \nsecond line');\n`;
+  const lost = (s) => s.replace("first line \n", 'first line\n');
+  const bad = await world(t, { flush: true, sql, reply: (b) => [lost(b)] });
+  assert.deepEqual(await bad.hook(), { refused: 'sql-not-shown' });
+  assert.equal(existsSync(spentFile(bad)), false);
+  assert.equal(bad.records().length, 0);
+  assert.match(await hookLine(bad), /line 42 of the SQL in the reply differs from the file in spaces/);
+  const good = await world(t, { flush: true, sql });
+  assert.ok((await good.hook()).recorded);
+  const exact = readFileSync(good.file, 'utf8');
+  const entries = exact.trim().split('\n').map((l) => JSON.parse(l));
+  for (const e of entries) for (const b of e.type === 'assistant' ? e.message.content : []) if (b.type === 'text') b.text = lost(b.text);
+  writeFileSync(good.file, text(entries));
+  const c = good.claim();
+  assert.equal(c.status, 'unverified');
+  assert.match(c.reason, /line 42 of the SQL in the reply differs from the file in spaces/);
+  writeFileSync(good.file, exact);
+  assert.equal(good.apply({ query: sql }).decision, 'allow');
+});
+
 test('#1942 a typed go under a reply that ends with only the short form is not recorded', async (t) => {
   // Failure caught: the short form (no SQL) accepted as the block of a typed go.
   const w = await world(t, { sql: LONG_SQL });

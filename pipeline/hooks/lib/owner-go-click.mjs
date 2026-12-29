@@ -704,8 +704,8 @@ export function shortBlockUnshown({ question, transcriptPath, toolUseId, home = 
   if (!isShortBlock(body)) return null;
   const shown = replyBeforeToolUse(transcriptPath, toolUseId);
   const v = shown.text === undefined ? null : verifyBlock(shown.text, { home });
-  if (v?.ok && shortFormMatches(body, v.fields)) return null;
-  const why = shown.reason ?? v.reason ?? 'the reply ends with another block than the one the question stands for';
+  if (v?.ok && v.inexactSql === null && shortFormMatches(body, v.fields)) return null;
+  const why = shown.reason ?? v.reason ?? v.inexactSql ?? 'the reply ends with another block than the one the question stands for';
   return { reason: `the dialog's question does not show the SQL, so the reply right before it has to end with the full block: ${why}`, missing: shown.missing === true };
 }
 
