@@ -102,7 +102,7 @@ export function readPublished(gh, pr) {
 // it: that text is unknown, so only the hash can say two such reviews are the same.
 export const contentKey = (state) => {
   const rounds = (state?.rounds ?? []).map((r) => {
-    const { ownerGrant: _g, admission: _a, ...rest } = redactRound(r, { stamp: false, omitPaths: true });
+    const { ownerGrant: _g, admission: _a, ...rest } = redactRound(r, { stamp: false, omitPaths: true, publish: true });
     return rest;
   });
   return holdsStandIn(rounds, (v) => v === STAND_IN) ? null : sha256(canonicalJson(rounds));
@@ -219,7 +219,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
     };
     if (!refused(full)) return full;
     const without = (omitPaths) => {
-      const rounds = (bare.rounds ?? []).map((r) => redactRound(r, { omitPaths }));
+      const rounds = (bare.rounds ?? []).map((r) => redactRound(r, { omitPaths, publish: true }));
       const redacted = { ...bare, redacted: true, fullHash: roundsHash(bare), redactedHash: roundsHash({ rounds }), rounds };
       return { state: redacted, body: triageComment(redacted, { omitFindings: true }), omitted: true };
     };

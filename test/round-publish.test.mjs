@@ -838,6 +838,61 @@ test('state show: rounds held in another order than the PR\'s do not move the ba
   assert.deepEqual(published(w).rounds.map((r) => r.n), [1, 2]);
 });
 
+
+// The environment of a machine with no usable fingerprint key: the named file is not a key.
+const noKey = (w) => { const file = join(w.scratch, 'not-a-key'); writeFileSync(file, 'not a key'); return { PIPELINE_TEXT_KEY_FILE: file }; };
+// A restored copy rules on R1-S1 and publishes it in full (its hidden title stays a fingerprint), then rewords and publishes again; -> the older checkout's review files.
+function readableReasonPublications(t) {
+  const { w } = redactedPublication(t);
+  restoredCopy(w);
+  reword(w, 'old');
+  publishes(w);
+  const stale = snapshot(w);
+  reword(w, 'new');
+  publishes(w);
+  assert.match(first(published(w)).title, /^\(left out #[a-p]{16}\)$/);
+  assert.equal(first(published(w)).final.reason, 'new');
+  return { w, stale };
+}
+
+test('publish: with no usable key, a checkout with no baseline does not publish over a changed readable reason (#1459)', (t) => {
+  // Catches: both reasons redacted to the same plain stand-in for the comparison, so the old reason reads as extending the new one and is written over it.
+  const { w, stale } = readableReasonPublications(t);
+  use(w, stale);
+  rmSync(reviewFiles(w)[1]);
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage'], noKey(w));
+  assert.equal(r.json.error, 'stale-publication', r.stdout + r.stderr);
+  assert.equal(first(published(w)).final.reason, 'new');
+});
+
+test('state show: with no usable key, a stale baseline does not move over a changed readable reason (#1459)', (t) => {
+  // Catches: `state show` advancing the stale baseline, after which the next publication writes the old reason over the new one.
+  const { w, stale } = readableReasonPublications(t);
+  use(w, stale);
+  const env = noKey(w);
+  assertExit(w.cli(['state', 'show', '--pr', '7'], env), 0);
+  w.cli(['comment', '--pr', '7', '--kind', 'triage'], env);
+  assert.equal(first(published(w)).final.reason, 'new');
+});
+
+test('compare: with no usable key, a hash claim over another readable text is not the published review (#1459)', (t) => {
+  // Catches: free text ignored by the comparison, so a hand-set `fullHash` claim with other text passes the final gate's equality.
+  const dir = mkdtempSync(join(tmpdir(), 'cp-nokey-'));
+  const before = process.env.PIPELINE_TEXT_KEY_FILE;
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (before === undefined) delete process.env.PIPELINE_TEXT_KEY_FILE;
+    else process.env.PIPELINE_TEXT_KEY_FILE = before;
+  });
+  writeFileSync(join(dir, 'bad'), 'not a key');
+  process.env.PIPELINE_TEXT_KEY_FILE = join(dir, 'bad');
+  const rounds = (reason) => [{ n: 1, toHead: '1'.repeat(40), contentHashAtToHead: '1'.repeat(64), items: [{ id: 'R1-S1', title: 't', final: { decision: 'ACCEPT', by: 'arbiter', needsHuman: false, reason } }] }];
+  const held = { redacted: true, rounds: rounds('one') };
+  const claim = { redacted: true, rounds: rounds('two'), fullHash: reviewContentHash(held), redactedHash: sha256(canonicalJson(rounds('two'))) };
+  assert.equal(reviewContentHash(claim), reviewContentHash(held), 'the claim itself is taken');
+  assert.equal(sameAsPublished({ state: held, hash: reviewContentHash(held) }, claim), false);
+});
+
 test('redaction: the fingerprint is keyed, so a reader cannot test a guess; with no usable key the stand-in is plain (#1459)', (t) => {
   // Catches: a short withheld text (a path, a name) confirmed from the public comment by hashing guesses, or the unkeyed hash as a fallback.
   const dir = mkdtempSync(join(tmpdir(), 'cp-key-'));

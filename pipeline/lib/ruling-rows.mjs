@@ -18,9 +18,10 @@ const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 const FINGERPRINTED = /^\(left out #[a-p]{16}\)$/;
 export const isStandIn = (v) => v === STAND_IN || (typeof v === 'string' && FINGERPRINTED.test(v));
 // KEYED (HMAC with locks.mjs#textKey): the comment is public, and a plain hash of a short text (a path, a name) could be confirmed by hashing guesses. No key: the plain form, never an unkeyed hash.
-export const standInFor = (text) => {
+// `fallbackKey` is for a comparison only (review-context.mjs): what it gives is never stored or published.
+export const standInFor = (text, fallbackKey = null) => {
   if (isStandIn(text)) return text;
-  const key = textKey();
+  const key = textKey() ?? fallbackKey;
   return key === null ? STAND_IN : `(left out #${createHmac('sha256', key).update(text).digest('hex').slice(0, 16).replace(/[0-9]/g, (d) => 'ghijklmnop'[d])})`;
 };
 export const shownText = (v) => (isStandIn(v) ? STAND_IN : v); // for DISPLAY: the fingerprint is never shown

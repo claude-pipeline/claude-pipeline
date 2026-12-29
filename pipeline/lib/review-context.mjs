@@ -2,7 +2,7 @@
 // Why one module: they all read and write the same .review/ tree and must agree on what "the content that was
 // reviewed" means. In particular `currentContentHash` is the single definition of the hash that round coverage and
 // the merge gate compare, so a command that hashed differently would let a stale review look current. (The formula itself lives in git.mjs.)
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { EXIT } from './cli.mjs';
@@ -277,39 +277,43 @@ function readByRules(final) {
   }
   return kept;
 }
-function redactDeep(value, parent = '') {
-  if (Array.isArray(value)) return value.map((v) => redactDeep(v, parent));
+// The stand-in of one hidden text. A redaction is made to be COMPARED unless it says `publish`: with no usable key it is then fingerprinted with a random key of this process, so two readable texts never become
+// equal by losing their content. What is PUBLISHED (or recorded in the baseline) asks for `publish`: with no usable key the plain form, never anything made with the process key.
+let processKey;
+const hidden = (text, publish) => standInFor(text, publish ? null : (processKey ??= randomBytes(32)));
+function redactDeep(value, parent, publish) {
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, parent, publish));
   if (value === null || typeof value !== 'object') return value;
   const kept = parent === 'final' || parent === 'overruled' ? readByRules(value) : {};
-  return { ...Object.fromEntries(Object.entries(value).map(([k, v]) => [k, typeof v === 'string' && v !== '' && (FREE_TEXT_KEYS.has(k) || (k === 'evidence' && parent === 'test')) ? standInFor(v) : redactDeep(v, k)])), ...kept };
+  return { ...Object.fromEntries(Object.entries(value).map(([k, v]) => [k, typeof v === 'string' && v !== '' && (FREE_TEXT_KEYS.has(k) || (k === 'evidence' && parent === 'test')) ? hidden(v, publish) : redactDeep(v, k, publish)])), ...kept };
 }
-export const redactItem = (item) => redactDeep(item);
+export const redactItem = (item, { publish = false } = {}) => redactDeep(item, '', publish);
 // A round without its free text: the items as above, and the arbiter failure's cause and advice (written from the arbiter's own output). Idempotent: a redacted round redacts to itself.
 // `stamp` (default): each ruling item also carries `rulingText`, the digest of the text its Rulings row is built from, computed BEFORE the text is replaced (a restored copy then recomputes the
 // rulings digest of the full state, #1458; an item already redacted keeps its stamp, any other stamp is recomputed or dropped). `stamp: false` is the projection the comparisons use: no stamp at all, so a copy
 // published without stamps and one with them compare as the same decisions.
-// `omitPaths` (#1460, the second fallback): the round-level file paths are replaced too (withoutPaths below).
-export function redactRound(round, { stamp = true, omitPaths = false } = {}) {
+// `omitPaths` (#1460, the second fallback): the round-level file paths are replaced too (withoutPaths below). `publish`: the form that leaves this process (see `hidden`).
+export function redactRound(round, { stamp = true, omitPaths = false, publish = false } = {}) {
   const item = (i) => {
     const { [RULING_TEXT_KEY]: _old, ...rest } = i;
     const text = stamp ? rulingTextStamp(i) : undefined;
-    return { ...redactItem(rest), ...(text === undefined ? {} : { [RULING_TEXT_KEY]: text }) };
+    return { ...redactItem(rest, { publish }), ...(text === undefined ? {} : { [RULING_TEXT_KEY]: text }) };
   };
   const out = { ...round, ...(Array.isArray(round.items) ? { items: round.items.map(item) } : {}) };
   const f = round.arbiter?.failure;
-  if (f !== null && typeof f === 'object') out.arbiter = { ...round.arbiter, failure: { ...f, ...(typeof f.cause === 'string' && f.cause !== '' ? { cause: standInFor(f.cause) } : {}), ...(typeof f.advice === 'string' && f.advice !== '' ? { advice: standInFor(f.advice) } : {}) } };
-  return omitPaths ? withoutPaths(out) : out;
+  if (f !== null && typeof f === 'object') out.arbiter = { ...round.arbiter, failure: { ...f, ...(typeof f.cause === 'string' && f.cause !== '' ? { cause: hidden(f.cause, publish) } : {}), ...(typeof f.advice === 'string' && f.advice !== '' ? { advice: hidden(f.advice, publish) } : {}) } };
+  return omitPaths ? withoutPaths(out, publish) : out;
 }
 
 // The round's file paths as stand-ins: sensitivePaths, the 'sensitive path: ...' Fable reason (its prefix stays: arbiter.mjs#reviewSection reads it), conflicted, blocks[].path and, in records, every
 // `path` and `messages` line. Lengths, counts, block numbers, modes, object ids, types and shas stay. A round where something was replaced says so (`pathsOmitted`), which tells the comparisons to
 // project the other side the same way; an older installation ignores the key. Idempotent. ensureReviewBase uses `conflicted` for an attribute check only and accepts only the recorded tree id.
 const SENSITIVE_REASON = /^(?:[a-z ]+: )*?sensitive path: /; // after its evaluation labels, if any ('default branch range: ', 'base config: ', risk.mjs#rateBranch), which stay
-function withoutPaths(round) {
+function withoutPaths(round, publish) {
   let replaced = false;
   const hide = (v, lead = '') => {
     if (typeof v !== 'string' || v === '') return v;
-    const to = lead + standInFor(v.slice(lead.length));
+    const to = lead + hidden(v.slice(lead.length), publish);
     if (v === to) return v;
     replaced = true;
     return to;
