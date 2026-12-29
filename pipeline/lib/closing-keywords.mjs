@@ -13,6 +13,10 @@ const SEP = String.raw`\s*(?:,|&|\+|\/|\band\b)\s*(?:and\s+)?`;
 // keyword, first reference, then one or more "separator + bare reference" (a reference without its own keyword)
 const LIST = new RegExp(String.raw`\b(${KEYWORD}):?\s+(${REF})((?:${SEP}${REF}(?![\w/]))+)`, 'gi');
 const ONE_REF = new RegExp(REF, 'gi');
+// keyword, then its reference and any further ones of a list
+const AFTER_KEYWORD = new RegExp(String.raw`\b${KEYWORD}:?\s+(${REF}(?![\w/])(?:${SEP}${REF}(?![\w/]))*)`, 'gi');
+// an issue reference taken apart: [, repository of a URL, repository before #, number]; a pull request URL does not match
+const REF_PARTS = /^(?:https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/|([\w.-]+\/[\w.-]+)?#)(\d+)$/i;
 // A fence is a run of 3+ backticks or tildes; it is closed only by a run of the same character at least as long, with no
 // info string (CommonMark). A backtick fence's info string cannot contain a backtick ("```code``` text" is inline code).
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
@@ -60,10 +64,10 @@ function hide(line, startInComment) {
   return { text: out, inComment: false };
 }
 
-// [{ line, keyword, linked, unlinked: [refs] }] for every keyword followed by a list of references; [] for a clean body.
-export function multiIssueClosingLines(body) {
+// The lines GitHub reads for keywords, [{ raw, line }]: fenced blocks skipped, inline code and comments hidden in `line`.
+function visibleLines(body) {
   if (typeof body !== 'string' || body === '') return [];
-  const found = [];
+  const lines = [];
   let fence = null; // the opening run, e.g. "````"
   let inComment = false; // inside a <!-- ... --> that began on an earlier line
   for (const raw of body.split(/\r?\n/)) {
@@ -78,12 +82,35 @@ export function multiIssueClosingLines(body) {
     }
     const seen = hide(raw, inComment);
     inComment = seen.inComment;
-    const line = seen.text;
+    lines.push({ raw, line: seen.text });
+  }
+  return lines;
+}
+
+// [{ line, keyword, linked, unlinked: [refs] }] for every keyword followed by a list of references; [] for a clean body.
+export function multiIssueClosingLines(body) {
+  const found = [];
+  for (const { raw, line } of visibleLines(body)) {
     for (const m of line.matchAll(LIST)) {
       found.push({ line: raw.trim(), keyword: m[1], linked: m[2], unlinked: m[3].match(ONE_REF) ?? [] });
     }
   }
   return found;
+}
+
+// The issue numbers of repository `slug` (owner/name) that follow a closing keyword, the later ones of a list too (GitHub links only the first).
+export function closingNumbers(body, slug) {
+  const own = slug.toLowerCase();
+  const numbers = new Set();
+  for (const { line } of visibleLines(body)) {
+    for (const m of line.matchAll(AFTER_KEYWORD)) {
+      for (const ref of m[1].match(ONE_REF)) {
+        const [, url, short, n] = ref.match(REF_PARTS) ?? [];
+        if (n !== undefined && (url ?? short ?? own).toLowerCase() === own) numbers.add(Number(n));
+      }
+    }
+  }
+  return [...numbers];
 }
 
 // One refusal sentence a person (or the agent) can act on.

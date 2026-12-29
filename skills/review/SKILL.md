@@ -7,7 +7,7 @@ argument-hint: "[what to build]"
 
 # review — build, cross-model review, owner merge
 
-You are the **controller**: you orchestrate, subagents and the `pipeline` CLI do the work. `P` below means
+You are the **controller**: subagents and the `pipeline` CLI do the work. `P` means
 `node ~/.claude/pipeline/bin/pipeline.mjs` (exactly: the allowlist matches it). Every `P` command
 prints one JSON object; exit 0 ok, 1 check failed/refused, 2 usage/env error, 3 dependency unavailable. `N` is the PR
 number, `R` a review round, `<slug>` 2–5 lowercase words from the request.
@@ -28,7 +28,7 @@ number, `R` a review round, `<slug>` 2–5 lowercase words from the request.
    (it renders the cost bookings), then `P agent-log publish --line "<agentLogLine from the summary JSON>"`, then tell the owner.
 8. Before ANY `git push` to a READY PR (fix, settle test, owner override build, docs-exempt row, conflict resolution, owner-requested change): `P redraft --pr N` first (`--reason ci-failed` for a CI-red fix); it releases the merge hold and turns the PR to draft so CI waits; 3.2 marks it ready again. `not-open` / `merge-in-progress` / `autoMergeDisabled` / `stage:read|convert` outcomes, and the exceptions, are in `reference/redraft.md` (the full Rule 8): read it before the first such push.
 
-Opt-out: `PIPELINE_OFF=1` or the user says not to use the pipeline ⇒ do the task normally (still never push to main).
+Opt-out: `PIPELINE_OFF=1` or the user says not to use the pipeline ⇒ do the task normally (never push to main).
 
 ## 0. Preflight
 
@@ -38,10 +38,11 @@ Resuming an existing PR: rerun `P issues claim --pr N` first. An `awaiting-revie
 
 ## 1. Branch and build
 
-Details of steps 2–5: `reference/build.md`.
+Details of steps 2–5 and the claim: `reference/build.md`.
+Known issue numbers: `P issues claim --issue N[,M]` first.
 
 1. `git fetch origin <default_branch>` and `git worktree add --no-track -b agent/<slug> <worktreeDir>/agent-<slug> origin/<default_branch>`
-   (`--no-track`: a branch tracking `origin/main` can make a bare push target main). Work there; give subagents its absolute path.
+   (`--no-track`: else a bare push can target main). Work there; give subagents its absolute path.
 2. ONE `implementer` dispatch builds the whole change (tasks in order, tests first, `verify.quick`, the commit trailer, "return immediately when done"); more only if big; continue THE SAME agent before a fresh dispatch (fix round: fresh past ~60 calls); empty leg = `stalled`.
 3. `verify.quick` after each dispatch and before every push; red ⇒ implementer, max 3 fix cycles, then stop (outcome `blocked`).
 4. Draft PR: `git push -u origin agent/<slug>`, `gh pr create --draft`; body opens with `## In plain English`; one keyword per issue (`Closes #170. Closes #171.`). Then `P issues claim --pr N`, then book every call made before the PR existed, e.g. the build implementer (`reference/cost-booking.md`).
@@ -49,7 +50,7 @@ Details of steps 2–5: `reference/build.md`.
 
 ## 2. Review rounds (max `review.max_rounds`, plus the one extra round `P state outcome` calls `extraRound`, plus one per owner `extra round`)
 
-Round `R`; `P codex-review` refuses any other round (`round-cap`).
+Round `R`; `P codex-review` refuses any other (`round-cap`).
 
 1. **Codex.** `P round codex --pr N --round R`, backgrounded (rule 5: plan, Codex job, wait). Base and head default to what `codex-review` admits. `pickedUp: true` = the round was already recorded, no Codex ran in this call: go on with its recorded result. It returns `codex` (`counts`, `codexPath`, `baseOnly`, `resolutionOnly`), `reviewer`, and for a Fable round the `arbiter needed` JSON as `arbiter`. `state: "running"` ⇒ run it again (it adopts the job). Exit 1 `step: "arbiter-needed"` ⇒ the round IS recorded (never discard or rerun it): `result` is the `arbiter needed` error, handled per `reference/arbiter-errors.md` (`result.restartRequired` ⇒ the blocked stop). A refusal is that step's own JSON: exit 2 `empty-range` (the "fix" changed no code: back to 5), `base-mismatch` / `head-moved` / `update-in-progress` (rerun); exit 1 `head-moved-since-round` (never rerun R: its `next` finishes R if untriaged (2-5), else is R+1); exit 3 with `substitute.eligible` ⇒ `reference/substitute.md`; `replaced` / `lost` / `missing`, an interrupted round, `baseOnly`, `resolutionOnly` ⇒ `reference/special-rounds.md`. Not eligible ⇒ rule 2.
 2. **Who reviews.** `reviewer`: `fable` ⇒ skip the judge, the arbiter (4) is the review every round, even with zero Codex items; `judge` ⇒ `P triage light-lane --round R` when `P risk` said `lightLane` and Codex returned only WORTH CONSIDERING items, else 3 (`reference/judge-and-settle.md`).
