@@ -677,13 +677,15 @@ function bindAnswer(ask, text, question, home = accountHome()) {
 
 // #1936: a merge question that names its rulings in ONE line is only honest when the list itself was in the reply right above the dialog, so a click that approves is refused without it, before anything is
 // consumed (the owner can answer the same dialog again, or type). The list is the one in the closing block the reply ENDS with (the typed path's reading), which must show this same request: a list anywhere
-// earlier in the reply is not what the owner was last shown. No recorded reply text refuses, also when Claude Code recorded only a progress note there (#983): neither it nor the short question names a finding.
+// earlier in the reply is not what the owner was last shown. The reply's last line must also be the question's last line, word for word: the parser takes only the PR numbers from a 🔀 line with no hold, so a
+// condition written after them would be dropped. No recorded reply text refuses, also when Claude Code recorded only a progress note there (#983): neither it nor the short question names a finding.
 // Not part of clickProvenance: that reads at any age, and the tail read may no longer reach the reply.
-function rulingsNotShown({ requests, transcriptPath, toolUseId }) {
+function rulingsNotShown({ requests, question, transcriptPath, toolUseId }) {
   const short = requests?.find((r) => r.rulingsList !== undefined);
   if (short === undefined) return false;
   const shown = replyBeforeToolUse(transcriptPath, toolUseId);
-  if (shown.text === undefined) return true;
+  const lastLine = (text) => text.trimEnd().split(/\r?\n/).pop().trim();
+  if (shown.text === undefined || lastLine(shown.text) !== lastLine(question)) return true;
   const [last, ...more] = presentedRequests(shown.text).requests;
   return !(last !== undefined && more.length === 0 && ['pr', 'head', 'items', 'repo', 'areas', 'hold', 'holdBlock', 'rulingsHead'].every((k) => last[k] === short[k]) && last.rulings?.startsWith(short.rulingsList));
 }
@@ -866,7 +868,7 @@ function admitClick({ ask, ev, session, toolUseId, transcriptPath, cwd, hc, home
   }
   const bound = bindAnswer(ask, mapped.text, ev.question, home);
   if (bound.error) return { refused: bound.error }; // (nothing consumed: the owner can answer the same dialog again, or type)
-  if (rulingsNotShown({ requests: bound.body.requests, transcriptPath, toolUseId })) return { refused: 'rulings-not-shown' };
+  if (rulingsNotShown({ requests: bound.body.requests, question: ev.question, transcriptPath, toolUseId })) return { refused: 'rulings-not-shown' };
   const made = write(askFile(askId, 'spent', home), marker, home);
   if (made === 'exists') return lost();
   if (made !== 'ok') return { refused: 'write-failed', retry: true };

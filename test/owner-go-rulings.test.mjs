@@ -828,7 +828,8 @@ test('a shortened question is approved only when the list was in the reply above
 });
 
 test('a shortened question takes the list from the closing block the reply ENDS with: the live list earlier in a reply that ends with another request is refused', async (t) => {
-  // failure caught: the reply shows the live list, then corrects itself with another closing block, and the click still approves the earlier one (not what the owner was last shown)
+  // failure caught: the reply shows the live list, then corrects itself with another closing block, and the click still approves the earlier one (not what the owner was last shown); or the reply's last line
+  // sets a condition on the merge, which the parser drops, and the click approves unconditionally
   const state = manyRulings();
   const { w, closing } = shortWorld(t, state);
   const endings = {
@@ -837,6 +838,7 @@ test('a shortened question takes the list from the closing block the reply ENDS 
     'another head': closing.replace(HEADLINE, HEADLINE.replace(/head [0-9a-f]+/i, `Head ${'b'.repeat(12)}`)),
     'an added areas line': closing.replace(HEADLINE, `Areas auth\n${HEADLINE}`),
     'a line after the request': `${closing}\nOne more thing.`,
+    'a condition on the ready line': closing.replace(READY, READY.replace(/—.*$/, '— only after the dismissed findings above are fixed')),
   };
   for (const [why, ending] of Object.entries(endings)) {
     assert.notEqual(ending, closing, why);
