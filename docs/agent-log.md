@@ -706,3 +706,4 @@ full record.
 - 2026-12-29 · #1919 · Fix rounds: the implementer checks its own fix before committing it (#1060) · risk low · rounds 2 · arbiter 0 · awaiting-owner-merge · Codex 7d: 391 runs (147 high)
 - 2026-12-29 · #1922 · Guard: a long command with many quoted pieces is checked in one pass (#1769) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 392 runs (147 high)
 - 2026-12-29 · #1920 · Guard: a tar naming two folders is allowed, and a size-limit refusal says so (#1785 #1896) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 394 runs (147 high)
+- 2026-12-29 · #1918 · Click tests are built from what Claude Code really sends on a click, so a changed update is caught first (#594) · risk high · rounds 3 · arbiter 3 (fix-verify 2, opus 2) · awaiting-owner-merge · Codex 7d: 393 runs (147 high)
