@@ -59,7 +59,7 @@ test('labels ensure: creates missing labels, edits mismatched ones, leaves corre
   assert.equal(r.json.ok, true);
   assert.deepEqual(r.json.unchanged.sort(), ['needs-human', 'pipeline-pause']);
   assert.deepEqual(r.json.updated.sort(), ['agent-build', 'awaiting-review']);
-  assert.deepEqual(r.json.created.sort(), ['agent-suggestion', 'human-approved', 'in-progress', 'pipeline-blocked', 'pipeline-recheck', 'pipeline-rollback', 'test-change-approved']);
+  assert.deepEqual(r.json.created.sort(), ['agent-collected', 'agent-suggestion', 'human-approved', 'in-progress', 'pipeline-blocked', 'pipeline-recheck', 'pipeline-rollback', 'test-change-approved']);
   const lines = fake.lines();
   assert.ok(lines.includes('label create pipeline-blocked --color d93f0b --description Verify could not be made green'));
   assert.ok(lines.includes('label edit awaiting-review --color fbca04 --description Cross-model review pending (Codex unavailable)'));
@@ -77,6 +77,7 @@ test('labels ensure: a second run is a no-op once everything matches', () => {
     ['pipeline-rollback', 'b60205', 'Production was rolled back; merges paused'],
     ['agent-suggestion', '0e8a16', 'Follow-up idea from the review loop'],
     ['agent-build', '1d76db', 'Ask the pipeline to build this'],
+    ['agent-collected', 'cccccc', 'Set-aside finding, closed on purpose; reopen it if it really happens'],
     ['human-approved', '0e8a16', 'Owner approved this head (hard-stop)'],
     ['test-change-approved', '0e8a16', 'Owner approved a test change'],
     ['in-progress', 'fef2c0', 'Being built: picks skip it (a merge closes it; the sweep clears a closed-unmerged PR within ~6 h)'],
@@ -86,7 +87,7 @@ test('labels ensure: a second run is a no-op once everything matches', () => {
   const r = cli(['labels', 'ensure'], { repo, fake });
   assertExit(r, 0);
   assert.deepEqual([r.json.created, r.json.updated], [[], []]);
-  assert.equal(r.json.unchanged.length, 11);
+  assert.equal(r.json.unchanged.length, 12);
   assert.ok(r.json.unchanged.includes('pipeline-recheck'));
   assert.equal(fake.calls().length, 1);
 });

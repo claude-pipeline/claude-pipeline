@@ -247,7 +247,7 @@ Onboard a repo once, then just ask for work:
 |---|---|
 | "set up the pipeline" / "onboard this repo" | `pipeline-setup` audits the repo, shows a proposal, writes `.claude/pipeline.yml`, `scripts/verify.mjs`, the guard workflow and tests on `agent/pipeline-setup`, and opens a `needs-human` PR for you to merge |
 | "add a CSV export to the reports page" (any build/fix request) | `review` builds it on a branch, opens a draft PR, runs the Codex review loop, and ends with a merge request for you to answer |
-| "build #123" or relabel an issue `agent-suggestion` → `agent-build` | builds a follow-up idea the review loop filed |
+| "build #123" or relabel an issue `agent-suggestion` → `agent-build` | builds a follow-up idea the review loop filed (one labelled `agent-collected` was closed on purpose: reopen it first) |
 | "verify this" / "is it working?" | `verify` runs the repo's verify and shows the evidence |
 
 To onboard another project (e.g. DRMed): open Claude in that repo and say *"Set up the pipeline
