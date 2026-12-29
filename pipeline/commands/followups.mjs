@@ -1,12 +1,16 @@
 // Turns the review's FOLLOW-UP decisions into GitHub issues (label `agent-suggestion`) so a good idea that is out of
 // scope for this PR is not lost. Each issue is recorded in the state as soon as it exists, so a failure half-way (or a
-// re-run) never files the same suggestion twice.
+// re-run) never files the same suggestion twice. With `followups.collect` set, findings on chosen paths are listed in one comment on a collection issue.
 import { EXIT, OutboundScanBlocked, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { defuseMarkdown } from '../lib/codex.mjs';
 import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
+import { baseConfigAt } from '../lib/config.mjs';
+import { isRateLimited } from '../lib/gh-retry.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
+import { matchAny } from '../lib/glob.mjs';
+import { GhError } from '../lib/proc.mjs';
 import { saveState, updateItems } from '../lib/state.mjs';
-import { isCapLowFinal, isOwnerDeferral } from '../lib/triage.mjs';
+import { isCapLowFinal, isOwnerDeferral, isOwnerRuled } from '../lib/triage.mjs';
 import { createHash } from 'node:crypto';
 import { allItems, findRound, oneLine, requireState, withStateLock } from '../lib/review-context.mjs';
 
@@ -15,13 +19,15 @@ export const meta = {
   usage: [
     'pipeline followups create --round R [--repo DIR]',
     '  -> {ok, round, created:[{id, number, url}], reused:[{id, number, url}], duplicates:[{id, canonical, others:[url]}],',
-    '      skipped:[ids already filed], held:[ids waiting for a human]}',
+    '      skipped:[ids already filed], held:[ids waiting for a human][, collected:[{id, issue, url}]][, warnings]}',
     '  one issue per fingerprint across the whole review; a FOLLOW-UP that needs a human is held, not filed.',
     '  Each issue body starts with <!-- claude-pipeline:followup pr=N fp=FINGERPRINT -->; before creating, an issue of ours',
     '  (any state) with that marker is REUSED (several: lowest number is canonical, the rest are listed, never closed)',
     '  (the scan reads 100 per page under its own 180 s limit and, when the PR creation time is readable, only issues updated since 1 h before it)',
     '  When the repository\'s outbound scan refuses an issue\'s title or body (they quote the finding), that issue is filed once with a stand-in instead: the title "[agent-suggestion] PR #N follow-up ID", and a body that keeps the first-line marker and the PR link but points to `pipeline state show --round R` (the local review state) for the finding text; its entry in created gains findingsOmitted:true and warnings names it (a refusal that remains fails outbound-scan-blocked)',
     '  A finding raised again in a later round after its fix was deferred past the round limit is linked by codex-review to the issue already filed for it (item.followupIssue, item.reraisedDeferral), the triage comment lists it under "Raised again after a deferral", and no second issue is filed (when it is accepted again its fix is made in the PR, and the line says to close the issue when the PR merges)',
+    '  followups.collect (config, read only from the TRUSTED default-branch config pinned as round.trustedConfigSha; a round with none, or an unreadable one, is off): an item that would get an issue of its own and whose file matches an entry\'s paths (first match wins) is listed instead in one comment per round on that entry\'s issue; item.followupIssue is the comment\'s URL and the output has collected:[{id, issue, url}] (present only with the setting). Still an issue of its own: no file or no matching path, an owner deferral or owner ruling, and a final, arbiter or judge reason containing "Real case:"',
+    '  The comment\'s first line is <!-- claude-pipeline:followup-collection pr=N round=R fps=FINGERPRINTS -->; a finding already listed for this PR in a comment of ours on that issue keeps that comment (an issue of its own with the finding\'s marker is looked for first). Findings that do not fit one comment (65,536 characters) go into further ones. When the comment cannot be posted (the issue is missing, not open, locked or a pull request, or GitHub answers any error but a rate limit) the items get issues of their own and warnings says why. A comment the outbound scan refuses is posted once with a stand-in per finding (their collected entries gain findingsOmitted:true)',
   ].join('\n'),
 };
 
@@ -53,15 +59,22 @@ export function scanSince(readCreatedAt, now = Date.now()) {
 // What a reader (a re-run, a resume on another machine) looks for to know this suggestion is already filed. Only the
 // pipeline writes the first line of a body, and only ITS author's issues count, so quoted or forged markers are inert.
 const SAFE_FP = /^[A-Za-z0-9._:-]{1,128}$/;
-export function followupMarker(pr, item) {
+const fingerprintOf = (item) => {
   const raw = String(item.fingerprint || item.id);
-  const fp = SAFE_FP.test(raw) ? raw : createHash('sha256').update(raw).digest('hex');
-  return `<!-- claude-pipeline:followup pr=${pr} fp=${fp} -->`;
+  return SAFE_FP.test(raw) ? raw : createHash('sha256').update(raw).digest('hex');
+};
+export function followupMarker(pr, item) {
+  return `<!-- claude-pipeline:followup pr=${pr} fp=${fingerprintOf(item)} -->`;
 }
 
+// The same for a collection comment (followups.collect): its first line lists what it holds.
+const collectionMarker = (pr, round, items) => `<!-- claude-pipeline:followup-collection pr=${pr} round=${round} fps=${items.map(fingerprintOf).join(',')} -->`;
+const COLLECTION_MARKER_LINE = /^<!-- claude-pipeline:followup-collection pr=(\d+) round=\d+ fps=([A-Za-z0-9._:,-]+) -->\s*$/;
+const COMMENT_MAX = 65_536; // GitHub's limit for a comment body
+
 // Everything in the issue came from a model that has read untrusted PR text: defuse hidden comments and @mentions
-// (the marker is ours and goes in first, after the defusing).
-export function issueBody(item, pr) {
+// (the marker is ours and goes in first, after the defusing). findingLines is what an issue and a collection comment both say about one finding.
+function findingLines(item, pr) {
   const where = item.file ? (item.line > 0 ? `${item.file}:${item.line}` : item.file) : null;
   const deferral = item.roundCapDeferral;
   const decidedBy = item.final?.by === 'owner' || isOwnerDeferral(item) ? 'Owner' : deferral ? 'Claude (round limit)' : item.arbiter && item.final?.by === 'arbiter' ? 'Arbiter' : 'Judge';
@@ -88,9 +101,16 @@ export function issueBody(item, pr) {
   if (deferral && typeof deferral.fixHead === 'string' && typeof deferral.reviewedHead === 'string') {
     lines.push(`A fix was written on PR #${pr} at ${deferral.fixHead} and taken out before merge to keep the review closed; compare it with the reviewed code: git diff ${deferral.reviewedHead} ${deferral.fixHead}`, '');
   }
-  lines.push(`From PR #${pr}, item ${item.id}.`, '', 'Promote this by relabelling `agent-suggestion` to `agent-build`.');
+  lines.push(`From PR #${pr}, item ${item.id}.`);
+  return lines;
+}
+
+export function issueBody(item, pr) {
+  const lines = [...findingLines(item, pr), '', 'Promote this by relabelling `agent-suggestion` to `agent-build`.'];
   return `${followupMarker(pr, item)}\n${defuseMarkdown(lines.join('\n'))}`;
 }
+
+const leftOut = (id, round) => `The repository's outbound scan refused the review-finding text of this follow-up, so it is left out here (the PR's triage comment shows stand-ins too). Read it from the review state of the machine that ran the review: \`pipeline state show --round ${round}\` (item ${id}).`;
 
 // The same issue without the quoted finding text (#1424): the marker (a re-run and the reuse scan find the issue by it) and the PR link stay.
 export function standInIssue(item, pr, round) {
@@ -98,7 +118,7 @@ export function standInIssue(item, pr, round) {
   return {
     title: clip(`${TITLE_PREFIX}PR #${pr} follow-up ${id}`, TITLE_MAX),
     body: `${followupMarker(pr, item)}\n${defuseMarkdown([
-      `The repository's outbound scan refused the review-finding text of this follow-up, so it is left out here (the PR's triage comment shows stand-ins too). Read it from the review state of the machine that ran the review: \`pipeline state show --round ${round}\` (item ${id}).`,
+      leftOut(id, round),
       '',
       `From PR #${pr}, item ${id}.`,
       '',
@@ -106,6 +126,50 @@ export function standInIssue(item, pr, round) {
     ].join('\n'))}`,
   };
 }
+
+// One finding of a collection comment, and the same without its text when the outbound scan refuses it.
+const commentSection = (item, pr) => defuseMarkdown([`### ${oneLine(item.title)}`, '', ...findingLines(item, pr)].join('\n'));
+const standInSection = (item, pr, round) => {
+  const id = oneLine(item.id);
+  return defuseMarkdown([`### PR #${pr} follow-up ${id}`, '', leftOut(id, round), '', `From PR #${pr}, item ${id}.`].join('\n'));
+};
+// entries: [{items (same fingerprint), section}]
+const commentBody = (pr, round, entries) => [
+  collectionMarker(pr, round, entries.map((e) => e.items[0])),
+  `Findings the review of PR #${pr} (round ${round}) set aside, collected here instead of one issue each. File an issue for one when it really happens.`,
+  ...entries.map((e) => e.section),
+].join('\n\n');
+// As few comments as fit GitHub's limit; a finding is never cut, it moves to the next one.
+function splitForComments(entries, bodyOf) {
+  const parts = [];
+  for (const entry of entries) {
+    const last = parts.at(-1);
+    if (last && bodyOf([...last, entry]).length <= COMMENT_MAX) last.push(entry);
+    else parts.push([entry]);
+  }
+  return parts;
+}
+
+// followups.collect of the round's pinned TRUSTED config (the default branch's, as review.regression_only_paths is read): a PR cannot reroute its own
+// findings. A round with no pinned commit, or a config that cannot be read, is off.
+function collectSettings(round, root) {
+  if (typeof round.trustedConfigSha !== 'string' || round.trustedConfigSha === '') return [];
+  const read = baseConfigAt(round.trustedConfigSha, root);
+  return read.ok ? read.config.followups.collect : [];
+}
+
+// The reviewer's words for a command that was really refused or got past (agents/judge.md, agents/arbiter.md): such a finding keeps its own issue.
+const REAL_CASE = /\breal case:/i;
+// The collection issue for this item, or null when it gets an issue of its own.
+function collectionIssueFor(item, collect) {
+  if (!item.file || isOwnerRuled(item) || isOwnerDeferral(item)) return null;
+  if ([item.final?.reason, item.arbiter?.reasoning, item.judge?.reason].some((text) => REAL_CASE.test(String(text ?? '')))) return null;
+  return collect.find((entry) => matchAny(item.file, entry.paths, { nocase: true }))?.issue ?? null;
+}
+
+// The outbound scan ran and refused one of these fields (not: it could not run, or the config is broken).
+const scanRefused = (err, fields) => err instanceof OutboundScanBlocked && typeof err.extra?.exited === 'number'
+  && String(err.extra.kinds).split(', ').some((kind) => fields.includes(kind));
 
 export const run = guarded(async (argv, ctx) => {
   const [sub, ...rest] = argv;
@@ -134,12 +198,14 @@ export const run = guarded(async (argv, ctx) => {
         skipped.push(item.id);
       } else todo.push(item);
     }
+    const collect = collectSettings(round, root);
 
     return guardGh(() => {
       const gh = createGitHub({ cwd: root, env: ctx.env });
       const created = [];
       const reused = [];
       const duplicates = [];
+      const collected = [];
       const warnings = [];
       // Issues of ours already carrying a marker for this PR: a previous run (or the other machine) may have filed one
       // whose URL never reached the state. Read once, and only when something is left to file; a rate-limit retry (below) reads it
@@ -155,15 +221,26 @@ export const run = guarded(async (argv, ctx) => {
         const marker = followupMarker(state.pr, item);
         return known.filter((i) => i.body.startsWith(marker)).sort((a, b) => a.number - b.number);
       };
-      for (const item of todo) {
-        // Two items of this round can share a fingerprint: the first one's issue serves both.
-        const existing = item.fingerprint ? filed.get(item.fingerprint) : undefined;
-        if (existing) {
-          state = updateItems(state, n, [{ ...item, followupIssue: existing }]);
-          saveState(root, state);
-          skipped.push(item.id);
-          continue;
-        }
+      const record = (items, url) => {
+        state = updateItems(state, n, items.map((item) => ({ ...item, followupIssue: url })));
+        saveState(root, state); // record before the next call: a later failure must not lose this one
+        for (const item of items) if (item.fingerprint) filed.set(item.fingerprint, url);
+      };
+      // Two items of this round can share a fingerprint: the first one's record serves both.
+      const takeFiled = (item) => {
+        const url = item.fingerprint ? filed.get(item.fingerprint) : undefined;
+        if (!url) return false;
+        record([item], url);
+        skipped.push(item.id);
+        return true;
+      };
+      const reuse = (item, [canonical, ...others]) => {
+        record([item], canonical.url);
+        reused.push({ id: item.id, number: canonical.number, url: canonical.url });
+        if (others.length > 0) duplicates.push({ id: item.id, canonical: canonical.url, others: others.map((o) => o.url) });
+      };
+      const fileIssue = (item) => {
+        if (takeFiled(item)) return;
         // One idempotent unit, re-run whole on a GitHub rate limit: look up first, file only if nothing is there. Every retry drops
         // the cached lookup, so an issue that landed before the limit answer is found and reused, never filed twice.
         let issue = null;
@@ -178,30 +255,109 @@ export const run = guarded(async (argv, ctx) => {
               issue = gh.issueCreate({ ...fields, labels: [FOLLOWUP_LABEL] });
             } catch (err) {
               // The scan runs before the POST, so a refused issue was never filed: retry it once with the stand-in text. Another refusal (the scanner could not run, the config) or a refusal of the stand-in itself fails as before.
-              const kinds = err instanceof OutboundScanBlocked && typeof err.extra?.exited === 'number' ? String(err.extra.kinds).split(', ') : [];
-              if (!kinds.includes('title') && !kinds.includes('body')) throw err;
+              if (!scanRefused(err, ['title', 'body'])) throw err;
               omitted = true;
               issue = gh.issueCreate({ ...standInIssue(item, state.pr, n), labels: [FOLLOWUP_LABEL] });
             }
           }
           return have;
         });
-        if (found.length > 0) {
-          const [canonical, ...others] = found;
-          state = updateItems(state, n, [{ ...item, followupIssue: canonical.url }]);
-          saveState(root, state);
-          if (item.fingerprint) filed.set(item.fingerprint, canonical.url);
-          reused.push({ id: item.id, number: canonical.number, url: canonical.url });
-          if (others.length > 0) duplicates.push({ id: item.id, canonical: canonical.url, others: others.map((o) => o.url) });
-          continue;
-        }
-        state = updateItems(state, n, [{ ...item, followupIssue: issue.url }]);
-        saveState(root, state); // record before the next call: a later failure must not lose this one
-        if (item.fingerprint) filed.set(item.fingerprint, issue.url);
+        if (found.length > 0) return reuse(item, found);
+        record([item], issue.url);
         created.push({ id: item.id, number: issue.number, url: issue.url, ...(omitted ? { findingsOmitted: true } : {}) });
         if (omitted) warnings.push(`the outbound scan refused the text of the follow-up issue ${item.id}: it was filed with a stand-in title and body (read the finding text with \`pipeline state show --round ${n}\` on the machine that ran the review)`);
+      };
+
+      const recordCollected = (items, target, url, extra = {}) => {
+        record(items, url);
+        for (const item of items) collected.push({ id: item.id, issue: target, url, ...extra });
+      };
+      // Records the items a comment of ours on `target` already lists for this PR (a previous run, the other machine, or a POST whose answer was
+      // lost) and returns the rest. Only our own account's comments count, and only a marker on the first line: anyone can write on an issue.
+      const takeListed = (target, items) => {
+        const me = gh.viewer();
+        const listed = new Map();
+        for (const c of gh.listComments(target).filter((x) => x.user?.login === me).sort((a, b) => Number(a.id) - Number(b.id))) {
+          const marker = COLLECTION_MARKER_LINE.exec(String(c.body ?? '').split('\n')[0]);
+          if (!marker || Number(marker[1]) !== Number(state.pr) || !c.html_url) continue;
+          for (const fp of marker[2].split(',')) if (!listed.has(fp)) listed.set(fp, c.html_url);
+        }
+        return items.filter((item) => {
+          const url = listed.get(fingerprintOf(item));
+          if (url) recordCollected([item], target, url);
+          return !url;
+        });
+      };
+      // One comment for the round's items of one collection issue; what cannot be listed there is filed as before, so nothing is lost.
+      const collectOn = (target, items) => {
+        let pending = [];
+        for (const item of items) {
+          if (takeFiled(item)) continue;
+          const found = gh.retrying((attempt) => {
+            if (attempt > 1) known = null;
+            return findFiled(item);
+          });
+          if (found.length > 0) reuse(item, found);
+          else pending.push(item);
+        }
+        if (pending.length === 0) return;
+        // Re-run whole on a rate limit: the listing is read again, so a comment that landed before the limit answer is not posted twice.
+        // -> why the issue cannot take a comment, or null.
+        const post = () => {
+          pending = takeListed(target, pending);
+          if (pending.length === 0) return null;
+          const issue = gh.api('GET', `repos/${gh.repo().slug}/issues/${target}`);
+          if (issue?.pull_request) return 'it is a pull request';
+          if (issue?.locked === true) return 'it is locked';
+          if (issue?.state !== 'open') return 'it is not open';
+          const same = new Map();
+          for (const item of pending) same.set(fingerprintOf(item), [...(same.get(fingerprintOf(item)) ?? []), item]);
+          const entries = [...same.values()].map((list) => ({ items: list, section: commentSection(list[0], state.pr) }));
+          const bodyOf = (part) => commentBody(state.pr, n, part);
+          for (const part of splitForComments(entries, bodyOf)) {
+            const done = part.flatMap((e) => e.items);
+            let omitted = false;
+            let comment;
+            try {
+              comment = gh.createComment(target, bodyOf(part));
+            } catch (err) {
+              if (!scanRefused(err, ['body'])) throw err;
+              omitted = true;
+              comment = gh.createComment(target, bodyOf(part.map((e) => ({ ...e, section: standInSection(e.items[0], state.pr, n) }))));
+            }
+            recordCollected(done, target, comment.url, omitted ? { findingsOmitted: true } : {});
+            pending = pending.filter((item) => !done.includes(item));
+            if (omitted) warnings.push(`the outbound scan refused the text of the follow-up(s) ${done.map((i) => i.id).join(', ')}: the comment on issue #${target} holds a stand-in for each (read the finding text with \`pipeline state show --round ${n}\` on the machine that ran the review)`);
+          }
+          return null;
+        };
+        let why;
+        try {
+          why = gh.retrying(post);
+        } catch (err) {
+          if (!(err instanceof GhError) || isRateLimited(err)) throw err;
+          why = oneLine(err.message).slice(0, 300);
+          // The POST may have been stored although its answer was lost (a timeout, a 5xx): what the issue lists now keeps its comment.
+          try {
+            pending = takeListed(target, pending);
+          } catch (again) {
+            if (!(again instanceof GhError)) throw again;
+          }
+        }
+        if (why === null || pending.length === 0) return;
+        warnings.push(`could not list the follow-up(s) ${pending.map((i) => i.id).join(', ')} on the collection issue #${target} (${why}): filed as issues of their own`);
+        for (const item of pending) fileIssue(item);
+      };
+
+      // Issues first, so a fingerprint shared with a collected item keeps the issue.
+      const toCollect = new Map(); // collection issue number -> items
+      for (const item of todo) {
+        const target = collectionIssueFor(item, collect);
+        if (target === null) fileIssue(item);
+        else toCollect.set(target, [...(toCollect.get(target) ?? []), item]);
       }
-      return { exitCode: EXIT.OK, output: { ok: true, round: n, created, reused, duplicates, skipped, held, ...(warnings.length > 0 ? { warnings } : {}) } };
+      for (const [target, items] of toCollect) collectOn(target, items);
+      return { exitCode: EXIT.OK, output: { ok: true, round: n, created, reused, duplicates, skipped, held, ...(collect.length > 0 ? { collected } : {}), ...(warnings.length > 0 ? { warnings } : {}) } };
     });
   });
 });

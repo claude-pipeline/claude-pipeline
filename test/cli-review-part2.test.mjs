@@ -567,6 +567,7 @@ test('followups create: one agent-suggestion issue per FOLLOW-UP item, URL recor
   assertExit(r, 0, r.stderr + r.stdout);
   assert.deepEqual(r.json.created, [{ id: 'R1-W1', number: 11, url }]);
   assert.deepEqual(r.json.skipped, []);
+  assert.ok(!Object.hasOwn(r.json, 'collected'), 'no followups.collect setting: the output is as before');
   const posts = w.fake.calls().filter((c) => c.argv.join(' ').startsWith('api -X POST repos/acme/widgets/issues '));
   assert.equal(posts.length, 1, 'only the FOLLOW-UP item gets an issue');
   const body = JSON.parse(posts[0].stdin);

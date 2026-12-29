@@ -911,6 +911,161 @@ test('followups create: a page failing mid-pagination is the existing exit 3 and
   assert.equal(w.item('R1-W1').followupIssue ?? null, null);
 });
 
+// ---- followups.collect (#1938): set-aside findings of chosen paths go into one comment on one issue -----------
+
+const COLLECT_YML = `${pipelineYml()}followups:\n  collect:\n    - { paths: ["src/a.js"], issue: 373 }\n`;
+const COMMENTS_GH = `node "${join(dirname(fakeGhPath), 'fake-gh-comments.mjs')}"`;
+const OPEN_ISSUE = { stdoutJson: { number: 373, state: 'open', locked: false } };
+const collectScript = ({ listed = [], target = OPEN_ISSUE } = {}) => [
+  ...GH, { match: '^api user', stdout: 'me\n' }, { match: ISSUES_URL, stdoutJson: listed },
+  { match: '^api -X POST repos/acme/widgets/issues ', stdoutJson: { number: 50, html_url: 'https://github.com/acme/widgets/issues/50' } },
+  { match: '^api repos/acme/widgets/issues/373$', ...target },
+];
+const idea = (title, file, over = {}) => finding({ title, file, line: 3, category: 'other', testable: false, ...over });
+const commentPosts = (w) => w.fake.calls().filter((c) => c.argv.join(' ').startsWith('api -X POST repos/acme/widgets/issues/373/comments '));
+
+// A round whose findings are all ruled FOLLOW-UP (`extra`: per-id judge overrides); from here on the fake gh remembers issue comments.
+function collectWorld(t, findings, { yml = COLLECT_YML, extra = {} } = {}) {
+  const w = world(t, { yml, gh: collectScript() });
+  assertExit(w.codex(1, findingsOf([], [], findings)), 0);
+  assertExit(w.judge(1, Object.fromEntries(findings.map((f, i) => [`R1-W${i + 1}`, ['FOLLOW-UP', 'high', extra[`R1-W${i + 1}`] ?? {}]]))), 0);
+  const ghState = join(w.scratch, 'comments.json');
+  w.resetComments = (fail = {}, comments = []) => writeFileSync(ghState, JSON.stringify({ me: 'me', comments, seq: 0, fail }));
+  w.comments = () => JSON.parse(readFileSync(ghState, 'utf8')).comments;
+  w.create = (env = {}) => w.cli(['followups', 'create', '--round', '1'], { PIPELINE_GH: COMMENTS_GH, PIPELINE_FAKE_GH_STATE: ghState, ...env });
+  w.resetComments();
+  return w;
+}
+
+test('followups.collect: a matching finding goes into one comment, the other gets its own issue; a rerun, also after the state lost the links, adds neither again', (t) => {
+  const w = collectWorld(t, [idea('Odd spelling', 'src/a.js', { detail: 'seen by @someone <!-- x -->' }), idea('Other idea', 'src/b.js')]);
+  const r = w.create();
+  assertExit(r, 0, r.stderr + r.stdout);
+  const url = w.comments()[0].html_url;
+  assert.deepEqual(r.json.collected, [{ id: 'R1-W1', issue: 373, url }]);
+  assert.deepEqual(r.json.created.map((c) => c.id), ['R1-W2']);
+  assert.deepEqual([commentPosts(w).length, posts(w).length], [1, 1]);
+  assert.equal(w.item('R1-W1').followupIssue, url);
+  const [first, ...rest] = JSON.parse(commentPosts(w)[0].stdin).body.split('\n');
+  assert.equal(first, `<!-- claude-pipeline:followup-collection pr=7 round=1 fps=${w.item('R1-W1').fingerprint} -->`);
+  const text = rest.join('\n');
+  for (const needle of ['Odd spelling', 'seen by', 'Codex reasoning:', 'judge: FOLLOW-UP R1-W1', 'src/a.js:3', 'From PR #7, item R1-W1']) assert.ok(text.includes(needle), `${needle}: ${text}`);
+  assert.ok(!text.includes('@someone') && !text.includes('<!--'), 'model text is defused');
+
+  const again = w.create();
+  assertExit(again, 0, again.stderr + again.stdout);
+  assert.deepEqual([again.json.collected, again.json.created, again.json.skipped], [[], [], ['R1-W1', 'R1-W2']]);
+
+  w.setGh(collectScript({ listed: [issue(50, `<!-- claude-pipeline:followup pr=7 fp=${w.item('R1-W2').fingerprint} -->\nbody`)] }));
+  editState(w, (s) => { for (const i of s.rounds[0].items) delete i.followupIssue; });
+  const lost = w.create();
+  assertExit(lost, 0, lost.stderr + lost.stdout);
+  assert.deepEqual(lost.json.collected, [{ id: 'R1-W1', issue: 373, url }]);
+  assert.deepEqual(lost.json.reused.map((x) => x.id), ['R1-W2']);
+  assert.deepEqual([commentPosts(w).length, posts(w).length], [1, 1], 'nothing is posted twice');
+  assert.equal(w.item('R1-W1').followupIssue, url);
+});
+
+// Failure caught: a comment anybody can write (or quote) on a public issue would make the review drop a finding as already listed.
+test('followups.collect: a marker in another account\'s comment, below the first line or for another PR does not count', (t) => {
+  const w = collectWorld(t, [idea('Odd spelling', 'src/a.js')]);
+  const marker = (pr) => `<!-- claude-pipeline:followup-collection pr=${pr} round=1 fps=${w.item('R1-W1').fingerprint} -->`;
+  const comment = (id, login, body) => ({ id, user: { login }, body, html_url: `https://github.com/x/y/issues/373#issuecomment-${id}` });
+  w.resetComments({}, [comment(1, 'mallory', marker(7)), comment(2, 'me', `quoted:\n${marker(7)}`), comment(3, 'me', marker(8))]);
+  const r = w.create();
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(commentPosts(w).length, 1);
+  assert.equal(r.json.collected[0].url, w.comments().at(-1).html_url);
+});
+
+test('followups.collect: a real case (in the judge or arbiter reason) and an owner deferral get issues of their own although the path matches', (t) => {
+  const w = collectWorld(t, ['Judge says so', 'Arbiter says so', 'Owner deferred', 'Constructed'].map((title) => idea(title, 'src/a.js')), {
+    extra: { 'R1-W1': { reason: 'REAL CASE: gh pr view 7 was refused' }, 'R1-W4': { reason: 'an unreal case: nobody typed it' } },
+  });
+  editState(w, (s) => {
+    const [, arbiter, owner] = s.rounds[0].items;
+    arbiter.arbiter = { ruling: 'FOLLOW-UP', reasoning: 'It got past. Real case: git -C . status' };
+    owner.final = { decision: 'FOLLOW-UP', by: 'owner', needsHuman: false, reason: 'later', ownerQuote: 'follow up', ownerDeferral: { accepted: 'judge', ruledAt: 'x' } };
+  });
+  const r = w.create();
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual(r.json.created.map((c) => c.id), ['R1-W1', 'R1-W2', 'R1-W3']);
+  assert.deepEqual(r.json.collected.map((c) => c.id), ['R1-W4']);
+});
+
+test('followups.collect: when the comment cannot be posted the issue is filed with a warning; a lost answer keeps the stored comment; a rate limit files nothing', (t) => {
+  const w = collectWorld(t, [idea('Odd spelling', 'src/a.js')]);
+  const reset = (target, fail) => {
+    w.setGh(collectScript({ target }));
+    w.resetComments(fail);
+    editState(w, (s) => { delete s.rounds[0].items[0].followupIssue; });
+  };
+  const open = OPEN_ISSUE.stdoutJson;
+  for (const [name, target, fail, why] of [
+    ['closed', { stdoutJson: { ...open, state: 'closed' } }, {}, /not open/],
+    ['locked', { stdoutJson: { ...open, locked: true } }, {}, /locked/],
+    ['a pull request', { stdoutJson: { ...open, pull_request: {} } }, {}, /pull request/],
+    ['missing', { code: 1, stderr: 'gh: Not Found (HTTP 404)' }, {}, /HTTP 404/],
+    ['POST failed', OPEN_ISSUE, { write: true }, /HTTP 502/],
+  ]) {
+    reset(target, fail);
+    const r = w.create();
+    assertExit(r, 0, `${name}: ${r.stderr}${r.stdout}`);
+    assert.deepEqual([r.json.created.map((c) => c.id), r.json.collected, w.comments()], [['R1-W1'], [], []], name);
+    assert.match(r.json.warnings.join(), /collection issue #373/, name);
+    assert.match(r.json.warnings.join(), why, name);
+    assert.equal(w.item('R1-W1').followupIssue, 'https://github.com/acme/widgets/issues/50', name);
+  }
+  const filed = posts(w).length;
+
+  reset(OPEN_ISSUE, { lostAnswer: true });
+  const lost = w.create();
+  assertExit(lost, 0, lost.stderr + lost.stdout);
+  assert.deepEqual(lost.json.collected, [{ id: 'R1-W1', issue: 373, url: w.comments()[0].html_url }]);
+  assert.equal(lost.json.warnings, undefined);
+
+  reset({ code: 1, stderr: 'gh: You have exceeded a secondary rate limit (HTTP 403)' }, {});
+  assertExit(w.create({ PIPELINE_GH_RETRY_MS: '0' }), 3);
+  assert.equal(w.item('R1-W1').followupIssue ?? null, null);
+  assert.equal(posts(w).length, filed, 'neither of the two filed an issue');
+});
+
+// Failure caught: a PR could reroute its own findings away from the issue list by editing the config it is reviewed with.
+test('followups.collect set only in the PR\'s own copy of the config is off', (t) => {
+  const w = collectWorld(t, [idea('Odd spelling', 'src/a.js')], { yml: pipelineYml() });
+  w.repo.write('.claude/pipeline.yml', COLLECT_YML);
+  const r = w.create();
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual(r.json.created.map((c) => c.id), ['R1-W1']);
+  assert.ok(!Object.hasOwn(r.json, 'collected'));
+  assert.equal(commentPosts(w).length, 0);
+});
+
+// Failure caught: a long round posts a comment GitHub refuses (65,536 characters), or loses the end of a finding.
+test('followups.collect: findings that do not fit one comment go into further ones, none cut', (t) => {
+  const long = (mark) => `${'x '.repeat(20000)}${mark}`;
+  const w = collectWorld(t, [idea('First', 'src/a.js', { detail: long('END-ONE') }), idea('Second', 'src/a.js', { detail: long('END-TWO') })]);
+  const r = w.create();
+  assertExit(r, 0, r.stderr + r.stdout);
+  const bodies = w.comments().map((c) => c.body);
+  assert.equal(bodies.length, 2);
+  assert.ok(bodies.every((b) => b.length <= 65536) && bodies[0].includes('END-ONE') && bodies[1].includes('END-TWO'));
+  assert.deepEqual(r.json.collected.map((c) => c.url), w.comments().map((c) => c.html_url));
+  assert.equal(w.item('R1-W2').followupIssue, w.comments()[1].html_url);
+});
+
+// Failure caught: a repository with an outbound scan could not file its follow-ups at all when a finding quotes a listed value.
+test('followups.collect: a comment the outbound scan refuses is posted with a stand-in per finding', (t) => {
+  const w = collectWorld(t, [idea('Odd spelling', 'src/a.js', { detail: PLANTED })]);
+  writeScanConfig(w.fake.scanHome, { 'acme/widgets': { command: makeScanner(join(w.scratch, 'scan'), 'scan').command } });
+  const r = w.create();
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.collected[0].findingsOmitted, true);
+  assert.match(r.json.warnings.join(), /outbound scan refused/);
+  const [{ body }] = w.comments();
+  assert.ok(body.includes('pipeline state show --round 1') && body.includes('item R1-W1') && !body.includes(PLANTED) && !body.includes('Odd spelling'), body);
+});
+
 // ---- model proofs travel in the state ---------------------------------------------------------------------
 
 test('summary reads model proofs from the state rounds, the files only as a fallback', (t) => {

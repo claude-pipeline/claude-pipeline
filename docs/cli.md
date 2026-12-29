@@ -395,13 +395,15 @@ open an agent-suggestion issue for each FOLLOW-UP item of a round.
 ```
 pipeline followups create --round R [--repo DIR]
   -> {ok, round, created:[{id, number, url}], reused:[{id, number, url}], duplicates:[{id, canonical, others:[url]}],
-      skipped:[ids already filed], held:[ids waiting for a human]}
+      skipped:[ids already filed], held:[ids waiting for a human][, collected:[{id, issue, url}]][, warnings]}
   one issue per fingerprint across the whole review; a FOLLOW-UP that needs a human is held, not filed.
   Each issue body starts with <!-- claude-pipeline:followup pr=N fp=FINGERPRINT -->; before creating, an issue of ours
   (any state) with that marker is REUSED (several: lowest number is canonical, the rest are listed, never closed)
   (the scan reads 100 per page under its own 180 s limit and, when the PR creation time is readable, only issues updated since 1 h before it)
   When the repository's outbound scan refuses an issue's title or body (they quote the finding), that issue is filed once with a stand-in instead: the title "[agent-suggestion] PR #N follow-up ID", and a body that keeps the first-line marker and the PR link but points to `pipeline state show --round R` (the local review state) for the finding text; its entry in created gains findingsOmitted:true and warnings names it (a refusal that remains fails outbound-scan-blocked)
   A finding raised again in a later round after its fix was deferred past the round limit is linked by codex-review to the issue already filed for it (item.followupIssue, item.reraisedDeferral), the triage comment lists it under "Raised again after a deferral", and no second issue is filed (when it is accepted again its fix is made in the PR, and the line says to close the issue when the PR merges)
+  followups.collect (config, read only from the TRUSTED default-branch config pinned as round.trustedConfigSha; a round with none, or an unreadable one, is off): an item that would get an issue of its own and whose file matches an entry's paths (first match wins) is listed instead in one comment per round on that entry's issue; item.followupIssue is the comment's URL and the output has collected:[{id, issue, url}] (present only with the setting). Still an issue of its own: no file or no matching path, an owner deferral or owner ruling, and a final, arbiter or judge reason containing "Real case:"
+  The comment's first line is <!-- claude-pipeline:followup-collection pr=N round=R fps=FINGERPRINTS -->; a finding already listed for this PR in a comment of ours on that issue keeps that comment (an issue of its own with the finding's marker is looked for first). Findings that do not fit one comment (65,536 characters) go into further ones. When the comment cannot be posted (the issue is missing, not open, locked or a pull request, or GitHub answers any error but a rate limit) the items get issues of their own and warnings says why. A comment the outbound scan refuses is posted once with a stand-in per finding (their collected entries gain findingsOmitted:true)
 ```
 
 Exit: 0 · 2 usage / no state · 3 GitHub (`gh`) unavailable.

@@ -449,7 +449,7 @@ async function roundPublish(rest, ctx) {
   const stepIds = ['cap-defer', 'comment', ...ran.filter((id) => id.startsWith('followups')), 'comment-links', 'accepted'];
   const warnings = [...new Set(stepIds.flatMap((id) => (Array.isArray(results[id].warnings) ? results[id].warnings : [])))]; // the two triage comment passes warn alike
   // The outbound scan refused review-finding text that a step then left out (#1424): one flag for the bundle, the warnings say where.
-  const findingsOmitted = stepIds.some((id) => results[id].findingsOmitted === true || (Array.isArray(results[id].created) && results[id].created.some((c) => c.findingsOmitted === true)));
+  const findingsOmitted = stepIds.some((id) => results[id].findingsOmitted === true || [...(results[id].created ?? []), ...(results[id].collected ?? [])].some((c) => c.findingsOmitted === true));
   return {
     exitCode: EXIT.OK,
     output: {
