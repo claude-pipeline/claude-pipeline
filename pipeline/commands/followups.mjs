@@ -256,6 +256,8 @@ export const run = guarded(async (argv, ctx) => {
           try {
             const done = gh.retrying(() => {
               const issue = gh.api('GET', `repos/${gh.repo().slug}/issues/${number}`);
+              // `state record-followup` accepts any URL: a link to another repository's issue of the same number is left alone.
+              if (String(issue?.html_url).toLowerCase() !== url.toLowerCase()) return false;
               const labels = (issue?.labels ?? []).map((l) => l.name);
               if (issue?.state !== 'closed' || !labels.includes(COLLECTED_LABEL)) return false;
               gh.issueUpdate(number, { state: 'open', labels: labels.filter((l) => l !== COLLECTED_LABEL) });

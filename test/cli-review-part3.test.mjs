@@ -921,7 +921,7 @@ const collectGh = ({ listed = [], close = { stdoutJson: {} }, reads = [] } = {})
   { match: '^api -X PATCH repos/acme/widgets/issues/', ...close },
   ...reads,
 ];
-const readIssue = (n, state, labels) => ({ match: `^api repos/acme/widgets/issues/${n}$`, stdoutJson: { state, labels: labels.map((name) => ({ name })) } });
+const readIssue = (n, state, labels) => ({ match: `^api repos/acme/widgets/issues/${n}$`, stdoutJson: { html_url: filed(n).html_url, state, labels: labels.map((name) => ({ name })) } });
 const patches = (w) => w.fake.calls().filter((c) => c.argv.join(' ').startsWith('api -X PATCH repos/acme/widgets/issues/'))
   .map((c) => [c.argv[3].split('/').at(-1), JSON.parse(c.stdin)]);
 const posted = (w) => posts(w).map((c) => JSON.parse(c.stdin));
@@ -1030,6 +1030,13 @@ test('followups.collect: an item that needs an open issue reopens the collected 
   assert.equal(patches(w).length, 1, 'only the first close so far');
   w.setGh(collectGh({ reads: [{ match: '^api repos/acme/widgets/issues/50$', code: 1, stderr: 'gh: This issue was deleted (HTTP 410)' }] }));
   assert.match(w.create().warnings.join('\n'), /R1-W2.*issues\/50/, 'a deleted issue is a warning, or every rerun would fail');
+  // Another repository's issue with the same number: this repository's #50 must not be touched.
+  const link = (url) => editState(w, (s) => { s.rounds[0].items[1].followupIssue = url; });
+  const deletes = () => w.fake.lines().filter((line) => line.startsWith('api -X DELETE '));
+  link('https://github.com/acme/other/issues/50');
+  w.setGh(collectGh({ reads: [readIssue(50, 'closed', ['agent-suggestion', 'agent-collected'])] }));
+  assert.deepEqual(['reopened' in w.create(), patches(w).length, deletes()], [false, 1, []], 'a link to another repository');
+  link(filed(50).html_url);
   w.setGh(collectGh({ reads: [readIssue(50, 'closed', ['agent-suggestion', 'agent-collected', 'kept'])] }));
   assert.deepEqual(w.create().reopened, [{ id: 'R1-W2', number: 50, url: filed(50).html_url }]);
   assert.deepEqual(patches(w)[1], ['50', { state: 'open', labels: ['agent-suggestion', 'kept'] }]);
