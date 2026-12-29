@@ -159,4 +159,9 @@ review:
   # Past the limit (from the second round past it), a low-severity SUGGESTION / WORTH CONSIDERING ruled ACCEPT is filed as a follow-up instead of fixed.
   post_max_suggestions: follow-up
 
+# Owner 2026-12-29 (#1938, #1956): a set-aside review finding on a guard file is still filed as its own issue, then closed at once (label
+# agent-collected), so the open list stays short. Owner rulings and deferrals, accepted fixes left out and a `Real case:` stay open.
+followups:
+  collect: ["pipeline/hooks/**", "test/guard-*"]
+
 agent_log: docs/agent-log.md
