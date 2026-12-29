@@ -405,6 +405,8 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     `cd ${CHECKOUT} && git grep -n -E "a|b" -- pipeline install.mjs 2>/dev/null | grep -v "^x" | sort | cut -c1-80 | head; ls test | grep x; echo ok | wc -l`,
     'sed -n 1,40p install.mjs; cat other.mjs; grep -n x docs/cli.md | head -20', `${named}; git grep -n y -- pipeline`,
     'git grep -h TODO -- install.mjs | sort | uniq -c | sort -rn | head', `${named} | uniq -c -f 1`, `${named} | tr a b`, `${named} | nl`, `${named} | column -t`,
+    // #1957: its two commands as written
+    'git grep -n "^TODO$" -- install.mjs', "gh search code install.mjs --json path,repository --jq '.[] | {path, repository}'",
   ]) {
     const v = evaluateBashForFiles(cmd, { ...LINUX, ...inCheckout });
     assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason}`);
@@ -423,6 +425,7 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     // a command that is no plain reader, or a reader with an operand or option that writes or runs
     `${named} | tee x`, `${named}; cp a b`, 'gh search code install.mjs | dd of=preview.txt', `${named} | less`, `${named} | less -o install.mjs`, `${named} | rg --pre sh x`, `${named} | xargs grep y`,
     `${named} | uniq -c - install.mjs`, `${named}; uniq in out`, `${named} | sort -o install.mjs`, `${named} | sort --outp=x`,
+    'git grep -n "$X" -- install.mjs', 'git grep -n {a,b} -- install.mjs',
   ]) assert.equal(bash(cmd, inCheckout), 'deny', cmd);
 });
 
