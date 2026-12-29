@@ -4728,7 +4728,10 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
     const mayBeOption = !rest && /^[-$`]/.test(e) && RUN_TIME.test(e);
     if (mayBeOption && !e.includes('/')) backup.anySuffix = true; // (#1887: it may be a --suffix, as cp's reading takes such a word; one with a `/` is none rsync accepts)
     // (it may be the -b too; a `/` inside a substitution makes it no path, and a quoted `--exclude="$P"` or `-e"$SSH"` is one value)
-    if (mayBeOption && !e.replace(/\$\([^()]*\)|`[^`]*`/g, '').includes('/') && !(oneWord(w) && (attached(w) || /^-[^-$`efBTM@]*[efBTM@]/.test(w)))) backup.mayAsk = true;
+    if (mayBeOption && !e.replace(/\$\([^()]*\)|`[^`]*`/g, '').includes('/') && !(oneWord(w) && (attached(w) || /^-[^-$`efBTM@]*[efBTM@]/.test(w)))) {
+      backup.mayAsk = true;
+      if (!oneWord(w)) backup.both = backup.anySuffix = true; // (a word the shell may split can bring the suffix along with the -b: any ending)
+    }
     // (an option whose NAME is an unquoted glob can become another one, which takes the next word: neither it nor a later word is surely the dry-run flag)
     if (option) noteGlobValue(e.split('=', 1)[0]);
     if (!rest) noteShift(items[i]);
@@ -4784,7 +4787,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   const readTo = unread < 0 ? Infinity : unread;
   const surely = dryAt < readTo;
   const preview = !dryOff && Math.min(dryAt, listedAt) < readTo;
-  const backups = (backup.asked || (backup.mayAsk && backup.suffix !== undefined)) && !preview ? rsyncBackupNames({ pos, expanded, maybe, relative }, backup) : { names: [], dirs: [] };
+  const backups = (backup.asked || backup.both || (backup.mayAsk && backup.suffix !== undefined)) && !preview ?rsyncBackupNames({ pos, expanded, maybe, relative }, backup) : { names: [], dirs: [] };
   // #1744: an empty word that is surely an option's value. An allow-list: every word before it is plain, or surely one literal or quoted word, so no shell can change which option takes it.
   // (#1799: an unquoted brace may still be expanded (`-{e}`), and xargs / parallel can fill a word with anything, `-e` included)
   const emptyValues = new Set();

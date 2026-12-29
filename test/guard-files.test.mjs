@@ -3598,6 +3598,7 @@ test('#1887 a backup that rsync writes is judged as a written file', () => {
     'rsync -abn --no-n --suffix=.sh /tmp/x .setup/memory-sync', // the preview is switched off again
     'rsync -abn --no-n --backup-dir=/home/u /tmp/stage/ /tmp/out/', 'env -C "$X" rsync -abn --no-n --suffix=.json /tmp/x settings',
     'rsync $O --suffix=.sh /tmp/x .setup/memory-sync', 'rsync $(echo -b) --suffix=.sh /tmp/x .setup/memory-sync', // the word may bring the -b itself
+    'rsync $RSYNC_OPTS /tmp/x .setup/memory-sync', 'rsync $(echo -b --suffix=.sh) /tmp/x .setup/memory-sync', // ... and the suffix with it
     // (the other form of the issue, `cp -SS --target-dir`, is refused since #1838)
     'cp -SS --target-dir=.setup /tmp/memory-sync.sh', 'mv -SS --target-dir=.setup /tmp/memory-sync.sh', 'ln -SS --target-dir=.setup /tmp/memory-sync.sh', 'install -SS --target-dir=.setup /tmp/memory-sync.sh',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
@@ -3610,6 +3611,7 @@ test('#1887 a backup that rsync writes is judged as a written file', () => {
     // a preview renames nothing
     'rsync -abn --suffix=.sh /tmp/x .setup/memory-sync', 'rsync -ab --list-only --suffix=.sh /tmp/x .setup/memory-sync', `rsync -a --dry-run --backup-dir=${D} /tmp/stage/ /tmp/out/`,
     'A=/tmp/old; rsync -ab --backup-dir="$A" src/ /tmp/out/', 'rsync -a $O src/ /tmp/out/', 'rsync --suffix=.sh --exclude="$P" /tmp/x .setup/memory-sync',
+    'rsync $O src/ host:/srv/app/', 'rsync -a $SRC /tmp/out/', 'rsync -a "$O" /tmp/x .setup/memory-sync', // (one quoted word cannot bring both -b and a suffix)
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // a variable holding a relative backup folder is below the destination too, not only below the working folder
   assert.equal(bash(`A=.setup; rsync -b --backup-dir="$A" /tmp/new/report ${M}/memory-sync.sh`, { ...fake, cwd: '/repo' }), 'deny');
