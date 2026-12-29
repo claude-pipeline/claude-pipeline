@@ -25,6 +25,8 @@
 // still belongs to that file (ps or PowerShell unavailable), it does not signal that pid (it may be an unrelated program); it prints a FAIL line saying so
 // and stops the run through its own `node --test` child instead (without `ps` that is the root only: what it started stays in the runner's process group, so an
 // outer group stop still reaches it).
+// macOS only (#1978, scripts/lib/home-lookup-preload.mjs): in the test files, a lookup below the empty automount point /home (where many tests spell a
+// made-up home, /home/u) answers ENOENT at once instead of asking the automounter.
 // Run environment (scripts/lib/test-env.mjs): each run makes its own temp root (cp-test-XXXXXX under the real temp dir) and points TMPDIR, TMP
 // and TEMP at it, so everything the test files leave in os.tmpdir() is removed when the run ends (also on SIGINT/SIGTERM); a root a killed run left
 // behind is swept by the next run once it is a day old. PIPELINE_LEASE_HOLDER is dropped from the files' environment (a run started by `job start`
@@ -153,6 +155,7 @@ const gitWarning = gitVersionWarning(spawnSync('git', ['--version'], { encoding:
 if (gitWarning) console.error(gitWarning);
 const timesOut = process.env.CP_TEST_TIMES;
 const nodeArgs = ['--import', pathToFileURL(join(libDir, 'file-deadline-preload.mjs')).href];
+nodeArgs.push('--import', pathToFileURL(join(libDir, 'home-lookup-preload.mjs')).href);
 if (timesOut) nodeArgs.push('--import', pathToFileURL(join(libDir, 'file-times-preload.mjs')).href);
 // Children get the private lines path (or none): never CP_TEST_TIMES itself, and never a path inherited from an outer runner.
 delete env.CP_TEST_TIMES;

@@ -3,13 +3,14 @@
 // approvalGap matches against the LIVE hold exactly. Any Hold-shaped line that is not consumed exactly so makes the whole reply bind nothing, except (#585) an earlier line that is an identical copy of a Hold line the terminal block consumed (a re-shown request).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ownerSays } from './helpers/owner-go.mjs';
 import { approvalGap, areasBlock, ownerGoDir, areasDigest, holdBlock, holdDigest, LIFT_PHRASE, presentedRequests, readyLine, rulingsBlockDigest } from '../pipeline/hooks/lib/owner-go.mjs';
 
-const A = 'a'.repeat(40);
+// #1976: approvalGap reads every session's records in the account's real owner-go folder, so the head it is asked about is the process's own: a concurrent run's records never count here.
+const A = randomBytes(20).toString('hex');
 const B = 'b'.repeat(40);
 const ITEMS = 'abcdefabcdef';
 const HOLD = { id: 'LE_lADOabc123_xyz-9', login: 'jamila', at: '2026-11-05T08:30:00Z' };

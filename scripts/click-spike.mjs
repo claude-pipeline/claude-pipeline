@@ -19,8 +19,8 @@
 // the child (only the owner may unset CLAUDECODE); started inside a session it prints that and exits 2.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from 'node:fs';
-import { platform, tmpdir } from 'node:os';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { homedir, platform, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -145,8 +145,10 @@ const readJsonl = (file) => (existsSync(file) ? readFileSync(file, 'utf8').split
 const blocks = (e) => (Array.isArray(e?.message?.content) ? e.message.content : []);
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
 
+const isAsk = (e) => e?.type === 'assistant' && blocks(e).some((b) => b?.type === 'tool_use' && b.name === 'AskUserQuestion');
+
 export function trim(entries, cwd) {
-  const use = entries.find((e) => e.type === 'assistant' && blocks(e).some((b) => b?.type === 'tool_use' && b.name === 'AskUserQuestion'));
+  const use = entries.find(isAsk);
   if (!use) return null;
   const id = blocks(use).find((b) => b?.type === 'tool_use' && b.name === 'AskUserQuestion').id;
   const result = entries.find((e) => e.type === 'user' && blocks(e).some((b) => b?.type === 'tool_result' && b.tool_use_id === id));
@@ -347,6 +349,16 @@ export function runRecordProblems(record, { build, fixtures }) {
   return problems;
 }
 
+// The session's transcript and whether AskUserQuestion was called in it. The scratch hook's file (`where`) comes first: the hook reports a call before the dialog is drawn. (#1968) Without it the transcript
+// is found by the session id under <configDir>/projects/*/, because 2.1.357 refuses a call with an option `preview` before any hook. The transcript can exist before any call: only the call itself counts.
+export function sessionCall({ where, configDir, sid }) {
+  const hooked = existsSync(where) ? readFileSync(where, 'utf8').trim() : '';
+  const projects = join(configDir, 'projects');
+  const found = () => (existsSync(projects) ? readdirSync(projects).map((d) => join(projects, d, `${sid}.jsonl`)).find((f) => existsSync(f)) : undefined);
+  const file = hooked || found() || null;
+  return { file, asked: Boolean(hooked) || (file !== null && readJsonl(file).some(isAsk)) };
+}
+
 // Types a list of keys one by one, `gapMs` apart. A 'dismiss' key (trust screen, auto-mode tip) is sent only while `asked()` is still false, checked immediately before EACH key: the
 // AskUserQuestion call can be made while the list is being typed (the old code checked once, so DOWN+ENTER could land in the dialog and answer it as "Merge"). Returns how many keys were sent.
 export async function sendKeys(list, { phase, asked, send, sleep: wait, gapMs = 700 }) {
@@ -385,7 +397,8 @@ async function runCase(c, { claude, scratch }) {
   const where = join(scratch, `${c.name}.where`); // the scratch hook writes the session's transcript location here
   const inputsFile = join(scratch, `${c.name}.inputs`); // and the shape of each hook input here (read after the session has quit)
   const spikeEnv = { SPIKE_MODE: c.mode, SPIKE_WHERE: where, SPIKE_INPUTS: inputsFile };
-  const transcript = () => (existsSync(where) ? readFileSync(where, 'utf8').trim() : null);
+  const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'); // where the child (same environment) writes its transcript
+  const session = () => sessionCall({ where, configDir, sid });
   const claudeArgs = ['--model', 'haiku', '--setting-sources', 'project', '--settings', join(scratch, 'settings.json'), '--session-id', sid, ...(c.args ?? []), c.prompt];
   if (c.headless) {
     // `claude -p`: no terminal, nobody to click. The case passes only if the run ends by itself with exit 0 and AskUserQuestion was never called (headlessVerdict).
@@ -402,7 +415,8 @@ async function runCase(c, { claude, scratch }) {
       p.on('exit', (code, signal) => { clearTimeout(t); setTimeout(() => { p.stdout.destroy(); resolve({ code, signal, timedOut }); }, 5000).unref(); });
       p.on('close', (code, signal) => { clearTimeout(t); resolve({ code, signal, timedOut }); });
     });
-    return { sid, headless: true, ...run, offered: offeredIn(stdout), called: Boolean(transcript()), inputs: readJsonl(inputsFile), transcript: transcript() ?? `(no AskUserQuestion call: session ${sid})`, fixture: transcript() ? trim(readJsonl(transcript()), cwd) : null };
+    const { file, asked: called } = session();
+    return { sid, headless: true, ...run, offered: offeredIn(stdout), called, inputs: readJsonl(inputsFile), transcript: called ? file : `(no AskUserQuestion call: session ${sid})`, fixture: called ? trim(readJsonl(file), cwd) : null };
   }
   const [cmd, args] = ptyCommand(platform(), { tty, claude, args: claudeArgs });
   const env = { ...process.env, ...spikeEnv, COLUMNS: '80', LINES: '40' };
@@ -423,18 +437,18 @@ async function runCase(c, { claude, scratch }) {
   const screen = () => (existsSync(tty) ? stripAnsi(readFileSync(tty, 'utf8')).replace(/\s+/g, '') : '');
   let seen = 0;
   const fresh = () => screen().slice(seen);
-  const hasAsked = () => Boolean(transcript());
+  const hasAsked = () => session().asked;
   const keys = async (list, ph) => { await sendKeys(list, { phase: ph, asked: hasAsked, send, sleep }); await sleep(1500); seen = seenAfterDismiss(seen, () => screen().length, hasAsked); };
-  const answered = () => (transcript() ? trim(readJsonl(transcript()), cwd) : null);
+  const answered = () => { const { file } = session(); return file ? trim(readJsonl(file), cwd) : null; };
   const deadline = Date.now() + 150_000;
   // Wait for the dialog (or, for the hook cases, the answer). Screens that can come first are dismissed: the folder-trust question (the scratch folder
   // is new) and the auto-mode tip, choosing "Yes, I trust this folder" and "Not now" (never "Don't show again": that would change the account's settings).
-  // Those handlers run ONLY until the scratch hook has seen the AskUserQuestion call (its transcript location is then known): after that no key can go to them, so
+  // Those handlers run ONLY until the AskUserQuestion call is known (the scratch hook saw it, or the transcript holds it): after that no key can go to them, so
   // a stale trust/tip text can never press DOWN+ENTER into the dialog. The case's own keys go out only when the screen shows THIS dialog (its question's id and the
   // select/navigate footer) after that call, slowly enough for the TUI to redraw between them.
   while (Date.now() < deadline && !answered()) {
     const t = fresh();
-    const asked = Boolean(transcript());
+    const asked = hasAsked();
     if (asked && /0123456789ab/.test(t) && /Entertoselect|tonavigate/.test(t)) {
       await sleep(2000);
       await keys(c.keys, 'case');
@@ -453,7 +467,7 @@ async function runCase(c, { claude, scratch }) {
   closeSync(rfd);
   await sleep(1000);
   if (!exited) { try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already gone */ } }
-  return { sid, sent, inputs: readJsonl(inputsFile), transcript: transcript() ?? `(no hook call: session ${sid})`, fixture: answered() };
+  return { sid, sent, inputs: readJsonl(inputsFile), transcript: session().file ?? `(no transcript: session ${sid})`, fixture: answered() };
 }
 
 async function main() {

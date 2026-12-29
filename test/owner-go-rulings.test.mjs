@@ -2,7 +2,7 @@
 // the review-complete check keeps a PR whose review is not finished (or whose published state differs) from merging, and nothing merges under a decision that can still change.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,7 +25,8 @@ import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
 import { canonicalJson, redactRound, sha256, withReviewLock } from '../pipeline/lib/review-context.mjs';
 import { assertPublishedHistory, pastRoundHistoryProblem, readPublished, reviewContentHash } from '../pipeline/lib/review-publish.mjs';
 
-const HEAD = '0123456789abcdef0123456789abcdef01234567';
+// #1976: approvalGap reads every session's records in the account's real owner-go folder, so the identity (this head) is the process's own: a concurrent run's records never count here.
+const HEAD = randomBytes(20).toString('hex');
 const ITEMS = 'abcdef012345';
 const REPO = 'acme/app';
 const H = 'Rulings 0123456789ab';
@@ -769,7 +770,7 @@ function shortWorld(t, state) {
   const w = clickWorld(t, { parts: mergeParts(), answer: 'Merge', issuedAsk: { home, ...out.ask } });
   const { hookLayersSha256 } = readAsk(w.askId, { home }).ask;
   w.answer = () => w.click({ hookCheck: () => ({ ok: true, hookLayersSha256 }) });
-  w.live = (s) => w.gap({ items: ITEMS, ...liveOf(s) });
+  w.live = (s) => w.gap({ head: HEAD, items: ITEMS, ...liveOf(s) });
   return { w, question, closing: ownerStep.closing };
 }
 
