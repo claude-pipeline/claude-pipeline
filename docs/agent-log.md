@@ -738,3 +738,4 @@ full record.
 - 2026-12-29 · #1952 · Guard: everyday reads with git grep, sed and one-line node programs are no longer refused (#359 part C) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 576 runs (225 high)
 - 2026-12-29 · #1981 · Guard: copying many files from one deep folder with backups is no longer refused (#1969) · risk high · rounds 1 · arbiter 1 · merged · Codex 7d: 577 runs (225 high)
 - 2026-12-29 · #1984 · Guard: two more harmless reads of the installer are no longer refused (#1971 #1972) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 584 runs (227 high)
+- 2026-12-29 · #1963 · Approving an extra round no longer pushes aside another copy's unpublished review work (#1459) · risk high · rounds 7 · arbiter 7 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 584 runs (227 high)
