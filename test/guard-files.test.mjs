@@ -3169,6 +3169,62 @@ test('#1523 R1-B2 the folders that hold a link target cannot be moved or removed
   // R3-B3 / R3-F1: failure caught = a word that merely names the holder (`.`, the folder, a copy into it) counted as moving it: `git add .`, `prettier --write .` and a copy of an unrelated file into the repo were refused
   for (const cmd of ['touch notes.md', 'npm test', 'git commit -m x', 'echo x > notes.md', 'cp /tmp/notes.md .', 'git add .', 'npx prettier --write .', `git -C ${M} add notes.md`]) assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
   for (const cmd of ['mv .setup x', `mv ${M}/.setup x`, `rm -rf ${M}`, 'rm -rf .setup', 'rm -rf .', 'rmdir .setup', 'mv .set* x']) assert.equal(bash(cmd, inRepo), 'deny', `in ${M}: ${cmd}`);
+  // #1775: failure caught = `$PWD/.setup` was joined to the folder as a literal name, so the folder `.setup` names could be removed or moved
+  for (const cmd of [
+    'git rm -r "$PWD/.setup"', 'git rm -r "${PWD}/.setup"', 'rm -rf "$PWD/.setup"', 'rm -rf "${PWD}/.setup"', 'mv "$PWD/.setup" /tmp/x', 'rm -rf "$PWD"', 'cd .setup && git rm -r "$PWD"',
+    'git -C home rm -r "$PWD/.setup"', 'git -C home mv "$PWD/.setup" /tmp/x', // (the shell fills $PWD in before git moves to its -C folder)
+  ]) assert.equal(bash(cmd, inRepo), 'deny', `in ${M}: ${cmd}`);
+  for (const cmd of ['rm -rf "$PWD/node_modules"', 'git rm -r "$PWD/docs"', 'cat "$PWD/.setup/memory-sync.sh"', 'cp "$PWD/notes.md" /tmp/out/', 'PWD=/tmp/x; rm -rf "$PWD/.setup"']) {
+    assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
+  }
+  // #1865: failure caught = the folder `.setup` names could be removed or moved with the shell's folder written another way
+  for (const cmd of ['git rm -r "$(pwd)/.setup"', 'rm -rf "${PWD%/}/.setup"', 'mv "`pwd`/.setup" /tmp/x', 'git -C home rm -r "$(pwd -P)/.setup"']) assert.equal(bash(cmd, inRepo), 'deny', `in ${M}: ${cmd}`);
+  for (const cmd of ['rm -rf "$(pwd)/node_modules"', 'cat "$(pwd)/.setup/memory-sync.sh"', 'PWD=/tmp/x; rm -rf "${PWD%/}/.setup"']) assert.equal(bash(cmd, inRepo), 'allow', `in ${M}: ${cmd}`);
+  // failure caught = under `env -C /tmp` a copy into the holder written as `$PWD` was read from env's folder, though the shell fills `$PWD` in before env moves
+  for (const cmd of [
+    'cp -a /tmp/x/. "$PWD/.setup"', 'cp -a /tmp/x/. "$PWD/.setup/"', 'rsync -a /tmp/x/ "$PWD/.setup/"', 'rsync -a --delete /tmp/x/ "$PWD/.setup/"', 'ditto /tmp/x "$PWD/.setup"', 'cp /tmp/x/* "$PWD/.setup/"',
+  ]) assert.equal(bash(`env -C /tmp ${cmd}`, inRepo), 'deny', `in ${M}: env -C /tmp ${cmd}`);
+  // R1-B2: failure caught = the reverse, `$PWD` read from env's folder refused a copy that lands in the project the shell stands in; a shell that env starts does stand there
+  for (const cmd of ['cp -a /tmp/x/. "$PWD/.setup"', 'rsync -a /tmp/x/ "$PWD/.setup/"', 'ditto /tmp/x "$PWD/.setup"']) assert.equal(bash(`env -C ${M} ${cmd}`, fake), 'allow', `env -C ${M} ${cmd}`);
+  assert.equal(bash(`env -C ${M} sh -c 'cp -a /tmp/x/. "$PWD/.setup"'`, fake), 'deny');
+  // failure caught = a -C of its own on a command inside a wrapper's script hid the wrapper's folder, so a copy into the holder written as `$PWD` passed
+  for (const cmd of ['cp -a /tmp/x/.', 'rsync -a /tmp/x/', 'ditto /tmp/x']) assert.equal(bash(`env -C ${M} sh -c 'env -C /tmp ${cmd} "$PWD/.setup"'`, fake), 'deny', `nested: ${cmd}`);
+  assert.equal(bash(`env -C /repo sh -c 'env -C /tmp cp -a /tmp/x/. "$PWD/out"'`, fake), 'allow');
+  // failure caught = a wrapper folder only known at run time let a copy or a deletion into the holder through (pin)
+  for (const cmd of ['cp -a /tmp/x/.', 'rsync -a /tmp/x/', 'rsync -a --delete /tmp/x/', 'ditto /tmp/x']) assert.equal(bash(`env -C "$X" sh -c '${cmd} "$PWD/.setup"'`, fake), 'deny', `run-time folder: ${cmd}`);
+  // failure caught = the shell splits a wrapper folder with a blank into an option that takes the `-n`, but rsync was read with the project's folder filled in and passed as a preview
+  for (const wrap of ["env -C '/tmp/a --exclude'", "env -C /tmp env -C '/tmp/a --exclude'"]) {
+    const cmd = `${wrap} sh -c 'rsync -a --delete /tmp/src \${PWD%/} -n ~/'`;
+    assert.equal(bash(cmd), 'deny', cmd);
+  }
+  // failure caught = a wrapper folder known only at run time was forgotten once the command in the script had a -C of its own, so a copy written into `$PWD` passed
+  const script = (outer, body) => `${outer} bash <<'EOF'\n${body}\nEOF`;
+  for (const outer of ['env -C "$X"', 'env -C ~-', 'env -C /home/u/a env -C ..']) {
+    for (const body of ['env -C /tmp cp -a /tmp/x/. "$PWD/.setup"', 'env -C /tmp rsync -a /tmp/x/ "$PWD/.setup/"', 'env -C /tmp ditto /tmp/x "$PWD/.setup"', 'D=$(pwd); env -C /tmp cp -a /tmp/x/. "$D/.setup"']) {
+      assert.equal(bash(script(outer, body), fake), 'deny', script(outer, body));
+    }
+  }
+  for (const cmd of [script('env -C /repo', 'env -C /tmp cp -a /tmp/x/. "$PWD/out"'), script('env -C "$X"', 'env -C /tmp cp -a /tmp/x/. /tmp/y')]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1775 #1865: failure caught = an rsync that only reads the shell's folder (or previews into it) was refused where a linked script lives, the folder's word taken for a possible --delete
+  for (const cwd of [M, `${M}/.setup`]) {
+    for (const pwd of ['$PWD', '$(pwd)', '${PWD%/}']) {
+      for (const cmd of [`rsync -a "${pwd}/" h:/b/`, `rsync -a "${pwd}" h:/b/`, `rsync -an --delete /tmp/x/ "${pwd}"`]) assert.equal(bash(cmd, { ...fake, cwd }), 'allow', `in ${cwd}: ${cmd}`);
+    }
+    // failure caught = filling the folder in hid a deletion flag, a word only known at run time, or a PWD the line itself gives
+    for (const cmd of [
+      'rsync -a --delete /tmp/x/ "$PWD"', 'rsync -a --remove-source-files "$PWD/" h:/b/', 'rsync -a $OPTS "$PWD/" h:/b/', 'rsync -a "$X" "$PWD/" h:/b/', 'rsync -a /tmp/x/ $PWD/$X .',
+      'PWD=--delete; rsync -a /tmp/x/ $PWD .', 'read PWD; rsync -a /tmp/x/ "$PWD" .', 'rm -rf "$PWD"', 'mv "$PWD" /tmp/x',
+      // R1-B1: the word splits at run time, so a variable after the folder can be an option that takes the `-n` behind it
+      'NAME="x --exclude"; rsync -a --delete /tmp/src $PWD/$NAME -n ~/', 'NAME="x --exclude"; rsync -a --delete /tmp/src ${PWD%/}/$NAME -n ~/',
+      // failure caught = a `pwd` the line redefines prints a deletion flag, read as the shell's folder
+      'pwd(){ echo --remove-source-files; }; rsync -a $(pwd) .setup/ /tmp/out/', 'alias pwd="echo --remove-source-files"; rsync -a $(pwd) .setup/ /tmp/out/', 'enable -n pwd; rsync -a `pwd` .setup/ /tmp/out/',
+    ]) assert.equal(bash(cmd, { ...fake, cwd }), 'deny', `in ${cwd}: ${cmd}`);
+  }
+  // #1775: failure caught = a link to the folder that holds the linked script was let through with that folder written as the shell's
+  for (const cwd of [M, `${M}/.setup`]) {
+    for (const pwd of ['$PWD', '$(pwd)', '${PWD%/}']) assert.equal(bash(`ln -s "${pwd}" /tmp/l`, { ...fake, cwd }), 'deny', `in ${cwd}: ln -s ${pwd}`);
+    assert.equal(bash('ln -s "$PWD/notes.md" /tmp/l', { ...fake, cwd }), 'allow', `in ${cwd}: a link to a plain file`);
+  }
   // R3-B1: the same folder taken away by a filesystem MCP tool; a plain write into the repo stays open
   assert.equal(file('mcp__filesystem__move_file', { source: `${M}/.setup`, destination: `${M}/.setup-old` }, fake), 'deny', 'MCP move_file of the holder');
   assert.equal(file('mcp__filesystem__move_file', { source: '/tmp/a', destination: `${M}/home/a.md` }, fake), 'allow', 'MCP move_file into the repo');
@@ -3526,6 +3582,30 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
     'rsync -a "h:my\\ notes.txt" ~/', // an escaped blank in an everyday copy into home
     'cp "a:report.txt memory-sync.sh" .setup/', // (to cp, one file name)
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1813: failure caught = the other machine's shell drops quotes and escapes, splits and expands nested braces, so a protected folder's name spelled with them landed in home
+  for (const cmd of [
+    `rsync -a "h:'.claude'" ~/`, `rsync -a "h:.cl''aude" ~/`, "rsync -a 'h:.cl\\aude' ~/", "rsync -a 'h:a\\\\ .claude' ~/", 'X="notes .claude"; rsync -a "h:$X" ~/',
+    'rsync -a "h:{notes,{x,.claude}}" ~/', "rsync -a 'h:{my\\ notes,.claude}' ~/",
+    `rsync -a "h:'.claude" ~/`, 'rsync -a "h:{a..z}{a..z}.txt" ~/', 'rsync -a "h:{img{1..100}.jpg,.claude}" ~/', // (an unbalanced quote, more names than are read, one of them past a long range)
+    "rsync -a 'h:$F' ~/", "rsync -a 'h:`cat n`' ~/", "rsync -a 'h:$(cat n)' ~/", "rsync -a 'h:$D/.claude' ~/", `rsync -a "h:notes$'x'" ~/`, // (a name only the other side knows)
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    `rsync -a "h:'my notes.txt'" ~/`, 'rsync -a h:report.txt ~/', 'rsync -a "h:{a,b}.txt" ~/', 'X="report.txt"; rsync -a "h:$X" ~/',
+    'rsync -a "h:$REMOTE_DIR/report.txt" ~/', 'rsync -a "h:img{1..100}.jpg" ~/', // (a run-time folder, a long number range: everyday fetches)
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // #1808: failure caught = one file whose name holds a blank was read as several names where rsync keeps it whole (`-s`, or a daemon module), so a harmless fetch was refused
+  for (const cmd of [
+    "rsync -as 'backup:old memory-sync.sh' .setup/", "rsync -a --protect-args 'backup:old memory-sync.sh' .setup/", "rsync -a --secluded-args 'h:notes .claude' ~/",
+    "rsync -a 'backup::archive/old memory-sync.sh' .setup/", "rsync -a 'rsync://backup/archive/old memory-sync.sh' .setup/",
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  for (const cmd of [
+    "rsync -as 'backup:old/memory-sync.sh' .setup/", "rsync -as 'h:my notes/.claude' ~/", // the name itself still counts
+    "rsync -a 'backup::archive/old archive/memory-sync.sh' .setup/", // a daemon still splits before its own module's name
+    "rsync -as --no-s 'h:old memory-sync.sh' .setup/", "rsync -as --no-protect-args 'h:old memory-sync.sh' .setup/", "rsync -as $OPTS 'h:old memory-sync.sh' .setup/", // -s is not surely in force
+    "rsync -a -e -s 'h:old memory-sync.sh' .setup/", "rsync -a --exclude -s 'h:old memory-sync.sh' .setup/", "rsync -a -- -s 'h:old memory-sync.sh' .setup/", // this -s is a value or a file
+    "echo --no-s | xargs rsync -as 'h:old memory-sync.sh' .setup/", 'rsync -as "h:{old,memory-sync.sh}" .setup/',
+    'X="old memory-sync.sh"; rsync -a h::m/$X .setup/', // (bash splits it: a second, local source)
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // the same name in the plain protected-path check: a link target directly in home has no holder folder
   const inHome = { ...fake, readlink: (p) => (p === `${S}/memory-sync.sh` ? '/home/u/memory-sync.sh' : null) };
   assert.equal(bash('rsync -a backup:memory-sync.sh ~/', inHome), 'deny');
@@ -3656,6 +3736,46 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     // #1810: failure caught = a command that switches dot matching OFF was read as switching it on, so an everyday copy into home was refused
     'shopt -u dotglob; cp -r /tmp/x/* ~/', 'unsetopt globdots && cp -r /tmp/x/* ~/', 'cd /tmp\nsetopt no_glob_dots\ncp -r /tmp/x/* ~/',
   ]) assert.equal(bash(cmd), 'allow', cmd);
+  // #1827: failure caught = `cp -a /tmp/x/sub/.. ~/` copies the CONTENTS of /tmp/x into home, as `/tmp/x/.` does, but a `..` source was counted only for a holder
+  for (const cmd of ['cp -a /tmp/x/sub/.. ~/', 'cp -r /tmp/x/sub/.. ~']) assert.equal(bash(cmd), 'deny', cmd);
+  assert.equal(bash('cp -a /tmp/x/sub/.. /tmp/y/'), 'allow');
+  // #1848: failure caught = the same copy into home, run from home with the destination written as `$PWD`, was allowed (home was compared with the text `$PWD`)
+  const atHome = { cwd: '/home/u' };
+  for (const cmd of [
+    'cp -a /tmp/x/. "$PWD"', 'cp -a /tmp/x/. "${PWD}/"', 'rsync -a /tmp/x/ "$PWD"', 'cp -a /tmp/x/. "$PWD/.."', 'rsync -a --delete /tmp/x/ $PWD', 'cp -a -t "$PWD" /tmp/x/.',
+    'rm -rf "$PWD"', 'env -C /tmp cp -a /tmp/x/. "$PWD"', // (the shell fills $PWD in before env moves)
+  ]) assert.equal(bash(cmd, atHome), 'deny', cmd);
+  assert.equal(bash('cd ~ && cp -a /tmp/x/. "$PWD"'), 'deny');
+  for (const cmd of [
+    'cp -a /tmp/x/. "$PWD/project"', 'cp /tmp/x/notes.md "$PWD"', 'ls "$PWD"', 'PWD=/tmp/y; cp -a /tmp/x/. "$PWD"', 'cd /tmp/y && cp -a /tmp/x/. "$PWD"',
+    'git status "$PWD"', 'find "$PWD" -name x', 'rsync -a "$PWD/" h:/b/', 'rsync -an --delete /tmp/x/ "$PWD"', // (home is only read, or nothing is written)
+  ]) assert.equal(bash(cmd, atHome), 'allow', cmd);
+  for (const cmd of ['cp -a /tmp/x/. "$PWD"', 'cp -a /tmp/x/. "${PWD}/"', 'rsync -a /tmp/x/ "$PWD"', 'rm -rf "$PWD/dist"']) assert.equal(bash(cmd), 'allow', `in a project: ${cmd}`);
+  // R1-B2: failure caught = a wrapper's `-C` folder was taken for the shell's, refusing a copy into the project
+  for (const cmd of ['cp -a /tmp/x/. "$PWD"', 'ditto /tmp/x "$PWD"', 'rsync -a --delete /tmp/x/ "$PWD"']) assert.equal(bash(`env -C /home/u ${cmd}`), 'allow', `env -C /home/u ${cmd}`);
+  // failure caught = a wrapper inside the script of a wrapper that stands in home hid that folder, so the same copy into home passed
+  for (const cmd of [
+    ...['cp -a /tmp/x/.', 'rsync -a /tmp/x/', 'ditto /tmp/x'].map((c) => `env -C /home/u sh -c 'env -C /tmp ${c} "$PWD"'`),
+    `sudo -D /home/u sh -c 'env -C /tmp cp -a /tmp/x/. "$PWD"'`, `cd /tmp && env -C /home/u sh -c 'env -C /tmp cp -a /tmp/x/. "$PWD"'`,
+    `env -C /home/u sh <<'EOF'\nenv -C /tmp cp -a /tmp/x/. "$PWD"\nEOF`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  // failure caught = the same with the outer folder known only at run time
+  for (const outer of ['env -C "$X"', 'env -C ~-', 'env -C /home/u/a env -C ..']) {
+    const cmd = `${outer} bash <<'EOF'\nenv -C /tmp cp -a /tmp/x/. "$PWD"\nEOF`;
+    assert.equal(bash(cmd), 'deny', cmd);
+  }
+  // #1865: failure caught = the same copy into home was allowed with the destination written as `${PWD:-.}`, `${PWD%/}` or `$(pwd)`, other spellings of the folder the shell stands in
+  for (const dest of ['"${PWD:-.}"', '"${PWD-/tmp/y}"', '"${PWD%/}"', '"$(pwd)"', '"$(pwd)/"', '"`pwd`"', '"$( pwd -P )"', '"$(pwd -L)"']) {
+    assert.equal(bash(`cp -a /tmp/x/. ${dest}`, atHome), 'deny', `home: ${dest}`);
+    assert.equal(bash(`cd ~ && cp -a /tmp/x/. ${dest}`), 'deny', `cd ~: ${dest}`);
+    assert.equal(bash(`cp -a /tmp/x/. ${dest}`), 'allow', `in a project: ${dest}`);
+  }
+  for (const cmd of [
+    'ls "$(pwd)"', 'git status "$(pwd)"', 'find "${PWD%/}" -name x', 'rsync -a "$(pwd)/" h:/b/', 'cp -a /tmp/x/. "$(pwd)/project"', 'rsync -an --delete /tmp/x/ "$(pwd)"',
+    // (a PWD the line sets fills the variable's spellings; a substitution that does more than pwd is not read)
+    'PWD=/tmp/y; cp -a /tmp/x/. "${PWD%/}"', 'PWD=/tmp/y; cp -a /tmp/x/. "${PWD:-.}"', 'cp -a /tmp/x/. "$(cd /tmp/y; pwd)"',
+  ]) assert.equal(bash(cmd, atHome), 'allow', cmd);
+  assert.equal(bash('PWD=/tmp/y; cp -a /tmp/x/. "$(pwd)"', atHome), 'deny'); // (pwd names the shell's folder whatever the variable holds)
   // #1810: failure caught = blanking the disable hid dot matching that another word switches on, or a "disable" whose words are really the arguments of an enable
   for (const cmd of [
     'shopt -u dotglob; shopt -s dotglob; cp -r /tmp/x/* ~/', 'shopt -s dotglob; shopt -u dotglob; cp -r /tmp/x/* ~/', 'shopt -$X dotglob; cp -r /tmp/x/* ~/', 'shopt -u -s dotglob; cp -r /tmp/x/* ~/',
@@ -4079,6 +4199,10 @@ test('#1703 a ditto into the folder of a link target, or a folder above it, is r
     'ditto .setup /tmp/backup', 'ditto .setup /tmp/backup --arch arm64', 'ditto -c -k .setup /tmp/a.zip', // the holder is only read
     'ditto notes.md .setup/', 'ditto -V --norsrc notes.md two.md .setup', 'ditto /tmp/notes.md .setup', 'cd .setup && ditto ../notes.md .', 'ls && ditto notes.md .setup/', 'ditto -V -- notes.md .setup/',
   ]) assert.equal(bash(cmd, { ...fake, readText: (p) => fake.readText(p) ?? (p === `${M}/.setup/../notes.md` ? 'x' : null) }), 'allow', cmd);
+  // #1843: failure caught = with no linked script on the machine, a ditto that fills home itself (a staged `.claude` with it) was not checked at all
+  for (const cmd of ['ditto /tmp/x ~', 'ditto /tmp/x /home/u', 'ditto -x -k a.zip ~', 'ditto /tmp/x /home', 'cd ~ && ditto /tmp/x .', 'cd ~ && ditto /tmp/x "$PWD"']) assert.equal(bash(cmd), 'deny', `no links: ${cmd}`);
+  for (const cmd of ['ditto /tmp/x /tmp/y', 'ditto /tmp/x .', 'ditto /tmp/x ~/project', 'ditto ~/project /tmp/x']) assert.equal(bash(cmd), 'allow', `no links: ${cmd}`);
+  assert.equal(bash('ditto /tmp/notes.md ~', { readText: (p) => (p === '/tmp/notes.md' ? 'x' : null) }), 'allow', 'no links: one plain file');
 });
 
 // #1694 #1724: failure caught = `git mv -n` / `git rm --dry-run`, which only report, were refused as the move or removal they preview.
@@ -4269,6 +4393,16 @@ test('#1840 under an unknown command folder the other writers are read from the 
     'perl -Mstrict -ne print settings.json', 'find pipeline -name x', 'node scripts/build.mjs', 'npm run pipeline', 'touch README.md',
     // #1859: the reference file is only read
     'touch -r settings.json /tmp/build.stamp', 'touch -cr settings.json /tmp/x', 'touch --reference settings.json /tmp/x', 'chmod --reference settings.json /tmp/out', 'truncate -r settings.json /tmp/out',
+  ])), []);
+  // #1866: failure caught = there `find … -fprint settings.json` or sed's `w settings.json` still overwrote the installed file, and `find -O3 pipeline -delete` still emptied the folder
+  assert.deepEqual(wrongRows(protectedFake(), inUnknownDir([
+    'find /tmp/a -fprint settings.json', 'find /tmp/a -fprint0 settings.json', 'find /tmp/a -fprintf settings.json %p', 'find /tmp/a -fls settings.json',
+    'sed -n \'w settings.json\' /tmp/x', 'sed \'s/a/b/w settings.json\' /tmp/x', 'gsed -n -e \'w settings.json\' /tmp/x',
+    'find -O3 pipeline -delete', 'find -D tree pipeline -delete', 'find -L -O3 -D tree -H pipeline -delete', 'find -D tree pipeline -fprint /tmp/out.txt -delete',
+    'find -E pipeline -delete', 'find -x pipeline -delete', 'find -f pipeline -- -delete', 'find -- pipeline -delete', 'find -L pipeline -delete',
+  ]), inUnknownDir([
+    'find /tmp/a -fprint /tmp/out.txt', 'sed -n \'w /tmp/out.txt\' /tmp/x', 'find -O3 build -name x', 'find -D tree build -delete', 'sed -n p settings.json', 'sed s/w/x/ settings.json',
+    'find pipeline -fprint /tmp/out.txt', // (#1860: the start folder of an output-only find is only read)
   ])), []);
 });
 
