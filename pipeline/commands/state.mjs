@@ -22,7 +22,7 @@ import { roundStats } from '../lib/round-stats.mjs';
 import { hashBranch, prBaseBranch, trustedDefaultBranch } from '../lib/risk.mjs';
 import { addRound, loadState, lowerCapTo, saveState, updateItems } from '../lib/state.mjs';
 import { DEFERRABLE_ACCEPT_BY, arbiterFailures, capLowItems, countsTowardCap, finalIsReopenable, isDeferrableAccept, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isProtectedFinal, reviewedRoundCount, opusRoundsNeedingReview, roundOutcome, staleFableRounds, staleSubstituteFableRounds } from '../lib/triage.mjs';
-import { newerFormatText, pastRoundHistoryProblem, publishTriage, readBaseline, readBaselineHeld, readPublished, reviewContentHash, roundsHash, sameAsPublished, writeBaseline } from '../lib/review-publish.mjs';
+import { newerFormatText, pastRoundHistoryProblem, publishTriage, readBaseline, readBaselineRounds, readPublished, reviewContentHash, roundsHash, roundsInCommon, sameAsPublished, writeBaseline } from '../lib/review-publish.mjs';
 import { adoptPublishedGrants, allItems, canonicalJson, currentContentHash, decidedItemsKey, findItem, findRound, followupsPending, newStaleDir, quarantineReviewDir, refreshBaseRef, requireState, reviewBaseRef, roundDir, setAsideRemedy, stateExtends, viewOfPublishedRound, withStateLock } from '../lib/review-context.mjs';
 
 export const meta = {
@@ -36,7 +36,7 @@ export const meta = {
     '  (local-ahead: the PR still holds what this copy last published, every published round and item is still in the local copy, and the local copy holds a second-review verdict or a Claude / forced final that was',
     '  never published, or a decision that continues the published Claude / forced final or the published final of an item waiting for a human (a tightened ACCEPT, an owner ruling; possibly several unpublished steps, whose overruled chain reaches the published final), or an implementation mark or a follow-up issue link added after the last publish: kept, with a warning naming the retry command). A restored or quarantined copy records the published state as its baseline',
     '  (.review/published-baseline.json), which is what the next publication is checked against (lib/review-publish.mjs)',
-    '  owner grants the PR holds on rounds this copy has (and it lacks or holds differently) are copied onto them, nothing is quarantined and local rounds / decisions are kept: grantsRestored:[round numbers]. This also holds when the PR moved off this copy\'s baseline by such a grant alone (another checkout published it) while this copy has unpublished decisions or a trailing round. A local-only owner grant (the PR\'s round has none) that does not verify on this machine is dropped, with the admission it set: grantsDropped:[round numbers] (the refusal `unverified-grant` of `state past-round-grant` names this remedy); it is checked against the gh repository, like `past-round-grant` does, and a check that failed with an error (not a "no") keeps the grant with a warning. After adopting grants the baseline follows the PR only when this copy equals the PR apart from grants and trailing local rounds (a copy that lacks a published decision or round-level proof keeps its baseline, so it cannot publish over it)',
+    '  owner grants the PR holds on rounds this copy has (and it lacks or holds differently) are copied onto them, nothing is quarantined and local rounds / decisions are kept: grantsRestored:[round numbers]. This also holds when the PR moved off this copy\'s baseline by such a grant alone (another checkout published it) while this copy has unpublished decisions or a trailing round. A local-only owner grant (the PR\'s round has none) that does not verify on this machine is dropped, with the admission it set: grantsDropped:[round numbers] (the refusal `unverified-grant` of `state past-round-grant` names this remedy); it is checked against the gh repository, like `past-round-grant` does, and a check that failed with an error (not a "no") keeps the grant with a warning. The baseline follows the PR only after such a grant-only move, or (after adopting grants) when this copy equals the PR apart from grants and trailing local rounds (a copy that lacks a published decision or round-level proof keeps its baseline, so it cannot publish over it)',
     '  (GitHub unreachable but a local state exists: served as is with a `warnings` entry, exit 0; with no local state exit 3)',
     '  (the PR\'s triage comment was written by a newer pipeline: with no local state exit 2 {error:no-state, newerFormat:true}; with one it is served as source local-unverified with a `warnings` entry; run `pipeline update`)',
     'pipeline state discard-round --round R [--pr N] [--repo DIR]',
@@ -209,6 +209,7 @@ function localAheadOfPublished(local, published, baseline) {
 
 // The PR's state with the grant metadata (ownerGrant, admission) of the identity-equal rounds taken from \`local\`: what the PR held before another checkout published
 // only a grant. Its hash against this copy's baseline tells a grant-only advance of the PR (adopt the grants, keep the local work) from one that moved decisions.
+// Also used the other way round: the baseline's rounds with the PR's grants are what the PR holds after such an advance.
 function publishedAtLocalGrants(published, local) {
   const mine = new Map((local.rounds ?? []).map((r) => [r.n, r]));
   return {
@@ -241,6 +242,10 @@ function equalsPublishedApartFromGrants(local, published) {
   }
   return kept.length === theirs.size && canonicalJson(kept) === canonicalJson(published.rounds ?? []);
 }
+
+// The baseline rounds of such a copy: the PR's own, which hold everything a redacted copy and a PR in full have in common. A full copy over a REDACTED publication has its text
+// only in its own rounds, which may differ from the PR's: none are recorded.
+const baselineRoundsApartFromGrants = (local, published) => (local.redacted === true || published.redacted !== true ? published.rounds : undefined);
 
 // The repository identity the owner's recorded approval is checked against: the gh slug (what past-round-grant and the gates use), read from the client that already
 // read the PR (it caches the lookup: no second `gh repo view`). null when it cannot be resolved: the state's recorded slug may predate a repository move, and a
@@ -317,7 +322,7 @@ async function showLocked(values, n, pr, root, ctx) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'no-state', message: `no local review state and no triage comment with state on PR #${pr}` });
     }
     saveState(root, state);
-    writeBaseline(root, pr, found.hash, roundsHash(found.state)); // what this copy restored: the next publication is measured from it (lib/review-publish.mjs)
+    writeBaseline(root, pr, found.hash, found.state.rounds); // what this copy restored: the next publication is measured from it (lib/review-publish.mjs)
     recovered = true;
     source = 'published';
   } else if (pr !== undefined && state.pr !== pr) {
@@ -342,9 +347,14 @@ async function showLocked(values, n, pr, root, ctx) {
     // The PR moving off this copy's baseline by owner grants alone (another checkout published one) is not a change of decisions: the grants are adopted below,
     // and, whatever else this copy holds that the PR lacks, the PR then differs from what this copy last saw by those grants only.
     const seen = found?.state ? readBaseline(root, pr) : null;
-    // A REDACTED published state no longer hashes as its `fullHash` once its grants are changed here, so it is also compared with the rounds the PR held then (#1459).
-    const atMyGrants = seen !== null && found.hash !== seen ? publishedAtLocalGrants(found.state, state) : null;
-    const grantsOnly = atMyGrants !== null && (reviewContentHash(atMyGrants) === seen || roundsHash(atMyGrants) === readBaselineHeld(root, pr));
+    // A REDACTED published state no longer hashes as its `fullHash` once its grants are changed here, so the rounds recorded with the baseline are also tried with the PR's grants (#1459):
+    // they are what the PR holds now when they hash as its full hash (a full copy: a text changed under the redaction fails this), or, for a redacted copy (no text to overwrite one with),
+    // equal the rounds in the comment. Neither reads this copy's grants, so a retry after it saved an adopted one still passes.
+    const moved = seen !== null && found.hash !== seen;
+    const known = moved ? readBaselineRounds(root, pr) : null;
+    const advanced = known === null ? null : publishedAtLocalGrants({ rounds: known }, found.state);
+    const proven = advanced !== null && (roundsHash(advanced) === found.hash || (state.redacted === true && roundsHash(advanced) === roundsHash(found.state)));
+    const grantsOnly = proven || (moved && reviewContentHash(publishedAtLocalGrants(found.state, state)) === seen);
     if (found?.state && !stateExtends(state, found.state)) {
       if (localAheadOfPublished(state, found, grantsOnly ? found.hash : seen)) {
         source = 'local-ahead';
@@ -353,13 +363,15 @@ async function showLocked(values, n, pr, root, ctx) {
         quarantinedTo = path.relative(root, quarantineReviewDir(root)).split(path.sep).join('/');
         state = found.state;
         saveState(root, state);
-        writeBaseline(root, pr, found.hash, roundsHash(found.state));
+        writeBaseline(root, pr, found.hash, found.state.rounds);
         source = 'quarantined';
       }
-    } else if (found?.state && sameAsPublished(found, state) && (readBaseline(root, pr) !== found.hash || readBaselineHeld(root, pr) === null)) {
+    } else if (found?.state && sameAsPublished(found, state)) {
       // Local IS the published state: that is what this copy last saw, whatever the file says (none: a checkout from before the baseline existed). Without it the
       // first decision on a published item would be quarantined here and refused as stale at publication (lib/review-publish.mjs#establishBaseline).
-      writeBaseline(root, pr, found.hash, roundsHash(found.state));
+      // The rounds are compared too: a comment recreated under the same full hash can hold other ones.
+      const rounds = roundsInCommon(state, found.state);
+      if (readBaseline(root, pr) !== found.hash || canonicalJson(readBaselineRounds(root, pr)) !== canonicalJson(rounds)) writeBaseline(root, pr, found.hash, rounds);
     }
     // Grant metadata is add-only history: a local copy that lacks (or holds another) owner grant the PR holds on a round it has takes the PR's,
     // keeping its own decisions and trailing rounds, instead of being quarantined or later refused as history-loss at publication.
@@ -375,13 +387,16 @@ async function showLocked(values, n, pr, root, ctx) {
         warnings.push(`dropped the owner grant on round${grantsDropped.length === 1 ? '' : 's'} ${grantsDropped.join(', ')}: this copy held it, the PR does not, and it does not verify on this machine`);
       }
       const adopted = adoptPublishedGrants(state, found.state);
+      // The baseline follows the PR only when this copy has now seen everything the PR holds: the PR moved off the baseline by grants alone (proved above, whether this copy is
+      // ahead in decisions or in round-level content), or this copy equals the PR apart from grants; a copy that merely extends the PR may still lack a round-level proof or a
+      // decision the PR holds, and its next publication would erase it.
+      // A proven advance is recorded even with no grant to adopt (else publication refuses the kept work as stale), and BEFORE the adopted state is saved: after a crash in
+      // between, the retry finds the PR at its baseline and adopts again. A baseline already at the PR's hash keeps its rounds.
+      if (grantsOnly && readBaseline(root, pr) !== found.hash) writeBaseline(root, pr, found.hash, proven ? advanced.rounds : undefined);
       if (adopted.restored.length > 0) {
         state = adopted.state;
         saveState(root, state);
-        // The baseline follows the PR only when this copy has now seen everything the PR holds: the PR moved off the baseline by grants alone (proved above by the baseline
-        // hash check, whether this copy is ahead in decisions or in round-level content), or this copy equals the PR apart from grants; a copy that merely extends the PR may
-        // still lack a round-level proof or a decision the PR holds, and its next publication would erase it.
-        if (source === 'local-ahead' || grantsOnly || equalsPublishedApartFromGrants(state, found.state)) writeBaseline(root, pr, found.hash, roundsHash(found.state));
+        if (readBaseline(root, pr) !== found.hash && equalsPublishedApartFromGrants(state, found.state)) writeBaseline(root, pr, found.hash, baselineRoundsApartFromGrants(state, found.state));
         grantsRestored = adopted.restored;
       }
     }
@@ -984,7 +999,7 @@ async function pastRoundGrant(rest, ctx) {
     // This copy holds what the PR holds (it may only carry grants and trailing rounds ahead): record that as its baseline BEFORE the claim. A stale baseline (a crash between
     // an earlier publication's upsert and its baseline write) would refuse the publication below as stale-publication after the owner's approval is spent, with no way out.
     // A copy that differs in anything else (a decision or round-level proof the PR holds) keeps its baseline, and is refused here for the same reason, before the claim.
-    if (readBaseline(root, pr) !== found.hash && equalsPublishedApartFromGrants(local, found.state)) writeBaseline(root, pr, found.hash, roundsHash(found.state));
+    if (readBaseline(root, pr) !== found.hash && equalsPublishedApartFromGrants(local, found.state)) writeBaseline(root, pr, found.hash, baselineRoundsApartFromGrants(local, found.state));
     if (readBaseline(root, pr) !== found.hash) {
       throw refuse('stale-publication', `the PR's triage comment holds a review state this copy did not publish or restore (another checkout or machine published since): publishing the approval now would erase it, so it is not claimed: run \`pipeline state show --pr ${pr}\` to restore the published state here, then ask again`);
     }
