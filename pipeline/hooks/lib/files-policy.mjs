@@ -3046,6 +3046,327 @@ function arithView(line, cmds, ctx) {
     return `${head}"${double.replace(/\((?=\()/g, '( ').replace(/(?<!\w)let(?=\s)/g, 'lXt')}"`; // (R1-B2 #1621: the same `let` mask as the single-quoted program; this branch already has no `$`, backtick or backslash)
   });
 }
+// #359 PR B: the arithmetic gate reads a view of the line in which `((`, the let / integer words and the numeric operator words are hidden (same length) ONLY inside text proven to be data: JavaScript in a quoted heredoc or `node -e`, a
+// pipeline, `gh` or `jq` argument, a search pattern. All of it is needed: a complete parse, nothing shadowed, EVERY command at every depth running no text as shell (noShellText), literal text with a proven owner (a quoted heredoc body outside every substitution, or a
+// whole-word literal quote in a command tiled onto the line) and a consumer that only reads it. Any doubt hides nothing. `$((`, `$[` and a lone `_` stay visible everywhere. Of a `git` command only the quoted messages of the
+// plain commit (PLAIN_COMMIT) are hidden; every other form (`-F -`, a `"$(cat <<'E' … )"` message, any other option) keeps the refusal, on purpose. A body read inside a substitution is hidden only as ASSIGNED_CAT.
+const DATA_FILE = /\.(?:[cm]?[jt]sx?|py|md|txt|sql|css|html|jsonl?|csv|patch|diff|log)$/i; // (no extensionless name, no .sh: nothing a shell runs)
+const PACKAGE_JSON = /(?:^|[/\\])package\.json$/i; // (npm runs its scripts in a shell)
+const SPAWNS = /child_process|execSync|execFile|spawn|subprocess|popen|\bos\.exec|\bpty\b|\bsystem\b/i;
+// ... or reaches one through a computed name: attribute or module lookup, evaluated text, `require` / `import` of anything but one plain literal. A name built from pieces in other ways (an alias of require, Reflect.get) is the accepted risk
+// (#373), not covered. Every branch is linear: no nested quantifier, and a literal's scan ends at its next quote.
+const COMPUTED = /getattr|__import__|importlib|\beval\s*\(|(?<![\w$.])exec\s*\(|\bnew\s+Function\b|\bFunction\s*\(|\b(?:require|import)\s*\((?!\s*(?:'[^'\\\n]*'|"[^"\\\n]*"|`[^`\\$\n]*`)\s*\))|process\.binding|\bprocess\s*\[|\bglobalThis\s*\[|\bexec(?:l|le|lp|lpe|v|ve|vp|vpe)\b|__dict__|\bvars\s*\(|\bglobals\s*\(|\blocals\s*\(|__builtins__|sys\s*\.\s*modules|constructor|getBuiltinModule|mainModule|\bdlopen\b|\b_load\b|_linkedBinding|startfile/;
+const reachesSpawn = (text) => SPAWNS.test(text) || COMPUTED.test(text);
+// Those two name ways out and can always miss one, so program text the guard can read is safe only when EVERY import is on a short list. JavaScript: a static import or a `require` of one plain literal; a file that is only written
+// (node runs no file on the line) may also import its neighbours and the test libraries.
+const JS_MODULE = /^(?:node:)?(?:fs|path|url|util|assert|os|crypto)$/;
+const JS_WRITTEN_MODULE = /^(?:(?:\.\.?|@)\/[\w./@-]*|vitest|react|@testing-library\/[\w/-]+|node:test)$/;
+const JS_REQUIRE = /require\s*\(\s*(['"`])([^'"`\\\n$]*)\1\s*\)/y;
+const JS_IMPORT = /import(?![\w$])([\w$\s{},*]{0,600})(['"])([^'"\\\n]*)\2/y; // (the bound keeps a run of `import` words linear)
+const JS_EXPORT_LIST = /export\s*(?:type\b\s*)?[{*/]/y; // (`export … from` imports: a list or star export is not read at all)
+const matchAt = (re, text, index) => { re.lastIndex = index; return re.exec(text); };
+const jsImportsOk = (text, written) => {
+  if (/\\u|\beval\b|\bFunction\b/.test(text)) return false; // (`require` is `require`; `eval` / `Function` kept as a value run any text)
+  for (const { 0: word, index } of text.matchAll(/\b(?:import|require|export)\b/g)) {
+    if (word === 'export') { if (matchAt(JS_EXPORT_LIST, text, index)) return false; continue; }
+    const m = matchAt(word === 'require' ? JS_REQUIRE : JS_IMPORT, text, index);
+    if (!m || (word === 'import' && m[1].trim() !== '' && !/(?<![\w$])from\s*$/.test(m[1]))) return false;
+    const module = m[word === 'require' ? 2 : 3];
+    if (!JS_MODULE.test(module) && !(word === 'require' && module.endsWith('.json')) && !(written && JS_WRITTEN_MODULE.test(module))) return false;
+  }
+  return true;
+};
+// Python: `import a, b as c` / `from a import b` of the listed modules, and nothing that reaches past them (a coding comment re-reads the file; exec / eval as a value; a module another one carries; frames; dunder names)
+const PY_MODULE = /^(?:json|re|sys|io|pathlib|collections|textwrap|datetime|math|itertools|glob|difflib|hashlib)$/;
+const PY_PAST = /^[ \t\f]*#.*?coding[:=]|\\\n|\b(?:exec|eval)\b|\.\s*(?:_?os|builtins|modules)\b|\bf_(?:globals|builtins|locals)\b|_getframe/m;
+const pyImportsOk = (text) => !PY_PAST.test(text)
+  && !(text.match(/\w+/g) ?? []).some((w) => w.startsWith('__') && w.endsWith('__') && !/^__(?:name|file|main|init|doc)__$/.test(w))
+  && text.split(/[;\n]/).every((statement) => {
+    if (!/\bimport\b/.test(statement)) return true;
+    const line = statement.split('#')[0].trim();
+    const head = /^(?:from\s+(\w+)\s+)?import\s+/.exec(line);
+    return head !== null && (head[1] === undefined || PY_MODULE.test(head[1])) && line.slice(head[0].length).split(',').every((piece) => {
+      const name = /^(\w+)(?:\s+as\s+\w+)?$/.exec(piece.trim())?.[1];
+      return name !== undefined && (head[1] === undefined ? PY_MODULE.test(name) : !/^(?:_|(?:os|sys|builtins|modules)$)/.test(name));
+    });
+  });
+const programTextOk = (text, python, written) => {
+  const t = text.normalize('NFKC'); // (Python reads a full-width letter in a name as the plain one)
+  return !reachesSpawn(t) && (python ? pyImportsOk(t) : jsImportsOk(t, written));
+};
+// An expansion that assigns (`${X=w}`, `:=`, `::=`, with flags or a subscript) can set an exported name: a brace expansion that holds a `=`, a flag, a nested one, or is very long, is doubt
+const ASSIGNING_EXPANSION = /\$\{[($]|\$\{(?:[^}={\n]{0,200}[={]|[^}={\n]{200})/;
+// The word after a pipe
+const PIPED_TO = /\s*([^\s;&|<>()]*)/y;
+const PROGRAM_SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
+// The plain commit, matched against a command's whole text: `git [-C PATH] commit`, the listed flags and quoted messages (at least one), nothing else. PATH is bare, or one whole quoted literal that may also hold a space. A message is single-quoted, or double-quoted with no `$`, backtick or backslash. Linear: each word begins with a blank and `-`, a quote ends at its next quote.
+const COMMIT_FLAG = /(?:-[qasn]+|--(?:quiet|all|signoff|no-verify|amend|no-edit|allow-empty))/.source;
+const COMMIT_MESSAGE = /(?:-[qasn]*m|--message)[ \t]+(?:'[^']*'|"[^"$`\\]*")/.source;
+const PLAIN_COMMIT = new RegExp(`^(?:(?:then|do|else)\\s+)?git(?:[ \\t]+-C[ \\t]+(?:~?[\\w./-]+|'[\\w./ -]+'|\"[\\w./ -]+\"))?[ \\t]+commit(?:[ \\t]+${COMMIT_FLAG})*[ \\t]+${COMMIT_MESSAGE}(?:[ \\t]+(?:${COMMIT_FLAG}|${COMMIT_MESSAGE}))*$`);
+// The one command that may read a hidden body inside a substitution, tested on its text with the body cut out: nothing but an assignment whose whole value it is
+const ASSIGNED_CAT = /^([A-Za-z_]\w*)="\$\(cat <<[ \t]*'([A-Za-z_]\w*)'\n\n?\2\n[ \t]*\)"$/;
+// Names whose value makes a program run or load something, or steers the shell itself (with PROGRAM_ENV and EDITOR_ENV)
+const LOADER_ENV = /^(?:BASH_ENV|ENV|ZDOTDIR|SHELL|SHELLOPTS|BASHOPTS|IFS|PATH|path|FPATH|fpath|CDPATH|cdpath|MODULE_PATH|module_path|HOME|XDG_\w*|PROMPT_COMMAND|PS4|NULLCMD|READNULLCMD|TMPPREFIX|BROWSER|LESSOPEN|LESSCLOSE|PERL5\w*|RUBY\w*|JAVA_TOOL_OPTIONS|RIPGREP_\w*|(?:npm_|NPM_|PYTHON|NODE_|GIT_|GH_|LD_|DYLD_)\w*|\w*(?:PAGER|EDITOR|VISUAL))$/;
+// a name the line may set without changing what a later program runs: not exported to begin with, and none of the names above
+const quietName = (word, ctx) => {
+  const name = word.replace(/\+$/, '');
+  return /^[A-Za-z_]\w*$/.test(name) && !Object.hasOwn(ctx.env ?? {}, name) && !PROGRAM_ENV.test(name) && !EDITOR_ENV.test(name) && !LOADER_ENV.test(name);
+};
+const GIT_PLAIN = new Set(['add', 'commit', 'status', 'rm', 'checkout', 'switch', 'restore', 'stash', 'rev-parse']); // (no `mv`: it renames this line's data into a script or package.json)
+const PLAIN_TOOLS = new Set(['mkdir', 'rm', 'touch', 'sleep', 'true', 'false', ':', 'tr', 'uniq', 'date', 'jq', 'basename', 'dirname', 'for', 'ps', 'lsof', 'nl', 'seq', 'comm', 'column', 'pwd', 'break', 'continue', 'exit']);
+const JS_TOOLS = new Set(['vitest', 'tsc', 'eslint']);
+const NPX_TOOL = /^\s*(?:(?:do|then|else)\s+)?npx\s+(?:--no-install\s+)?(?:vitest|tsc|eslint)(?=\s|$)/;
+// A listed command in a form that writes a file it is given, or (printf -v) sets a variable
+const writesOperand = (name, args) => {
+  // (`uniq IN OUT` writes OUT: at most one operand, `-` and an option's value included; a glob, brace or expansion can be two)
+  if (name === 'uniq') return args.some((w) => /[*?[{$`]/.test(w)) || args.includes('--') || args.filter((w) => w === '-' || !w.startsWith('-')).length > 1;
+  if (name === 'file') return args.some((w) => /^-[A-Za-z0-9]*C|^--comp/.test(w)); // (-C compiles a magic file)
+  if (name === 'lsof') return args.some((w) => /^-(?![ie])[A-Za-z]*D/.test(w)); // (-D writes a device cache file)
+  return name === 'printf' && /^(?:-v|[$`{])/.test(args[0] ?? '');
+};
+// The same for a JS tool. tsc writes unless told not to, so it has a positive list (and `@file` reads more options).
+const TSC_FLAG = /^(?:-p|--(?:noEmit|project|pretty|skipLibCheck|strict))$/;
+const jsToolWrites = (tool, args) => {
+  if (args.some((w) => /[$`{]/.test(w))) return true;
+  if (tool === 'tsc') return !args.includes('--noEmit') || args.includes('false') || args.some((w) => w.startsWith('@') || (w.startsWith('-') && !TSC_FLAG.test(w)));
+  const output = tool === 'eslint' ? /^-[A-Za-z]*o|^--(?:[Oo]utput|cache-?(?:[Ff]ile|[Ll]ocation))/ : /^--?(?:output|coverage|json|attachments)/i;
+  return args.some((w) => output.test(w));
+};
+// A git subcommand in a form that opens an editor or a prompt, or writes a named file: long options by any prefix, short letters read up to the first that takes a value
+const GIT_OPENS = ['template', 'edit', 'patch', 'interactive', 'reedit-message', 'output'];
+const GIT_OPENING_LETTERS = { add: ['epi', ''], commit: ['etpc', 'mFCSu'], checkout: ['p', 'bB'], restore: ['p', 's'], stash: ['p', 'm'], switch: ['p', 'cC'] }; // [refused, takes a value]
+const gitOpensOrWrites = ({ argv }) => {
+  const sub = gitSub(argv);
+  const long = GIT_PLAIN.has(sub) ? GIT_OPENS : ['output'];
+  const [refused, valued] = Object.hasOwn(GIT_OPENING_LETTERS, sub ?? '') ? GIT_OPENING_LETTERS[sub] : ['', ''];
+  return argv.slice(argv.indexOf(sub) + 1).some((w) => {
+    if (w.startsWith('--')) {
+      const name = w.slice(2).split('=')[0];
+      return name !== '' && long.some((o) => o.startsWith(name));
+    }
+    if (!w.startsWith('-')) return false;
+    for (let i = 1; i < w.length && !valued.includes(w[i]); i++) if (refused.includes(w[i])) return true;
+    return false;
+  });
+};
+const programArg = (c) => { // 2: the inline program is argv[2]; 0: the program comes on stdin; -1: a program file; null: none of these
+  const name = bareName(c.argv[0]);
+  const a = c.argv.slice(1);
+  if (name === 'node') { if (['-e', '-p', '--eval', '--print'].includes(a[0]) && a[1] !== undefined) return 2; }
+  else if (/^python3?$/.test(name)) { if (a[0] === '-c' && a[1] !== undefined) return 2; }
+  else return null;
+  if (a.length === 0 || a[0] === '-') return 0;
+  return /^[^-$`][^$`]*\.(?:[cm]?js|py)$/.test(a[0]) ? -1 : null;
+};
+const pipelineCall = (c, ctx) => c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx);
+const runsProgram = (c, ctx) => (pipelineCall(c, ctx) ? c.argv.includes('--') : /^(?:node|npm|npx|python3?|vitest|tsc|eslint)$/.test(bareName(c.argv[0] ?? '')));
+// A positive list: an unknown program, a shell, eval, source, `.`, trap, xargs, env, sudo, cp, mv, ln, chmod, tee or a run-time command word is not on it. Wider than evaluatesNoText (any depth; node, git, npm), which masks unquoted words too.
+const noShellText = (c, ctx, commits) => {
+  const prefixed = Object.keys(c.env ?? {});
+  if (c.argv.length === 0) return (c.redirects ?? []).length === 0 && prefixed.every((k) => quietName(k, ctx)); // (a bare `< file` runs zsh's READNULLCMD)
+  if (prefixed.length) return false; // (`EDITOR='sh f' git commit`, `BASH_ENV=f npm test`: a prefix can name a program, whatever its name)
+  if (toolEnvTouched(c, ctx, GIT_TOOL_ENV) || toolEnvTouched(c, ctx, NODE_TOOL_ENV)) return false;
+  if (JS_TOOLS.has(c.argv[0]) && NPX_TOOL.test(c.raw)) return !jsToolWrites(c.argv[0], c.argv.slice(1)); // (`npx vitest`: the parser marks it as run by a package runner)
+  if (c.wrapped || c.spawn || c.fanWords || c.viaRunner || (c.wrapperOuts ?? []).length) return false;
+  const name = bareName(c.argv[0]);
+  if (pipelineCall(c, ctx)) {
+    const words = c.argv.slice(2);
+    if (words.some((w) => w === '--test-cmd' || w.startsWith('--test-cmd='))) return false; // (a shell runs it)
+    const k = words.indexOf('--');
+    if (k < 0) return true;
+    const argv = words.slice(k + 1); // (`job start NAME -- CMD…` runs CMD: judged like a command of the line)
+    return words[0] === 'job' && words[1] === 'start' && argv.length > 0 && noShellText({ ...c, argv, raw: argv.map(shellQuote).join(' '), redirects: [] }, ctx);
+  }
+  if (baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && c.argv.includes('--')) return false; // (a copy the guard does not trust runs its words too)
+  if (baseOf(c.argv[0]) === 'pipeline.mjs' && c.argv.some((w) => w === '--' || w.startsWith('--test-cmd'))) return false; // (the CLI run by its own path runs them as well)
+  if (writesOperand(name, c.argv.slice(1))) return false;
+  if (name === 'for') { // (the loop assigns its names, an exported one included)
+    const k = c.argv.indexOf('in');
+    return c.argv.slice(1, k < 0 ? undefined : k).every((w) => quietName(w, ctx));
+  }
+  if (PLAIN_TOOLS.has(name) || LISTERS.has(name) || ['printf', '[', 'test'].includes(name)) return !['less', 'more', 'bat'].includes(name) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor|hostname-bin)(?:=|$)/.test(w));
+  if (programArg(c) !== null) return true;
+  if (name === 'npx' && JS_TOOLS.has(c.argv[1])) return !jsToolWrites(c.argv[1], c.argv.slice(2));
+  if (name === 'npm' && ((c.argv[1] === 'run' && c.argv.length === 3 && /^[\w:-]+$/.test(c.argv[2])) || (c.argv.length === 2 && ['test', 'ci'].includes(c.argv[1])))) return true;
+  if (name === 'node' && ['--check', '--test'].includes(c.argv[1]) && c.argv.slice(2).every((w) => !w.startsWith('-') || /^--test-(?:name-pattern|reporter)=/.test(w))) return true;
+  if (name === 'git' && !commits?.has(c) && gitOpensOrWrites(c)) return false; // (a plain commit's message words are not options; maskData reads one after all when it is not hidden)
+  if (name === 'git' && GIT_PLAIN.has(gitSub(c.argv))) return true;
+  const tool = baseOf(c.argv[0]);
+  if (tool === 'xxd' || tool === 'openssl' || /^python3?$/.test(tool)) return false; // (isReadOnly counts no `-` operand, so `xxd - OUT` and `python3 -m json.tool - OUT` pass it while writing OUT)
+  // (isReadOnly also passes a read-only `pwsh -c`, `sed` and `awk`: not on this list, since a shell, sed's `e` and awk's system() run text)
+  // (isReadOnly drops the folder: `./tools/cat` is the repository's own program, so only a bare or system bin spelling is trusted)
+  return bareName(c.argv[0]) === tool && !SHELL_NAMES.has(tool) && !PS_READ_ONLY.has(tool) && !PROGRAM_TOOLS.has(tool) && isReadOnly(c, ctx);
+};
+const dataTargets = (c) => writeTargetsOf(c).filter(fileTarget).every((t) => DATA_FILE.test(t.target) && !PACKAGE_JSON.test(t.target));
+// The commands of that list that zsh lets read their words as arithmetic (`[ $x -eq 1 ]`, `printf %d x`, `exit $x`), its integer parameters (a value assigned to one is evaluated) and the expansions that evaluate too: a subscript, an offset, a flag
+const ARITH_WORDS = new Set(['test', '[', 'printf', 'sleep', 'exit', 'break', 'continue']);
+const ZSH_INTEGER = /^(?:ARGC|BAUD|COLUMNS|DIRSTACKSIZE|EGID|ERRNO|EUID|FUNCNEST|GID|HISTCMD|HISTSIZE|KEYTIMEOUT|LINENO|LINES|LISTMAX|LOGCHECK|MAILCHECK|OPTIND|PERIOD|PPID|RANDOM|REPORTMEMORY|REPORTTIME|SAVEHIST|SECONDS|SHLVL|TMOUT|TRY_BLOCK_ERROR|TRY_BLOCK_INTERRUPT|TTYIDLE|UID|ZSH_SUBSHELL)\+?$/;
+const ARITH_EXPANSION = /[\w}@*#?!$-]\[|\$\{(?:[^}$:]*:(?![-=?+])|[#=~^+]*[($])/;
+const evaluatesArithmetic = (c) => ARITH_WORDS.has(baseOf(c.argv[0] ?? '')) || [...Object.keys(c.env ?? {}), ...(c.argv[0] === 'for' ? c.argv.slice(1) : [])].some((name) => ZSH_INTEGER.test(name));
+const RUNTIME_VALUE = /`|\$(?!\?)/; // (a substitution or a variable; `$?` is a number)
+// A zsh glob qualifier (`*(e:'…':)`, `*(+f)`) or `$~v` runs code from a word of a listed command: an unquoted `(` (not `$(`) or that flag in any command is doubt.
+const ZSH_WORD_CODE = /(?<![$\\])\(|\$\{?~/;
+// the text with its quoted spans blanked (keepDouble: only the single-quoted ones), or null when the quotes do not pair up
+const blankQuoted = (s, keepDouble = false) => {
+  const quotes = quoteSpans(s);
+  if (!quotes) return null;
+  let out = '';
+  let at = 0;
+  for (const [a, b, q] of quotes) {
+    if (keepDouble && q === '"') continue;
+    out += `${s.slice(at, a)} `;
+    at = b + 1;
+  }
+  return out + s.slice(at);
+};
+const zshRunsInWord = (s) => ZSH_WORD_CODE.test(blankQuoted(s) ?? '(');
+// Same length, one linear pass each: a `((…` run not after `$` keeps its first `(` (so a lone `_` before it stays lone) and the rest become `.`, which starts no gate word.
+const hideWords = (t) => t.replace(/(?<![$(])\((\(+)/g, (_, rest) => `(${'.'.repeat(rest.length)}`).replace(QUOTED_WORD, (w) => MASKED_WORD[w]).replace(/(\s-)(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)/g, '$1XX');
+// The inside of each whole-word literal quote (single-quoted, or double-quoted with no `$`, backtick or backslash) in one command's raw text, up to the first doubt. Not quoteSpans (every pair, no doubt rules) nor loopHeadersLiteral's scan
+// (it stops at the last bad header and allows an unquoted `(`; here that is doubt).
+function literalSpans(s) {
+  const out = [];
+  const start = (k) => k === 0 || ' \t\n;|&'.includes(s[k - 1]);
+  const end = (k) => k >= s.length || ' \t\n;|&<>'.includes(s[k]);
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "'" || ch === '"') {
+      const close = s.indexOf(ch, i + 1);
+      if (close < 0 || !start(i) || !end(close + 1)) return out;
+      const inner = s.slice(i + 1, close);
+      if (ch === '"' && /[\\`]|\$[({]/.test(inner)) return out;
+      if (ch === "'" || !inner.includes('$')) out.push([i + 1, close]);
+      i = close;
+    } else if ('\\`()'.includes(ch) || (ch === '$' && /[{'"]/.test(s[i + 1] ?? '')) || (ch === '#' && start(i))) return out;
+  }
+  return out;
+}
+// Every program text on the line is one the guard can read and passes programTextOk: an inline program is one literal word, a program on stdin is that command's own quoted here-document and nothing else, a source file is written by
+// `cat` from a here-document and nothing else, and each interpreter runs its own language. `bodies[i]` belongs to `readers[i]`.
+function programTextsOk(raw, cmds, ctx, readers, bodies) {
+  const argvs = new Map(cmds.map((c) => [c, pipelineCall(c, ctx) ? c.argv.slice(c.argv.indexOf('--') + 1 || c.argv.length) : c.argv])); // (`job start NAME -- CMD…` runs CMD)
+  const runsFile = (a) => a.length > 1 && !['-', '-c', '-e', '-p', '--eval', '--print', '--check'].includes(a[1]);
+  let written = true;
+  for (const a of argvs.values()) {
+    const name = bareName(a[0] ?? '');
+    if (name === 'node' && runsFile(a)) {
+      written = false;
+      if (a.slice(1).some((w) => /\.py$/i.test(w) || (/[*?[{]/.test(w) && !/\.[cm]?[jt]sx?$/.test(w)))) return false;
+    }
+    if (/^python3?$/.test(name) && runsFile(a) && a.slice(1).some((w) => /\.[cm]?[jt]sx?$/i.test(w))) return false;
+  }
+  return cmds.every((c) => {
+    const argv = argvs.get(c);
+    const redirects = c.redirects ?? [];
+    const own = bodies.filter((_, i) => readers[i] === c);
+    // (zsh reads a pipe and every input redirect of one command as one stream, so the body is the whole of it only with neither)
+    const onlyBodies = own.length > 0 && !/^\|/.test(c.sep ?? '') && redirects.every((r) => !['<', '<<<', '<&', '<>'].includes(r.op));
+    const python = /^python3?$/.test(bareName(argv[0] ?? ''));
+    const program = programArg({ argv });
+    if (program === 2 && !(literalSpans(c.raw).some(([x, y]) => c.raw.slice(x, y) === argv[2]) && programTextOk(argv[2], python, false))) return false;
+    if (program === 0 && !(argv === c.argv && onlyBodies && own.every(([a, b, quoted]) => quoted && programTextOk(raw.slice(a, b), python, false)))) return false;
+    const sources = writeTargetsOf(c).filter(fileTarget).filter((t) => PROGRAM_SOURCE.test(t.target));
+    if (!sources.length) return true;
+    return bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-') && onlyBodies
+      && own.every(([a, b, quoted]) => { const text = raw.slice(a, b); return (quoted || !/[$`\\]/.test(text)) && sources.every((t) => programTextOk(text, /\.py$/i.test(t.target), written)); });
+  });
+}
+// { text: the line with the words hidden, tiles: command -> [start, end] on the line }, or null when nothing is hidden
+function maskData(raw, cmds, ctx) {
+  if (hideWords(raw) === raw) return null; // (nothing to hide: most lines)
+  if (cmds.truncated || cmds.undecidable || cmds.dynamic || cmds.ctlBroken || !cmds.length || ctx.shell === 'powershell' || raw.includes('\r') || ctx.shadowed?.size) return null;
+  if (indirectExpansionOnLine(raw, cmds) || cmds.some((c) => zshRunsInWord(c.raw ?? '('))) return null; // (`${(e)v}` and friends)
+  const commits = new Set(cmds.filter((c) => (c.depth ?? 0) === 0 && PLAIN_COMMIT.test(c.raw ?? '')));
+  if (!cmds.every((c) => noShellText(c, ctx, commits) && dataTargets(c))) return null; // (every command's files: a pipe hands the data to the next one)
+  const programs = cmds.some((c) => runsProgram(c, ctx));
+  if (programs && reachesSpawn(raw)) return null; // (a program on the line could run any text of the line)
+  const spans = /<</.test(raw) ? cmds.heredocSpans : [];
+  if (!Array.isArray(spans)) return null;
+  // the line outside its here-document bodies
+  const outsideOf = (t) => spans.reduce((out, [a, b], i) => out + t.slice(i ? spans[i - 1][1] : 0, a), '') + t.slice(spans.at(-1)?.[1] ?? 0);
+  const outside = outsideOf(raw);
+  const expanding = blankQuoted(outside, true); // (single-quoted text and a quoted body do not expand)
+  if (expanding === null || [expanding, ...spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b))].some((t) => ASSIGNING_EXPANSION.test(t))) return null;
+  // Where a command or an expansion on the line reads words as arithmetic, a value made at run time could reach it (by a variable, a file, git), so nothing is hidden
+  const unquoted = spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b));
+  const arith = cmds.some(evaluatesArithmetic) || [expanding, ...unquoted].some((t) => ARITH_EXPANSION.test(t));
+  // (the bodies are matched to their readers by order, which holds for one body or for bodies all at the top level)
+  const here = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<' || r.op === '<<-').map(() => c));
+  if (here.length !== spans.length || (spans.length > 1 && here.some((c) => (c.depth ?? 0) !== 0))) return null;
+  if (!programTextsOk(raw, cmds, ctx, here, spans)) return null;
+  const code = blankQuoted(outside);
+  const onward = code === null || cmds.some((c) => /^\|/.test(c.sep ?? '') && writeTargetsOf(c).some(fileTarget))
+    || [...code.matchAll(/(?<![|>])\|&?(?!\|)/g)].some((m) => !LISTERS.has(bareName(matchAt(PIPED_TO, code, m.index + m[0].length)[1])));
+  // a command's output leaves the terminal: into its own file, or down a pipe to anything but a lister
+  const leaves = (c) => onward || writeTargetsOf(c).some(fileTarget);
+  const edits = [];
+  const readers = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<').map(() => c));
+  const okReader = (c) => (bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-')) || programArg(c) === 0;
+  // With a program on the line, a body `cat` writes out is data only as that same `cat`'s own program source, sent down no pipe (zsh writes both): a .md or .txt file can be handed to a shell by a name the text check
+  // does not see, and a `cat` that names no file hands its body to whatever takes its output. A program's own output file is its business.
+  const sourceOnly = (c) => writeTargetsOf(c).filter(fileTarget).every((t) => PROGRAM_SOURCE.test(t.target));
+  const restSource = cmds.every((c) => runsProgram(c, ctx) || sourceOnly(c));
+  const bodySafe = (c) => !programs || bareName(c.argv[0]) !== 'cat' || (restSource && !onward && writeTargetsOf(c).some(fileTarget));
+  // Tile the depth-0 commands onto the line: each starts exactly where the one before ended, plus separators and heredoc bodies.
+  const bodies = new Map(spans.map(([a, b]) => [a, b]));
+  const tiles = new Map();
+  let at = 0;
+  const skip = () => {
+    for (;;) {
+      const end = bodies.get(at);
+      if (end !== undefined) { const nl = raw.indexOf('\n', end + (raw[end] === '\n' ? 1 : 0)); at = nl < 0 ? raw.length : nl; continue; }
+      const gap = /^(?:[\s;&|()]|(?:done|fi|else|\{|\}|!)(?=[\s;&|)]|$))/.exec(raw.slice(at, at + 8));
+      if (!gap) return;
+      at += gap[0].length;
+    }
+  };
+  for (const c of cmds) {
+    if ((c.depth ?? 0) !== 0) continue;
+    skip();
+    if (!c.raw || !raw.startsWith(c.raw, at)) break;
+    tiles.set(c, [at, at + c.raw.length]);
+    at += c.raw.length;
+  }
+  skip();
+  // The plain commits whose messages are data: on the line, their output staying on the terminal. Any other one is read for an editor option as before.
+  const plain = new Set([...commits].filter((c) => tiles.has(c) && !leaves(c)));
+  if ([...commits].some((c) => !plain.has(c) && gitOpensOrWrites(c))) return null;
+  const messages = [...plain].flatMap((c) => literalSpans(c.raw).map(([x, y]) => [tiles.get(c)[0] + x, tiles.get(c)[0] + y]));
+  // (a quoted message is never a value made at run time, so its `$` is blanked for that test)
+  let from = 0;
+  const unsaid = messages.map(([a, b]) => { const part = raw.slice(from, a) + ' '.repeat(b - a); from = b; return part; }).join('') + raw.slice(from);
+  const exposed = arith && [outsideOf(unsaid), ...unquoted].some((t) => RUNTIME_VALUE.test(t));
+  // One body read inside a substitution is data: the whole value of an assignment, on a line where nothing sends output away
+  const assigned = () => spans.length === 1 && at === raw.length && !cmds.some(leaves) && [...tiles.values()].some(([start, end]) => {
+    const [a, b] = spans[0];
+    const name = start <= a && b <= end ? ASSIGNED_CAT.exec(raw.slice(start, a) + raw.slice(b, end))?.[1] : undefined;
+    return name !== undefined && quietName(name, ctx) && !ZSH_INTEGER.test(name);
+  });
+  // (a body is hidden only when every body has its reader: a `<<` missing from the commands, one other reader, or one inside any other substitution, hides no body)
+  if (!exposed && readers.length === spans.length && readers.every((c) => ((c.depth ?? 0) === 0 || assigned()) && okReader(c) && bodySafe(c))) spans.forEach(([a, b, quoted]) => { if (quoted && !reachesSpawn(raw.slice(a, b))) edits.push([a, b]); });
+  if (at === raw.length && !exposed) for (const message of messages) edits.push(message);
+  // (quoted words only on a line tiled to its end: a comment or any text no command owns is doubt)
+  for (const [c, [a]] of at === raw.length && !exposed ? tiles : []) {
+    const program = programArg(c) === 2;
+    const name = bareName(c.argv[0]);
+    // (the words after a `--` are a command, not a message; echo's words are its output, which the line may hand on: not hidden. Nor are another command's once its output leaves the terminal: `jq -n`, `gh -q` and `rg -r` print their words)
+    const message = pipelineCall(c, ctx) ? !c.argv.includes('--') && !leaves(c) : ((LISTERS.has(name) && name !== 'echo') || name === 'jq' || name === 'gh') && !leaves(c);
+    if (!program && !message) continue;
+    // (a comment, a here-document or an expansion or escape outside single quotes: none of a message command's words is hidden, as maskQuotedLet reads it)
+    if (message && ((c.redirects ?? []).some((r) => r.op === '<<') || (blankQuoted(c.raw) ?? '#').includes('#'))) continue;
+    if (message && /[$`\\]/.test(noHome(blankQuoted(c.raw, true) ?? '$'))) continue;
+    for (const [x, y] of literalSpans(c.raw)) if (message || c.raw.slice(x, y) === c.argv[2]) edits.push([a + x, a + y]);
+  }
+  if (!edits.length) return null;
+  let text = '';
+  let k = 0;
+  for (const [a, b] of edits.sort((x, y) => x[0] - y[0])) {
+    if (a < k) continue;
+    text += raw.slice(k, a) + hideWords(raw.slice(a, b));
+    k = b;
+  }
+  return { text: text + raw.slice(k), tiles };
+}
 // #685 (guard false refusal): `ls -lt ~/.codex/sessions/…` was refused because ls's option cluster `-lt` reads as the numeric test operator. ONLY that one alternative of ARITH_CONTEXT is skipped (ARITH_CONTEXT_NO_TEST is the
 // same pattern without it: `((`, `$[`, let, integer declarations and a lone `_` still apply), and only on a line where no command can perform a test: the line holds no `$`, backtick, backslash, bracket, parenthesis, brace,
 // `#`, `=` or here-document (so no expansion, no alias or function definition, no `[[ ]]`), and the parse is complete with EVERY command a plain read-only word (READ_ONLY without `test`, `[` and `printf`: zsh printf
@@ -8575,7 +8896,9 @@ function evaluateBashForFilesFrame(command, opts) {
   // R7-F3 (#266): in arithmetic zsh reads a bare name `_` (the last word of the previous command) and evaluates its text again, a subscript with a substitution included. `echo 'path[$(cmd)]'; echo $((_))`
   // plants nothing a rule can refuse, and the reader names no protected file, so it is never judged: on a line that names a protected file an arithmetic context anywhere denies the line. The gate reads the UNMASKED line (post-push review of #288): a path inside a prose value
   // (a quoted echo argument, a commit message) is masked out of protectedInRaw, but the planted text can sit anywhere.
-  const arith = protectedAnywhere ? arithView(raw, cmds, ctx) : '';
+  const data = protectedAnywhere ? maskData(raw, cmds, ctx) : null; // #359 PR B
+  const arith = protectedAnywhere ? arithView(data?.text ?? raw, cmds, ctx) : '';
+  const ownText = (c) => { const t = data?.tiles.get(c); return t ? data.text.slice(...t) : c.raw; };
   // R1-B1 (#1660): the second look (quotes stripped) is skipped when the parse is complete and EVERY command is a no-evaluator (the same test maskQuotedLet applies): `rg -w 'let' "$HOME/…"` gives the mask up on the `$`, but no command can run the word, so it is data. eval / bash -c / a quoted `let` command word are never no-evaluators, so they keep the look.
   // R2-B1: the `<<` / `<(` / `>(` test looks only OUTSIDE quoted spans (`rg -F -e 'let' -e '<<' DIR` searches for the literal text, quoteSpans); an unpaired quote (quoteSpans null) keeps the gate off, so it fails closed.
   // R3-B1: a raw line with no such marker at all never runs the scan (#1672: quoteSpans is escape-aware now, so `rg -F -e 'let' -e \" DIR` pairs up; the shortcut stays, it saves the scan and an ANSI-C `$'` null can never switch the gate off for a line with no marker).
@@ -8588,7 +8911,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const evaluating = fullyParsed ? cmds.filter((c) => !evaluatesNoText(c, ctx)) : [];
   // (#1689: a line that redefines a name can make a lister run its words (`functions[cat]='eval "$@"'`), so it keeps the whole-line look, as in isFlatLine)
   const secondLook = !protectedAnywhere || noEvaluators ? false : fullyParsed && cmds.redef !== true && !(cmds.fns?.size > 0) && evaluating.every((c) => typeof c.raw === 'string' && c.raw !== '')
-    ? evaluating.some((c) => ARITH_SECOND_LOOK.test(arithView(c.raw, cmds, ctx).replace(/['"\\]/g, '')))
+    ? evaluating.some((c) => ARITH_SECOND_LOOK.test(arithView(ownText(c), cmds, ctx).replace(/['"\\]/g, '')))
     : ARITH_SECOND_LOOK.test(arith.replace(/['"\\]/g, ''));
   if (protectedAnywhere && ((listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arith) || secondLook)) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
 
