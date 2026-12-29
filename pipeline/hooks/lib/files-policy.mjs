@@ -5985,6 +5985,21 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
     }
   }
 
+  // A write INTO a checkout's installer, read from the parsed targets so that no spelling of the operator hides it (`>install.mjs`): the shell empties the file before any reader runs. In any case: macOS and Windows open the same file.
+  const installerTarget = new RegExp(INSTALLER_FILE.source, 'i');
+  for (const [i, c] of cmds.entries()) {
+    for (const r of writeTargetsOf(c, cmds[i + 1])) {
+      if (!fileTarget(r)) continue;
+      const t = expandRefs(r.target, ctx);
+      if (!installerTarget.test(t)) continue;
+      const cd = typeof r.chdir === 'string' ? expandRefs(r.chdir, ctx) : r.chdir; // (a wrapper that changed the directory writes from there; null or run-time: it cannot be told)
+      const from = cd === undefined ? dirs : dirs.map((d) => (isAbs(cd ?? '') ? cd : pathsFor().join(d, cd ?? '.')));
+      const unknown = ctx.dirsFull === true || cd === null || /[$`]/.test(cd ?? '');
+      const lands = isAbs(t) ? [pathsFor().normalize(t)] : from.map((d) => pathsFor().join(d, t));
+      if ((!isAbs(t) && unknown) || lands.some((p) => checkoutRootOf(pathsFor().dirname(p), ctx))) return 'a redirect or output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
+    }
+  }
+
   if (!namesInstaller(text) && !namesInstaller(raw)) return null;
   // is the cwd (or a cd target) inside a checkout, or does a named installer path resolve into one?
   let inCheckout = roots.length > 0;
@@ -6003,10 +6018,6 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
   const naming = cmds.filter((c) => namesInstaller(expandRefs(c.raw, ctx)) || namesInstaller(c.raw));
   const unsafe = naming.find((c) => !installerNamingIsSafe(c));
   if (unsafe && !lineOnlyReads(cmds, raw, ctx)) return refuse(`${unsafe.argv.length ? baseOf(unsafe.argv[0]) : 'a command'} naming the installer`);
-  // The shell empties a redirect's target before any reader runs (`grep x install.mjs > install.mjs`), whichever command or group on the line carries it.
-  if (cmds.some((c) => (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && INSTALLER_FILE.test(expandRefs(r.target ?? '', ctx))))) {
-    return 'a redirect on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
-  }
   if (!naming.length) return refuse('a command naming the installer'); // inside a heredoc or program text the parser cut up
   // something that reads the script from a pipe: cat install.sh | bash
   const feeder = cmds.find((c) => c.argv.length && !naming.includes(c) && ((STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'))) || FAN_OUT_RE.test(c.raw)));

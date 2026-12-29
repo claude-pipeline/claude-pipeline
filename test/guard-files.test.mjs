@@ -409,6 +409,7 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     'git grep -n "^TODO$" -- install.mjs', "gh search code install.mjs --json path,repository --jq '.[] | {path, repository}'",
     // a redirect that does not write into the installer, on a line of names that were allowed before
     'cat install.mjs > /tmp/copy.txt', 'grep x install.mjs > out.txt', 'grep x install.mjs 2>/dev/null', 'git diff install.mjs > p.diff',
+    'cat install.mjs > /tmp/install.mjs', 'git show main:install.mjs > /tmp/install.mjs', // (the same file name outside a checkout)
   ]) {
     const v = evaluateBashForFiles(cmd, { ...LINUX, ...inCheckout });
     assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason}`);
@@ -425,7 +426,9 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     'sed -n 1p install.mjs > install.mjs', 'sed -n 1p install.mjs >> install.mjs', 'gh search code install.mjs > install.mjs', `${named} > x`, `${named} | head > x`, `{ ${named}; } > x`, `(${named}) > x`,
     'sed -n 1p install.mjs | cat > preview.txt', `${named}; echo y > notes.txt`, `${named} < x`, `${named}; cat <(sh x)`, `${named} >/dev/null"x"`,
     // a no-break space stays in the word (`>&1` then writes a file); the shell empties the installer before `grep` reads it
-    `${named} >&1 `, 'grep -n TODO install.mjs > install.mjs', 'cat other >> ./install.mjs', '{ grep -n x install.mjs; } > install.mjs',
+    `${named} >&1\u00a0`, 'grep -n TODO install.mjs > install.mjs', 'cat other >> ./install.mjs', '{ grep -n x install.mjs; } > install.mjs',
+    // the parsed target decides: an operator glued to the name, another case of it (the same file on macOS), a wrapper's output file
+    'cat saved.mjs >install.mjs', 'cat install.mjs > INSTALL.MJS', 'time -o install.mjs cat install.mjs',
     // a command that is no plain reader, or a reader with an operand or option that writes or runs
     `${named} | tee x`, `${named}; cp a b`, 'gh search code install.mjs | dd of=preview.txt', `${named} | less`, `${named} | less -o install.mjs`, `${named} | rg --pre sh x`, `${named} | xargs grep y`,
     `${named} | uniq -c - install.mjs`, `${named}; uniq in out`, `${named} | uniq -- -f install.mjs`, `${named} | sort -o install.mjs`, `${named} | sort --outp=x`,
