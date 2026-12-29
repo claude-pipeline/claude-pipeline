@@ -1172,22 +1172,29 @@ const rulingAskFor = async (titles, ...more) => {
 };
 const titlesOf = (n) => Array.from({ length: n }, (_, i) => `Finding ${i + 1}: the roster import accepts a file without checking who sent it`);
 
-test('triage ruling-request --ask: items too long for one question keep their ids with cut titles, then give way to one row; the last line and the recommendation stay whole, itemRows holds every row and the click records', async (t) => {
-  // failure caught: a batch ruling with no button, or a shortened question whose last line, recommendation or click binding was lost, or whose items the reply can no longer print
-  const cut = await rulingAskFor(titlesOf(16));
+test('triage ruling-request --ask: items too long for one question keep every id with a cut title and the click records; still too long gives no ask, so nothing is ruled unseen', async (t) => {
+  // failure caught: a batch ruling with no button although cut titles would fit, or a shortened question whose last line, recommendation or click binding was lost; and a question that names no item
+  // (a count only) letting one click rule on findings nobody was shown
+  const pick = ['--recommend', 'reject', '--why', 'not-a-bug'];
+  const cut = await rulingAskFor(titlesOf(16), ...pick);
   assert.ok(cut.q.length <= 1900, `${cut.q.length}`);
   assert.equal(cut.r.output.askShortened, true);
   assert.equal(cut.r.output.itemRows.length, 16);
   assert.match(cut.r.output.itemRows[0], /sent it · src\/app\.js:1 · waits: low-confidence$/);
+  for (const id of cut.ids) assert.ok(cut.q.includes(`\n${id} · BLOCKING · security · Finding ${id.slice(4)}: `), `${id}\n${cut.q}`);
   assert.match(cut.q, /\nR1-B16 · BLOCKING · security · Finding 16: [^\n]*\.\.\. · waits: low-confidence\n/);
-  const all = await rulingAskFor(titlesOf(40), '--recommend', 'reject', '--why', 'not-a-bug');
-  assert.ok(all.q.length <= 1900, `${all.q.length}`);
-  assert.equal(all.r.output.itemRows.length, 40);
-  assert.match(all.q, /\n\n40 items to rule on, each listed in the reply above\.\nClaude recommends Reject all \(when asked\): [^\n]+\n⚖️ Owner ruling needed #12: [^\n]+$/);
-  assert.ok(all.q.endsWith(`\n${all.r.output.line}`));
-  const rec = await clickOn(t, all.home, all.r.output.ask, { answer: 'Reject all (Recommended)' });
+  assert.match(cut.q, /\nClaude recommends Reject all \(when asked\): [^\n]+\n⚖️ Owner ruling needed #12: [^\n]+$/);
+  assert.ok(cut.q.endsWith(`\n${cut.r.output.line}`));
+  const rec = await clickOn(t, cut.home, cut.r.output.ask, { answer: 'Reject all (Recommended)' });
   assert.equal(rec.recorded?.kind, 'ruling', JSON.stringify(rec));
-  assert.deepEqual(rec.recorded.ids, all.ids);
+  assert.deepEqual(rec.recorded.ids, cut.ids);
+  const home = newHome();
+  const ids = titlesOf(40).map((_, i) => `R1-B${i + 1}`);
+  const all = await triage(triageWorld(CHAT(), { final: LOW_CONFIDENCE }, { titles: titlesOf(40) }), home, 'ruling-request', '--pr', String(PR), '--ids', ids.join(','), '--ask', ...pick);
+  assert.equal(all.output.ask, null, JSON.stringify(all.output.ask));
+  assert.match(all.output.askSkipped, /ask again in smaller batches of ids/);
+  assert.match(all.output.line, /^⚖️ Owner ruling needed #12: R1-B1, /);
+  assert.equal('askShortened' in all.output || 'itemRows' in all.output, false);
   const few = await rulingAskFor(titlesOf(3));
   assert.equal('itemRows' in few.r.output, false);
 });
