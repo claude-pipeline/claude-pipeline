@@ -2563,6 +2563,15 @@ test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic
       `git commit -m '- let reviewers retry?'`, `[ -f README.md ] && git commit -m 'keep $HOME ((as is))'`, `[ -f README.md ] && git commit -m 'Document $HOME in config((value))'`,
       `git commit --amend --no-edit -m 'let it be'`, `git -C ~/x commit -m 'let it be'`, `git commit -anm 'let it be' --message "let -e" --allow-empty --signoff`,
       `if true; then git commit -q -m 'let it be'; fi`, `x=${message359()}`].map((line) => `${R}${line}`),
+    // #1806: a heredoc message, `-F -`, a plain `--author=`, plain pathspecs after `--`, a plain `$NAME` in a double-quoted message
+    `${R}git commit -q -m "$(cat <<'E'\nlet the system retry\nE\n)"`, `${R}${heredoc359('git commit -q -F -', 'let the system retry')}`,
+    ...[`-m "let $x"`, `--author="a" -m 'let y'`, `-m 'let y' -- a.txt`].map((args) => `${R}git commit ${args}`),
+    ...[`git commit -q -m "$(cat <<'E'\nfix: let it be\nE\n)"`,
+      `node --check app.js && git commit -q -m ${message359()}`, `git status --short > /tmp/status.txt && git commit -q -m ${message359()}`,
+      `git status > /tmp/status.txt; git commit --author="A B <a@example.org>" -m ${message359()}`,
+      `[ -f README.md ] && git commit --author="A B <a@example.org>" -m 'Document $HOME in config((value))'`,
+      `[ -f README.md ] && git commit -m 'Document $HOME' -m ${message359()}`]
+      .map((line) => `${R}${line}`),
   ].filter((cmd) => bash(cmd) !== 'allow');
   assert.deepEqual(refused, []);
 });
@@ -2647,7 +2656,7 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     ...['-m x -e', '-mx -e', '-em x', '-qm x -t /tmp/f.txt', '-m x -p', '-m x -c HEAD', '-m x --edit', '--author -m -e', '--auth -m -e', '-U -m -e'].map((args) => `${data()}\ngit commit ${args}`),
     // a spawn word keeps a body visible wherever it can be program text or the message leaves the terminal
     `${R}${heredoc359('git commit -q -F -', 'let the system retry')}\nnpm test`, `${R}${heredoc359('git commit -q -F -', 'let the system retry', "'E'", ' > /tmp/summary.log')}`,
-    data('/tmp/f.txt', 'let the system retry'), `${R}git commit -q -m "$(cat <<'E'\nlet the system retry\nE\n)"`,
+    data('/tmp/f.txt', 'let the system retry'),
     // an unquoted word that can vanish or split shifts every option after it
     ...['-m $unset -m -e', '-m $(true) -m -e', '$x -m -t/tmp/f.txt', '-m `true` -m -e', '-m x$y -m -e', '-m ~x -m -e', '-m *.none -m -e', '-m ? -m -e', '-m [z] -m -e', '-m {,} -m -e',
       // ... also beside a quoted twin of the same text, before or after it
@@ -2697,17 +2706,11 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     ...[`x=${message359().slice(1, -1)}`, `echo ${message359()}`, `EDITOR=${message359()}`, `SECONDS=${message359()}`, `x=${message359()} cmd`, `x=${message359()}; [ $x ]`,
       `x="a${message359().slice(1)}`, `x=${message359()} > /tmp/s.log`, `x=${message359()}; git status | tr a b`, `x=${message359()}; y=${message359()}`].map((line) => `${R}${line}`),
     // a commit that is not the plain form keeps the refusal
-    ...[`-m $x -m 'let y'`, `-m "let $x"`, `-m 'let y'x`, `-m ""'let y'`, `-e -m 'let y'`, `-t /tmp/f.txt -m 'let y'`, `-c HEAD -m 'let y'`, `--author="a" -m 'let y'`, `-F /tmp/f.txt -m 'let y'`,
-      `-m 'let y' > /tmp/s.log`, `-m 'let y' 2>&1`, `-m '((y))' | tr a b`, `-m 'let y' -- a.txt`, `-m 'let y' a.txt`].map((args) => `${R}git commit ${args}`),
+    ...[`-m $x -m 'let y'`, `-m 'let y'x`, `-m ""'let y'`, `-e -m 'let y'`, `-t /tmp/f.txt -m 'let y'`, `-c HEAD -m 'let y'`, `-F /tmp/f.txt -m 'let y'`,
+      `-m 'let y' > /tmp/s.log`, `-m 'let y' 2>&1`, `-m '((y))' | tr a b`, `-m 'let y' a.txt`].map((args) => `${R}git commit ${args}`),
     ...[`git -c core.editor=x commit -m 'let y'`, `EDITOR=x git commit -m 'let y'`, `x=$(git commit -m 'let y')`, `{ git commit -m 'let y'; } > /tmp/s.log`].map((line) => `${R}${line}`),
-    // a message passed by a heredoc or a substitution, or beside another option
-    ...[heredoc359('git commit -q -F -', 'let the system retry'), `git commit -q -m "$(cat <<'E'\nfix: let it be\nE\n)"`,
-      `git commit -q -m "$(echo ${message359()})"`,
-      `node --check app.js && git commit -q -m ${message359()}`, `git status --short > /tmp/status.txt && git commit -q -m ${message359()}`,
-      `git status > /tmp/status.txt; git commit --author="A B <a@example.org>" -m ${message359()}`,
-      `[ -f README.md ] && git commit --author="A B <a@example.org>" -m 'Document $HOME in config((value))'`,
-      `[ -f README.md ] && git commit -m 'Document $HOME' -m ${message359()}`]
-      .map((line) => `${R}${line}`),
+    // a message substituted from another command inside the substitution
+    `${R}git commit -q -m "$(echo ${message359()})"`,
   ].filter((cmd) => !arithRefused(cmd));
   assert.deepEqual(allowed, []);
   // (refused by an earlier rule as well: pinned so that hiding never opens them)
@@ -2717,6 +2720,33 @@ test('#359 PR B the same words keep the arithmetic refusal wherever a shell can 
     `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" | node /tmp/x.mjs`, `${R}${heredoc359('git commit -q -F -', 'let the system retry')}\nnode /tmp/x.mjs`,
     `${R}git commit -m 'let y' | node /tmp/x.mjs`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1806: failure caught = a commit refused as "holds an arithmetic context" for the words of its message (Claude Code writes `-m "$(cat <<'EOF' … )"`), and each form freed here opening its dangerous neighbour.
+test('#1806 the message of a commit in its everyday forms is not shell arithmetic', () => {
+  const R = READ_359;
+  const body = `fix: don't let the "retry" (x) -lt case\n\n((as is)) $x \`y\`\nE-mail the list\n\nCo-Authored-By: A B <a@example.org>`;
+  const cat = (text = body, tag = "'E'") => `"$(cat <<${tag}\n${text}\nE\n)"`;
+  assert.deepEqual([
+    `git add a.txt && git commit -q -m ${cat()} && git status`, `git commit -q --message ${cat()} -m 'let it be'`, `git commit --amend -m 'x' -m ${cat()}`,
+    heredoc359('git commit -q -F -', body), `${heredoc359('git commit --file=-', body)}\ngit status`, heredoc359('git commit -F - -- src/a.ts', 'let it be'),
+    `git commit --author='A (let) B <a@example.org>' -m 'let it be'`, `git commit -m 'let it be' --author="A B <a@example.org>" -m 'let -e'`,
+    `git commit -q -m 'let it be' -- src/a.ts docs/b-c.md`,
+    `git commit -q -m "fix $ISSUE: let \${NAME} retry"`,
+  ].filter((line) => bash(`${R}${line}`) !== 'allow'), []);
+  assert.deepEqual([
+    // the heredoc message: an unquoted delimiter, a line that may end it early, a quote that only looks like the start of the word, a splitting twin
+    `git commit -q -m ${cat('let it be', 'E')}`, `git commit -q -m ${cat('let x\nE)" -e "')}`, `git commit -q -m "a -m ${cat('let -e').slice(0, -1)}" -m 'x'`,
+    `git commit -q -m ${cat('let it be')} -e`, `git commit -q -e -m ${cat('let it be')}`,
+    // -F -
+    heredoc359('git commit -q -F -', 'let it be', 'E'), heredoc359('git commit -q -e -F -', 'let it be'), heredoc359('git commit -q -F -', 'let $((x))'),
+    heredoc359('git commit -q -F - -t /tmp/f.txt', 'let it be'), heredoc359('git commit -q -F -', 'let it be', "'E'", ' | tr a b'),
+    // --author, pathspec
+    `git commit --author="$x" -m 'let y'`, `git commit --author="a" -e -m 'let y'`,
+    `git commit -m 'let y' -- $x`, `git commit -m 'let y' -- a.txt > /tmp/s.log`,
+    // a `$` in a message: a subscript, a substitution, and a value made at run time beside a test
+    `git commit -m "let $x[y]"`, `git commit -m "let $(id)"`, `git commit -m "let \${x:=y}"`, `[ -f a ] && git commit -m "let $x"`,
+  ].filter((line) => !arithRefused(`${R}${line}`)), []);
 });
 
 // Failure caught = the view of the line costs more than linear time, so a long harmless line runs into the guard's deadline.
@@ -2831,6 +2861,7 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
       'rsync -a --exclude *.tmp --exclude --exclude -n /tmp/x/ ~/', 'rsync -a --exclude * -v -n /tmp/x/ ~/', 'rsync -a --exclude *.a --exclude *.b -v -n /tmp/x/ ~/', // (#1794)
       'rsync -a **/-e -n /tmp/x/ ~/', 'rsync -a **/* -n /tmp/x/ ~/', 'rsync -a --exclude **/* -v -n /tmp/x/ ~/', 'rsync -a --exclude **/-e -v -n /tmp/x/ ~/', // (`**` can match no folder: the word may become `-e`)
       'rsync -a --delay-updates /tmp/backup/subdir/.. ~/', 'rsync -a /tmp/backup/subdir/.. ~/', // (a `..` source is the parent folder's contents)
+      'rsync -a --delete -n --no-n /tmp/x/ ~/', 'rsync -a --delete --dry-run --no-dry-run /tmp/x/ ~/', // (#1926: a cancelled preview is a real run)
     ]) assert.equal(home(cmd, cwd), 'deny', `${cmd} (${cwd})`);
     for (const cmd of [
       ...['\'*.tmp\'', '"*.tmp"', '\\*.tmp', '"$D/*.tmp"'].map(run), 'rsync -a --exclude=\'*.tmp\' -n /tmp/x/ ~/', 'rsync -a --exclude=*.tmp -n /tmp/x/ ~/', 'rsync -a -n --exclude *.tmp /tmp/x/ ~/',
@@ -2838,6 +2869,7 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
       'rsync -a /tmp/{a..c}/ -n ~/', 'rsync -a *.txt -n ~/', 'S=/tmp/x; rsync -a --exclude \'*.{a,b}\' -n "${S}/" ~/', 'rsync -a -n -{e..e} /tmp/x/ ~/', // (#1800: no option that takes the -n)
       'rsync -a --delete ~/notes/*.md -n ~/', 'rsync -a ~/x/{1..3} -n ~/', 'rsync -a --exclude={1..3} -n /tmp/x/ ~/',
       'rsync -a --exclude-from /tmp/filters/*.lst -v -n /tmp/src/ ~/', 'rsync -a --exclude *.tmp -v -n /tmp/x/ ~/', 'rsync -a --delete --exclude *.tmp -v -n /tmp/x ~/', // (#1794)
+      'rsync -an --delete /tmp/x/ ~/', 'rsync -a --delete --no-n -n /tmp/x/ ~/', // (#1926: the last of -n and --no-n wins)
     ]) assert.equal(home(cmd, cwd), 'allow', `${cmd} (${cwd})`);
   }
 });
@@ -3639,6 +3671,48 @@ test('#1871 a file that an rsync option writes is judged as a written file', () 
     'rsync -a --log-file=/tmp/rsync.log src/ /tmp/out/', 'rsync -a --write-batch=/tmp/b src/ /tmp/out/', 'rsync -a --read-batch=/tmp/b /tmp/out/',
     'rsync -a --log-file-format=%f src/ /tmp/out/', 'rsync -a --log-file-format=.setup/memory-sync.sh src/ /tmp/out/', // a format, no file: the exact name wins over --log-file
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
+// #1887: failure caught = rsync's backup renames the file it replaces to DEST + suffix (or moves it below --backup-dir), so `rsync -b --suffix=.sh x .setup/memory-sync` puts a staged file over the linked
+// script, but only the destination was judged.
+test('#1887 a backup that rsync writes is judged as a written file', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  const D = `${M}/.setup`;
+  for (const cmd of [
+    'rsync -b --suffix=.sh /tmp/x .setup/memory-sync', 'rsync -ab --suffix .sh /tmp/x .setup/memory-sync', 'rsync --backup --suf=.sh /tmp/x .setup/memory-sync',
+    'rsync -b --suffix=.sh /tmp/memory-sync .setup/', // a folder destination: DEST/basename(SRC) + suffix
+    'rsync -b --suffix="$S" /tmp/x .setup/memory-sync', 'rsync -b $O /tmp/x .setup/memory-sync', // known only when it runs
+    'rsync --backup --backup-dir=.setup /tmp/new/memory-sync.sh ./', // a relative folder is below the destination
+    'rsync -b --backup-dir=.setup /tmp/new/report ./memory-sync.sh', // ... or beside a destination that is a file
+    `rsync -b --backup-dir ${D} /tmp/new/memory-sync.sh /tmp/out/`, `rsync --backup-d=${D} /tmp/new/memory-sync.sh /tmp/out/`, // --backup-dir asks for the backup itself
+    `rsync -b --backup-dir=${D} /tmp/new/report /tmp/out/memory-sync.sh`, `rsync -b --backup-dir=${D} --suffix=.sh /tmp/new/memory-sync /tmp/out/`,
+    `rsync -abR --backup-dir=${M} .setup/memory-sync.sh /tmp/out/`, // -R keeps the source's own path below the folder
+    `rsync -ab --backup-dir=${D} /tmp/stage/ /tmp/out/`, // the old files of a contents copy, under names nobody knows, into the script's folder
+    'rsync -ab --backup-dir=/home/u /tmp/stage/ /tmp/out/', // ... or into home
+    'rsync -b --suffix=.json /tmp/x /home/u/.claude/settings', 'rsync -b --suffix=.json /tmp/x .review/state',
+    'env -C "$X" rsync -b --suffix=.json /tmp/x settings',
+    'rsync -abn --no-n --suffix=.sh /tmp/x .setup/memory-sync', // the preview is switched off again
+    'rsync -abn --no-n --backup-dir=/home/u /tmp/stage/ /tmp/out/', 'env -C "$X" rsync -abn --no-n --suffix=.json /tmp/x settings',
+    'rsync $O --suffix=.sh /tmp/x .setup/memory-sync', 'rsync $(echo -b) --suffix=.sh /tmp/x .setup/memory-sync', // the word may bring the -b itself
+    'rsync $RSYNC_OPTS /tmp/x .setup/memory-sync', 'rsync $(echo -b --suffix=.sh) /tmp/x .setup/memory-sync', // ... and the suffix with it
+    // (the other form of the issue, `cp -SS --target-dir`, is refused since #1838)
+    'cp -SS --target-dir=.setup /tmp/memory-sync.sh', 'mv -SS --target-dir=.setup /tmp/memory-sync.sh', 'ln -SS --target-dir=.setup /tmp/memory-sync.sh', 'install -SS --target-dir=.setup /tmp/memory-sync.sh',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'rsync -b --suffix=.bak a.txt b.txt', 'cp -S .bak -b a.txt b.txt', 'rsync -ab --backup-dir=/tmp/old src/ /tmp/out/', 'rsync -ab --backup-dir=old src/ /tmp/out/',
+    'rsync -ab src/ /tmp/out/', 'rsync -ab "$SRC/" /tmp/out/', 'rsync -ab notes.txt ~/',
+    'rsync --suffix=.sh /tmp/x .setup/memory-sync', // no -b, no backup
+    'rsync -a --exclude -b --suffix=.sh /tmp/x .setup/memory-sync', // the -b is a value
+    'SIMPLE_BACKUP_SUFFIX=.sh rsync -b /tmp/x .setup/memory-sync', // rsync does not read it
+    // a preview renames nothing
+    'rsync -abn --suffix=.sh /tmp/x .setup/memory-sync', 'rsync -ab --list-only --suffix=.sh /tmp/x .setup/memory-sync', `rsync -a --dry-run --backup-dir=${D} /tmp/stage/ /tmp/out/`,
+    'A=/tmp/old; rsync -ab --backup-dir="$A" src/ /tmp/out/', 'rsync -a $O src/ /tmp/out/', 'rsync --suffix=.sh --exclude="$P" /tmp/x .setup/memory-sync',
+    'rsync $O src/ host:/srv/app/', 'rsync -a $SRC /tmp/out/', 'rsync -a "$O" /tmp/x .setup/memory-sync', // (one quoted word cannot bring both -b and a suffix)
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // a variable holding a relative backup folder is below the destination too, not only below the working folder
+  assert.equal(bash(`A=.setup; rsync -b --backup-dir="$A" /tmp/new/report ${M}/memory-sync.sh`, { ...fake, cwd: '/repo' }), 'deny');
 });
 
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
