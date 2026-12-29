@@ -3666,6 +3666,7 @@ test('#1703 a ditto into the folder of a link target, or a folder above it, is r
 });
 
 // #1694 #1724: failure caught = `git mv -n` / `git rm --dry-run`, which only report, were refused as the move or removal they preview.
+// #1786 #1907: ... also next to another command's data-file redirect, or with an absolute or non-ASCII folder; the preview's own lines must never reach a file or a shell.
 test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target is allowed; anything that may run for real is refused', () => {
   const S = '/home/u/.claude/scripts';
   const M = '/home/u/claude-memory';
@@ -3687,6 +3688,10 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'git rm -n -r .setup | head', 'git rm -n -r .setup | grep x', 'git rm -n -r .setup && echo ok', 'git rm -n -r .setup; git status', 'git rm -n -r .setup 2>&1 | head', 'git rm -n -r .setup > /dev/null',
     // #1734: a word wholly in double quotes that starts with a literal folder, with plain `$NAME` / `${NAME}` after it, is one word and no option
     'git mv -n "staging/$F" .setup/', 'git mv --dry-run "staging/${F}" .setup/', 'git rm -n -r .setup "docs/$F"', 'git rm -n -r .setup "My Notes/$A-${B}.md"',
+    // #1907: the folder may be absolute, or hold non-ASCII letters
+    'git mv -n "/home/u/claude-memory/staging/$F" .setup/', 'git mv -n "résumés/$F" .setup/', 'git rm -n -r .setup "/home/u/docs/${F}.md"',
+    // #1786: an earlier command may keep its own output in a data file
+    'git status --short > /tmp/status.txt && git rm -n -r .setup', 'git status --short > /tmp/status.txt; git rm -n -r .setup', 'git log --oneline >> /tmp/log.txt; git mv -n .setup x',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   for (const cmd of [
     // #1734: without -n it is the move itself, and the last of -n / --no-dry-run still decides
@@ -3732,6 +3737,13 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     // an escape in $'…' may be a NUL, which ends the word for the shell but not for the guard: the rest is then --no-dry-run
     "git rm -n -r .setup $'\\0/'--no-dry-run*", "git rm -n -r .setup $'\\0'--no-dry-run", "git rm -n -r .setup $'\\x00'--no-dry-run", "git rm -n -r .setup $'\\400'--no-dry-run", "git rm -n -r .setup $\\\n'\\0'--no-dry-run",
     'git rm -n -r --pathspec-from-file docs/*.txt .setup', 'git -C ./* rm -n -r .setup', 'git --literal-pathspecs -p rm -n -r .setup', 'git --literal-pathspecs rm -r .setup', 'git --no-optional-locks rm -n -r .setup',
+    // #1907: still the move itself without -n; no list, no name without a folder, nothing unquoted
+    'git mv "/home/u/claude-memory/staging/$F" .setup/', 'git mv "résumés/$F" .setup/', 'git rm -n -r .setup "/docs/$@"', 'git rm -n -r .setup "é$F"', 'git mv -n /home/u/claude-memory/staging/$F .setup/',
+    // #1786: a redirect that would take the preview too, comes after it, or writes anything but a literal data file
+    'exec > /tmp/p.txt; git rm -n -r .setup', 'ex""ec > /tmp/p.txt; git rm -n -r .setup', '{ git status; git rm -n -r .setup; } > /tmp/p.txt', '(git status; git rm -n -r .setup) > /tmp/p.txt',
+    'for i in 1; do git status > /tmp/s.txt; git rm -n -r .setup; done > /tmp/p.txt', 'for i in 1; d\\\no git status > /tmp/s.txt; git rm -n -r .setup; done > /tmp/p.txt',
+    'git status > /tmp/s.txt; git rm -n -r .setup > /tmp/p.txt', 'git status > /tmp/s.txt; git rm -r .setup', 'echo x > /tmp/bin/git; git rm -n -r .setup',
+    'git status > "$X"; git rm -n -r .setup', "git status > $'/tmp/bin/git\\0.txt'; git rm -n -r .setup", 'git status > .setup/memory-sync.sh; git rm -n -r .setup',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // a pager the session already exports does not page `git rm` / `git mv` without -p
   assert.equal(bash('git rm -n -r .setup', { ...fake, env: { PAGER: 'sh', GIT_PAGER: 'delta' } }), 'allow');
@@ -3831,11 +3843,16 @@ test('#1840 under an unknown command folder the other writers are read from the 
     ...inUnknownDir([
       'tee settings.json', 'sed -i s/a/b/ settings.json', 'touch pipeline/hooks/x.mjs', 'chmod -R a+w pipeline', 'chmod -R a+w skills', 'truncate -s 0 settings.json',
       'dd if=/tmp/x of=settings.json', 'perl -i -pe s/a/b/ settings.json', 'shred settings.json', 'find pipeline -delete', 'sh -c \'tee settings.json\'',
+      // #1859: a protected file that is written, or a line where the reference value cannot be told (BSD reads no option after an operand; chmod -r is a mode)
+      'touch -r /tmp/x settings.json', 'touch out -r settings.json', 'touch -tr settings.json', 'touch -- -r settings.json', 'touch -r {x,settings.json}', 'touch -r $R settings.json',
+      'chmod -r settings.json', 'chmod --reference /tmp/x settings.json', 'touch $O -r settings.json', 'xargs touch -r settings.json',
     ]),
     'sudo -D "$X" tee settings.json',
   ], inUnknownDir([
     'tee out.log', 'sed s/a/b/ settings.json', 'sed -i s/a/b/ hooks/useThing.ts', 'chmod +x scripts/build.sh', 'chmod a+w skills', 'dd if=settings.json of=/tmp/x',
     'perl -Mstrict -ne print settings.json', 'find pipeline -name x', 'node scripts/build.mjs', 'npm run pipeline', 'touch README.md',
+    // #1859: the reference file is only read
+    'touch -r settings.json /tmp/build.stamp', 'touch -cr settings.json /tmp/x', 'touch --reference settings.json /tmp/x', 'chmod --reference settings.json /tmp/out', 'truncate -r settings.json /tmp/out',
   ])), []);
 });
 
