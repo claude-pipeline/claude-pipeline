@@ -4478,6 +4478,15 @@ test("#1796 git rm and git mv read their paths in the work tree the repository's
     ['O=--no-pager; ./export; ', 'git "$O"'], // a script with the name of the shell's own command
   ]) check(set, meta, [`${set}${run} rm -r .setup`, `${set}${run} mv .setup x`], [`${set}${run} rm notes.md`]);
   check('loop', meta, [`for i in 1 2; do ${rm}; git config core.worktree ${M}; done`], [`for i in 1 2; do ${still}; git config core.worktree ${M}; done`]);
+  // #1891: failure caught = `O=--no-pager; git "$O" init; git rm -r .setup` is refused although nothing ran before `init`, so the line's own harmless option is all it got
+  const opt = 'O=--no-pager; ';
+  const then = 'git "$O" init';
+  const set = `git $SUB core.worktree ${M}`;
+  check('init first', holderFake(), [
+    `${opt}sh setup.sh; ${then}; ${rm}`, `${opt}${set}; ${then}; ${rm}`, `git "$X" init; ${rm}`, `O=--work-tree=${M}; ${then}; ${rm}`, `${opt}for i in 1 2; do ${then}; ${rm}; done`,
+    // (written after `init`, yet run before it: a group's redirect, a function called later, a substitution)
+    `${opt}{ ${then}; } < <(${set}); ${rm}`, `${opt}( ${then} ) > "$(${set})"; ${rm}`, `${opt}f() { ${then}; }; ${set}; f; ${rm}`, `${opt}${then} "$(${set})"; ${rm}`,
+  ], [`${opt}${then}; ${rm}`, `${opt}${then}; git mv .setup x`, `git \${V:+--noglob-pathspecs} init; ${rm}`, `git \${V:+--noglob-pathspecs} init; git mv .setup x`, `${opt}git \${O} init; ${rm}`]);
   // no other tree: nothing named, an include (git ignores it here), the user's own config, a tree that is not a holder; a read or another key sets nothing
   check('nothing set', holderFake(), [], [rm, still, `git config user.name x; ${rm}`, `git config user.name "$N"; ${rm}`, `git config --get core.worktree; ${rm}`]);
   const userFile = { '/home/u/.gitconfig': `[include]\n\tpath = x\n${tree(M)}` };

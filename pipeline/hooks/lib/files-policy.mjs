@@ -9452,7 +9452,7 @@ function evaluateBashForFilesFrame(command, opts) {
     // (#1852: the subcommand is looked for as for git rm / git mv, at every place it may stand: `$O` or a word only known at run time before it hides no `config` / `init`)
     return gitSubPlaces(d, args).some((at) => {
       // (a global only known at run time before `init` may itself be --work-tree=DIR)
-      if (args[at] === 'init') return gitGlobalsRead(d, args.slice(0, at)).lost || namedTrees(d, args.slice(0, at)).named.some((v) => v !== undefined);
+      if (args[at] === 'init') return gitGlobalsRead(d, args.slice(0, at), runsFirst).lost || namedTrees(d, args.slice(0, at)).named.some((v) => v !== undefined);
       if (args[at] !== 'config') return false;
       // (the key is written only when a value follows it; an option or word that reads or unsets counts only before the key)
       const rest = args.slice(at + 1);
@@ -9516,21 +9516,24 @@ function evaluateBashForFilesFrame(command, opts) {
   // Why: an earlier command may point the repository at another work tree in a way this text does not show, so `$O` and `${V:+--noglob-pathspecs}` are trusted only where c is the one command of the typed line
   // that runs anything (every other entry assigns, with no redirect: a bare assignment, or the shell's own `export` …; `./export` is a script)
   let runners = null;
+  const runnersOf = () => (runners ??= cmds.filter((d) => d.redirects?.length || (d.argv.length && (d.wrapped || !SURE_BINDERS.has(d.argv[0])))));
   const onlyRunner = (c) => {
     if (opts._depth) return false; // (inside a nested text the outer line is not seen)
-    runners ??= cmds.filter((d) => d.redirects?.length || (d.argv.length && (d.wrapped || !SURE_BINDERS.has(d.argv[0]))));
-    return runners.length === 1 && runners[0] === c;
+    return runnersOf().length === 1 && runnersOf()[0] === c;
   };
-  const harmlessOrNothing = (w, c) => {
+  // #1891: for `init` only what this git itself was given counts, which nothing run after it can change: nothing runs before it. It is the first runner, in no loop, on a line with no group, subshell,
+  // function or substitution (there a command written later may run earlier: a group's redirect, a function called further on)
+  const runsFirst = (c) => !opts._depth && !c.loops?.length && !/[(){}`]/.test(raw.replace(/\$\{[A-Za-z_]\w*(?::?\+-[\w-]+)?\}/g, '')) && runnersOf()[0] === c;
+  const harmlessOrNothing = (w, c, alone = onlyRunner) => {
     if (ctx.shell === 'powershell') return false;
     const alt = /^\$\{[A-Za-z_]\w*:?\+(-[\w-]+)\}$/.exec(w)?.[1];
     if (HARMLESS_GIT_OPTS.has(alt)) return true;
-    if (!onlyRunner(c)) return false;
+    if (!alone(c)) return false;
     if (NOTHING_OPTS.has(alt)) return true;
     if (!/^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})$/.test(w) || !NOTHING_OPTS.has(expandRefs(w, ctx))) return false;
     return rsyncNamesSure(cmds, cmds.indexOf(c), ctx, [w]);
   };
-  const opaqueGlobal = (w, c) => RUNTIME_PART.test(w.startsWith('-') ? w.split('=')[0] : w) && !harmlessOrNothing(w, c);
+  const opaqueGlobal = (w, c, alone) => RUNTIME_PART.test(w.startsWith('-') ? w.split('=')[0] : w) && !harmlessOrNothing(w, c, alone);
   // #1851: long options of `git grep` that git itself does not have, their `--no-…` spellings included. A listed set, not "any long option git lacks": a global missing from that would fail open, an entry missing here only stays refused.
   const GREP_ONLY_LONG = new Set(('--text --textconv --ignore-case --word-regexp --invert-match --full-name --extended-regexp --basic-regexp --perl-regexp --fixed-strings --line-number --column '
     + '--files-with-matches --files-without-match --name-only --open-files-in-pager --null --only-matching --count --all-match --quiet --max-depth --recursive --color --break --heading '
@@ -9555,11 +9558,11 @@ function evaluateBashForFilesFrame(command, opts) {
     return places;
   };
   // #1837 #1836: the words before the subcommand: the -C values among them, also behind a word only known at run time; lost: such a word may itself name another folder or work tree
-  const gitGlobalsRead = (c, globals) => {
+  const gitGlobalsRead = (c, globals, alone) => {
     const dirWords = [];
     let lost = false;
     for (let k = 0; k < globals.length; k++) {
-      if (opaqueGlobal(globals[k], c)) lost = true;
+      if (opaqueGlobal(globals[k], c, alone)) lost = true;
       else if (GIT_VALUE_GLOBALS.has(globals[k])) { if (globals[k] === '-C' && k + 1 < globals.length) dirWords.push(globals[k + 1]); k++; }
     }
     return { dirWords, lost };
