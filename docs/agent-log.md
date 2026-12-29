@@ -724,3 +724,4 @@ full record.
 - 2026-12-29 · #1953 · Guard: everyday reads are no longer refused (loop words in double quotes, ls -lt after a grep) (#1937) · risk high · rounds 5 · arbiter 5 · awaiting-owner-merge · Codex 7d: 504 runs (203 high)
 - 2026-12-29 · #1964 · Guard: a file copy that keeps full paths in its backup folder is no longer refused (#1946) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 517 runs (205 high)
 - 2026-12-29 · #1959 · Long live-database questions fit on screen, and a review that straddles an update counts the newer reviewer at once (#1942 #1950 #1951) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 520 runs (205 high)
+- 2026-12-29 · #1973 · Set-aside findings on chosen paths are filed and closed at once, so the open list stays short (#1938 #1956) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 550 runs (216 high)
