@@ -573,7 +573,8 @@ test('two worktrees: B publishes after restoring, A is refused as stale, and rec
 test('state show: over a REDACTED publication, a grant-only advance keeps another checkout\'s pending work; a changed decision still quarantines it (#1459)', async (t) => {
   // Catches: the grant-only test hashing the stand-in rounds against a baseline of the FULL hash, so an owner grant published elsewhere moves a copy's unpublished work to .review/stale-*.
   const s0 = mk([it('R1-B1', { title: `Title ${PLANTED}` }), it('R1-B2')]);
-  const granted = { ...s0, rounds: [{ ...s0.rounds[0], ownerGrant: { ...GRANT, k: 1 }, admission: 'owner' }] };
+  const withGrant = (s) => ({ ...s, rounds: s.rounds.map((r) => (r.n === 1 ? { ...r, ownerGrant: { ...GRANT, k: 1 }, admission: 'owner' } : r)) });
+  const granted = withGrant(s0);
   const reworded = { final: decided({ reason: 'reworded' }) };
   const scanOn = (w) => writeScanConfig(w.fake.scanHome, { 'acme/widgets': { command: makeScanner(join(w.scratch, 'scan'), 'scan').command } });
   const publish = (w, dir, state) => {
@@ -622,6 +623,46 @@ test('state show: over a REDACTED publication, a grant-only advance keeps anothe
     mark(w);
     return w;
   };
+
+  // As fullCopies, but B only restored the redacted publication: it has no text, and what it publishes claims none.
+  const fullAndRestored = (t2) => {
+    const w = world(t2);
+    scanOn(w);
+    assert.equal(publish(w, w.A, s0).findingsOmitted, true, 'published redacted');
+    assertExit(w.show(w.B), 0);
+    mark(w);
+    return w;
+  };
+
+  await t.test('full copy, a grant published by a restored copy: kept, adopted and published', (t2) => {
+    // Catches: a copy with the text never matching the stand-ins a restored copy publishes, so a grant there quarantines this copy's work.
+    const w = fullAndRestored(t2);
+    publish(w, w.B, withGrant(w.state(w.B)));
+    assert.deepEqual(assertKept(w, 'a grant alone is kept').grantsRestored, [1]);
+    assert.deepEqual(publishesMark(w).rounds[0].ownerGrant, { ...GRANT, k: 1 }, 'and the grant stays');
+  });
+
+  await t.test('full copy, a decision moved by a restored copy: quarantined', (t2) => {
+    // Catches: reading stand-ins as "no change" when a decision moved next to them.
+    const w = fullAndRestored(t2);
+    const b = w.state(w.B);
+    publish(w, w.B, change(withGrant(b), 'R1-B1', { final: { ...b.rounds[0].items[0].final, decision: 'REJECT' } }));
+    assert.equal(show(w).source, 'quarantined', 'a moved decision is not a grant-only advance');
+  });
+
+  await t.test('restored copy that wrote a later round with text, a reason there changed under the redaction next to a grant: quarantined', (t2) => {
+    // Catches: taking a restored copy for one without text, so it publishes its old reason over the changed one.
+    const w = world(t2);
+    scanOn(w);
+    publish(w, w.B, s0);
+    show(w);
+    assert.equal(publish(w, w.A, mk([it('R2-B1', { title: `Title ${PLANTED}` })], { n: 2, base: w.state(w.A) })).findingsOmitted, true);
+    mark(w);
+    assertExit(w.show(w.B), 0);
+    const changed = change(withGrant(w.state(w.B)), 'R2-B1', { final: decided({ reason: `reworded ${PLANTED}` }) });
+    assert.equal(publish(w, w.B, changed).findingsOmitted, true, 'the new reason is redacted too');
+    assert.equal(show(w).source, 'quarantined', 'the PR holds a reason this copy never saw');
+  });
 
   await t.test('full copy, grant only: kept and published, also on a retry after a crash before the baseline write (R1-B2)', (t2) => {
     // Catches: the retry reading the grant it adopted as its own, so neither hash matches and the pending work is quarantined.

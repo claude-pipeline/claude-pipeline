@@ -3,8 +3,8 @@
 // PR can both reach "the same revision number" with different decisions, so a counter proves nothing; what is compared is the CONTENT of every round.
 //   reviewContentHash(state)   sha256 of the canonical JSON of the whole `rounds` array.
 //   .review/published-baseline.json {pr, hash, rounds?}   (local only, not part of the state) what THIS copy last published or restored;
-//                              rounds = the rounds this copy and the PR had in common then, never unpublished work: a full copy's own (with their text), a redacted
-//                              (restored) copy's as the PR's comment held them, so `state show` can tell a later grant-only advance of a redacted publication (#1459).
+//                              rounds = this copy's OWN rounds as they were when it equalled the PR (with whatever text it has), never later unpublished work,
+//                              so `state show` can tell a later grant-only advance of a redacted publication (#1459).
 //   readPublished(gh, pr)      what the PR holds: the newest viewer-authored triage state, its hash, and the facts the merge check needs.
 //   publishTriage(...)         under the review lock: publish only when the PR holds nothing, holds what this copy last saw (baseline), or already
 //                              holds this very copy (a retry after a crash between the upsert and the baseline write; a restored redacted copy whose
@@ -117,9 +117,6 @@ export function writeBaseline(root, pr, hash, rounds) {
   writeJson(baselineFile(root), { pr, hash, ...(rounds === undefined ? {} : { rounds }) });
 }
 
-// The baseline rounds of a copy whose state IS what the PR holds (`held`: the PR's state).
-export const roundsInCommon = (state, held) => (state.redacted === true ? held.rounds : state.rounds);
-
 /**
  * A checkout with no baseline (it predates the file) whose state already IS what the PR holds: record that, BEFORE a decision changes the state. Without it the first
  * decision on a published item can never publish (publishTriage's no-baseline fallback needs the state to extend the published one, and a decided item does not),
@@ -130,7 +127,7 @@ export function establishBaseline({ gh, root, pr, state, published }) {
   if (readBaseline(root, pr) !== null) return false; // checked first: with a baseline there is nothing to establish, so no GitHub read
   published ??= readPublished(gh, pr);
   if (!sameAsPublished(published, state)) return false;
-  writeBaseline(root, pr, published.hash, roundsInCommon(state, published.state));
+  writeBaseline(root, pr, published.hash, state.rounds);
   return true;
 }
 
@@ -207,17 +204,14 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   let result;
   let findingsOmitted = false;
   let baseline = mine;
-  let held; // the PR's state after this call
   if (sameAsPublished(published, state)) {
     result = { action: 'unchanged' };
     baseline = reviewContentHash(state); // a claim adopted by the check above changed what this copy hashes as
-    held = published.state;
   } else {
     // One PATCH by the id the last read found, or one POST when it found none. A gh without updateComment / createComment (a test fake) falls back to the upsert, which lists again.
     const chosen = candidate ?? pickCandidate();
     const { body, omitted } = chosen;
     baseline = reviewContentHash(chosen.state);
-    held = chosen.state;
     findingsOmitted = omitted;
     let r;
     if (published.targetId != null && typeof gh.updateComment === 'function') r = gh.updateComment(published.targetId, MARKERS.triage, body);
@@ -226,7 +220,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
     result = { action: r.action, url: r.url, id: r.id, ...(findingsOmitted ? { findingsOmitted: true } : {}) };
     if (published.state === null || roundsHash(published.state) === roundsHash(chosen.state)) adoptWrittenClaim(root, state, chosen.state);
   }
-  writeBaseline(root, pr, baseline, roundsInCommon(state, held));
+  writeBaseline(root, pr, baseline, state.rounds);
   return result;
 }
 
