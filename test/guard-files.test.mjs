@@ -3514,6 +3514,35 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
   assert.equal(bash('rsync -a backup:report.txt ~/', inHome), 'allow');
 });
 
+// #1871: failure caught = `rsync -a --log-file=.setup/memory-sync.sh backup:notes .setup/` writes rsync's log over the linked script, but only the destination was judged, never the files that --log-file,
+// --write-batch and --only-write-batch write (FILE.sh too, for a batch). A preview writes its log all the same.
+test('#1871 a file that an rsync option writes is judged as a written file', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'rsync -a --log-file=.setup/memory-sync.sh backup:notes .setup/', // the issue's command
+    'rsync -a --log-file .setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'rsync -a --write-batch=.setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'rsync -a --only-write-batch .setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'rsync -a --write-b=.setup/memory-sync.sh /tmp/src/ /tmp/out/', 'rsync -a --only-w .setup/memory-sync.sh /tmp/src/ /tmp/out/', // abbreviations
+    'rsync -a --write-batch=.setup/memory-sync /tmp/src/ /tmp/out/', 'rsync -a --only-write-batch .setup/memory-sync /tmp/src/ /tmp/out/', // writes memory-sync.sh beside the batch
+    'rsync -an --log-file=.setup/memory-sync.sh /tmp/src/ /tmp/out/', 'rsync -a --dry-run --log-file .setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'F=.setup/memory-sync.sh; rsync -a --log-file="$F" /tmp/src/ /tmp/out/',
+    'env -C "$X" rsync -a --log-file=memory-sync.sh /tmp/src/ /tmp/out/', // (#1792: a folder only known at run time may be .setup)
+    // other protected files take the same path
+    'rsync -a --log-file=/home/u/.claude/settings.json /tmp/src/ /tmp/out/', 'rsync -a --log-file=.review/state.json /tmp/src/ /tmp/out/',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // (#1871: a run-time name is judged as a destination of that spelling is)
+  assert.equal(bash('rsync -a /tmp/notes.md "$V/.claude/settings.local.json"', fake), 'deny', 'control: the name as a destination');
+  assert.equal(bash('rsync -a --log-file="$V/.claude/settings.local.json" /tmp/src/ /tmp/out/', fake), 'deny');
+  assert.equal(bash('rsync -a --log-file="$TMPDIR/rsync.log" src/ /tmp/out/', fake), 'allow');
+  for (const cmd of [
+    'rsync -a --log-file=/tmp/rsync.log src/ /tmp/out/', 'rsync -a --write-batch=/tmp/b src/ /tmp/out/', 'rsync -a --read-batch=/tmp/b /tmp/out/',
+    'rsync -a --log-file-format=%f src/ /tmp/out/', 'rsync -a --log-file-format=.setup/memory-sync.sh src/ /tmp/out/', // a format, no file: the exact name wins over --log-file
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
 // destination it reports is `.setup/`, which (R3-B3) is no longer judged as a holder. A contents copy (source `/.`, or a trailing slash on macOS, or -T) into a holder, or a folder that holds one, is refused; a copy of one
 // plain file into it, a folder copy that lands as a named subfolder, and a contents copy elsewhere stay open.
@@ -3606,7 +3635,15 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   ]) assert.equal(bash(cmd), 'deny', cmd);
   for (const cmd of [
     'cp dir/* ~/', 'cp -r dir/* ~/', 'cp /tmp/x/*(N) ~/', 'shopt -s dotglob; cp -r /tmp/x/* /tmp/out/', 'shopt -s dotglob; cp -r /tmp/x/notes* ~/',
+    // #1810: failure caught = a command that switches dot matching OFF was read as switching it on, so an everyday copy into home was refused
+    'shopt -u dotglob; cp -r /tmp/x/* ~/', 'unsetopt globdots && cp -r /tmp/x/* ~/', 'cd /tmp\nsetopt no_glob_dots\ncp -r /tmp/x/* ~/',
   ]) assert.equal(bash(cmd), 'allow', cmd);
+  // #1810: failure caught = blanking the disable hid dot matching that another word switches on, or a "disable" whose words are really the arguments of an enable
+  for (const cmd of [
+    'shopt -u dotglob; shopt -s dotglob; cp -r /tmp/x/* ~/', 'shopt -s dotglob; shopt -u dotglob; cp -r /tmp/x/* ~/', 'shopt -$X dotglob; cp -r /tmp/x/* ~/', 'shopt -u -s dotglob; cp -r /tmp/x/* ~/',
+    'shopt -s \\\nshopt -u dotglob; cp -r /tmp/x/* ~/', 'shopt -s x >&shopt -u dotglob; cp -r /tmp/x/* ~/', 'v=";shopt -u dotglob;"; shopt -s ${v:10:7}; cp -r /tmp/x/* ~/',
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  assert.equal(bash('shopt -u dotglob; cp -r /tmp/x/* ~/', { env: { BASHOPTS: 'dotglob' } }), 'deny', 'BASHOPTS still counts as on');
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
   const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };
   for (const cmd of [
@@ -4325,6 +4362,18 @@ test('#1772 #1816 a backup suffix before the first operand is no operand and no 
   ], [
     'cp -b -S .bak notes.md .setup/notes.md', 'cp -S .sh notes.md /tmp/x/job', 'cp notes.md /tmp/x/job --suffix=.sh', 'cp -b -S "$X" notes.md /tmp/x/job', 'cp -b -S .bak /tmp/x/*.md /tmp/y/', 'install -b -B .sh notes.md /tmp/x/job', 'cp -b -S "$X" /tmp/x/notes.md .', // `.` is never renamed
   ]), []);
+  // #1869: the ending comes from the environment, the option is in a variable, or the destination ends in an unbraced `$NAME` that the ending would join
+  const env = 'SIMPLE_BACKUP_SUFFIX';
+  const to = 'notes.md .setup/memory-sync';
+  assert.deepEqual(wrongRows(inRepo, [
+    `${env}=.sh cp -b ${to}`, `export ${env}=.sh; cp -b ${to}`, `${env}=.sh; cp --backup ${to}`, `env ${env}=.sh cp -b ${to}`, `${env}="$X" cp -b ${to}`,
+    `${env}=.sh mv -vb ${to}`, `${env}=.sh ln -f --back=simple ${to}`, `${env}=.sh install -b ${to}`,
+    `O=-S; cp -b $O .sh ${to}`,
+    'D=.setup/memory-sync.; cp -b -S sh notes.md $D',
+  ], [
+    `${env}=.bak cp -b a.txt b.txt`, `${env}=.sh cp ${to}`, 'cp -b $F /tmp/out/', 'cp -b -S .bak a.txt b.txt', `${env}=.sh cp -b -S .bak ${to}`, `${env}=a/.sh cp -b ${to}`,
+  ]), []);
+  assert.deepEqual(wrongRows({ ...inRepo, env: { [env]: '.sh' } }, [`cp -b ${to}`], [`cp ${to}`, `cp -b -S .bak ${to}`, `${env}=.bak cp -b ${to}`]), [], 'the hook environment');
 });
 
 // #1791: failure caught = `cd ~/.claude; pwd` is refused as a write in the protected tree, so a session cannot ask where it is; or `pwd` passes where a function may stand in for it
