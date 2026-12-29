@@ -1544,4 +1544,8 @@ test('a backup that rsync puts over a project plugin manifest is refused', () =>
     'rsync -abR --suffix=.json --backup-dir=/repo/.claude-plugin plugin/bin/plugin /tmp/out/', // (a file replaced by an implied folder is backed up under that folder's name)
     'rsync -abR --backup-dir=/repo/.claude-plugin /tmp/release/./ /tmp/metadata/plugin.json /tmp/out/', // (a contents source puts its own names at the top of DIR)
   ]) assert.equal(bash(cmd, disk), 'deny', cmd);
+  // (its leading folders, built one by one, would take gigabytes: the hook would crash instead of refusing)
+  const long = evaluateBashForFiles(`rsync -abR --backup-dir=/tmp/old ${'a/'.repeat(95_000)}f /tmp/out/`, { ...LINUX, cwd: '/repo', ...disk });
+  assert.equal(long.decision, 'deny');
+  assert.match(long.reason, /too many leading folders/);
 });

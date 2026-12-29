@@ -36,6 +36,7 @@ const MAX_ALIAS_LOOKUPS = 20_000; // (#111: distinct words x directories the lin
 const MAX_REVIEW_FILE_IDS = 2000; // (#111: files of the review folder and its rounds whose inodes are collected, so a hard link to a protected one is known; past it collection STOPS silently, so a hard link to a file beyond the cap is not seen: a documented residual, not a fail-closed. Which files fall past it depends on listing order. Depth: the protected names directly in .review, and a round folder's entries two levels down)
 const MAX_ALIAS_TEXT = MAX_SCRIPT_BYTES; // (#111: a longer text is not scanned for review-folder links word by word: with a review folder it is refused; cp #691: no shorter than the largest program the guard reads, it was 200,000)
 const MAX_LINE_CHARS = 200_000; // a longer command line is not parsed (the hook has a 15 s budget)
+const MAX_RSYNC_FOLDERS = 1000; // (#1946: the leading folders of all -R sources of one rsync command that a backup reading builds; their text grows with the square of a path's length)
 // What an unparsed or truncated line is judged by: any word that names a protected file, a switch or an installer.
 const SENSITIVE_WORDS = /\.claude|\.codex(?:\/*(?![\w.\-\/])|\W+sessions)|PIPELINE_ADMIN|disableAllHooks|CLAUDECODE|install\.|\bprotect\b|\.review\W+(?:state|round-|final-gate|substitute-attempts|prod-before|published-baseline|[\w.-]*smoke)/i;
 
@@ -4687,6 +4688,10 @@ function rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, { 
   const sufs = unique([suffix, ...(anySuffix ? ['*'] : [])].map((s) => (RUN_TIME.test(s) ? '*' : s))).filter((s) => !s.includes('/') && (s !== '' || dir !== undefined));
   const names = [];
   const dirs = [];
+  if (relative) { // (#1946: counted over every source before any leading folder is built; a path past PATH_MAX is not split at all)
+    const folders = expanded.slice(0, -1).reduce((n, s) => n + (s.length > MAX_DIR_WORD ? Infinity : toPosix(s).split('/').length - 1), 0);
+    if (folders > MAX_RSYNC_FOLDERS) throw new GuardLimit(`an rsync -R backup has too many leading folders to check (more than ${MAX_RSYNC_FOLDERS} in all, or a source path over ${MAX_DIR_WORD} characters), so it cannot be verified. Run it in smaller pieces, with shorter paths.`);
+  }
   for (let at = pos.length - 1; at >= 1; at--) {
     const d = trimSlashes(pos[at]);
     const sources = expanded.slice(0, at).map((s) => remoteSource(toPosix(s)));
