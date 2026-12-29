@@ -232,13 +232,13 @@ function publishedAtLocalGrants(published, local) {
 const holdsUnknownText = (v) => holdsStandIn(v, (s) => s === STAND_IN);
 function equalsPublishedApartFromGrants(local, published) {
   const theirs = published.rounds ?? [];
-  const mine = local.rounds ?? [];
+  const own = local.rounds ?? [];
   const numbers = new Set(theirs.map((p) => p.n));
-  if (theirs.some((p, i) => mine[i]?.n !== p.n) || mine.slice(theirs.length).some((r) => numbers.has(r.n))) return false;
+  if (theirs.some((p, i) => own[i]?.n !== p.n) || own.slice(theirs.length).some((r) => numbers.has(r.n))) return false;
   const kept = [];
   const held = [];
   for (const [i, p] of theirs.entries()) {
-    const r = mine[i];
+    const r = own[i];
     if (holdsUnknownText(r) || holdsUnknownText(p)) return false;
     const [mine, q] = comparableRounds(r, p);
     const { ownerGrant: _g, admission: _a, ...bare } = mine;
