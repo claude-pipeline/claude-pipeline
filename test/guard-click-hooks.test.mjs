@@ -1545,8 +1545,17 @@ test('a backup that rsync puts over a project plugin manifest is refused', () =>
     'rsync -abR --suffix=.json --backup-dir=/repo/.claude-plugin plugin/bin/plugin /tmp/out/', // (a file replaced by an implied folder is backed up under that folder's name)
     'rsync -abR --backup-dir=/repo/.claude-plugin /tmp/release/./ /tmp/metadata/plugin.json /tmp/out/', // (a contents source puts its own names at the top of DIR)
   ]) assert.equal(bash(cmd, disk), 'deny', cmd);
+  // #1965: only a source with no path left under -R puts its own names at the top of DIR; `a/b/` lands in DIR/a/b/
+  const beside = (src, opt = '') => `rsync -abR ${opt}--backup-dir=/repo/.claude-plugin ${src} /tmp/metadata/plugin.json /tmp/out/`;
+  for (const cmd of [beside('./'), beside('/tmp/release/./.'), beside('~/'), beside('/tmp/release/', '--no-R ')]) assert.equal(bash(cmd, disk), 'deny', cmd);
+  for (const cmd of [beside('/tmp/release/'), beside('/tmp/release/.')]) assert.equal(bash(cmd, disk), 'allow', cmd);
+  // #1969: the leading folders are counted on the path after `/./`, the part they are built from
+  const released = Array.from({ length: 200 }, (_, i) => `/srv/build/releases/current/assets/./file${i + 1}`).join(' ');
+  assert.equal(bash(`rsync -abR --backup-dir=/tmp/old ${released} /tmp/out/`, disk), 'allow', '200 files after /./');
   // (its leading folders, built one by one, would take gigabytes: the hook would crash instead of refusing)
-  const long = evaluateBashForFiles(`rsync -abR --backup-dir=/tmp/old ${'a/'.repeat(95_000)}f /tmp/out/`, { ...LINUX, cwd: '/repo', ...disk });
-  assert.equal(long.decision, 'deny');
-  assert.match(long.reason, /too many leading folders/);
+  for (const sources of [`${'a/'.repeat(95_000)}f`, `/x/./${'a/'.repeat(600)}f /y/./${'b/'.repeat(600)}f`]) {
+    const long = evaluateBashForFiles(`rsync -abR --backup-dir=/tmp/old ${sources} /tmp/out/`, { ...LINUX, cwd: '/repo', ...disk });
+    assert.equal(long.decision, 'deny');
+    assert.match(long.reason, /too many leading folders/);
+  }
 });

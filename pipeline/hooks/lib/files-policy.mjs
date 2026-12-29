@@ -4682,15 +4682,17 @@ const rsyncWritten = (words, ctx, c) => unique([true, false].flatMap((split) => 
 const rsyncBackups = (words, ctx, c) => unique([true, false].flatMap((split) => rsyncOperands(words, ctx, c, split).backups.names));
 // (#1887) with -b / --backup / --backup-dir rsync renames a file it replaces to DEST + suffix (DEST/basename(SRC) when DEST is a folder), or moves it below DIR under its relative path; a relative DIR is below the
 // destination folder, which is DEST or the folder a file DEST is in. The suffix defaults to `~`, to none with a DIR; rsync refuses one with a `/` and reads no SIMPLE_BACKUP_SUFFIX. `dirs`: the DIR readings.
-// (#1946) with -R surely in force the relative path is the source's own (after a `/./`), never its basename: that reading is dropped only for a RSYNC_PLAIN_PATH source (literal, local, no `..`) with no contents source beside it; in doubt both stand
+// (#1946) with -R surely in force the relative path is the source's own (after a `/./`), never its basename: that reading is dropped only for a RSYNC_PLAIN_PATH source (literal, local, no `..`) with no source beside it that puts its names at the top of DIR; in doubt both stand
 const RSYNC_FOLDER = /(?:^|\/)\.{1,2}\/*$|\/$|^~$/; // (a word that can only be a folder, or a source copied as its contents)
 const RSYNC_PLAIN_PATH = /^(?![~=])(?!.*(?:^|\/)\.\.(?:\/|$))[\w./=@,+%-]*$/;
+// (#1969: the -R path of a source, after a `/./`: the leading folders are built from it, so they are counted on it too)
+const rsyncRelPath = (src) => src.slice(src.indexOf('/./') < 0 ? 0 : src.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '');
 function rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
   const sufs = unique([suffix, ...(anySuffix ? ['*'] : [])].map((s) => (RUN_TIME.test(s) ? '*' : s))).filter((s) => !s.includes('/') && (s !== '' || dir !== undefined));
   const names = [];
   const dirs = [];
   if (relative) { // (#1946: counted over every source before any leading folder is built; a path past PATH_MAX is not split at all)
-    const folders = expanded.slice(0, -1).reduce((n, s) => n + (s.length > MAX_DIR_WORD ? Infinity : toPosix(s).split('/').length - 1), 0);
+    const folders = expanded.slice(0, -1).reduce((n, s) => n + (s.length > MAX_DIR_WORD ? Infinity : rsyncRelPath(remoteSource(toPosix(s))).split('/').length - 1), 0);
     if (folders > MAX_RSYNC_FOLDERS) throw new GuardLimit(`an rsync -R backup has too many leading folders to check (more than ${MAX_RSYNC_FOLDERS} in all, or a source path over ${MAX_DIR_WORD} characters), so it cannot be verified. Run it in smaller pieces, with shorter paths.`);
   }
   for (let at = pos.length - 1; at >= 1; at--) {
@@ -4698,10 +4700,12 @@ function rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, { 
     const sources = expanded.slice(0, at).map((s) => remoteSource(toPosix(s)));
     const contents = sources.some((src) => RSYNC_FOLDER.test(src));
     const folder = RSYNC_FOLDER.test(pos[at]) || contents; // (not by the number of sources: a run-time word among them may be no operand at all)
+    // (#1965: a contents source puts its own names at the top of DIR, unless -R surely puts them under a path of its own: `a/b/` lands in DIR/a/b/)
+    const top = sources.some((src, k) => RSYNC_FOLDER.test(src) && !(relativeSurely && RSYNC_PLAIN_PATH.test(expanded[k]) && !['', '.'].includes(rsyncRelPath(src))));
     const below = sources.flatMap((s, k) => {
-      const names = relativeSurely && !contents && RSYNC_PLAIN_PATH.test(expanded[k]) ? [] : [posix.basename(trimSlashes(s))]; // (a contents source puts its own names at the top of DIR: every basename stands)
+      const names = relativeSurely && !top && RSYNC_PLAIN_PATH.test(expanded[k]) ? [] : [posix.basename(trimSlashes(s))]; // (with such a source on the line, every basename stands)
       if (!relative) return names;
-      const rel = s.slice(s.indexOf('/./') < 0 ? 0 : s.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '');
+      const rel = rsyncRelPath(s);
       // (rsync also backs up a file it replaces with an implied folder, under that folder's path: every leading folder of the -R path)
       return [...names, rel, ...[...rel.matchAll(/\//g)].map((m) => rel.slice(0, m.index)).filter((p) => !/(?:^|\/)\.{0,2}$/.test(p))];
     }).filter((b) => b && b !== '.' && b !== '..');
