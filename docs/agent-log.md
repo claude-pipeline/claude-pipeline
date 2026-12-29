@@ -739,3 +739,4 @@ full record.
 - 2026-12-29 · #1981 · Guard: copying many files from one deep folder with backups is no longer refused (#1969) · risk high · rounds 1 · arbiter 1 · merged · Codex 7d: 577 runs (225 high)
 - 2026-12-29 · #1984 · Guard: two more harmless reads of the installer are no longer refused (#1971 #1972) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 584 runs (227 high)
 - 2026-12-29 · #1963 · Approving an extra round no longer pushes aside another copy's unpublished review work (#1459) · risk high · rounds 7 · arbiter 7 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 584 runs (227 high)
+- 2026-12-29 · #1983 · Tests no longer fail on a busy Mac, and the click recorder judges a refused call (#1968 #1976 #1978) · risk medium · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 588 runs (227 high)
