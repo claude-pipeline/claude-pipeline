@@ -446,7 +446,7 @@ const freeRoundWithOrigin = (t, kind) => {
   const w = worldIgnoringReview(t, { yml: MAX1, ...(testOnly ? { baseFiles: { 'src/x.test.js': testLines(1, 'base') }, featFiles: { 'src/x.test.js': testLines(1, 'pr') } } : {}) });
   const bare = addOrigin(t, w.repo);
   assertExit(w.codex(1, findingsOf()), 0);
-  if (kind === 'test-only synthetic') mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
+  if (kind === 'test-only synthetic' || kind === 'base-only') mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
   if (kind === 'test-only conflict') mergeMainInto(w, { 'src/x.test.js': testLines(1, 'main') }, { resolve: { 'src/x.test.js': testLines(1, 'both') } });
   if (kind === 'resolution') conflictKeepingOurs(w);
   if (kind === 'catch-up') typedMerge(w);
@@ -454,7 +454,7 @@ const freeRoundWithOrigin = (t, kind) => {
   w.repo.git(['push', '-q', 'origin', 'main']);
   const to = w.repo.git(['rev-parse', 'HEAD']).trim();
   const plan = w.cli(['codex-review', '--pr', '7', '--round', '2', '--base', w.head, '--head', to, '--plan']);
-  const flag = testOnly ? 'testOnly' : kind === 'resolution' ? 'resolutionOnly' : 'catchUp';
+  const flag = testOnly ? 'testOnly' : kind === 'resolution' ? 'resolutionOnly' : kind === 'base-only' ? 'baseOnly' : 'catchUp';
   assert.equal(plan.json.plan[flag], true, `precondition: the round is free (${flag})`);
   return { w, bare, from: w.head, to, flag };
 };
@@ -468,6 +468,43 @@ for (const [kind, error] of [['test-only synthetic', 'test-only-changed'], ['tes
     assert.equal(w.state().rounds.length, 1, 'no round recorded');
   });
 }
+// Runs the sh command `after` each time origin has served a fetch of this clone. -> the git config value that does it (remote.origin.uploadpack).
+const uploadpack = (w, after) => {
+  const file = join(w.scratch, 'uploadpack.sh');
+  writeFileSync(file, `git-upload-pack "$@"\n${after} >/dev/null 2>&1\n`);
+  return `sh '${file}'`;
+};
+// Failure caught (R1-B2): a base-only round was saved with no save-time check, so a main rewound after admission's fetch left the merged commits in the PR, recorded as "nothing to review". No reviewer runs, so the rewind follows admission's own fetch.
+test('codex-review: the default branch rewound on the remote before a base-only round is saved is refused (base-only-changed), nothing recorded', (t) => {
+  const { w, bare, from, to } = freeRoundWithOrigin(t, 'base-only');
+  w.repo.git(['config', 'remote.origin.uploadpack', uploadpack(w, `git -C "${bare}" update-ref refs/heads/main ${w.base}`)]);
+  const r = w.codex(2, findingsOf(), { from, to });
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'base-only-changed');
+  assert.match(r.json.message, /run the round again/);
+  assert.doesNotMatch(r.json.message, /Codex|review(er|ing)/);
+  assert.equal(w.state().rounds.length, 1, 'no round recorded');
+});
+// Failure caught (R1-B1): `origin` was removed during the review after a remote rewind, so the save skipped the fetch and proved the round on the local main, which still held the rewound commit.
+for (const [kind, error] of [['resolution', 'resolution-changed'], ['test-only synthetic', 'test-only-changed']]) {
+  test(`codex-review: origin rewound and then removed while a free round runs (${kind}) is refused (${error}), never proven on the local branch`, (t) => {
+    const { w, bare, from, to } = freeRoundWithOrigin(t, kind);
+    const r = w.codex(2, findingsOf(), { from, to, env: { FAKE_CODEX_DURING: `git -C "${bare}" update-ref refs/heads/main ${w.base} && git -C "${w.repo.dir}" remote remove origin` } });
+    assertExit(r, 2, r.stdout + r.stderr);
+    assert.equal(r.json.error, error);
+    assert.equal(w.state().rounds.length, 1, 'no round recorded');
+  });
+}
+// Failure caught (R1-B3): a commit made while the save-time fetch ran was not seen (HEAD was read only before it), and the round was recorded in a checkout that had moved on.
+test('codex-review: HEAD moving during the save-time fetch is refused (head-moved), nothing recorded', (t) => {
+  const { w, from, to } = freeRoundWithOrigin(t, 'test-only synthetic');
+  const wrapper = uploadpack(w, `git -C "${w.repo.dir}" commit -q --allow-empty -m moved`);
+  const r = w.codex(2, findingsOf(), { from, to, env: { FAKE_CODEX_DURING: `git -C "${w.repo.dir}" config remote.origin.uploadpack "${wrapper}"` } });
+  assert.notEqual(w.repo.git(['rev-parse', 'HEAD']).trim(), to, 'precondition: the fetch committed');
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'head-moved');
+  assert.equal(w.state().rounds.length, 1, 'no round recorded');
+});
 // Failure caught (#1912): the remote stopped answering while the reviewer ran, and the round was saved as free on a cached origin/main that could be out of date.
 test('codex-review: an unreachable remote at save time leaves a free round unproven: refused, nothing recorded', (t) => {
   const { w, from, to } = freeRoundWithOrigin(t, 'test-only synthetic');
@@ -479,11 +516,13 @@ test('codex-review: an unreachable remote at save time leaves a free round unpro
 });
 // Failure caught: the save-time fetch refusing a free round only because main moved FORWARD while the reviewer ran, which is common.
 test('codex-review: the default branch moving forward on the remote while a free round runs keeps it free', (t) => {
-  for (const kind of ['test-only synthetic', 'resolution']) {
+  for (const kind of ['test-only synthetic', 'resolution', 'base-only']) {
     const { w, bare, from, to, flag } = freeRoundWithOrigin(t, kind);
     const later = w.repo.git(['commit-tree', 'main^{tree}', '-p', 'main', '-m', 'main moves on later']).trim();
     w.repo.git(['push', '-q', 'origin', `${later}:refs/heads/later`]);
-    const r = w.codex(2, findingsOf(), { from, to, env: { FAKE_CODEX_DURING: `git -C "${bare}" update-ref refs/heads/main ${later}` } });
+    const forward = `git -C "${bare}" update-ref refs/heads/main ${later}`;
+    if (kind === 'base-only') w.repo.git(['config', 'remote.origin.uploadpack', uploadpack(w, forward)]); // (no reviewer runs for it)
+    const r = w.codex(2, findingsOf(), { from, to, env: kind === 'base-only' ? {} : { FAKE_CODEX_DURING: forward } });
     assertExit(r, 0, r.stderr + r.stdout);
     assert.equal(w.state().rounds[1][flag], true, kind);
   }

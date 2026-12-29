@@ -487,6 +487,8 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   // two sides had, the range is the resolution alone and the round is free of the cap (resolutionReviewBase has every rule).
   // (looked up at each proof: the save-time fetch of recordRound can create origin/<base> where admission fell back to the local branch)
   const baseBranchRef = () => reviewBaseRef(root, config, prBase);
+  // A clone that has an origin now must re-read it at the save: with origin removed by then, the proof would fall back to the local branch.
+  c.hadOrigin = hasOriginRemote(o);
   c.tryResolution = () => resolutionReviewBase({ from: base, forkPoint, head, baseRef: baseBranchRef() }, o);
   // The conflict case when the resolution proof refused (typed text, an own commit after the merge, a conflict that is not plain text): a COUNTED round on the PR's own changes plus
   // the evidence of how each conflict was resolved, where conflictReviewBase can show it all; anywhere else the whole-PR range stays.
@@ -761,10 +763,14 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
     if (headSha(o) !== head) throw headMoved();
     // The cap waiver rests on the proof above. from (checkBase), head and forkPoint are pinned, but origin/<default> may have moved
     // while the reviewer ran, and it is one of the proof's inputs: prove it again, and only accept the very range it was shown.
-    // #1912: the free rounds whose proof reads the base branch fetch it first, since another checkout may have rewound it on the remote: unread is unproven. No origin remote: nothing to fetch.
-    const waiver = adm.resolutionOnly ? 'resolution-changed' : adm.catchUp ? 'catch-up-changed' : adm.testOnly && ['conflict', 'synthetic'].includes(adm.review.kind) ? 'test-only-changed' : null;
-    if (waiver !== null && hasOriginRemote(o) && fetchOriginBranch(root, adm.prBase) !== null) {
+    // #1912: the free rounds whose proof reads the base branch fetch it first, since another checkout may have rewound it on the remote: unread is unproven. No origin remote at admission or now: nothing to fetch.
+    const waiver = adm.baseOnly ? 'base-only-changed' : adm.resolutionOnly ? 'resolution-changed' : adm.catchUp ? 'catch-up-changed' : adm.testOnly && ['conflict', 'synthetic'].includes(adm.review.kind) ? 'test-only-changed' : null;
+    if (waiver !== null && (adm.hadOrigin || hasOriginRemote(o)) && fetchOriginBranch(root, adm.prBase) !== null) {
       throw new Fail(EXIT.USAGE, { ok: false, error: waiver, message: `origin/${adm.prBase} could not be re-read from the remote, so the free round cannot be proven; run the round again` });
+    }
+    // A base-only round is a 'synthetic' range with nothing left in it, and no reviewer runs for it: what it leaves out must still be the base branch's.
+    if (adm.baseOnly && !adm.forkStillOnBase()) {
+      throw new Fail(EXIT.USAGE, { ok: false, error: waiver, message: `origin/${adm.prBase} no longer holds what was merged in from it, so there is something to review; run the round again` });
     }
     // An item marked fixed by a base merge while the reviewer ran is a confirmation the fresh state owes (classifyReview refuses the free proof for it): the free rounds below are re-judged with it.
     const baseMergeOwed = baseMergeConfirmItems(fresh, head, o);
@@ -838,6 +844,8 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
       ...(adm.conflict ? { conflicted: adm.conflict.conflicted, conflictedCount: adm.conflict.conflictedCount, records: adm.conflict.records } : {}),
       ...(reviewer === 'fable' && !adm.baseOnly ? { fableRequired: true, fableReasons: reasons, sensitivePaths: adm.lane.sensitivePaths.slice(0, 50) } : {}),
     });
+    // The fetch above can take NETWORK_TIMEOUT_MS and the review lock does not stop a commit: HEAD is read again before anything is written, claimed or saved.
+    if (headSha(o) !== head) throw headMoved();
     writeJson(path.join(dir, 'codex.json'), { findings, items: ruled });
     writeFileAtomic(path.join(dir, 'codex.md'), renderFindingsMarkdown(findings, round, ruled));
     claimGrant();
