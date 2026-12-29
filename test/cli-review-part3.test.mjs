@@ -1130,8 +1130,8 @@ function twoFindings(t) {
 test('followups.collect: the comment just posted counts as GitHub shows it by its id', (t) => {
   const w = twoFindings(t);
   const issue50 = 'https://github.com/acme/widgets/issues/50';
-  // A listing that does not show the new comment yet changes nothing.
-  for (const fail of [{ edited: true }, { edited: true, hideReads: 1 }]) {
+  // A listing that does not show the new comment yet changes nothing, and an edit made between the reads after the POST still counts.
+  for (const fail of [{ edited: true }, { edited: true, hideReads: 1 }, { editedAfterRead: true }]) {
     const r = w.run(fail);
     assert.deepEqual([r.json.collected.map((c) => c.id), r.json.created.map((c) => c.id), r.links], [['R1-W1'], ['R1-W2'], [r.url, issue50]], JSON.stringify(fail));
     assert.match(r.json.warnings.join(), /#373 no longer lists the follow-up\(s\) R1-W2/);

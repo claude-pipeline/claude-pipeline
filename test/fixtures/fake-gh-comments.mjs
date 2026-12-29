@@ -1,6 +1,6 @@
 // A stand-in for `gh` that remembers the PR's comments, for the publication tests (test/review-publish.test.mjs, test/cli-triage-claude.test.mjs).
 // Same script format and call log as fake-gh.mjs (PIPELINE_FAKE_GH_SCRIPT, PIPELINE_FAKE_GH_LOG) plus a state file (PIPELINE_FAKE_GH_STATE):
-//   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed>, lostAnswer?: true, emptyAnswer?: true, hideReads?: <n>, noUrl?: true, rival?: true, relist?: "<stderr>", edited?: true, getById?: "<stderr>", filedMeanwhile?: [issues] }, frozen?: [comments] }
+//   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed>, lostAnswer?: true, emptyAnswer?: true, hideReads?: <n>, noUrl?: true, rival?: true, relist?: "<stderr>", edited?: true, editedAfterRead?: true, getById?: "<stderr>", filedMeanwhile?: [issues] }, frozen?: [comments] }
 // `frozen`: the listing answers THIS list (a stale read) while writes still land on the live comments: a writer that read before another one wrote.
 // Routes: `api user` (the viewer), GET .../issues/N/comments --paginate, GET .../issues/comments/ID, POST .../issues/N/comments, PATCH .../issues/comments/ID. Anything else is
 // answered by the script. A state file shared by two checkouts is how two worktrees of one PR see each other's publications.
@@ -72,6 +72,14 @@ const outSaved = (...args) => {
   out(...args);
 };
 const stamp = () => new Date(Date.UTC(2026, 10, 5, 10, 0, 0) + (state.seq = (state.seq ?? 0) + 1) * 1000).toISOString().replace('.000Z', 'Z');
+const loseLastFingerprint = (c) => { c.body = c.body.replace(/,[^, ]+ -->/, ' -->'); };
+// fail.editedAfterRead: the edit lands right after the first read (listing or by id) that follows the POST, so only a later read shows it
+const editAfterRead = () => {
+  if (!state.editNext) return;
+  loseLastFingerprint(state.comments.find((c) => c.id === state.editNext));
+  delete state.editNext;
+  writeState(JSON.stringify(state));
+};
 const writable = () => {
   state.writes = (state.writes ?? 0) + 1;
   return !(state.fail?.write || (Number.isInteger(state.fail?.writeAfter) && state.writes > state.fail.writeAfter));
@@ -90,12 +98,14 @@ if (/^api user/.test(joined)) {
     writeState(JSON.stringify(state));
     out((state.frozen ?? state.comments).filter((c) => c.id !== hide.id));
   } else out(state.frozen ?? state.comments);
+  editAfterRead();
 } else if (/^api repos\/[^/]+\/[^/]+\/issues\/comments\/\d+$/.test(joined)) {
   // fail.getById: reading one comment fails with this text; fail.noUrl: it answers without a URL, as the POST did
   const c = state.comments.find((x) => String(x.id) === /comments\/(\d+)$/.exec(joined)[1]);
   if (state.fail?.getById) out(undefined, 1, state.fail.getById);
   else if (!c) out(undefined, 1, 'gh: Not Found (HTTP 404)');
   else out(state.fail?.noUrl ? { ...c, html_url: undefined } : c);
+  editAfterRead();
 } else if (state.fail?.filedMeanwhile && state.writes > 0 && /^api repos\/[^/]+\/[^/]+\/issues\?creator=/.test(joined)) {
   // fail.filedMeanwhile: once a comment write was attempted, the listing of our issues shows these (another machine filed them)
   out(state.fail.filedMeanwhile);
@@ -113,7 +123,8 @@ if (/^api user/.test(joined)) {
     if (state.fail?.rival) add();
     const id = add();
     // fail.edited: the stored comment's marker loses its last fingerprint before anyone reads it again
-    if (state.fail?.edited) state.comments.at(-1).body = state.comments.at(-1).body.replace(/,[^, ]+ -->/, ' -->');
+    if (state.fail?.edited) loseLastFingerprint(state.comments.at(-1));
+    if (state.fail?.editedAfterRead) state.editNext = id;
     if (state.fail?.hideReads) state.hidden = { id, reads: state.fail.hideReads };
     // fail.lostAnswer: the comment IS written but the caller gets an error (a response lost on the way back)
     if (state.fail?.lostAnswer) outSaved(undefined, 1, 'gh: Server Error (HTTP 502)');

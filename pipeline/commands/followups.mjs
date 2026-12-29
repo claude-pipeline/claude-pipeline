@@ -340,8 +340,16 @@ export const run = guarded(async (argv, ctx) => {
               omitted = true;
               comment = gh.createComment(target, bodyOf(part.map((e) => ({ ...e, section: standInSection(e.items[0], state.pr, n) }))));
             }
-            // What counts is the comment as GitHub shows it, read by its id (404: deleted, so it lists nothing). Unreadable, the outcome is
-            // unknown: nothing is recorded or filed for its findings, and a rerun finds the comment in the listing.
+            // The listing only adds our other comments (the lowest id wins, the rest are duplicates), so its failure is not fatal.
+            let others = [];
+            try {
+              others = ownComments(target).filter((c) => Number(c.id) !== Number(comment.id));
+            } catch (err) {
+              if (!(err instanceof GhError)) throw err;
+            }
+            // What counts is the comment as GitHub shows it, read by its id (404: deleted, so it lists nothing). It is read last, after
+            // the listing: it is then the newest view of the comment, so no other read can show an edit this one misses. Unreadable,
+            // the outcome is unknown: nothing is recorded or filed for its findings, and a rerun finds the comment in the listing.
             let shown;
             try {
               shown = gh.retrying(() => gh.api('GET', `repos/${gh.repo().slug}/issues/comments/${comment.id}`));
@@ -350,13 +358,6 @@ export const run = guarded(async (argv, ctx) => {
               shown = /HTTP 404/.test(err.stderr) ? { body: '' } : { error: err.message };
             }
             if (typeof shown?.body !== 'string') throw new UnavailableError(`the comment ${comment.url || comment.id} on issue #${target} was posted but could not be confirmed: run this command again to settle it (${shown?.error ?? 'the reply held no comment'})`);
-            // The listing only adds our other comments (the lowest id wins, the rest are duplicates), so its failure is not fatal.
-            let others = [];
-            try {
-              others = ownComments(target).filter((c) => Number(c.id) !== Number(comment.id));
-            } catch (err) {
-              if (!(err instanceof GhError)) throw err;
-            }
             const confirmed = { id: comment.id, body: shown.body, html_url: shown.html_url || `${issue.html_url}#issuecomment-${comment.id}` };
             const unlisted = takeListed(target, done, [...others, confirmed], omitted ? { findingsOmitted: true } : {});
             dropped.push(...unlisted);
