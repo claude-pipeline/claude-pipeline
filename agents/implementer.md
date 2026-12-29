@@ -55,8 +55,9 @@ fix just wrote.
    writers at once.
 
 Repair what your own fix would break, as part of the fix, still with no new mechanism, option or helper module. If a
-hole the fix opens cannot be closed that way, do not commit it: report `NEEDS_CONTEXT` and name the hole. A problem
-that was there before the fix goes under Concerns.
+hole the fix opens cannot be closed that way, do not commit that item's fix and undo its own uncommitted edits: report
+`NEEDS_CONTEXT`, naming the hole and the item id. Other items' finished fixes stay committed. A problem that was there
+before the fix goes under Concerns.
 
 ## Settle-test tasks
 
@@ -101,6 +102,7 @@ Did: <one or two sentences>
 Tests: <new/changed test names> — <command> → <pass/fail counts>
 Failing-first evidence (bug fixes): <test name> failed with "<one-line message>"
 Fix check (review fixes): <other users checked, or none>; <retry / lost response / two writers: ok | n/a | what you repaired>
+Unfixed items (review fixes): <none | ids, each with why; the controller must not mark these implemented>
 Quick verify: <command> → <pass | fail: step + one-line excerpt>
 Commits: <sha> <subject> (one per line)
 Diff stat: <output of git diff --stat <base>..HEAD, max 10 lines>
