@@ -3064,8 +3064,8 @@ function arithView(line, cmds, ctx) {
 }
 // #359 PR B: the arithmetic gate reads a view of the line in which `((`, the let / integer words and the numeric operator words are hidden (same length) ONLY inside text proven to be data: JavaScript in a quoted heredoc or `node -e`, a
 // pipeline, `gh` or `jq` argument, a search pattern. All of it is needed: a complete parse, nothing shadowed, EVERY command at every depth running no text as shell (noShellText), literal text with a proven owner (a quoted heredoc body outside every substitution, or a
-// whole-word literal quote in a command tiled onto the line) and a consumer that only reads it. Any doubt hides nothing. `$((`, `$[` and a lone `_` stay visible everywhere. Of a `git` command only the quoted messages of the
-// plain commit (PLAIN_COMMIT) are hidden; every other form (`-F -`, a `"$(cat <<'E' … )"` message, any other option) keeps the refusal, on purpose. A body read inside a substitution is hidden only as ASSIGNED_CAT.
+// whole-word literal quote in a command tiled onto the line) and a consumer that only reads it. Any doubt hides nothing. `$((`, `$[` and a lone `_` stay visible everywhere. Of a `git` command only what follows `commit` in the
+// plain commit (PLAIN_COMMIT, and the heredoc body that is its message) is hidden; every other form keeps the refusal, on purpose. A body read inside a substitution is hidden only as that message or as ASSIGNED_CAT.
 const DATA_FILE = /\.(?:[cm]?[jt]sx?|py|md|txt|sql|css|html|jsonl?|csv|patch|diff|log)$/i; // (no extensionless name, no .sh: nothing a shell runs)
 const PACKAGE_JSON = /(?:^|[/\\])package\.json$/i; // (npm runs its scripts in a shell)
 const SPAWNS = /child_process|execSync|execFile|spawn|subprocess|popen|\bos\.exec|\bpty\b|\bsystem\b/i;
@@ -3115,10 +3115,35 @@ const ASSIGNING_EXPANSION = /\$\{[($]|\$\{(?:[^}={\n]{0,200}[={]|[^}={\n]{200})/
 // The word after a pipe
 const PIPED_TO = /\s*([^\s;&|<>()]*)/y;
 const PROGRAM_SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
-// The plain commit, matched against a command's whole text: `git [-C PATH] commit`, the listed flags and quoted messages (at least one), nothing else. PATH is bare, or one whole quoted literal that may also hold a space. A message is single-quoted, or double-quoted with no `$`, backtick or backslash. Linear: each word begins with a blank and `-`, a quote ends at its next quote.
+// The plain commit, matched against a command's whole text: `git [-C PATH] commit`, the listed flags, `--author=` and messages (at least one, or `-F -` with a quoted heredoc), a pathspec of plain words after `--`, nothing else.
+// PATH is bare, or one whole quoted literal that may also hold a space. A message is single-quoted, or double-quoted with no backtick, backslash or `$` but a plain `$NAME` / `${NAME}` (#1806: not `$NAME[`, a subscript zsh
+// works out); an author holds no `$` at all. Linear: each word begins with a blank and `-` (a pathspec with a blank), a quote ends at its next quote, a name is followed by no name character.
+const COMMIT_GIT = /^(?:(?:then|do|else)\s+)?git(?:[ \t]+-C[ \t]+(?:~?[\w./-]+|'[\w./ -]+'|"[\w./ -]+"))?[ \t]+commit/.source;
 const COMMIT_FLAG = /(?:-[qasn]+|--(?:quiet|all|signoff|no-verify|amend|no-edit|allow-empty))/.source;
-const COMMIT_MESSAGE = /(?:-[qasn]*m|--message)[ \t]+(?:'[^']*'|"[^"$`\\]*")/.source;
-const PLAIN_COMMIT = new RegExp(`^(?:(?:then|do|else)\\s+)?git(?:[ \\t]+-C[ \\t]+(?:~?[\\w./-]+|'[\\w./ -]+'|\"[\\w./ -]+\"))?[ \\t]+commit(?:[ \\t]+${COMMIT_FLAG})*[ \\t]+${COMMIT_MESSAGE}(?:[ \\t]+(?:${COMMIT_FLAG}|${COMMIT_MESSAGE}))*$`);
+const COMMIT_AUTHOR = /--author=(?:'[^']*'|"[^"$`\\]*")/.source;
+const COMMIT_MESSAGE_FLAG = /(?:-[qasn]*m|--message)/.source;
+const COMMIT_MESSAGE = `${COMMIT_MESSAGE_FLAG}[ \\t]+${/(?:'[^']*'|"(?:[^"$`\\]|\$(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*(?![\w[])))*")/.source}`;
+const COMMIT_OTHER = `(?:[ \\t]+(?:${COMMIT_FLAG}|${COMMIT_AUTHOR}))*`;
+const COMMIT_WORDS = `(?:[ \\t]+(?:${COMMIT_FLAG}|${COMMIT_AUTHOR}|${COMMIT_MESSAGE}))*`;
+const COMMIT_PATHS = /(?:[ \t]+--(?:[ \t]+[\w./-]+)+)?/.source;
+const COMMIT_STDIN = `(?:-[qasn]*F[ \\t]+-|--file=-)${COMMIT_OTHER}${COMMIT_PATHS}[ \\t]*<<[ \\t]*'[A-Za-z_]\\w*'`;
+const PLAIN_COMMIT = new RegExp(`${COMMIT_GIT}${COMMIT_OTHER}[ \\t]+(?:${COMMIT_MESSAGE}${COMMIT_WORDS}${COMMIT_PATHS}|${COMMIT_STDIN})$`);
+const COMMIT_START = new RegExp(COMMIT_GIT);
+// #1806: a message substituted from a quoted heredoc, `-m "$(cat <<'TAG' … )"` (the form Claude Code writes), is read as a single-quoted one of the same length. The words before it must be whole plain ones (so its quote
+// opens a word, and closes none), its body ends at the first line that is TAG and `)"` follows. A line that only starts with TAG (`TAG)` may end the here-document inside `$( )` in bash) is doubt.
+const COMMIT_CAT = /"\$\(cat <<[ \t]*'([A-Za-z_]\w*)'\n/;
+const BEFORE_CAT = new RegExp(`${COMMIT_GIT}${COMMIT_WORDS}[ \\t]+${COMMIT_MESSAGE_FLAG}[ \\t]+$`);
+const commitView = (text) => {
+  const open = COMMIT_CAT.exec(text);
+  if (!open || !BEFORE_CAT.test(text.slice(0, open.index))) return text;
+  const last = new RegExp(`(?<=\\n)${open[1]}(?![^\\s;&|()<>])`, 'g');
+  last.lastIndex = open.index + open[0].length;
+  const at = last.exec(text)?.index;
+  if (at === undefined) return text;
+  const close = new RegExp(`${open[1]}\\n[ \\t]*\\)"`, 'y');
+  close.lastIndex = at;
+  return close.test(text) ? `${text.slice(0, open.index)}'${'.'.repeat(close.lastIndex - open.index - 2)}'${text.slice(close.lastIndex)}` : text;
+};
 // The one command that may read a hidden body inside a substitution, tested on its text with the body cut out: nothing but an assignment whose whole value it is
 const ASSIGNED_CAT = /^([A-Za-z_]\w*)="\$\(cat <<[ \t]*'([A-Za-z_]\w*)'\n\n?\2\n[ \t]*\)"$/;
 // Names whose value makes a program run or load something, or steers the shell itself (with PROGRAM_ENV and EDITOR_ENV)
@@ -3291,8 +3316,9 @@ function programTextsOk(raw, cmds, ctx, readers, bodies) {
 function maskData(raw, cmds, ctx) {
   if (hideWords(raw) === raw) return null; // (nothing to hide: most lines)
   if (cmds.truncated || cmds.undecidable || cmds.dynamic || cmds.ctlBroken || !cmds.length || ctx.shell === 'powershell' || raw.includes('\r') || ctx.shadowed?.size) return null;
-  if (indirectExpansionOnLine(raw, cmds) || cmds.some((c) => zshRunsInWord(c.raw ?? '('))) return null; // (`${(e)v}` and friends)
-  const commits = new Set(cmds.filter((c) => (c.depth ?? 0) === 0 && PLAIN_COMMIT.test(c.raw ?? '')));
+  const views = new Map(cmds.filter((c) => (c.depth ?? 0) === 0 && c.raw).map((c) => [c, commitView(c.raw)]));
+  if (indirectExpansionOnLine(raw, cmds) || cmds.some((c) => zshRunsInWord(views.get(c) ?? c.raw ?? '('))) return null; // (`${(e)v}` and friends; a commit's quoted heredoc body is no word)
+  const commits = new Set([...views].filter(([, view]) => PLAIN_COMMIT.test(view)).map(([c]) => c));
   if (!cmds.every((c) => noShellText(c, ctx, commits) && dataTargets(c))) return null; // (every command's files: a pipe hands the data to the next one)
   const programs = cmds.some((c) => runsProgram(c, ctx));
   if (programs && reachesSpawn(raw)) return null; // (a program on the line could run any text of the line)
@@ -3344,11 +3370,11 @@ function maskData(raw, cmds, ctx) {
     at += c.raw.length;
   }
   skip();
-  // The plain commits whose messages are data: on the line, their output staying on the terminal. Any other one is read for an editor option as before.
+  // The plain commits whose words are data: on the line, their output staying on the terminal. Any other one is read for an editor option as before.
   const plain = new Set([...commits].filter((c) => tiles.has(c) && !leaves(c)));
   if ([...commits].some((c) => !plain.has(c) && gitOpensOrWrites(c))) return null;
-  const messages = [...plain].flatMap((c) => literalSpans(c.raw).map(([x, y]) => [tiles.get(c)[0] + x, tiles.get(c)[0] + y]));
-  // (a quoted message is never a value made at run time, so its `$` is blanked for that test)
+  const messages = [...plain].flatMap((c) => literalSpans(views.get(c).replaceAll('--author=', '--author ')).map(([x, y]) => [tiles.get(c)[0] + x, tiles.get(c)[0] + y]));
+  // (a quoted message is never a value made at run time, so its `$` is blanked for that test; a double-quoted one that holds a `$NAME` is one and stays)
   let from = 0;
   const unsaid = messages.map(([a, b]) => { const part = raw.slice(from, a) + ' '.repeat(b - a); from = b; return part; }).join('') + raw.slice(from);
   const exposed = arith && [outsideOf(unsaid), ...unquoted].some((t) => RUNTIME_VALUE.test(t));
@@ -3358,9 +3384,12 @@ function maskData(raw, cmds, ctx) {
     const name = start <= a && b <= end ? ASSIGNED_CAT.exec(raw.slice(start, a) + raw.slice(b, end))?.[1] : undefined;
     return name !== undefined && quietName(name, ctx) && !ZSH_INTEGER.test(name);
   });
+  // #1806: the body that is a plain commit's message: its own `-F -` heredoc, or the `cat` inside its substituted one. Git alone reads it, as it does a quoted message.
+  const message = (c, i) => at === raw.length && (plain.has(c) || (c.depth === 1 && bareName(c.argv[0]) === 'cat' && [...plain].some((p) => views.get(p) !== p.raw && tiles.get(p)[0] <= spans[i][0] && spans[i][1] <= tiles.get(p)[1])));
   // (a body is hidden only when every body has its reader: a `<<` missing from the commands, one other reader, or one inside any other substitution, hides no body)
-  if (!exposed && readers.length === spans.length && readers.every((c) => ((c.depth ?? 0) === 0 || assigned()) && okReader(c) && bodySafe(c))) spans.forEach(([a, b, quoted]) => { if (quoted && !reachesSpawn(raw.slice(a, b))) edits.push([a, b]); });
-  if (at === raw.length && !exposed) for (const message of messages) edits.push(message);
+  if (!exposed && readers.length === spans.length && readers.every((c, i) => message(c, i) || (((c.depth ?? 0) === 0 || assigned()) && okReader(c) && bodySafe(c)))) spans.forEach(([a, b, quoted], i) => { if (quoted && (message(readers[i], i) || !reachesSpawn(raw.slice(a, b)))) edits.push([a, b]); });
+  // (what follows `commit` in a plain one is all flags, messages, an author and pathspecs)
+  if (at === raw.length && !exposed) for (const c of plain) edits.push([tiles.get(c)[0] + COMMIT_START.exec(c.raw)[0].length, tiles.get(c)[1]]);
   // (quoted words only on a line tiled to its end: a comment or any text no command owns is doubt)
   for (const [c, [a]] of at === raw.length && !exposed ? tiles : []) {
     const program = programArg(c) === 2;
