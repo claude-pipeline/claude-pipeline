@@ -253,14 +253,19 @@ export const run = guarded(async (argv, ctx) => {
         for (const [url, id] of linked) {
           const number = Number(/\/issues\/(\d+)$/.exec(url ?? '')?.[1]);
           if (!number) continue;
-          const done = gh.retrying(() => {
-            const issue = gh.api('GET', `repos/${gh.repo().slug}/issues/${number}`);
-            const labels = (issue?.labels ?? []).map((l) => l.name);
-            if (issue?.state !== 'closed' || !labels.includes(COLLECTED_LABEL)) return false;
-            gh.issueUpdate(number, { state: 'open', labels: labels.filter((l) => l !== COLLECTED_LABEL) });
-            return true;
-          });
-          if (done) reopened.push({ id, number, url });
+          try {
+            const done = gh.retrying(() => {
+              const issue = gh.api('GET', `repos/${gh.repo().slug}/issues/${number}`);
+              const labels = (issue?.labels ?? []).map((l) => l.name);
+              if (issue?.state !== 'closed' || !labels.includes(COLLECTED_LABEL)) return false;
+              gh.issueUpdate(number, { state: 'open', labels: labels.filter((l) => l !== COLLECTED_LABEL) });
+              return true;
+            });
+            if (done) reopened.push({ id, number, url });
+          } catch (err) {
+            if (!(err instanceof GhError) || !/HTTP 4(?:04|10)\b/.test(err.stderr)) throw err;
+            warnings.push(`the follow-up issue of ${id} (${url}) no longer exists, so it could not be checked or reopened`); // gone for good: failing would block every rerun
+          }
         }
       }
       return { exitCode: EXIT.OK, output: { ok: true, round: n, created, reused, duplicates, skipped, held, ...(reopened.length > 0 ? { reopened } : {}), ...(warnings.length > 0 ? { warnings } : {}) } };

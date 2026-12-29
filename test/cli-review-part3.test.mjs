@@ -1028,6 +1028,8 @@ test('followups.collect: an item that needs an open issue reopens the collected 
   w.setGh(collectGh({ reads: [{ match: '^api repos/acme/widgets/issues/50$', code: 1, stderr: 'HTTP 502' }] }));
   assertExit(w.cli(['followups', 'create', '--round', '1']), 3);
   assert.equal(patches(w).length, 1, 'only the first close so far');
+  w.setGh(collectGh({ reads: [{ match: '^api repos/acme/widgets/issues/50$', code: 1, stderr: 'gh: This issue was deleted (HTTP 410)' }] }));
+  assert.match(w.create().warnings.join('\n'), /R1-W2.*issues\/50/, 'a deleted issue is a warning, or every rerun would fail');
   w.setGh(collectGh({ reads: [readIssue(50, 'closed', ['agent-suggestion', 'agent-collected', 'kept'])] }));
   assert.deepEqual(w.create().reopened, [{ id: 'R1-W2', number: 50, url: filed(50).html_url }]);
   assert.deepEqual(patches(w)[1], ['50', { state: 'open', labels: ['agent-suggestion', 'kept'] }]);
