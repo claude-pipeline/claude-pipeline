@@ -1,13 +1,16 @@
 // Turns the review's FOLLOW-UP decisions into GitHub issues (label `agent-suggestion`) so a good idea that is out of
 // scope for this PR is not lost. Each issue is recorded in the state as soon as it exists, so a failure half-way (or a
 // re-run) never files the same suggestion twice.
-import { shownText } from '../lib/ruling-rows.mjs';
+import { isStandIn, shownText } from '../lib/ruling-rows.mjs';
 import { EXIT, OutboundScanBlocked, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { defuseMarkdown } from '../lib/codex.mjs';
 import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
+import { baseConfigAt } from '../lib/config.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
+import { matchAny } from '../lib/glob.mjs';
+import { GhError } from '../lib/proc.mjs';
 import { saveState, updateItems } from '../lib/state.mjs';
-import { isCapLowFinal, isOwnerDeferral } from '../lib/triage.mjs';
+import { isCapLowFinal, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isRoundCapDeferral } from '../lib/triage.mjs';
 import { createHash } from 'node:crypto';
 import { allItems, findRound, oneLine, requireState, withStateLock } from '../lib/review-context.mjs';
 
@@ -16,17 +19,36 @@ export const meta = {
   usage: [
     'pipeline followups create --round R [--repo DIR]',
     '  -> {ok, round, created:[{id, number, url}], reused:[{id, number, url}], duplicates:[{id, canonical, others:[url]}],',
-    '      skipped:[ids already filed], held:[ids waiting for a human]}',
+    '      skipped:[ids already filed], held:[ids waiting for a human][, reopened:[{id, number, url}]][, warnings]}',
     '  one issue per fingerprint across the whole review; a FOLLOW-UP that needs a human is held, not filed.',
     '  Each issue body starts with <!-- claude-pipeline:followup pr=N fp=FINGERPRINT -->; before creating, an issue of ours',
     '  (any state) with that marker is REUSED (several: lowest number is canonical, the rest are listed, never closed)',
     '  (the scan reads 100 per page under its own 180 s limit and, when the PR creation time is readable, only issues updated since 1 h before it)',
     '  When the repository\'s outbound scan refuses an issue\'s title or body (they quote the finding), that issue is filed once with a stand-in instead: the title "[agent-suggestion] PR #N follow-up ID", and a body that keeps the first-line marker and the PR link but points to `pipeline state show --round R` (the local review state) for the finding text; its entry in created gains findingsOmitted:true and warnings names it (a refusal that remains fails outbound-scan-blocked)',
     '  A finding raised again in a later round after its fix was deferred past the round limit is linked by codex-review to the issue already filed for it (item.followupIssue, item.reraisedDeferral), the triage comment lists it under "Raised again after a deferral", and no second issue is filed (when it is accepted again its fix is made in the PR, and the line says to close the issue when the PR merges)',
+    '  followups.collect (config globs, default [] = off; read only from the TRUSTED default-branch config pinned as round.trustedConfigSha): the issue filed for a finding on a matching file also gets the label agent-collected and is closed at once as not planned (its created entry gains collected:true; a failed close leaves it open, with a warning)',
+    '  It stays open for an owner ruling or deferral, an accepted fix left out, a reason saying "Real case:", and a finding with no file or a redacted one. While followups.collect is set for that round, an owner ruling or deferral, an accepted fix left out or a reason saying "Real case:" (not a missing or redacted file) also reopens the linked issue of this repository when it is closed and still labelled agent-collected, and removes the label (reopened)',
   ].join('\n'),
 };
 
 export const FOLLOWUP_LABEL = 'agent-suggestion';
+export const COLLECTED_LABEL = 'agent-collected';
+// The last line of an issue body; the second is for one followups.collect closes at once.
+const lastLine = (collected) => (collected
+  ? 'Collected and closed on purpose (followups.collect). Reopen it if it really happens, then relabel `agent-suggestion` to `agent-build` to have it built.'
+  : 'Promote this by relabelling `agent-suggestion` to `agent-build`.');
+
+// followups.collect never closes these: an owner's decision, an accepted fix that was left out, or a command a reviewer says was really
+// refused or got past (agents/judge.md, agents/arbiter.md).
+const REAL_CASE = /\breal case:/i;
+const needsOpenIssue = (item) => isOwnerRuled(item) || isOwnerDeferral(item) || isRoundCapDeferral(item) || isCapLowFinal(item) || isPostMaxFinal(item)
+  || [item.final?.reason, item.arbiter?.reasoning, item.judge?.reason].some((text) => REAL_CASE.test(String(text ?? '')));
+// The round's pinned TRUSTED config, so a PR cannot change how its own findings are filed. No pin or an unreadable config = off.
+const collectGlobs = (round, root) => {
+  const read = baseConfigAt(round.trustedConfigSha, root);
+  return read.ok ? read.config.followups.collect : [];
+};
+
 const TITLE_PREFIX = '[agent-suggestion] ';
 const TITLE_MAX = 120;
 
@@ -62,7 +84,7 @@ export function followupMarker(pr, item) {
 
 // Everything in the issue came from a model that has read untrusted PR text: defuse hidden comments and @mentions
 // (the marker is ours and goes in first, after the defusing).
-export function issueBody(item, pr) {
+export function issueBody(item, pr, collected = false) {
   const where = item.file ? (item.line > 0 ? `${shownText(item.file)}:${item.line}` : shownText(item.file)) : null;
   const deferral = item.roundCapDeferral;
   const decidedBy = item.final?.by === 'owner' || isOwnerDeferral(item) ? 'Owner' : deferral ? 'Claude (round limit)' : item.arbiter && item.final?.by === 'arbiter' ? 'Arbiter' : 'Judge';
@@ -89,12 +111,12 @@ export function issueBody(item, pr) {
   if (deferral && typeof deferral.fixHead === 'string' && typeof deferral.reviewedHead === 'string') {
     lines.push(`A fix was written on PR #${pr} at ${deferral.fixHead} and taken out before merge to keep the review closed; compare it with the reviewed code: git diff ${deferral.reviewedHead} ${deferral.fixHead}`, '');
   }
-  lines.push(`From PR #${pr}, item ${item.id}.`, '', 'Promote this by relabelling `agent-suggestion` to `agent-build`.');
+  lines.push(`From PR #${pr}, item ${item.id}.`, '', lastLine(collected));
   return `${followupMarker(pr, item)}\n${defuseMarkdown(lines.join('\n'))}`;
 }
 
 // The same issue without the quoted finding text (#1424): the marker (a re-run and the reuse scan find the issue by it) and the PR link stay.
-export function standInIssue(item, pr, round) {
+export function standInIssue(item, pr, round, collected = false) {
   const id = oneLine(item.id);
   return {
     title: clip(`${TITLE_PREFIX}PR #${pr} follow-up ${id}`, TITLE_MAX),
@@ -103,7 +125,7 @@ export function standInIssue(item, pr, round) {
       '',
       `From PR #${pr}, item ${id}.`,
       '',
-      'Promote this by relabelling `agent-suggestion` to `agent-build`.',
+      lastLine(collected),
     ].join('\n'))}`,
   };
 }
@@ -135,6 +157,11 @@ export const run = guarded(async (argv, ctx) => {
         skipped.push(item.id);
       } else todo.push(item);
     }
+    const globs = collectGlobs(round, root);
+    // An issue one item needs open is not closed for another that shares its fingerprint.
+    const openFingerprints = new Set(ready.filter(needsOpenIssue).map((i) => i.fingerprint).filter(Boolean));
+    const isCollected = (item) => Boolean(item.file) && !isStandIn(item.file) && !needsOpenIssue(item) && !openFingerprints.has(item.fingerprint)
+      && matchAny(item.file, globs, { nocase: true });
 
     return guardGh(() => {
       const gh = createGitHub({ cwd: root, env: ctx.env });
@@ -169,20 +196,22 @@ export const run = guarded(async (argv, ctx) => {
         // the cached lookup, so an issue that landed before the limit answer is found and reused, never filed twice.
         let issue = null;
         let omitted = false;
+        const collect = isCollected(item);
+        const labels = collect ? [FOLLOWUP_LABEL, COLLECTED_LABEL] : [FOLLOWUP_LABEL];
         const found = gh.retrying((attempt) => {
           if (attempt > 1) known = null;
           omitted = false;
           const have = findFiled(item);
           if (have.length === 0) {
-            const fields = { title: clip(`${TITLE_PREFIX}${oneLine(shownText(item.title))}`, TITLE_MAX), body: issueBody(item, state.pr) };
+            const fields = { title: clip(`${TITLE_PREFIX}${oneLine(shownText(item.title))}`, TITLE_MAX), body: issueBody(item, state.pr, collect) };
             try {
-              issue = gh.issueCreate({ ...fields, labels: [FOLLOWUP_LABEL] });
+              issue = gh.issueCreate({ ...fields, labels });
             } catch (err) {
               // The scan runs before the POST, so a refused issue was never filed: retry it once with the stand-in text. Another refusal (the scanner could not run, the config) or a refusal of the stand-in itself fails as before.
               const kinds = err instanceof OutboundScanBlocked && typeof err.extra?.exited === 'number' ? String(err.extra.kinds).split(', ') : [];
               if (!kinds.includes('title') && !kinds.includes('body')) throw err;
               omitted = true;
-              issue = gh.issueCreate({ ...standInIssue(item, state.pr, n), labels: [FOLLOWUP_LABEL] });
+              issue = gh.issueCreate({ ...standInIssue(item, state.pr, n, collect), labels });
             }
           }
           return have;
@@ -199,10 +228,61 @@ export const run = guarded(async (argv, ctx) => {
         state = updateItems(state, n, [{ ...item, followupIssue: issue.url }]);
         saveState(root, state); // record before the next call: a later failure must not lose this one
         if (item.fingerprint) filed.set(item.fingerprint, issue.url);
-        created.push({ id: item.id, number: issue.number, url: issue.url, ...(omitted ? { findingsOmitted: true } : {}) });
+        const entry = { id: item.id, number: issue.number, url: issue.url, ...(omitted ? { findingsOmitted: true } : {}) };
+        created.push(entry);
         if (omitted) warnings.push(`the outbound scan refused the text of the follow-up issue ${item.id}: it was filed with a stand-in title and body (read the finding text with \`pipeline state show --round ${n}\` on the machine that ran the review)`);
+        // Only an issue this run filed is closed (a found one may have been reopened by hand), and only after its URL is recorded.
+        if (collect) {
+          try {
+            gh.retrying(() => gh.issueUpdate(issue.number, { state: 'closed', state_reason: 'not_planned' }));
+            entry.collected = true;
+          } catch (err) {
+            if (!(err instanceof GhError)) throw err;
+            warnings.push(`could not close the collected follow-up issue ${item.id} (${issue.url}), so it stays open: ${oneLine(err.message).slice(0, 200)}`);
+          }
+        }
       }
-      return { exitCode: EXIT.OK, output: { ok: true, round: n, created, reused, duplicates, skipped, held, ...(warnings.length > 0 ? { warnings } : {}) } };
+
+      // An item that needs an open issue may link to one this command closed (an earlier run or round). Only a closed issue that
+      // still carries the label counts; reopening it here takes the label off, so a later close by hand is left alone. Reopen first,
+      // then remove only that label: a failure in between leaves the issue open, and labels changed meanwhile are not overwritten.
+      const reopened = [];
+      if (globs.length > 0) {
+        const leftOpen = new Set(created.filter((c) => !c.collected).map((c) => c.url));
+        const needing = new Set(ready.filter(needsOpenIssue).map((i) => i.id));
+        const linked = new Map(); // issue URL -> one such item
+        for (const item of findRound(state, n).items) if (needing.has(item.id) && !leftOpen.has(item.followupIssue)) linked.set(item.followupIssue, item.id);
+        for (const [url, id] of linked) {
+          const number = Number(/\/issues\/(\d+)$/.exec(url ?? '')?.[1]);
+          if (!number) continue;
+          try {
+            const done = gh.retrying(() => {
+              const issue = gh.api('GET', `repos/${gh.repo().slug}/issues/${number}`);
+              // `state record-followup` accepts any URL: a link to another repository's issue of the same number is left alone.
+              if (String(issue?.html_url).toLowerCase() !== url.toLowerCase()) return false;
+              const labels = (issue?.labels ?? []).map((l) => l.name);
+              if (issue?.state !== 'closed' || !labels.includes(COLLECTED_LABEL)) return false;
+              gh.issueUpdate(number, { state: 'open' });
+              return true;
+            });
+            if (!done) continue;
+            reopened.push({ id, number, url });
+          } catch (err) {
+            if (!(err instanceof GhError) || !/HTTP 4(?:04|10)\b/.test(err.stderr)) throw err;
+            warnings.push(`the follow-up issue of ${id} (${url}) no longer exists, so it could not be checked or reopened`); // gone for good: failing would block every rerun
+            continue;
+          }
+          // Its own step: a retry of the reopen above would find the issue open and never get here.
+          try {
+            gh.retrying(() => gh.deleteLabel(number, COLLECTED_LABEL));
+          } catch (err) {
+            if (!(err instanceof GhError)) throw err;
+            if (/HTTP 404\b/.test(err.stderr)) continue; // the label is already gone
+            warnings.push(`the follow-up issue of ${id} (${url}) was reopened but still carries the label ${COLLECTED_LABEL}: ${oneLine(err.message).slice(0, 200)}`);
+          }
+        }
+      }
+      return { exitCode: EXIT.OK, output: { ok: true, round: n, created, reused, duplicates, skipped, held, ...(reopened.length > 0 ? { reopened } : {}), ...(warnings.length > 0 ? { warnings } : {}) } };
     });
   });
 });

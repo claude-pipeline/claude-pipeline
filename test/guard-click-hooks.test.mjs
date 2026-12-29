@@ -1537,4 +1537,16 @@ test('a backup that rsync puts over a project plugin manifest is refused', () =>
     'cp -SS --target-dir=.claude-plugin /tmp/plugin.json', // (the other form of the issue, refused since #1838)
   ]) assert.equal(bash(cmd, disk), 'deny', cmd);
   for (const cmd of ['rsync -b --suffix=.bak notes.md .claude-plugin/plugin', 'rsync -abn --suffix=.json notes.md .claude-plugin/plugin']) assert.equal(bash(cmd, disk), 'allow', cmd);
+  // #1946: with -R surely in force the old file goes to DIR + the source's own path, never to DIR/basename; in any doubt both are still judged
+  const tail = '--backup-dir=/repo/.claude-plugin /tmp/stage/plugin.json /tmp/out/';
+  for (const cmd of [`rsync -abR ${tail}`, `rsync -ab --relative ${tail}`]) assert.equal(bash(cmd, disk), 'allow', cmd);
+  for (const cmd of [
+    'rsync -abR --backup-dir=/repo/.claude-plugin /tmp/stage/./plugin.json /tmp/out/', `rsync -abR --no-R ${tail}`, `rsync -abR $O ${tail}`, `rsync -ab --exclude -R ${tail}`,
+    'rsync -abR --suffix=.json --backup-dir=/repo/.claude-plugin plugin/bin/plugin /tmp/out/', // (a file replaced by an implied folder is backed up under that folder's name)
+    'rsync -abR --backup-dir=/repo/.claude-plugin /tmp/release/./ /tmp/metadata/plugin.json /tmp/out/', // (a contents source puts its own names at the top of DIR)
+  ]) assert.equal(bash(cmd, disk), 'deny', cmd);
+  // (its leading folders, built one by one, would take gigabytes: the hook would crash instead of refusing)
+  const long = evaluateBashForFiles(`rsync -abR --backup-dir=/tmp/old ${'a/'.repeat(95_000)}f /tmp/out/`, { ...LINUX, cwd: '/repo', ...disk });
+  assert.equal(long.decision, 'deny');
+  assert.match(long.reason, /too many leading folders/);
 });

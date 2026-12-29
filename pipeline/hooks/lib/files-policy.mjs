@@ -36,6 +36,7 @@ const MAX_ALIAS_LOOKUPS = 20_000; // (#111: distinct words x directories the lin
 const MAX_REVIEW_FILE_IDS = 2000; // (#111: files of the review folder and its rounds whose inodes are collected, so a hard link to a protected one is known; past it collection STOPS silently, so a hard link to a file beyond the cap is not seen: a documented residual, not a fail-closed. Which files fall past it depends on listing order. Depth: the protected names directly in .review, and a round folder's entries two levels down)
 const MAX_ALIAS_TEXT = MAX_SCRIPT_BYTES; // (#111: a longer text is not scanned for review-folder links word by word: with a review folder it is refused; cp #691: no shorter than the largest program the guard reads, it was 200,000)
 const MAX_LINE_CHARS = 200_000; // a longer command line is not parsed (the hook has a 15 s budget)
+const MAX_RSYNC_FOLDERS = 1000; // (#1946: the leading folders of all -R sources of one rsync command that a backup reading builds; their text grows with the square of a path's length)
 // What an unparsed or truncated line is judged by: any word that names a protected file, a switch or an installer.
 const SENSITIVE_WORDS = /\.claude|\.codex(?:\/*(?![\w.\-\/])|\W+sessions)|PIPELINE_ADMIN|disableAllHooks|CLAUDECODE|install\.|\bprotect\b|\.review\W+(?:state|round-|final-gate|substitute-attempts|prod-before|published-baseline|[\w.-]*smoke)/i;
 
@@ -4681,16 +4682,29 @@ const rsyncWritten = (words, ctx, c) => unique([true, false].flatMap((split) => 
 const rsyncBackups = (words, ctx, c) => unique([true, false].flatMap((split) => rsyncOperands(words, ctx, c, split).backups.names));
 // (#1887) with -b / --backup / --backup-dir rsync renames a file it replaces to DEST + suffix (DEST/basename(SRC) when DEST is a folder), or moves it below DIR under its relative path; a relative DIR is below the
 // destination folder, which is DEST or the folder a file DEST is in. The suffix defaults to `~`, to none with a DIR; rsync refuses one with a `/` and reads no SIMPLE_BACKUP_SUFFIX. `dirs`: the DIR readings.
+// (#1946) with -R surely in force the relative path is the source's own (after a `/./`), never its basename: that reading is dropped only for a RSYNC_PLAIN_PATH source (literal, local, no `..`) with no contents source beside it; in doubt both stand
 const RSYNC_FOLDER = /(?:^|\/)\.{1,2}\/*$|\/$|^~$/; // (a word that can only be a folder, or a source copied as its contents)
-function rsyncBackupNames({ pos, expanded, maybe, relative }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
+const RSYNC_PLAIN_PATH = /^(?![~=])(?!.*(?:^|\/)\.\.(?:\/|$))[\w./=@,+%-]*$/;
+function rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
   const sufs = unique([suffix, ...(anySuffix ? ['*'] : [])].map((s) => (RUN_TIME.test(s) ? '*' : s))).filter((s) => !s.includes('/') && (s !== '' || dir !== undefined));
   const names = [];
   const dirs = [];
+  if (relative) { // (#1946: counted over every source before any leading folder is built; a path past PATH_MAX is not split at all)
+    const folders = expanded.slice(0, -1).reduce((n, s) => n + (s.length > MAX_DIR_WORD ? Infinity : toPosix(s).split('/').length - 1), 0);
+    if (folders > MAX_RSYNC_FOLDERS) throw new GuardLimit(`an rsync -R backup has too many leading folders to check (more than ${MAX_RSYNC_FOLDERS} in all, or a source path over ${MAX_DIR_WORD} characters), so it cannot be verified. Run it in smaller pieces, with shorter paths.`);
+  }
   for (let at = pos.length - 1; at >= 1; at--) {
     const d = trimSlashes(pos[at]);
     const sources = expanded.slice(0, at).map((s) => remoteSource(toPosix(s)));
-    const folder = RSYNC_FOLDER.test(pos[at]) || sources.some((src) => RSYNC_FOLDER.test(src)); // (not by the number of sources: a run-time word among them may be no operand at all)
-    const below = sources.flatMap((s) => [posix.basename(trimSlashes(s)), ...(relative ? [s.slice(s.indexOf('/./') < 0 ? 0 : s.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '')] : [])]).filter((b) => b && b !== '.' && b !== '..');
+    const contents = sources.some((src) => RSYNC_FOLDER.test(src));
+    const folder = RSYNC_FOLDER.test(pos[at]) || contents; // (not by the number of sources: a run-time word among them may be no operand at all)
+    const below = sources.flatMap((s, k) => {
+      const names = relativeSurely && !contents && RSYNC_PLAIN_PATH.test(expanded[k]) ? [] : [posix.basename(trimSlashes(s))]; // (a contents source puts its own names at the top of DIR: every basename stands)
+      if (!relative) return names;
+      const rel = s.slice(s.indexOf('/./') < 0 ? 0 : s.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '');
+      // (rsync also backs up a file it replaces with an implied folder, under that folder's path: every leading folder of the -R path)
+      return [...names, rel, ...[...rel.matchAll(/\//g)].map((m) => rel.slice(0, m.index)).filter((p) => !/(?:^|\/)\.{0,2}$/.test(p))];
+    }).filter((b) => b && b !== '.' && b !== '..');
     let olds;
     if (dir === undefined) olds = [...(folder ? [] : [d]), ...below.map((b) => `${d}/${b}`)];
     else {
@@ -4861,7 +4875,9 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   const readTo = unread < 0 ? Infinity : unread;
   const surely = dryAt < readTo;
   const preview = !dryOff && Math.min(dryAt, listedAt) < readTo;
-  const backups = (backup.asked || backup.both || (backup.mayAsk && backup.suffix !== undefined)) && !preview ?rsyncBackupNames({ pos, expanded, maybe, relative }, backup) : { names: [], dirs: [] };
+  // (#1946) -R is surely in force: nothing on the command can add or take away an option (--files-from names its own paths below the source)
+  const relativeSurely = relative && !shifted && !filesFrom && loose === Infinity && !c.fanWords && !mayHoldBraces(c.raw) && !words.some((w) => RUNTIME_PART.test(w)) && !ctx.shadowed?.has(c) && ctx.shell !== 'powershell';
+  const backups = (backup.asked || backup.both || (backup.mayAsk && backup.suffix !== undefined)) && !preview ?rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, backup) : { names: [], dirs: [] };
   // #1744: an empty word that is surely an option's value. An allow-list: every word before it is plain, or surely one literal or quoted word, so no shell can change which option takes it.
   // (#1799: an unquoted brace may still be expanded (`-{e}`), and xargs / parallel can fill a word with anything, `-e` included)
   const emptyValues = new Set();

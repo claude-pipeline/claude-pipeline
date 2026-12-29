@@ -911,6 +911,168 @@ test('followups create: a page failing mid-pagination is the existing exit 3 and
   assert.equal(w.item('R1-W1').followupIssue ?? null, null);
 });
 
+// ---- followups.collect (#1938): the issue of a set-aside finding on a chosen path is filed and closed at once ----
+
+const collectYml = (glob = 'src/a.js') => `${pipelineYml()}followups:\n  collect: ["${glob}"]\n`;
+const filed = (n) => ({ number: n, html_url: `https://github.com/acme/widgets/issues/${n}` });
+const collectGh = ({ listed = [], close = { stdoutJson: {} }, reads = [] } = {}) => [
+  ...GH, { match: '^api user', stdout: 'me\n' }, { match: ISSUES_URL, stdoutJson: listed },
+  { match: '^api -X POST repos/acme/widgets/issues ', stdoutJsonSeq: [filed(50), filed(51), filed(52), filed(53)] },
+  { match: '^api -X PATCH repos/acme/widgets/issues/', ...close },
+  ...reads,
+];
+const readIssue = (n, state, labels) => ({ match: `^api repos/acme/widgets/issues/${n}$`, stdoutJson: { html_url: filed(n).html_url, state, labels: labels.map((name) => ({ name })) } });
+const patches = (w) => w.fake.calls().filter((c) => c.argv.join(' ').startsWith('api -X PATCH repos/acme/widgets/issues/'))
+  .map((c) => [c.argv[3].split('/').at(-1), JSON.parse(c.stdin)]);
+const posted = (w) => posts(w).map((c) => JSON.parse(c.stdin));
+const CLOSE = { state: 'closed', state_reason: 'not_planned' };
+const PROMOTE = 'Promote this by relabelling `agent-suggestion` to `agent-build`.';
+// One finding per file (null: src/a.js), every one ruled FOLLOW-UP. `reasons`: per-id judge overrides.
+function collectWorld(t, files, { yml = collectYml(), reasons = {}, detail = () => undefined } = {}) {
+  const w = world(t, { yml, gh: collectGh() });
+  const found = files.map((file, i) => finding({ title: `Idea ${i + 1}`, file: file ?? 'src/a.js', line: i + 1, category: 'other', testable: false, ...(detail(i) ? { detail: detail(i) } : {}) }));
+  assertExit(w.codex(1, findingsOf([], [], found)), 0);
+  assertExit(w.judge(1, Object.fromEntries(files.map((_, i) => [`R1-W${i + 1}`, ['FOLLOW-UP', 'high', reasons[`R1-W${i + 1}`] ?? {}]]))), 0);
+  w.create = () => {
+    const r = w.cli(['followups', 'create', '--round', '1']);
+    assertExit(r, 0, r.stderr + r.stdout);
+    return r.json;
+  };
+  return w;
+}
+
+test('followups.collect: the matching finding\'s issue is labelled and closed, the other stays open; a rerun files and closes nothing', (t) => {
+  const w = collectWorld(t, ['src/a.js', 'src/b.js']);
+  const r = w.create();
+  assert.deepEqual(r.created, [{ id: 'R1-W1', number: 50, url: filed(50).html_url, collected: true }, { id: 'R1-W2', number: 51, url: filed(51).html_url }]);
+  assert.deepEqual(patches(w), [['50', CLOSE]]);
+  const [one, two] = posted(w);
+  assert.deepEqual([one.labels, two.labels], [['agent-suggestion', 'agent-collected'], ['agent-suggestion']]);
+  assert.match(one.body, /closed on purpose.*[Rr]eopen it if it really happens/);
+  assert.ok(!one.body.includes(PROMOTE));
+  assert.ok(two.body.endsWith(PROMOTE), two.body);
+  assert.equal(w.item('R1-W1').followupIssue, filed(50).html_url);
+  const again = w.create();
+  assert.deepEqual([again.created, again.skipped, 'reopened' in again], [[], ['R1-W1', 'R1-W2'], false]);
+  assert.deepEqual([posts(w).length, patches(w).length], [2, 1]);
+});
+
+// Failure caught: a PR that adds the setting to its own config has its own findings closed.
+test('followups.collect: a setting present only in the PR\'s own config closes nothing', (t) => {
+  const w = collectWorld(t, ['src/a.js'], { yml: pipelineYml() });
+  w.repo.write('.claude/pipeline.yml', collectYml());
+  w.repo.commit('turn collect on in this PR');
+  assert.deepEqual(w.create().created, [{ id: 'R1-W1', number: 50, url: filed(50).html_url }]);
+  assert.deepEqual([patches(w), posted(w)[0].labels], [[], ['agent-suggestion']]);
+});
+
+// Failure caught: an owner decision, an accepted fix left out or a case that really happened disappears from the open issues.
+test('followups.collect: an owner ruling or deferral, an accepted fix left out, a Real case, no file and a redacted file stay open', (t) => {
+  const owner = (over) => (i) => { i.final = { decision: 'FOLLOW-UP', by: 'owner', needsHuman: false, reason: 'later', ...over }; };
+  const cases = [
+    ['owner ruling', owner({ ownerQuote: 'follow up' })],
+    ['owner deferral', owner({ by: 'cache', ownerDeferral: { accepted: 'judge', ruledAt: 'x' } })],
+    ['deferred at the round limit', (i) => { i.roundCapDeferral = { reviewedHead: 'a'.repeat(40), fixHead: 'b'.repeat(40) }; }],
+    ['accepted, deferred unapplied', (i) => { i.final.postMax = { by: 'judge', rule: 'cap-low', ordinal: 2, max: 2 }; }],
+    ['accepted past the limit', (i) => { i.final.postMax = { by: 'judge', rule: 'post-max', ordinal: 4, max: 2 }; }],
+    ['judge real case', (i) => { i.final.reason = 'REAL CASE: gh pr view 7 was refused'; }],
+    ['arbiter real case', (i) => { i.arbiter = { ruling: 'FOLLOW-UP', reasoning: 'It got past. Real case: git -C . status' }; }],
+    ['kept judge reason', (i) => { i.judge.reason = 'real case: git status'; i.final.reason = 'later'; }],
+    ['no file', (i) => { delete i.file; }],
+    ['redacted file', (i) => { i.file = '(left out)'; }],
+    ['redacted file with a fingerprint', (i) => { i.file = '(left out #abcdefghijklmnop)'; }],
+    ['closed (control)', (i) => { i.final.reason = 'an unreal case: nobody typed it'; }],
+  ];
+  const w = collectWorld(t, cases.map(() => null), { yml: collectYml('**') });
+  const gh = collectGh();
+  gh.find((e) => e.match.includes('POST')).stdoutJsonSeq = cases.map((_, i) => filed(60 + i));
+  w.setGh(gh);
+  editState(w, (s) => { s.rounds[0].items.forEach((item, i) => cases[i][1](item)); });
+  const r = w.create();
+  assert.deepEqual(r.created.map((c) => [cases[Number(c.id.slice(4)) - 1][0], c.collected === true]), cases.map(([name]) => [name, name === 'closed (control)']));
+  assert.deepEqual(patches(w), [[String(59 + cases.length), CLOSE]]);
+});
+
+test('followups.collect: a failed close is a warning, the issue stays open and recorded, and a rerun does not close it', (t) => {
+  const w = collectWorld(t, ['src/a.js']);
+  w.setGh(collectGh({ close: { code: 1, stderr: 'HTTP 502' } }));
+  const r = w.create();
+  assert.deepEqual(r.created, [{ id: 'R1-W1', number: 50, url: filed(50).html_url }]);
+  assert.match(r.warnings.join('\n'), /R1-W1.*issues\/50/);
+  assert.equal(w.item('R1-W1').followupIssue, filed(50).html_url);
+  w.setGh(collectGh());
+  w.create();
+  assert.equal(patches(w).length, 1, 'the one failed attempt');
+});
+
+// Failure caught: an issue the owner reopened (the case happened) is closed again by a re-run or a resume on another machine.
+test('followups.collect: an issue found by its marker is never closed', (t) => {
+  const w = collectWorld(t, ['src/a.js']);
+  w.setGh(collectGh({ listed: [issue(50, `${FP_ISSUE(w)}\nbody`, { labels: [{ name: 'agent-collected' }] })] }));
+  const r = w.create();
+  assert.deepEqual([r.reused.map((x) => x.id), patches(w)], [['R1-W1'], []]);
+});
+
+test('followups.collect: an item that needs an open issue reopens the collected one it shares, not one closed by hand; in one run it is not closed at all', (t) => {
+  const real = (i) => { i.final.reason = 'Real case: git status was refused'; };
+  const w = collectWorld(t, ['src/a.js', 'src/a.js']);
+  editState(w, (s) => { s.rounds[0].items[1].final.needsHuman = true; });
+  w.create(); // R1-W2 is held: R1-W1 is filed and closed
+  editState(w, (s) => {
+    const [first, later] = s.rounds[0].items;
+    later.fingerprint = first.fingerprint;
+    later.final.needsHuman = false;
+    real(later);
+  });
+  w.setGh(collectGh({ reads: [readIssue(50, 'closed', ['agent-suggestion'])] }));
+  assert.equal('reopened' in w.create(), false, 'closed without the label');
+  w.setGh(collectGh({ reads: [{ match: '^api repos/acme/widgets/issues/50$', code: 1, stderr: 'HTTP 502' }] }));
+  assertExit(w.cli(['followups', 'create', '--round', '1']), 3);
+  assert.equal(patches(w).length, 1, 'only the first close so far');
+  w.setGh(collectGh({ reads: [{ match: '^api repos/acme/widgets/issues/50$', code: 1, stderr: 'gh: This issue was deleted (HTTP 410)' }] }));
+  assert.match(w.create().warnings.join('\n'), /R1-W2.*issues\/50/, 'a deleted issue is a warning, or every rerun would fail');
+  // Another repository's issue with the same number: this repository's #50 must not be touched.
+  const link = (url) => editState(w, (s) => { s.rounds[0].items[1].followupIssue = url; });
+  const deletes = () => w.fake.lines().filter((line) => line.startsWith('api -X DELETE '));
+  link('https://github.com/acme/other/issues/50');
+  w.setGh(collectGh({ reads: [readIssue(50, 'closed', ['agent-suggestion', 'agent-collected'])] }));
+  assert.deepEqual(['reopened' in w.create(), patches(w).length, deletes()], [false, 1, []], 'a link to another repository');
+  link(filed(50).html_url);
+  const unlabel = 'api -X DELETE repos/acme/widgets/issues/50/labels/agent-collected';
+  const reads = (removal) => [readIssue(50, 'closed', ['agent-suggestion', 'agent-collected', 'kept']), { match: `^${unlabel}$`, ...removal }];
+  w.setGh(collectGh({ reads: reads({ stdoutJson: [] }) }));
+  assert.deepEqual(w.create().reopened, [{ id: 'R1-W2', number: 50, url: filed(50).html_url }]);
+  // Only the state is sent and only the one label is removed: a label a maintainer changes meanwhile survives.
+  assert.deepEqual([patches(w)[1], deletes()], [['50', { state: 'open' }], [unlabel]]);
+  w.setGh(collectGh({ reads: reads({ code: 1, stderr: 'HTTP 502' }) }));
+  const stuck = w.create();
+  assert.deepEqual(stuck.reopened.map((x) => x.id), ['R1-W2']);
+  assert.match(stuck.warnings.join('\n'), /R1-W2.*issues\/50.*reopened.*still.*agent-collected/);
+
+  const same = collectWorld(t, ['src/a.js', 'src/a.js']);
+  editState(same, (s) => {
+    const [first, second] = s.rounds[0].items;
+    second.fingerprint = first.fingerprint;
+    real(second);
+  });
+  const r = same.create();
+  assert.deepEqual([r.created, r.skipped, patches(same)], [[{ id: 'R1-W1', number: 50, url: filed(50).html_url }], ['R1-W2'], []]);
+  assert.deepEqual(posted(same)[0].labels, ['agent-suggestion']);
+});
+
+// #1956. Failure caught: one finding the outbound scan refuses takes the text of the other findings with it.
+test('followups.collect: the outbound scan refuses one of three findings: only that one is a stand-in, the other two keep their text', (t) => {
+  const w = collectWorld(t, ['src/a.js', 'src/a.js', 'src/a.js'], { detail: (i) => (i === 1 ? `seen ${PLANTED}` : `detail number ${i + 1}`) });
+  writeScanConfig(w.fake.scanHome, { [w.slug]: { command: makeScanner(join(w.scratch, 'scan'), 'scan').command } });
+  const r = w.create();
+  assert.deepEqual(r.created.map((c) => [c.findingsOmitted === true, c.collected]), [[false, true], [true, true], [false, true]]);
+  const bodies = posted(w).map((p) => p.body);
+  assert.ok(bodies[0].includes('detail number 1') && bodies[2].includes('detail number 3'));
+  assert.ok(!bodies[1].includes(PLANTED) && bodies[1].includes('outbound scan refused'));
+  for (const body of bodies) assert.match(body, /closed on purpose/);
+  assert.equal(patches(w).length, 3);
+});
+
 // ---- model proofs travel in the state ---------------------------------------------------------------------
 
 test('summary reads model proofs from the state rounds, the files only as a fallback', (t) => {

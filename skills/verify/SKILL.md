@@ -6,8 +6,8 @@ when_to_use: After any edit to source, tests, SQL/migrations, config, or styles;
 
 # verify — prove the change works
 
-Done means **the quick check is green AND the new behaviour is covered by a new test**, with the
-evidence pasted. Anything less is "not done yet" — say so plainly. The quick check runs once, on the
+Done means **the quick check is green AND every test the test rules (section 3) call for exists and
+passes**, with the evidence pasted. Anything less is "not done yet" — say so plainly. The quick check runs once, on the
 changed area, before a push, not after every edit; CI is the full proof, so do not run the full suite
 locally unless the user asks for it.
 
@@ -59,7 +59,8 @@ no pipeline; I can't certify it end-to-end. Want me to run pipeline-setup?"
 - **Test rules** — the implementer's test rules decide which tests exist (each names the production failure it catches; extend an existing file first); verify asks for no more than those.
 - **Bug fix** — write the failing test first, run it, and keep the failing output. Then fix,
   and show the same test passing.
-- **New behaviour** — at least one new test that would fail without the change.
+- **New behaviour** — test at the seams the acceptance criteria name; no test when no concrete
+  failure can be named, and say so.
 - **Data** — synthetic seed data only. Never use real personal, client, health, biometric,
   financial, or payroll records, and never point verify at a non-local database.
 

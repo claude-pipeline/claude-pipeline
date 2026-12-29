@@ -110,6 +110,36 @@ test('mayRaiseFloor: only the installed copy at <home>/.claude/pipeline, or a ch
   assert.equal(may({ transcript: path.join(projects, 'missing.jsonl') }).ok, false, 'a transcript that does not exist');
 });
 
+test('mayRaiseFloor: a review that straddles an update may raise the floor (the link target at load, or now); a folder the link never pointed at may not', (t) => {
+  // Failure caught (#1950): an arbiter apply started on version A that finishes after an update moved the link to B did not raise the floor. Also (#1951): every sibling under pipeline-versions/ trusted.
+  const home = tmp(t);
+  const own = path.join(home, '.claude', 'projects', '-w', 'agent-a.jsonl');
+  fs.mkdirSync(path.dirname(own), { recursive: true });
+  fs.writeFileSync(own, '{}\n');
+  const versions = path.join(home, '.claude', 'pipeline-versions');
+  const a = installedCopy(path.join(versions, '2.0.0-aaaaaaaaaaaa'));
+  const b = installedCopy(path.join(versions, '2.0.1-bbbbbbbbbbbb'));
+  const c = path.join(versions, '2.0.0-aaaaaaaaaaaa-1'); // a full copy of A with its manifest, named as an install names its second folder
+  fs.cpSync(a, c, { recursive: true });
+  const link = path.join(home, '.claude', 'pipeline');
+  const point = (to) => {
+    fs.rmSync(link, { recursive: true, force: true });
+    fs.symlinkSync(to, link, process.platform === 'win32' ? 'junction' : 'dir');
+  };
+  const may = (root, atLoad) => mayRaiseFloor({ transcript: own, projectsDirGiven: false, env: NO_ENV, home, root, atLoad }).ok;
+
+  point(a);
+  assert.equal(may(a, a), true);
+  assert.equal(may(c, a), false, 'a sibling the link never pointed at');
+  point(b);
+  assert.equal(may(a, a), true, 'started on A, the link moved to B while it ran');
+  assert.equal(may(b, b), true, 'started on B');
+  assert.equal(may(c, a), false);
+  assert.equal(may(c, b), false);
+  assert.equal(may(a, b), false, 'started from folder A while the link already pointed at B');
+  assert.equal(may(a, null), false, 'no link could be read at load');
+});
+
 test('an installed copy ignores the floor-folder override and every test seam: its floor enforcement is proven here with an injected home', async (t) => {
   const home = tmp(t);
   const installed = installedCopy(path.join(home, '.claude', 'pipeline'));

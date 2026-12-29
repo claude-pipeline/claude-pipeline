@@ -1,6 +1,6 @@
 // Why (#261): the PostToolUse half of hooks/owner-go.mjs, kept here so a test can hand it a home and a recorder (the hook script itself always runs, takes the account's real home
 // and exits 0). One AskUserQuestion hook input -> the one line the agent is told, or null (nothing printed). Never throws.
-import { ROUND_FOLLOW_UP_VARIANTS, readAsk, recordClick } from './owner-go-click.mjs';
+import { ROUND_FOLLOW_UP_VARIANTS, readAsk, recordClick, shortBlockUnshown } from './owner-go-click.mjs';
 import { replyBeforeToolUse } from './owner-go.mjs';
 import { PROGRESS_NOTE_BLOCK_MAX_ROWS, renderedRows } from './live-db-guard.mjs';
 
@@ -9,10 +9,15 @@ const HEAD = '[claude-pipeline owner-go]';
 // #741 (B1b): a live-database click is claimed only when the reply right before its dialog ends with the block (live-db-guard.mjs). The guard says why it refuses only when Claude calls the Supabase write; this says it
 // at the click, so the agent presents again at once instead of failing at the write. Only the reply rules that need no block rebuild are checked here (no text, a hidden turn, another turn's block; a progress note only is accepted when the dialog's question is short enough, see below);
 // silent when the dialog's tool_use entry is not in the transcript yet (no false refusal before the write lands) and for every click that is not a live-database one. null | the line.
-function liveDbDialogRefusal(input, result) {
-  if (result?.pending?.kind !== 'live-db' && result?.recorded?.kind !== 'live-db-go') return null;
+// (#1942) A question in the short form shows no SQL, so there the block IS rebuilt, by the recorder's own check (shortBlockUnshown): a recorded-at-once click was refused for it (`sql-not-shown`), a pending one will be.
+function liveDbDialogRefusal(input, result, home) {
+  if (result?.refused !== 'sql-not-shown' && result?.pending?.kind !== 'live-db' && result?.recorded?.kind !== 'live-db-go') return null;
+  const transcriptPath = String(input?.transcript_path ?? '');
   let shown;
-  try { shown = replyBeforeToolUse(String(input?.transcript_path ?? ''), input?.tool_use_id); } catch { return null; }
+  try {
+    shown = shortBlockUnshown({ question: String(input?.tool_input?.questions?.[0]?.question ?? ''), transcriptPath, toolUseId: input?.tool_use_id, home })
+      ?? replyBeforeToolUse(transcriptPath, input?.tool_use_id);
+  } catch { return null; }
   if (shown.reason === undefined || shown.missing === true) return null;
   // #983: a progress note instead of text is not a refusal: the guard accepts the click on the block the dialog's own question carries (live-db-guard.mjs), unless that block is over PROGRESS_NOTE_BLOCK_MAX_ROWS screen rows (#989):
   // then the guard will refuse it at the write, so it is said here, with the same recovery (the block as reply text). The question is title, blank line, block (the guard's own cut); the rows are counted, the block is not rebuilt.
@@ -132,7 +137,7 @@ export async function clickHookLine(input, { record = recordClick, check = dialo
   try {
     if (input?.hook_event_name !== 'PostToolUse' || input.tool_name !== 'AskUserQuestion') return null;
     const result = await record(input, { ...opts, hookCheck: check });
-    return liveDbDialogRefusal(input, result) ?? clickLine(result, { followUpVariant: refusedFollowUp(input, result, opts.home) });
+    return liveDbDialogRefusal(input, result, opts.home) ?? clickLine(result, { followUpVariant: refusedFollowUp(input, result, opts.home) });
   } catch {
     return null;
   }

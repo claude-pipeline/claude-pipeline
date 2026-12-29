@@ -151,6 +151,9 @@ export const DEFAULTS = deepFreeze({
     trip_wire_not_falling: 2,
   },
   agent_log: 'docs/agent-log.md',
+  // collect: globs. `followups create` closes the issue it files for a set-aside finding on a matching file at once (label agent-collected; reopen it if it really happens).
+  // Read from the TRUSTED default-branch config only, so a PR cannot change how its own findings are filed. Empty = off.
+  followups: { collect: [] },
 });
 
 // The two required statuses pipeline-guards.yml posts (templates/scripts/pipeline/ci-guards-run.mjs CONTEXTS).
@@ -234,6 +237,7 @@ const KEYS = {
   review_codex_budget: ['soft', 'hard'],
   review_substitute: ['mode', 'min_wait_minutes', 'max_packet_mb'],
   threat_model: ['name', 'paths', 'text'],
+  followups: ['collect'],
   smoke: ['path', 'status', 'contains', 'location_contains'],
 };
 
@@ -750,6 +754,19 @@ function checkRegressionOnly(globs, review, risk, errors) {
   });
 }
 
+function checkCollect(globs, errors) {
+  if (!Array.isArray(globs) || !globs.every(isStr)) return errors.push('followups.collect must be an array of non-empty glob strings');
+  globs.forEach((g, i) => {
+    const at = `followups.collect[${i}] (${JSON.stringify(g)})`;
+    if (normalizeGlob(g).startsWith('!')) return errors.push(`${at} is a \`!\` exclusion, which this list does not support: list only the paths that are collected`);
+    try {
+      globToRegExp(g);
+    } catch (err) {
+      errors.push(`${at} is not a usable glob (${err.message})`);
+    }
+  });
+}
+
 function checkSmokeChecks(checks, errors) {
   if (!Array.isArray(checks)) return errors.push('smoke_checks must be an array');
   checks.forEach((item, i) => {
@@ -892,6 +909,9 @@ export function validateConfig(obj) {
       checkPosInt(sub.max_packet_mb, 'review.substitute.max_packet_mb', errors);
     }
   }
+
+  const followups = section(config, 'followups', errors);
+  if (followups) checkCollect(followups.collect, errors);
 
   const risk = section(config, 'risk', errors);
   if (risk) {

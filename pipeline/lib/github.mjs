@@ -240,7 +240,7 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     removeIssueLabel: (issue, label) => { ok(['issue', 'edit', prNumber(issue), '--remove-label', label]); },
 
     // REST DELETE of one label of a PR (not `pr edit`): `P merge --owner-go` lifts the needs-human hold the owner's "merge" named with it
-    // (lib/hold.mjs). A label that is not on the PR answers 404 and throws, like any other failure.
+    // (lib/hold.mjs); `followups create` takes agent-collected off a reopened issue. A label that is not there answers 404 and throws, like any other failure.
     deleteLabel(n, name) {
       ok(['api', '-X', 'DELETE', `repos/${self.repo().slug}/issues/${prNumber(n)}/labels/${encodeURIComponent(name)}`]);
     },
@@ -310,6 +310,11 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     issueCreate({ title, body, labels = [] }) {
       const r = api('POST', `repos/${self.repo().slug}/issues`, { title, body, labels });
       return { number: r.number, url: r.html_url };
+    },
+
+    // One PATCH of an issue (`followups create` closes the issue it just filed under followups.collect, or reopens one).
+    issueUpdate(number, fields) {
+      api('PATCH', `repos/${self.repo().slug}/issues/${number}`, fields);
     },
 
     listLabels: () => getJson(['label', 'list', '--json', 'name,color,description', '--limit', '200']),

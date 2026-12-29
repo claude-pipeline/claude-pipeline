@@ -14,8 +14,9 @@
 // capture accepts those two keys by SHAPE only and never reads their values; it no longer refuses a PreToolUse `updatedInput.answers` that a person then confirms, which hookCheck (dialog hooks approved) and the HUMAN_DECISION stamp cover. Hooks that could still answer the dialog are the dialog-hook check's business (B5, hookCheck below, T2): this file takes it as an injected function.
 // What binds is the question TEXT: it is the typed path's closing block, so the answer goes through the SAME parsers the typed prompt does (approvalBinding, roundBinding, rulingBinding in
 // owner-go.mjs), and the ask file supplies only what a typed prompt cannot: one-time use, supersession, expiry, the dialog hash and the issue-time hook fingerprint.
-// (#1936) Claude Code cannot show a question over about 2,000 characters, so no ask is issued over ASK_TEXT_MAX (live-db excepted). A merge question too long with its Rulings block names the list in ONE
+// (#1936) Claude Code cannot show a question over about 2,000 characters, so no ask is issued over ASK_TEXT_MAX. A merge question too long with its Rulings block names the list in ONE
 // line instead; the block is then in the closing lines of the reply above the dialog, which admitClick checks, and the record binds the list's digest, header digits and count.
+// (#1942) A live-database question too long with its full block carries the block's short form (one line in place of the SQL); the reply right above the dialog then has to end with the full block, which admitClick checks.
 // Write order (#472). On 2.1.322 the answer's entry is in the transcript within 100-200 ms of the PostToolUse hook starting, so recordClick finds it by polling and records at once. On 2.1.323 it is written
 // only AFTER the PostToolUse hooks return, so every click fails `not-in-transcript` there. recordClick then keeps the click PENDING: it runs every check that needs no transcript and writes
 // `asks/<askId>.<clickId>.pending`, a pointer that admits nothing. settlePendingClicks (called by the readers in owner-go.mjs, never by the read-only paths) verifies it later, through the same clickEvidence /
@@ -31,7 +32,7 @@ import { isTranscriptFile } from '../../lib/paths.mjs';
 import {
   MAX_AGE_MS, SESSION_RE, accountHome, appendRecord, approvalBinding, grantIdOf, markCoveredGrant, ownerGoDir, presentedRequests, readGrantMarker, readRecords, readyLine, realDirChain, replyBeforeToolUse, repoKey, roundBinding, rulingBinding, rulingsIn, scanBackwards,
 } from './owner-go.mjs';
-import { LIVE_DB_KIND, SQL_NOT_SHOWN, parseGo, verifyBlock } from './live-db-go.mjs';
+import { LIVE_DB_KIND, SQL_NOT_SHOWN, isShortBlock, parseGo, shortFormMatches, shortenBlock, verifyBlock, verifyQuestionBlock } from './live-db-go.mjs';
 import { readRepoMoves, sameRepo } from './repo-moves.mjs';
 
 // The Claude Code builds whose click transcripts were recorded and checked. Each build needs its fixture set under test/fixtures/click/<build>/, recorded by scripts/click-spike.mjs (the tests
@@ -76,7 +77,7 @@ export function canonicalDialog(q) {
 export const dialogSha256 = (q) => { const c = canonicalDialog(q); return c === null ? null : sha256(JSON.stringify(c)); };
 
 // #1936: the longest question, option label or description an ask may carry. Claude Code 2.1.332 shows only the first 2000 characters of a question and 2.1.357 rejects any question, label or description over
-// about 2000, so the owner got no button. live-db is exempt: its question must hold the SQL.
+// about 2000, so the owner got no button.
 export const ASK_TEXT_MAX = 1900;
 const questionText = (title, askId, block) => `${title} (${askId})\n\n${block}`;
 // The length of the question issueAsk would write for these parts (every ask id has the same length).
@@ -318,21 +319,26 @@ export function rulingAsk({ repo, pr, ids, line, variant = RULING_VARIANT_LEGACY
 }
 // live-db (#262): the owner's go for ONE live Supabase change, the click twin of the typed `go migration <name>` / `go data <sha12>`. `block` is the block `live-db present` printed (verifyBlock rebuilds it
 // byte for byte); `label` / `ref` name the project as that block's first line does; `pr` is the migration's PR (a data fix has none: prs is []). The first option is the go, the second declines.
-export function liveDbAsk({ repo, pr = null, block, op, arg, label, ref }) {
+// (#1942) A question the full block would not fit in carries its short form. `asShown` (installedParts): `block` is what a question already holds, never shortened here (an ask issued before the short form holds a full block of any length).
+export function liveDbAsk({ repo, pr = null, block, op, arg, label, ref, asShown = false }) {
   const migration = op === 'migration';
   if (!migration && op !== 'data') return null;
   if (migration && !Number.isInteger(pr)) return null;
   const where = `${label} (${ref})`;
   const yes = migration ? `Yes, apply ${arg}` : `Yes, run ${arg}`;
   const go = `go ${op} ${arg}`;
+  const title = migration ? `Apply migration ${arg} (#${pr}) to ${where}?` : `Run data SQL ${arg} on ${where}?`;
+  const asked = asShown || questionLength({ title, block }) <= ASK_TEXT_MAX ? block : shortenBlock(block) ?? block;
   // (#1190) a migration over the display limit is shown as a summary block (no SQL; the line after the statements is the link): the Yes option says it applies the linked file. Read from the block text, so installedParts
   // rebuilds the same dialog; the full layout keeps its text, so a dialog already issued still matches.
-  const linked = migration && String(block).split('\n')[3]?.startsWith(SQL_NOT_SHOWN) === true;
+  const linked = migration && String(asked).split('\n')[3]?.startsWith(SQL_NOT_SHOWN) === true;
   return {
-    kind: 'live-db', repo, prs: migration ? [pr] : [], header: 'Live DB', title: migration ? `Apply migration ${arg} (#${pr}) to ${where}?` : `Run data SQL ${arg} on ${where}?`, block,
+    kind: 'live-db', repo, prs: migration ? [pr] : [], header: 'Live DB', title, block: asked,
     options: [
       { label: yes, description: linked
         ? `Apply exactly the file linked above (its hash is in the block) to ${where} for #${pr}, the same as typing "${go}". One go, used once.`
+        : isShortBlock(asked)
+        ? `Apply exactly the SQL shown in the reply above (its hash is in the block) to ${where}${migration ? ` for #${pr}` : ''}, the same as typing "${go}". One go, used once.`
         : `Apply exactly the SQL shown above to ${where}${migration ? ` for #${pr}` : ''}, the same as typing "${go}". One go, used once.` },
       { label: 'Not yet', description: 'Do not apply now. Nothing is recorded; I will ask again when it is ready.' },
     ],
@@ -417,10 +423,10 @@ function installedParts(ask, home) {
     const dat = mig ? null : /^Run data SQL ([0-9a-f]{12}) on (.+) \(([a-z0-9]{20})\)\?$/.exec(title);
     const [op, arg, pr, label, ref] = mig ? ['migration', mig[1], Number(mig[2]), mig[3], mig[4]] : dat ? ['data', dat[1], null, dat[2], dat[3]] : [];
     if (op === undefined) return null;
-    const v = verifyBlock(block, { home });
+    const v = verifyQuestionBlock(block, { home });
     const f = v.fields;
-    if (!v.ok || v.leading !== 0 || f.op !== op || f.label !== label || f.ref !== ref || (op === 'migration' ? f.name : f.sqlSha256.slice(0, 12)) !== arg || repoKey(f.repo) !== ask.repo) return null;
-    return liveDbAsk({ repo: ask.repo, pr, block, op, arg, label, ref });
+    if (!v.ok || f.op !== op || f.label !== label || f.ref !== ref || (op === 'migration' ? f.name : f.sqlSha256.slice(0, 12)) !== arg || repoKey(f.repo) !== ask.repo) return null;
+    return liveDbAsk({ repo: ask.repo, pr, block, op, arg, label, ref, asShown: true });
   }
   const ready = /^🔀 Ready to merge (#\d{1,6}(?:, #\d{1,6}){1,3}) — say "merge"$/.exec(block.split('\n').at(-1));
   if (ready === null) return null;
@@ -554,10 +560,8 @@ export function issueAsk({ kind, repo, prs, header, title, block, options, actio
     const dialog = canonicalDialog({ question: questionText(title, askId, block), header: header ?? 'Merge', multiSelect, options });
     if (dialog === null) return { error: 'invalid-dialog' };
     // #1936: the last line of defence (the commands fit their questions first). Readers check no length: an ask issued before the limit still verifies.
-    if (kind !== 'live-db') {
-      const longest = Math.max(dialog.question.length, ...dialog.options.flatMap((o) => [o.label.length, o.description.length]));
-      if (longest > ASK_TEXT_MAX) return { error: `question-too-long: ${longest} characters, over the ${ASK_TEXT_MAX} a question, label or description may have` };
-    }
+    const longest = Math.max(dialog.question.length, ...dialog.options.flatMap((o) => [o.label.length, o.description.length]));
+    if (longest > ASK_TEXT_MAX) return { error: `question-too-long: ${longest} characters, over the ${ASK_TEXT_MAX} a question, label or description may have` };
     const ask = { v: variant === undefined ? 1 : 2, askId, kind, ...(variant === undefined ? {} : { variant }), ...(head === undefined ? {} : { head }), ...(prHead === undefined ? {} : { prHead }), ...(headClean === undefined ? {} : { headClean }), repo: key, prs: [...prs], dialog, dialogSha256: dialogSha256(dialog), actions, issuedAt: new Date(now()).toISOString(), hookLayersSha256 };
     // every approving answer must bind exactly this repository and these PRs, or the ask is useless (a typo in the block, a closing line of another PR)
     for (const label of labels) {
@@ -661,11 +665,11 @@ function bindAnswer(ask, text, question, home = accountHome()) {
     return { body: { kind: 'extra-round', repo: b.repo, pr: b.pr, k: b.k, head: b.head } };
   }
   if (ask.kind === 'live-db') {
-    // the typed go, bound by the SAME rebuild the typed recorder runs (verifyBlock) on the block in the question
+    // the typed go, bound by the SAME rebuild the typed recorder runs (verifyBlock) on the block in the question, or on its short form (#1942)
     const go = parseGo(text);
     const cut = question.indexOf('\n\n');
-    const v = go !== null && cut >= 0 ? verifyBlock(question.slice(cut + 2), { home }) : null;
-    if (!v?.ok || v.leading !== 0) return { error: 'nothing-bound' }; // (R1-B2: the question's body IS the block, no prose or other SQL before it)
+    const v = go !== null && cut >= 0 ? verifyQuestionBlock(question.slice(cut + 2), { home }) : null;
+    if (!v?.ok) return { error: 'nothing-bound' }; // (R1-B2: the question's body IS the block, no prose or other SQL before it)
     const f = v.fields;
     if (go.op !== f.op || go.arg !== (f.op === 'migration' ? f.name : f.sqlSha256.slice(0, 12))) return { error: 'nothing-bound' };
     if (repoKey(f.repo) !== ask.repo) return { error: 'other-pr-or-repo' };
@@ -691,6 +695,18 @@ function rulingsNotShown({ requests, question, transcriptPath, toolUseId }) {
   if (shown.text === undefined || lastLine(shown.text) !== lastLine(question)) return true;
   const [last, ...more] = presentedRequests(shown.text).requests;
   return !(last !== undefined && more.length === 0 && ['pr', 'head', 'items', 'repo', 'areas', 'hold', 'holdBlock', 'rulingsHead'].every((k) => last[k] === short[k]) && last.rulings?.startsWith(short.rulingsList));
+}
+
+// #1942: a question in the short form shows no SQL, so a click that approves counts only when the reply right before the dialog ended with the full block that short form stands for (no recorded reply text refuses,
+// also with a progress note only, #983). -> null (a full block in the question, or shown) | { reason, missing } (`missing`: the dialog's call is not in the transcript yet). Like rulingsNotShown, not part of clickProvenance.
+export function shortBlockUnshown({ question, transcriptPath, toolUseId, home = accountHome() }) {
+  const body = question.slice(question.indexOf('\n\n') + 2);
+  if (!isShortBlock(body)) return null;
+  const shown = replyBeforeToolUse(transcriptPath, toolUseId);
+  const v = shown.text === undefined ? null : verifyBlock(shown.text, { home });
+  if (v?.ok && v.inexactSql === null && shortFormMatches(body, v.fields)) return null;
+  const why = shown.reason ?? v.reason ?? v.inexactSql ?? 'the reply ends with another block than the one the question stands for';
+  return { reason: `the dialog's question does not show the SQL, so the reply right before it has to end with the full block: ${why}`, missing: shown.missing === true };
 }
 
 // The record a click writes: the typed record's shape, `ts` = the answer's own time (C3), `via: 'ask'` and the click's identity.
@@ -872,6 +888,7 @@ function admitClick({ ask, ev, session, toolUseId, transcriptPath, cwd, hc, home
   const bound = bindAnswer(ask, mapped.text, ev.question, home);
   if (bound.error) return { refused: bound.error }; // (nothing consumed: the owner can answer the same dialog again, or type)
   if (rulingsNotShown({ requests: bound.body.requests, question: ev.question, transcriptPath, toolUseId })) return { refused: 'rulings-not-shown' };
+  if (ask.kind === 'live-db' && shortBlockUnshown({ question: ev.question, transcriptPath, toolUseId, home }) !== null) return { refused: 'sql-not-shown' };
   const made = write(askFile(askId, 'spent', home), marker, home);
   if (made === 'exists') return lost();
   if (made !== 'ok') return { refused: 'write-failed', retry: true };
