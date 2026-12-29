@@ -225,29 +225,27 @@ function publishedAtLocalGrants(published, local) {
 }
 
 // True when this copy equals what the PR holds apart from owner grant metadata (ownerGrant, admission) and trailing local-only rounds: every published round is here with the
-// same content (items, the round-level arbiter / modelProof, everything the content hash covers) once the grant metadata is taken from the PR's round, and every extra local
-// round comes after the newest published one. Only then has this copy "seen everything the PR holds", so its publication baseline may follow the PR (a stale copy that lacks
+// same content (items, the round-level arbiter / modelProof, everything the content hash covers) once the grant metadata is taken from the PR's round. This copy's rounds START with
+// exactly the published rounds in the PR's order, and its local-only rounds come only after all of them (an owner grant is verified against the counted ordinal). Only then has this copy "seen everything the PR holds", so its publication baseline may follow the PR (a stale copy that lacks
 // a published item decision or round-level proof must keep its old baseline, or its next publication would erase it).
-// A PLAIN stand-in on either side is a text nobody here knows: never equal. And this copy holds the published rounds in the PR's ORDER: an owner grant is verified against the counted ordinal.
+// A PLAIN stand-in on either side is a text nobody here knows: never equal.
 const holdsUnknownText = (v) => holdsStandIn(v, (s) => s === STAND_IN);
 function equalsPublishedApartFromGrants(local, published) {
-  const theirs = new Map((published.rounds ?? []).map((p) => [p.n, p]));
-  const newest = Math.max(0, ...theirs.keys());
+  const theirs = published.rounds ?? [];
+  const mine = local.rounds ?? [];
+  const numbers = new Set(theirs.map((p) => p.n));
+  if (theirs.some((p, i) => mine[i]?.n !== p.n) || mine.slice(theirs.length).some((r) => numbers.has(r.n))) return false;
   const kept = [];
   const held = [];
-  for (const r of local.rounds ?? []) {
-    const p = theirs.get(r.n);
-    if (p === undefined) {
-      if (r.n < newest) return false; // a gap in the PR's history, not a trailing round
-      continue;
-    }
+  for (const [i, p] of theirs.entries()) {
+    const r = mine[i];
     if (holdsUnknownText(r) || holdsUnknownText(p)) return false;
     const [mine, q] = comparableRounds(r, p);
     const { ownerGrant: _g, admission: _a, ...bare } = mine;
     kept.push({ ...bare, ...(q.ownerGrant === undefined ? {} : { ownerGrant: q.ownerGrant }), ...(q.admission === undefined ? {} : { admission: q.admission }) });
     held.push(q);
   }
-  return canonicalJson(held.map((q) => q.n)) === canonicalJson((published.rounds ?? []).map((q) => q.n)) && canonicalJson(kept) === canonicalJson(held) && sameAdmissions(published, local); // (which rule let a round start is grant metadata only where a grant is held)
+  return canonicalJson(kept) === canonicalJson(held) && sameAdmissions(published, local); // (which rule let a round start is grant metadata only where a grant is held)
 }
 
 // The repository identity the owner's recorded approval is checked against: the gh slug (what past-round-grant and the gates use), read from the client that already

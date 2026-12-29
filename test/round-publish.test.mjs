@@ -838,6 +838,25 @@ test('state show: rounds held in another order than the PR\'s do not move the ba
   assert.deepEqual(published(w).rounds.map((r) => r.n), [1, 2]);
 });
 
+test('state show: a local round between published ones does not move the baseline; one after them does (#1459)', (t) => {
+  // Catches: local [1,3,2] accepted, so the next publication moves round 2 from counted ordinal 2 to 3, the one an owner grant was approved for.
+  const w = scannedWorld(t, { cleanTitles: true });
+  const round = (s, n) => ({ ...s.rounds[0], n, toHead: String(n).repeat(40), contentHashAtToHead: String(n).repeat(64), items: [] });
+  w.edit((s) => { s.rounds.push(round(s, 2)); });
+  publishes(w);
+  const [state] = snapshot(w);
+  const staleBaseline = JSON.stringify({ pr: 7, hash: 'd'.repeat(64) });
+  w.edit((s) => { s.rounds.splice(1, 0, round(s, 3)); });
+  writeFileSync(reviewFiles(w)[1], staleBaseline);
+  show(w);
+  refusedStale(w);
+  assert.deepEqual(published(w).rounds.map((r) => r.n), [1, 2]);
+  use(w, [state, staleBaseline]);
+  w.edit((s) => { s.rounds.push(round(s, 3)); });
+  show(w);
+  publishes(w);
+  assert.deepEqual(published(w).rounds.map((r) => r.n), [1, 2, 3]);
+});
 
 // The environment of a machine with no usable fingerprint key: the named file is not a key.
 const noKey = (w) => { const file = join(w.scratch, 'not-a-key'); writeFileSync(file, 'not a key'); return { PIPELINE_TEXT_KEY_FILE: file }; };
