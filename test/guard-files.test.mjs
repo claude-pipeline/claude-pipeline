@@ -4899,6 +4899,7 @@ test('#359 C: what sits next to each allowed form stays refused (failure caught:
     grep('{-Oless,abc}'),
     grep('$F'),
     grep('-e -- -Oless'),
+    grep('-e nomatch* -- -Oless'),
     "git -c core.pager=x grep abc -- '.claude/**'",
     "GIT_PAGER=x git grep abc -- '.claude/**'",
     "git grep abc -- '.claude/**' > .review/state.json",
