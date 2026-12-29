@@ -124,7 +124,7 @@ test('merge --ask: an allowlisted build issues the ask; another build or an unkn
   const other = newHome();
   const o = await askedAs(other, 'claude-code_2-1-330_agent');
   assert.equal(o.output.ask, null);
-  assert.equal(o.output.askSkipped, 'build 2.1.330 not allowlisted for clicks (verified builds: 2.1.322, 2.1.323, 2.1.332; the owner types instead)');
+  assert.equal(o.output.askSkipped, 'build 2.1.330 not allowlisted for clicks (verified builds: 2.1.322, 2.1.323, 2.1.332, 2.1.357; the owner types instead)');
   assert.deepEqual(asks(other), []);
   for (const agent of [undefined, 'something-else']) {
     const unknown = newHome();

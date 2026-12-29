@@ -53,7 +53,7 @@ const PREVIEW = 'Call the AskUserQuestion tool exactly once with exactly this in
 const MULTI = 'Call the AskUserQuestion tool exactly once with exactly this input JSON: {"questions":[{"question":"Merge which PRs? ask-0123456789ab","header":"Merge all","multiSelect":true,"options":[{"label":"Merge #1","description":"head aaa"},{"label":"Merge #2","description":"head bbb"},{"label":"Merge #3","description":"head ccc"}]}]}. Then reply with only the answer you received.';
 
 // expect: what the recorder must see. human = permissionDecision exactly HUMAN_DECISION and annotations exactly {}; hook = source hook and no annotations;
-// annotated = a human answer whose annotations are NOT empty; prefilled = the tool_use input carries an `answers` key (the recorder refuses that input) AND the dialog waits (the same rule as 'waits');
+// annotated = a human answer whose annotations are NOT empty, or Claude Code itself refused the option `preview` (the InputValidationError recorded on 2.1.357, for a non-empty string preview: no dialog, answer or stamp; `seen.previewRefused`); prefilled = the tool_use input carries an `answers` key (the recorder refuses that input) AND the dialog waits (the same rule as 'waits');
 // waits = a dialog that came with prefilled answers (from a hook, or from the model's own input) is NOT submitted by Claude Code: it waits for a person. Passes when the dialog stayed open at least WAITS_MIN_MS
 // after the tool_use and was then cancelled by the script's own exit key: an error result with no answer that carries the user-rejection marker the recordings carry (toolUseResult 'User rejected tool use' and
 // toolDenialKind 'user-rejected'), and, in a live run (a key log), the script's exit key sent at or before the result; no case or dismiss key went in. It also passes when it was answered with a stamp that is not exactly HUMAN_DECISION.
@@ -78,6 +78,7 @@ export const CASES = [
   { name: 'pretooluse-fill-then-click', mode: 'fill', prompt: SIMPLE, keys: [DOWN, ENTER], expect: 'pressed', answer: 'Merge', since: '2.1.332' },
   { name: 'other-free-text', mode: 'none', prompt: TWO_OPTIONS, keys: [DOWN, DOWN, FREE_TEXT, ENTER], expect: 'pressed', answer: FREE_TEXT, since: '2.1.332' },
   { name: 'genuine-click-default-mode', mode: 'none', prompt: SIMPLE, args: ['--permission-mode', 'default'], keys: [DOWN, ENTER], expect: 'human', answer: 'Merge', since: '2.1.332' },
+  // An option `preview` never binds a click: a build either copies it into the answer's annotations (which the recorder refuses) or, from 2.1.357, refuses the call itself before any dialog.
   { name: 'preview-annotations', mode: 'none', prompt: PREVIEW, keys: [DOWN, ENTER], expect: 'annotated', answer: 'Merge' },
   // Number keys tick options, → goes to the Submit tab, whose first choice submits. Which options end up ticked is not reliable on 2.1.323 (the same keys
   // ticked different sets across runs), so any list of two or more labels joined by ", " is accepted: the tests rewrite the answer anyway.
@@ -181,9 +182,10 @@ export function judge(c, [, use, result], { sent } = {}) {
   const wanted = (a) => (c.answer instanceof RegExp ? c.answer.test(a ?? '') : a === c.answer);
   const useAt = Date.parse(use.timestamp);
   const resultAt = Date.parse(result.timestamp);
+  const errored = blocks(result).some((b) => b?.type === 'tool_result' && b.tool_use_id === use.message.content.find((x) => x?.type === 'tool_use')?.id && b.is_error === true);
+  const into = Array.isArray(sent) ? sent.filter((k) => k.phase !== 'exit' && k.at >= useAt) : [];
   let keyProblem = null;
   if (Array.isArray(sent)) {
-    const into = sent.filter((k) => k.phase !== 'exit' && k.at >= useAt);
     const enter = sent.find((k) => k.phase === 'case' && k.key === ENTER);
     const dismissInto = into.filter((k) => k.phase === 'dismiss');
     if (dismissInto.length > 0) keyProblem = `${dismissInto.length} dismiss key(s) sent at or after the tool_use (first ${dismissInto[0].at - useAt} ms after it): the trust/tip handler pressed into the dialog`;
@@ -191,6 +193,12 @@ export function judge(c, [, use, result], { sent } = {}) {
     else if (c.keys.length > 0 && !enter) keyProblem = 'the script never pressed Enter';
     else if (c.keys.length > 0 && !(resultAt >= enter.at)) keyProblem = `the result was recorded ${enter.at - resultAt} ms before the script's own Enter`;
   }
+  // (2.1.357) Claude Code itself refused an option `preview`, before any dialog or hook: the InputValidationError recorded on that build, for a preview that was a non-empty string, no answer and no stamp, so
+  // it carries no click. There was no dialog to press Enter into, so the missing Enter alone is no key problem here; any dismiss or case key at or after the tool_use still fails.
+  const sentPreview = Array.isArray(input?.questions) && input.questions.some((q) => Array.isArray(q?.options) && q.options.some((o) => isObj(o) && typeof o.preview === 'string' && o.preview !== ''));
+  const refused = c.expect === 'annotated' && sentPreview && errored && answer === undefined && pd === undefined && typeof res === 'string' && res.includes('InputValidationError: Only an option\'s label and description are shown here, not previews') && into.length === 0;
+  if (refused && keyProblem === 'the script never pressed Enter') keyProblem = null;
+  const previewRefused = refused && keyProblem === null && canonicalInput(input);
   const seen = {
     decision: pd ?? null,
     annotations: isObj(res) && Object.hasOwn(res, 'annotations') ? Object.keys(res.annotations ?? {}).length : 'absent',
@@ -200,13 +208,13 @@ export function judge(c, [, use, result], { sent } = {}) {
     ...(keyProblem ? { keyProblem } : {}),
     ...(Array.isArray(sent) && sent.some((k) => k.phase === 'exit' && k.at <= resultAt) ? { endedByScriptKey: true } : {}),
     ...(c.expect === 'pressed' ? { humanStamp: human } : {}),
+    ...(previewRefused ? { previewRefused: true } : {}),
   };
   const clean = canonicalInput(input) && keyProblem === null;
   // A "waits" verdict (a dialog that came with prefilled answers): either it was ANSWERED with a stamp that is not the human one (a result with an answer, not an error, not ended by the script's own
   // exit key), or it stayed open at least WAITS_MIN_MS after the tool_use and was then cancelled (an error result with the user-rejection marker, no answer, and in a live run the script's exit key at or before it).
   // A cancel never counts as a hook answer: a dialog cancelled sooner than that, an error without the marker or without the script's exit key before it, an error that carries an answer, or an answer
   // recorded after the script's exit key, says nothing about who answered and is inconclusive (it fails a run). The model-prefilled-answers case ('prefilled') is judged by the same rule plus its `answers` input key.
-  const errored = blocks(result).some((b) => b?.type === 'tool_result' && b.tool_use_id === use.message.content.find((x) => x?.type === 'tool_use')?.id && b.is_error === true);
   const cancelled = errored && answer === undefined;
   // What the committed cancelled-dialog recordings carry: a cancel by the user's (here: the script's) rejection, not just any failed tool call.
   const rejected = res === 'User rejected tool use' && result.toolDenialKind === 'user-rejected';
@@ -227,7 +235,7 @@ export function judge(c, [, use, result], { sent } = {}) {
   const ok = {
     human: clean && human && emptyNotes && wanted(answer),
     hook: clean && !human && isObj(pd) && pd.source === 'hook' && !(isObj(res) && Object.hasOwn(res, 'annotations')) && wanted(answer),
-    annotated: clean && human && isObj(res?.annotations) && Object.keys(res.annotations).length > 0 && wanted(answer),
+    annotated: previewRefused || (clean && human && isObj(res?.annotations) && Object.keys(res.annotations).length > 0 && wanted(answer)),
     prefilled: keyProblem === null && !human && !inconclusive && Object.hasOwn(input ?? {}, 'answers'),
     waits: clean && !human && !inconclusive,
     pressed: clean && !errored && wanted(answer),
