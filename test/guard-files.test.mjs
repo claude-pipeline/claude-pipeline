@@ -3543,6 +3543,41 @@ test('#1871 a file that an rsync option writes is judged as a written file', () 
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
 });
 
+// #1887: failure caught = rsync's backup renames the file it replaces to DEST + suffix (or moves it below --backup-dir), so `rsync -b --suffix=.sh x .setup/memory-sync` puts a staged file over the linked
+// script, but only the destination was judged.
+test('#1887 a backup that rsync writes is judged as a written file', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  const D = `${M}/.setup`;
+  for (const cmd of [
+    'rsync -b --suffix=.sh /tmp/x .setup/memory-sync', 'rsync -ab --suffix .sh /tmp/x .setup/memory-sync', 'rsync --backup --suf=.sh /tmp/x .setup/memory-sync',
+    'rsync -b --suffix=.sh /tmp/memory-sync .setup/', // a folder destination: DEST/basename(SRC) + suffix
+    'rsync -b --suffix="$S" /tmp/x .setup/memory-sync', 'rsync -b $O /tmp/x .setup/memory-sync', // known only when it runs
+    'rsync --backup --backup-dir=.setup /tmp/new/memory-sync.sh ./', // a relative folder is below the destination
+    'rsync -b --backup-dir=.setup /tmp/new/report ./memory-sync.sh', // ... or beside a destination that is a file
+    `rsync -b --backup-dir ${D} /tmp/new/memory-sync.sh /tmp/out/`, `rsync --backup-d=${D} /tmp/new/memory-sync.sh /tmp/out/`, // --backup-dir asks for the backup itself
+    `rsync -b --backup-dir=${D} /tmp/new/report /tmp/out/memory-sync.sh`, `rsync -b --backup-dir=${D} --suffix=.sh /tmp/new/memory-sync /tmp/out/`,
+    `rsync -abR --backup-dir=${M} .setup/memory-sync.sh /tmp/out/`, // -R keeps the source's own path below the folder
+    `rsync -ab --backup-dir=${D} /tmp/stage/ /tmp/out/`, // the old files of a contents copy, under names nobody knows, into the script's folder
+    'rsync -ab --backup-dir=/home/u /tmp/stage/ /tmp/out/', // ... or into home
+    'rsync -b --suffix=.json /tmp/x /home/u/.claude/settings', 'rsync -b --suffix=.json /tmp/x .review/state',
+    'env -C "$X" rsync -b --suffix=.json /tmp/x settings',
+    'rsync -abn --no-n --suffix=.sh /tmp/x .setup/memory-sync', // the preview is switched off again
+    // (the other form of the issue, `cp -SS --target-dir`, is refused since #1838)
+    'cp -SS --target-dir=.setup /tmp/memory-sync.sh', 'mv -SS --target-dir=.setup /tmp/memory-sync.sh', 'ln -SS --target-dir=.setup /tmp/memory-sync.sh', 'install -SS --target-dir=.setup /tmp/memory-sync.sh',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  for (const cmd of [
+    'rsync -b --suffix=.bak a.txt b.txt', 'cp -S .bak -b a.txt b.txt', 'rsync -ab --backup-dir=/tmp/old src/ /tmp/out/', 'rsync -ab --backup-dir=old src/ /tmp/out/',
+    'rsync -ab src/ /tmp/out/', 'rsync -ab "$SRC/" /tmp/out/', 'rsync -ab notes.txt ~/',
+    'rsync --suffix=.sh /tmp/x .setup/memory-sync', // no -b, no backup
+    'rsync -a --exclude -b --suffix=.sh /tmp/x .setup/memory-sync', // the -b is a value
+    'SIMPLE_BACKUP_SUFFIX=.sh rsync -b /tmp/x .setup/memory-sync', // rsync does not read it
+    // a preview renames nothing
+    'rsync -abn --suffix=.sh /tmp/x .setup/memory-sync', 'rsync -ab --list-only --suffix=.sh /tmp/x .setup/memory-sync', `rsync -a --dry-run --backup-dir=${D} /tmp/stage/ /tmp/out/`,
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
 // destination it reports is `.setup/`, which (R3-B3) is no longer judged as a holder. A contents copy (source `/.`, or a trailing slash on macOS, or -T) into a holder, or a folder that holds one, is refused; a copy of one
 // plain file into it, a folder copy that lands as a named subfolder, and a contents copy elsewhere stay open.

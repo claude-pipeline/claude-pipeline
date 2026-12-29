@@ -913,7 +913,8 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       const name = c.argv.length > 0 ? baseOf(c.argv[0]) : '';
       const writer = name !== '' && !NOT_WRITERS.has(name) && !isReadOnly(c, ctx);
       // (R1-B1 of #1890) what rsync's --log-file / --write-batch / --only-write-batch write (a preview's log too): nobody knows that text, and the line's records hold only a loose write for it, which is not read below
-      const blind = new Set(name === 'rsync' ? rsyncWritten(io.wordsOf(c), ctx, c) : []);
+      // (#1887: nor what its backup moves to a new name)
+      const blind = new Set(name === 'rsync' ? [...rsyncWritten(io.wordsOf(c), ctx, c), ...rsyncBackups(io.wordsOf(c), ctx, c)] : []);
       if (!writer && redirects.length === 0 && blind.size === 0) continue;
       let words = [];
       if (writer && !DELETERS.has(name) && !(name === 'git' && GIT_NO_CONTENT.has(gitSubcommand(c.argv)))) {
@@ -4566,13 +4567,40 @@ const rsyncLongKind = (o) => {
 };
 // #1871: the long options whose value is a file rsync writes (a batch writes FILE.sh too). The reading of rsyncLongKind: an exact name wins (`--log-file-format` names no file), else an abbreviation of one name only.
 const RSYNC_FILE_LONG = ['log-file', 'write-batch', 'only-write-batch'];
-const rsyncFileOption = (o) => {
+const rsyncLongName = (o) => {
   const known = [...RSYNC_VALUE_LONG, ...RSYNC_FLAG_LONG];
   const names = known.includes(o) ? [o] : known.filter((x) => x.startsWith(o));
-  return names.length === 1 && RSYNC_FILE_LONG.includes(names[0]) ? names[0] : null;
+  return names.length === 1 ? names[0] : null;
 };
 // (#1871) every file the options of this rsync command write, as either shell reads its words. A preview (-n, --list-only) writes its log all the same.
 const rsyncWritten = (words, ctx, c) => unique([true, false].flatMap((split) => rsyncOperands(words, ctx, c, split).written));
+// (#1887) every name a backup of this rsync command writes, as either shell reads its words
+const rsyncBackups = (words, ctx, c) => unique([true, false].flatMap((split) => rsyncOperands(words, ctx, c, split).backups.names));
+// (#1887) with -b / --backup / --backup-dir rsync renames a file it replaces to DEST + suffix (DEST/basename(SRC) when DEST is a folder), or moves it below DIR under its relative path; a relative DIR is below the
+// destination folder, which is DEST or the folder a file DEST is in. The suffix defaults to `~`, to none with a DIR; rsync refuses one with a `/` and reads no SIMPLE_BACKUP_SUFFIX. `dirs`: the DIR readings.
+const RSYNC_FOLDER = /(?:^|\/)\.{1,2}\/*$|\/$|^~$/; // (a word that can only be a folder, or a source copied as its contents)
+function rsyncBackupNames({ pos, expanded, maybe, relative }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
+  const sufs = unique([suffix, ...(anySuffix ? ['*'] : [])].map((s) => (RUN_TIME.test(s) ? '*' : s))).filter((s) => !s.includes('/') && (s !== '' || dir !== undefined));
+  const names = [];
+  const dirs = [];
+  for (let at = pos.length - 1; at >= 1; at--) {
+    const d = trimSlashes(pos[at]);
+    const sources = expanded.slice(0, at).map((s) => remoteSource(toPosix(s)));
+    const folder = RSYNC_FOLDER.test(pos[at]) || sources.some((src) => RSYNC_FOLDER.test(src)); // (not by the number of sources: a run-time word among them may be no operand at all)
+    const below = sources.flatMap((s) => [posix.basename(trimSlashes(s)), ...(relative ? [s.slice(s.indexOf('/./') < 0 ? 0 : s.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '')] : [])]).filter((b) => b && b !== '.' && b !== '..');
+    let olds;
+    if (dir === undefined) olds = [...(folder ? [] : [d]), ...below.map((b) => `${d}/${b}`)];
+    else {
+      const bases = /^(?:[/~$`]|[A-Za-z]:)/.test(dir) ? [dir] : unique([d, ...(folder ? [] : [posix.dirname(d)])]).map((b) => `${b}/${dir}`);
+      dirs.push(...bases);
+      olds = bases.flatMap((base) => [...(folder ? [] : [posix.basename(d)]), ...below].map((n) => `${trimSlashes(base)}/${n}`));
+    }
+    const closed = olds.map((old) => old.replace(/\$([A-Za-z_]\w*)$/, '$${$1}')); // (#1869: `$D` + `sh` must not read as `$Dsh`)
+    names.push(...sufs.flatMap((suf) => closed.map((old) => `${old}${suf}`)));
+    if (!maybe.has(at)) break;
+  }
+  return { names, dirs };
+}
 const RSYNC_VALUE_SHORT = new Set(['e', 'f', 'B', 'T', 'M', '@']);
 const SUBST_TEXT = /[`]|\$\(/;
 // #1755: a list expansion makes several words even inside quotes: `"$@"`, `"${A[@]}"`, `"${@:2}"`, `"${!P@}"`, zsh `"${(f)X}"`, `"$=X"`, `"$^X"` (`"$*"` and `"$P"` stay one word)
@@ -4623,7 +4651,10 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   let dry = false;
   let dryAt = Infinity; // (#1755: the index of the first word that is read as a dry-run flag)
   const optionValues = new Set(); // (#1755: the values of an option that is surely read as one)
-  const written = []; // (#1871: the files that options write, see rsyncFileOption)
+  const written = []; // (#1871: the files that options write, see RSYNC_FILE_LONG)
+  const backup = { asked: false, dir: undefined, suffix: undefined, anySuffix: false }; // (#1887)
+  let listedAt = Infinity; // (#1887: a listing renames nothing either)
+  let dryOff = false; // (#1887: `--no-n` / `--no-dry-run` may switch the dry run off again)
   let shifted = false; // (an unknown or ambiguous long option may take a value, which shifts every later option and value: no later word is surely one)
   let filesFrom = false;
   let relative = false; // (#464: the last of -R / --relative and --no-relative / --no-R wins; one that holds a substitution is only known at run time, so it sets and never clears)
@@ -4662,6 +4693,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
     };
     if (unsure) noteGlobValue();
     const option = !rest && e.length > 1 && e[0] === '-';
+    if (!rest && /^[-$`]/.test(e) && !e.includes('/') && RUN_TIME.test(e)) backup.anySuffix = true; // (#1887: it may be a --suffix, as cp's reading takes such a word; one with a `/` is none rsync accepts)
     // (an option whose NAME is an unquoted glob can become another one, which takes the next word: neither it nor a later word is surely the dry-run flag)
     if (option) noteGlobValue(e.split('=', 1)[0]);
     if (!rest) noteShift(items[i]);
@@ -4674,9 +4706,14 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
       if (e[1] === '-') {
         const eq = e.indexOf('=');
         const o = eq < 0 ? e.slice(2) : e.slice(2, eq);
-        const file = rsyncFileOption(o);
-        const target = !file ? '' : eq < 0 ? items[i + 1]?.[0] : w.includes('=') ? w.slice(w.indexOf('=') + 1) : e.slice(eq + 1); // (as written, so a run-time name is judged as any written word is)
-        if (target) written.push(target, ...(file === 'log-file' ? [] : [`${target}.sh`]));
+        const name = rsyncLongName(o);
+        const value = eq < 0 ? items[i + 1]?.[0] : w.includes('=') ? w.slice(w.indexOf('=') + 1) : e.slice(eq + 1); // (as written, so a run-time name is judged as any written word is)
+        if (value && RSYNC_FILE_LONG.includes(name)) written.push(value, ...(name === 'log-file' ? [] : [`${value}.sh`]));
+        if (name === 'backup') backup.asked = true;
+        else if (name === 'backup-dir' && value) { backup.asked = true; backup.dir = value; } // (--backup-dir asks for the backup itself)
+        else if (name === 'suffix') backup.suffix = value;
+        else if (name === 'list-only' && !sub && sure) listedAt = Math.min(listedAt, items[i][2]);
+        if (o === 'no-n' || (o.length >= 4 && 'no-dry-run'.startsWith(o))) dryOff = true;
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
         if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) takeNext(); } // (its value is the next word)
         else if (o === 'dry-run' && eq < 0 && !sub && sure) preview();
@@ -4695,6 +4732,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
           if (ch === ' ' || ch === '\t' || ch === '\n') { if (!sub && sure) preview(); break; } // (#460: zsh passes `-a -n` as ONE word, and a cluster that reaches a blank before a value letter is a usage error: rsync writes nothing, as bash's real dry run does)
           if (ch === 'n' && !sub && sure) preview();
           else if (ch === 'R') relative = true;
+          else if (ch === 'b') backup.asked = true;
         }
       }
       continue;
@@ -4709,7 +4747,10 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   const own = words.slice(1).map((w, n) => (oneWord(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value') ? 'x' : w));
   // #1755: a preview is sure on its own when its flag is a literal word and every word before it is literal or a one-word quoted value of an option (else only rsyncDryRun can tell)
   const unread = words.slice(1).findIndex((w, n) => holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))));
-  const surely = dryAt < (unread < 0 ? Infinity : unread);
+  const readTo = unread < 0 ? Infinity : unread;
+  const surely = dryAt < readTo;
+  const preview = !dryOff && Math.min(dryAt, listedAt) < readTo;
+  const backups = backup.asked && !preview ? rsyncBackupNames({ pos, expanded, maybe, relative }, backup) : { names: [], dirs: [] };
   // #1744: an empty word that is surely an option's value. An allow-list: every word before it is plain, or surely one literal or quoted word, so no shell can change which option takes it.
   // (#1799: an unquoted brace may still be expanded (`-{e}`), and xargs / parallel can fill a word with anything, `-e` included)
   const emptyValues = new Set();
@@ -4719,11 +4760,11 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
     const one = (literal?.has(w) || quoted?.has(w)) && !patterns?.has(w) && !ctx.partQuoted?.has(w) && !RSYNC_LIST_WORD.test(w);
     if (!one || unquotedBrace(w, /[{}]/) || (holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))))) break;
   }
-  const read = { pos, expanded, dry, surely, emptyValues, filesFrom, relative, maybe, own, written };
+  const read = { pos, expanded, dry, surely, emptyValues, filesFrom, relative, maybe, own, written, backups };
   if (spared === undefined) return read;
   // #1794: without the glob word the option takes the next one (a `-n` too): a preview is sure only when both readings say so. That reading spares no glob, so it goes no deeper.
   const without = rsyncOperands(words.filter((_, k) => k !== spared + 1), ctx, c, split, false);
-  return { ...read, dry: dry && without.dry, surely: surely && without.surely, written: [...written, ...without.written] };
+  return { ...read, dry: dry && without.dry, surely: surely && without.surely, written: [...written, ...without.written], backups: { names: [...backups.names, ...without.backups.names], dirs: [...backups.dirs, ...without.backups.dirs] } };
 }
 
 // #1757: may this word take the next one as its value (a `--` included)? An unknown or ambiguous long option may, as far as can be told
@@ -8907,10 +8948,10 @@ function evaluateBashForFilesFrame(command, opts) {
       // R6-B1: --files-from copies each listed name, relative to the source directory, directly beneath the destination (a slash on the source or not, -r or not: it implies --relative): a contents merge of the source
       // #464: --relative (-R) recreates the source's own path below the destination (`rsync -aR .stage-dir/x ~/`), the same landing, and --files-from implies it
       for (let ci = r.pos.length - 1; ci >= 1; ci--) {
-        if ((r.filesFrom || r.relative) && hit(r.pos[ci])) return true;
+        if ((r.filesFrom || r.relative) && [r.pos[ci], ...r.backups.dirs].some(hit)) return true;
         const from = r.expanded.slice(0, ci);
         const sources = [...from, ...from.flatMap(remoteReadings)]; // (R1-B2 of #1726, #1749)
-        if (contents([r.pos[ci]], sources)) return true;
+        if (contents([r.pos[ci], ...r.backups.dirs], sources)) return true; // (#1887: a backup folder takes the replaced files of a contents copy, under names nobody knows)
         // (#1749: the run-time name, `$( )`, is judged as a landing only, so only a holder refuses it: `h:my\ notes.txt` into home is no contents merge)
         if (ds !== null && landsOnTarget(r.pos[ci], from.some(remoteRunTime) ? [...sources, '$(remote)'] : sources, ds, true)) return true;
         if (!r.maybe.has(ci)) break;
@@ -9046,6 +9087,7 @@ function evaluateBashForFilesFrame(command, opts) {
     if (name === 'rsync') {
       if (rsyncWritten(wordsOf(c), ctx, c).some((w) => m.pathHit(w, from, false))) return true; // (#1871: before the preview exit, a preview writes its log too)
       if (rsyncDryRun(c)) return false;
+      if (rsyncBackups(wordsOf(c), ctx, c).some((w) => m.pathHit(w, from, false))) return true; // (#1887)
       const f = rsyncFlags(c.argv, ctx, c);
       // (an R in a short cluster is read as the harmless `a`; a brace or an appended word can bring a --no-R)
       const sure = !c.fanWords && !mayHoldBraces(c.raw) && wordsOf(c).every((w) => !w.startsWith('-') || w === '--relative' || PLAIN_RSYNC.test(w.replace(/^-[^-]+$/, (o) => o.replaceAll('R', 'a'))));
@@ -9528,6 +9570,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
       if (hitsFromAbove(c, name)) return true; // (#1792)
       if (name === 'rsync' && rsyncWritten(wordsOf(c), ctx, c).some(destHit)) return true; // (#1871: --log-file, --write-batch, --only-write-batch)
+      if (name === 'rsync' && rsyncBackups(wordsOf(c), ctx, c).some((w) => destHit(w) || (ctx.holders.length > 0 && m.pathHit(w, holderDirs(c), 'holder')))) return true; // (#1887: judged as cp's backup names are)
       if (destsOf(wordsOf(c), name, suffixEnv(c)).some(destHit)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync' && rsyncFillsHolder(c)) return true; // (#1696)
