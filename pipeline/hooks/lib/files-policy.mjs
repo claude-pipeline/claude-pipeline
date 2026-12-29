@@ -913,7 +913,8 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       const name = c.argv.length > 0 ? baseOf(c.argv[0]) : '';
       const writer = name !== '' && !NOT_WRITERS.has(name) && !isReadOnly(c, ctx);
       // (R1-B1 of #1890) what rsync's --log-file / --write-batch / --only-write-batch write (a preview's log too): nobody knows that text, and the line's records hold only a loose write for it, which is not read below
-      const blind = new Set(name === 'rsync' ? rsyncWritten(io.wordsOf(c), ctx, c) : []);
+      // (#1887: nor what its backup moves to a new name)
+      const blind = new Set(name === 'rsync' ? [...rsyncWritten(io.wordsOf(c), ctx, c), ...rsyncBackups(io.wordsOf(c), ctx, c)] : []);
       if (!writer && redirects.length === 0 && blind.size === 0) continue;
       let words = [];
       if (writer && !DELETERS.has(name) && !(name === 'git' && GIT_NO_CONTENT.has(gitSubcommand(c.argv)))) {
@@ -3078,8 +3079,8 @@ function arithView(line, cmds, ctx) {
 }
 // #359 PR B: the arithmetic gate reads a view of the line in which `((`, the let / integer words and the numeric operator words are hidden (same length) ONLY inside text proven to be data: JavaScript in a quoted heredoc or `node -e`, a
 // pipeline, `gh` or `jq` argument, a search pattern. All of it is needed: a complete parse, nothing shadowed, EVERY command at every depth running no text as shell (noShellText), literal text with a proven owner (a quoted heredoc body outside every substitution, or a
-// whole-word literal quote in a command tiled onto the line) and a consumer that only reads it. Any doubt hides nothing. `$((`, `$[` and a lone `_` stay visible everywhere. Of a `git` command only the quoted messages of the
-// plain commit (PLAIN_COMMIT) are hidden; every other form (`-F -`, a `"$(cat <<'E' … )"` message, any other option) keeps the refusal, on purpose. A body read inside a substitution is hidden only as ASSIGNED_CAT.
+// whole-word literal quote in a command tiled onto the line) and a consumer that only reads it. Any doubt hides nothing. `$((`, `$[` and a lone `_` stay visible everywhere. Of a `git` command only what follows `commit` in the
+// plain commit (PLAIN_COMMIT, and the heredoc body that is its message) is hidden; every other form keeps the refusal, on purpose. A body read inside a substitution is hidden only as that message or as ASSIGNED_CAT.
 const DATA_FILE = /\.(?:[cm]?[jt]sx?|py|md|txt|sql|css|html|jsonl?|csv|patch|diff|log)$/i; // (no extensionless name, no .sh: nothing a shell runs)
 const PACKAGE_JSON = /(?:^|[/\\])package\.json$/i; // (npm runs its scripts in a shell)
 const SPAWNS = /child_process|execSync|execFile|spawn|subprocess|popen|\bos\.exec|\bpty\b|\bsystem\b/i;
@@ -3129,10 +3130,35 @@ const ASSIGNING_EXPANSION = /\$\{[($]|\$\{(?:[^}={\n]{0,200}[={]|[^}={\n]{200})/
 // The word after a pipe
 const PIPED_TO = /\s*([^\s;&|<>()]*)/y;
 const PROGRAM_SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
-// The plain commit, matched against a command's whole text: `git [-C PATH] commit`, the listed flags and quoted messages (at least one), nothing else. PATH is bare, or one whole quoted literal that may also hold a space. A message is single-quoted, or double-quoted with no `$`, backtick or backslash. Linear: each word begins with a blank and `-`, a quote ends at its next quote.
+// The plain commit, matched against a command's whole text: `git [-C PATH] commit`, the listed flags, `--author=` and messages (at least one, or `-F -` with a quoted heredoc), a pathspec of plain words after `--`, nothing else.
+// PATH is bare, or one whole quoted literal that may also hold a space. A message is single-quoted, or double-quoted with no backtick, backslash or `$` but a plain `$NAME` / `${NAME}` (#1806: not `$NAME[`, a subscript zsh
+// works out); an author holds no `$` at all. Linear: each word begins with a blank and `-` (a pathspec with a blank), a quote ends at its next quote, a name is followed by no name character.
+const COMMIT_GIT = /^(?:(?:then|do|else)\s+)?git(?:[ \t]+-C[ \t]+(?:~?[\w./-]+|'[\w./ -]+'|"[\w./ -]+"))?[ \t]+commit/.source;
 const COMMIT_FLAG = /(?:-[qasn]+|--(?:quiet|all|signoff|no-verify|amend|no-edit|allow-empty))/.source;
-const COMMIT_MESSAGE = /(?:-[qasn]*m|--message)[ \t]+(?:'[^']*'|"[^"$`\\]*")/.source;
-const PLAIN_COMMIT = new RegExp(`^(?:(?:then|do|else)\\s+)?git(?:[ \\t]+-C[ \\t]+(?:~?[\\w./-]+|'[\\w./ -]+'|\"[\\w./ -]+\"))?[ \\t]+commit(?:[ \\t]+${COMMIT_FLAG})*[ \\t]+${COMMIT_MESSAGE}(?:[ \\t]+(?:${COMMIT_FLAG}|${COMMIT_MESSAGE}))*$`);
+const COMMIT_AUTHOR = /--author=(?:'[^']*'|"[^"$`\\]*")/.source;
+const COMMIT_MESSAGE_FLAG = /(?:-[qasn]*m|--message)/.source;
+const COMMIT_MESSAGE = `${COMMIT_MESSAGE_FLAG}[ \\t]+${/(?:'[^']*'|"(?:[^"$`\\]|\$(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*(?![\w[])))*")/.source}`;
+const COMMIT_OTHER = `(?:[ \\t]+(?:${COMMIT_FLAG}|${COMMIT_AUTHOR}))*`;
+const COMMIT_WORDS = `(?:[ \\t]+(?:${COMMIT_FLAG}|${COMMIT_AUTHOR}|${COMMIT_MESSAGE}))*`;
+const COMMIT_PATHS = /(?:[ \t]+--(?:[ \t]+[\w./-]+)+)?/.source;
+const COMMIT_STDIN = `(?:-[qasn]*F[ \\t]+-|--file=-)${COMMIT_OTHER}${COMMIT_PATHS}[ \\t]*<<[ \\t]*'[A-Za-z_]\\w*'`;
+const PLAIN_COMMIT = new RegExp(`${COMMIT_GIT}${COMMIT_OTHER}[ \\t]+(?:${COMMIT_MESSAGE}${COMMIT_WORDS}${COMMIT_PATHS}|${COMMIT_STDIN})$`);
+const COMMIT_START = new RegExp(COMMIT_GIT);
+// #1806: a message substituted from a quoted heredoc, `-m "$(cat <<'TAG' … )"` (the form Claude Code writes), is read as a single-quoted one of the same length. The words before it must be whole plain ones (so its quote
+// opens a word, and closes none), its body ends at the first line that is TAG and `)"` follows. A line that only starts with TAG (`TAG)` may end the here-document inside `$( )` in bash) is doubt.
+const COMMIT_CAT = /"\$\(cat <<[ \t]*'([A-Za-z_]\w*)'\n/;
+const BEFORE_CAT = new RegExp(`${COMMIT_GIT}${COMMIT_WORDS}[ \\t]+${COMMIT_MESSAGE_FLAG}[ \\t]+$`);
+const commitView = (text) => {
+  const open = COMMIT_CAT.exec(text);
+  if (!open || !BEFORE_CAT.test(text.slice(0, open.index))) return text;
+  const last = new RegExp(`(?<=\\n)${open[1]}(?![^\\s;&|()<>])`, 'g');
+  last.lastIndex = open.index + open[0].length;
+  const at = last.exec(text)?.index;
+  if (at === undefined) return text;
+  const close = new RegExp(`${open[1]}\\n[ \\t]*\\)"`, 'y');
+  close.lastIndex = at;
+  return close.test(text) ? `${text.slice(0, open.index)}'${'.'.repeat(close.lastIndex - open.index - 2)}'${text.slice(close.lastIndex)}` : text;
+};
 // The one command that may read a hidden body inside a substitution, tested on its text with the body cut out: nothing but an assignment whose whole value it is
 const ASSIGNED_CAT = /^([A-Za-z_]\w*)="\$\(cat <<[ \t]*'([A-Za-z_]\w*)'\n\n?\2\n[ \t]*\)"$/;
 // Names whose value makes a program run or load something, or steers the shell itself (with PROGRAM_ENV and EDITOR_ENV)
@@ -3305,8 +3331,9 @@ function programTextsOk(raw, cmds, ctx, readers, bodies) {
 function maskData(raw, cmds, ctx) {
   if (hideWords(raw) === raw) return null; // (nothing to hide: most lines)
   if (cmds.truncated || cmds.undecidable || cmds.dynamic || cmds.ctlBroken || !cmds.length || ctx.shell === 'powershell' || raw.includes('\r') || ctx.shadowed?.size) return null;
-  if (indirectExpansionOnLine(raw, cmds) || cmds.some((c) => zshRunsInWord(c.raw ?? '('))) return null; // (`${(e)v}` and friends)
-  const commits = new Set(cmds.filter((c) => (c.depth ?? 0) === 0 && PLAIN_COMMIT.test(c.raw ?? '')));
+  const views = new Map(cmds.filter((c) => (c.depth ?? 0) === 0 && c.raw).map((c) => [c, commitView(c.raw)]));
+  if (indirectExpansionOnLine(raw, cmds) || cmds.some((c) => zshRunsInWord(views.get(c) ?? c.raw ?? '('))) return null; // (`${(e)v}` and friends; a commit's quoted heredoc body is no word)
+  const commits = new Set([...views].filter(([, view]) => PLAIN_COMMIT.test(view)).map(([c]) => c));
   if (!cmds.every((c) => noShellText(c, ctx, commits) && dataTargets(c))) return null; // (every command's files: a pipe hands the data to the next one)
   const programs = cmds.some((c) => runsProgram(c, ctx));
   if (programs && reachesSpawn(raw)) return null; // (a program on the line could run any text of the line)
@@ -3358,11 +3385,11 @@ function maskData(raw, cmds, ctx) {
     at += c.raw.length;
   }
   skip();
-  // The plain commits whose messages are data: on the line, their output staying on the terminal. Any other one is read for an editor option as before.
+  // The plain commits whose words are data: on the line, their output staying on the terminal. Any other one is read for an editor option as before.
   const plain = new Set([...commits].filter((c) => tiles.has(c) && !leaves(c)));
   if ([...commits].some((c) => !plain.has(c) && gitOpensOrWrites(c))) return null;
-  const messages = [...plain].flatMap((c) => literalSpans(c.raw).map(([x, y]) => [tiles.get(c)[0] + x, tiles.get(c)[0] + y]));
-  // (a quoted message is never a value made at run time, so its `$` is blanked for that test)
+  const messages = [...plain].flatMap((c) => literalSpans(views.get(c).replaceAll('--author=', '--author ')).map(([x, y]) => [tiles.get(c)[0] + x, tiles.get(c)[0] + y]));
+  // (a quoted message is never a value made at run time, so its `$` is blanked for that test; a double-quoted one that holds a `$NAME` is one and stays)
   let from = 0;
   const unsaid = messages.map(([a, b]) => { const part = raw.slice(from, a) + ' '.repeat(b - a); from = b; return part; }).join('') + raw.slice(from);
   const exposed = arith && [outsideOf(unsaid), ...unquoted].some((t) => RUNTIME_VALUE.test(t));
@@ -3372,9 +3399,12 @@ function maskData(raw, cmds, ctx) {
     const name = start <= a && b <= end ? ASSIGNED_CAT.exec(raw.slice(start, a) + raw.slice(b, end))?.[1] : undefined;
     return name !== undefined && quietName(name, ctx) && !ZSH_INTEGER.test(name);
   });
+  // #1806: the body that is a plain commit's message: its own `-F -` heredoc, or the `cat` inside its substituted one. Git alone reads it, as it does a quoted message.
+  const message = (c, i) => at === raw.length && (plain.has(c) || (c.depth === 1 && bareName(c.argv[0]) === 'cat' && [...plain].some((p) => views.get(p) !== p.raw && tiles.get(p)[0] <= spans[i][0] && spans[i][1] <= tiles.get(p)[1])));
   // (a body is hidden only when every body has its reader: a `<<` missing from the commands, one other reader, or one inside any other substitution, hides no body)
-  if (!exposed && readers.length === spans.length && readers.every((c) => ((c.depth ?? 0) === 0 || assigned()) && okReader(c) && bodySafe(c))) spans.forEach(([a, b, quoted]) => { if (quoted && !reachesSpawn(raw.slice(a, b))) edits.push([a, b]); });
-  if (at === raw.length && !exposed) for (const message of messages) edits.push(message);
+  if (!exposed && readers.length === spans.length && readers.every((c, i) => message(c, i) || (((c.depth ?? 0) === 0 || assigned()) && okReader(c) && bodySafe(c)))) spans.forEach(([a, b, quoted], i) => { if (quoted && (message(readers[i], i) || !reachesSpawn(raw.slice(a, b)))) edits.push([a, b]); });
+  // (what follows `commit` in a plain one is all flags, messages, an author and pathspecs)
+  if (at === raw.length && !exposed) for (const c of plain) edits.push([tiles.get(c)[0] + COMMIT_START.exec(c.raw)[0].length, tiles.get(c)[1]]);
   // (quoted words only on a line tiled to its end: a comment or any text no command owns is doubt)
   for (const [c, [a]] of at === raw.length && !exposed ? tiles : []) {
     const program = programArg(c) === 2;
@@ -4639,13 +4669,42 @@ const rsyncLongKind = (o) => {
 };
 // #1871: the long options whose value is a file rsync writes (a batch writes FILE.sh too). The reading of rsyncLongKind: an exact name wins (`--log-file-format` names no file), else an abbreviation of one name only.
 const RSYNC_FILE_LONG = ['log-file', 'write-batch', 'only-write-batch'];
-const rsyncFileOption = (o) => {
+const rsyncLongName = (o) => {
   const known = [...RSYNC_VALUE_LONG, ...RSYNC_FLAG_LONG];
   const names = known.includes(o) ? [o] : known.filter((x) => x.startsWith(o));
-  return names.length === 1 && RSYNC_FILE_LONG.includes(names[0]) ? names[0] : null;
+  return names.length === 1 ? names[0] : null;
 };
 // (#1871) every file the options of this rsync command write, as either shell reads its words. A preview (-n, --list-only) writes its log all the same.
 const rsyncWritten = (words, ctx, c) => unique([true, false].flatMap((split) => rsyncOperands(words, ctx, c, split).written));
+// (#1887) every name a backup of this rsync command writes, as either shell reads its words
+const rsyncBackups = (words, ctx, c) => unique([true, false].flatMap((split) => rsyncOperands(words, ctx, c, split).backups.names));
+// (#1887) with -b / --backup / --backup-dir rsync renames a file it replaces to DEST + suffix (DEST/basename(SRC) when DEST is a folder), or moves it below DIR under its relative path; a relative DIR is below the
+// destination folder, which is DEST or the folder a file DEST is in. The suffix defaults to `~`, to none with a DIR; rsync refuses one with a `/` and reads no SIMPLE_BACKUP_SUFFIX. `dirs`: the DIR readings.
+const RSYNC_FOLDER = /(?:^|\/)\.{1,2}\/*$|\/$|^~$/; // (a word that can only be a folder, or a source copied as its contents)
+function rsyncBackupNames({ pos, expanded, maybe, relative }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
+  const sufs = unique([suffix, ...(anySuffix ? ['*'] : [])].map((s) => (RUN_TIME.test(s) ? '*' : s))).filter((s) => !s.includes('/') && (s !== '' || dir !== undefined));
+  const names = [];
+  const dirs = [];
+  for (let at = pos.length - 1; at >= 1; at--) {
+    const d = trimSlashes(pos[at]);
+    const sources = expanded.slice(0, at).map((s) => remoteSource(toPosix(s)));
+    const folder = RSYNC_FOLDER.test(pos[at]) || sources.some((src) => RSYNC_FOLDER.test(src)); // (not by the number of sources: a run-time word among them may be no operand at all)
+    const below = sources.flatMap((s) => [posix.basename(trimSlashes(s)), ...(relative ? [s.slice(s.indexOf('/./') < 0 ? 0 : s.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '')] : [])]).filter((b) => b && b !== '.' && b !== '..');
+    let olds;
+    if (dir === undefined) olds = [...(folder ? [] : [d]), ...below.map((b) => `${d}/${b}`)];
+    else {
+      const fixed = /^(?:[/~]|[A-Za-z]:)/.test(dir);
+      // (a `$` or backtick start may hold an absolute folder or a relative one: both readings)
+      const bases = [...(fixed || /^[$`]/.test(dir) ? [dir] : []), ...(fixed ? [] : unique([d, ...(folder ? [] : [posix.dirname(d)])]).map((b) => `${b}/${dir}`))];
+      dirs.push(...bases);
+      olds = bases.flatMap((base) => [...(folder ? [] : [posix.basename(d)]), ...below].map((n) => `${trimSlashes(base)}/${n}`));
+    }
+    const closed = olds.map((old) => old.replace(/\$([A-Za-z_]\w*)$/, '$${$1}')); // (#1869: `$D` + `sh` must not read as `$Dsh`)
+    names.push(...sufs.flatMap((suf) => closed.map((old) => `${old}${suf}`)));
+    if (!maybe.has(at)) break;
+  }
+  return { names, dirs };
+}
 const RSYNC_VALUE_SHORT = new Set(['e', 'f', 'B', 'T', 'M', '@']);
 const SUBST_TEXT = /[`]|\$\(/;
 // #1755: a list expansion makes several words even inside quotes: `"$@"`, `"${A[@]}"`, `"${@:2}"`, `"${!P@}"`, zsh `"${(f)X}"`, `"$=X"`, `"$^X"` (`"$*"` and `"$P"` stay one word)
@@ -4696,7 +4755,10 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   let dry = false;
   let dryAt = Infinity; // (#1755: the index of the first word that is read as a dry-run flag)
   const optionValues = new Set(); // (#1755: the values of an option that is surely read as one)
-  const written = []; // (#1871: the files that options write, see rsyncFileOption)
+  const written = []; // (#1871: the files that options write, see RSYNC_FILE_LONG)
+  const backup = { asked: false, dir: undefined, suffix: undefined, anySuffix: false }; // (#1887)
+  let listedAt = Infinity; // (#1887: a listing renames nothing either)
+  let dryOff = false; // (#1887, #1926: `--no-n` / `--no-dry-run` switches the dry run off again, until a later -n)
   let shifted = false; // (an unknown or ambiguous long option may take a value, which shifts every later option and value: no later word is surely one)
   let filesFrom = false;
   let relative = false; // (#464: the last of -R / --relative and --no-relative / --no-R wins; one that holds a substitution is only known at run time, so it sets and never clears)
@@ -4716,6 +4778,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   const noteShift = ([w, e, n]) => {
     if ((!SURE_START.test(words[n + 1]) && unquotedBrace(words[n + 1], BRACE_GROUP)) || (e[0] !== '-' && globWord(w) && GLOB_IN_WORD.test(e) && !harmlessGlob(e))) loose = Math.min(loose, n);
   };
+  const attached = (w) => rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value';
   for (let i = 0; i < items.length; i++) {
     const [w, e] = items[i];
     const unsure = after; // (this word follows an unknown or ambiguous long option: it is never read as a dry-run flag, and it may be an operand)
@@ -4735,10 +4798,17 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
     };
     if (unsure) noteGlobValue();
     const option = !rest && e.length > 1 && e[0] === '-';
+    const mayBeOption = !rest && /^[-$`]/.test(e) && RUN_TIME.test(e);
+    if (mayBeOption && !e.includes('/')) backup.anySuffix = true; // (#1887: it may be a --suffix, as cp's reading takes such a word; one with a `/` is none rsync accepts)
+    // (it may be the -b too; a `/` inside a substitution makes it no path, and a quoted `--exclude="$P"` or `-e"$SSH"` is one value)
+    if (mayBeOption && !e.replace(/\$\([^()]*\)|`[^`]*`/g, '').includes('/') && !(oneWord(w) && (attached(w) || /^-[^-$`efBTM@]*[efBTM@]/.test(w)))) {
+      backup.mayAsk = true;
+      if (!oneWord(w)) backup.both = backup.anySuffix = true; // (a word the shell may split can bring the suffix along with the -b: any ending)
+    }
     // (an option whose NAME is an unquoted glob can become another one, which takes the next word: neither it nor a later word is surely the dry-run flag)
     if (option) noteGlobValue(e.split('=', 1)[0]);
     if (!rest) noteShift(items[i]);
-    const preview = () => { dry = true; dryAt = Math.min(dryAt, items[i][2]); };
+    const preview = () => { dry = true; dryOff = false; dryAt = Math.min(dryAt, items[i][2]); };
     const sure = !unsure && items[i][2] < loose; // (only then can this word be the dry-run flag)
     after = false;
     if (!rest && e === '--') { rest = true; continue; }
@@ -4747,9 +4817,14 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
       if (e[1] === '-') {
         const eq = e.indexOf('=');
         const o = eq < 0 ? e.slice(2) : e.slice(2, eq);
-        const file = rsyncFileOption(o);
-        const target = !file ? '' : eq < 0 ? items[i + 1]?.[0] : w.includes('=') ? w.slice(w.indexOf('=') + 1) : e.slice(eq + 1); // (as written, so a run-time name is judged as any written word is)
-        if (target) written.push(target, ...(file === 'log-file' ? [] : [`${target}.sh`]));
+        const name = rsyncLongName(o);
+        const value = eq < 0 ? items[i + 1]?.[0] : w.includes('=') ? w.slice(w.indexOf('=') + 1) : e.slice(eq + 1); // (as written, so a run-time name is judged as any written word is)
+        if (value && RSYNC_FILE_LONG.includes(name)) written.push(value, ...(name === 'log-file' ? [] : [`${value}.sh`]));
+        if (name === 'backup') backup.asked = true;
+        else if (name === 'backup-dir' && value) { backup.asked = true; backup.dir = value; } // (--backup-dir asks for the backup itself)
+        else if (name === 'suffix') backup.suffix = value;
+        else if (name === 'list-only' && !sub && sure) listedAt = Math.min(listedAt, items[i][2]);
+        if (o === 'no-n' || (o.length >= 4 && 'no-dry-run'.startsWith(o))) { dry = false; dryAt = Infinity; dryOff = true; }
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
         if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) takeNext(); } // (its value is the next word)
         else if (o === 'dry-run' && eq < 0 && !sub && sure) preview();
@@ -4768,6 +4843,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
           if (ch === ' ' || ch === '\t' || ch === '\n') { if (!sub && sure) preview(); break; } // (#460: zsh passes `-a -n` as ONE word, and a cluster that reaches a blank before a value letter is a usage error: rsync writes nothing, as bash's real dry run does)
           if (ch === 'n' && !sub && sure) preview();
           else if (ch === 'R') relative = true;
+          else if (ch === 'b') backup.asked = true;
         }
       }
       continue;
@@ -4777,12 +4853,14 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
     expanded.push(e || '.');
   }
   // own: the words that may be an option of rsync: all but a quoted word that is an option's value, on its own (`--exclude "$P"`) or attached (`--exclude="$P"`): one argument whatever it holds
-  const attached = (w) => rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value';
   // (#1757: a dropped word leaves a placeholder, so a `--` after it is not read as the value of the option before it)
   const own = words.slice(1).map((w, n) => (oneWord(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value') ? 'x' : w));
   // #1755: a preview is sure on its own when its flag is a literal word and every word before it is literal or a one-word quoted value of an option (else only rsyncDryRun can tell)
   const unread = words.slice(1).findIndex((w, n) => holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))));
-  const surely = dryAt < (unread < 0 ? Infinity : unread);
+  const readTo = unread < 0 ? Infinity : unread;
+  const surely = dryAt < readTo;
+  const preview = !dryOff && Math.min(dryAt, listedAt) < readTo;
+  const backups = (backup.asked || backup.both || (backup.mayAsk && backup.suffix !== undefined)) && !preview ?rsyncBackupNames({ pos, expanded, maybe, relative }, backup) : { names: [], dirs: [] };
   // #1744: an empty word that is surely an option's value. An allow-list: every word before it is plain, or surely one literal or quoted word, so no shell can change which option takes it.
   // (#1799: an unquoted brace may still be expanded (`-{e}`), and xargs / parallel can fill a word with anything, `-e` included)
   const emptyValues = new Set();
@@ -4792,11 +4870,11 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
     const one = (literal?.has(w) || quoted?.has(w)) && !patterns?.has(w) && !ctx.partQuoted?.has(w) && !RSYNC_LIST_WORD.test(w);
     if (!one || unquotedBrace(w, /[{}]/) || (holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))))) break;
   }
-  const read = { pos, expanded, dry, surely, emptyValues, filesFrom, relative, maybe, own, written };
+  const read = { pos, expanded, dry, surely, emptyValues, filesFrom, relative, maybe, own, written, backups };
   if (spared === undefined) return read;
   // #1794: without the glob word the option takes the next one (a `-n` too): a preview is sure only when both readings say so. That reading spares no glob, so it goes no deeper.
   const without = rsyncOperands(words.filter((_, k) => k !== spared + 1), ctx, c, split, false);
-  return { ...read, dry: dry && without.dry, surely: surely && without.surely, written: [...written, ...without.written] };
+  return { ...read, dry: dry && without.dry, surely: surely && without.surely, written: [...written, ...without.written], backups: { names: [...backups.names, ...without.backups.names], dirs: [...backups.dirs, ...without.backups.dirs] } };
 }
 
 // #1757: may this word take the next one as its value (a `--` included)? An unknown or ambiguous long option may, as far as can be told
@@ -9033,10 +9111,10 @@ function evaluateBashForFilesFrame(command, opts) {
       // R6-B1: --files-from copies each listed name, relative to the source directory, directly beneath the destination (a slash on the source or not, -r or not: it implies --relative): a contents merge of the source
       // #464: --relative (-R) recreates the source's own path below the destination (`rsync -aR .stage-dir/x ~/`), the same landing, and --files-from implies it
       for (let ci = r.pos.length - 1; ci >= 1; ci--) {
-        if ((r.filesFrom || r.relative) && hit(r.pos[ci])) return true;
+        if ((r.filesFrom || r.relative) && [r.pos[ci], ...r.backups.dirs].some(hit)) return true;
         const from = r.expanded.slice(0, ci);
         const sources = [...from, ...from.flatMap((e, k) => (e === r.pos[k] ? writtenReadings(e, keepsNames) : remoteReadings(e)))]; // (R1-B2 of #1726, #1749, #1808)
-        if (contents([r.pos[ci]], sources)) return true;
+        if (contents([r.pos[ci], ...r.backups.dirs], sources)) return true; // (#1887: a backup folder takes the replaced files of a contents copy, under names nobody knows)
         // (#1749: the run-time name, `$( )`, is judged as a landing only, so only a holder refuses it: `h:my\ notes.txt` into home is no contents merge)
         if (ds !== null && landsOnTarget(r.pos[ci], from.some(remoteRunTime) ? [...sources, '$(remote)'] : sources, ds, true)) return true;
         if (!r.maybe.has(ci)) break;
@@ -9178,6 +9256,7 @@ function evaluateBashForFilesFrame(command, opts) {
     if (name === 'rsync') {
       if (rsyncWritten(wordsOf(c), ctx, c).some((w) => m.pathHit(w, from, false))) return true; // (#1871: before the preview exit, a preview writes its log too)
       if (rsyncDryRun(c)) return false;
+      if (rsyncBackups(wordsOf(c), ctx, c).some((w) => m.pathHit(w, from, false))) return true; // (#1887)
       const f = rsyncFlags(c.argv, ctx, c);
       // (an R in a short cluster is read as the harmless `a`; a brace or an appended word can bring a --no-R)
       const sure = !c.fanWords && !mayHoldBraces(c.raw) && wordsOf(c).every((w) => !w.startsWith('-') || w === '--relative' || PLAIN_RSYNC.test(w.replace(/^-[^-]+$/, (o) => o.replaceAll('R', 'a'))));
@@ -9670,6 +9749,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
       if (hitsFromAbove(c, name)) return true; // (#1792)
       if (name === 'rsync' && rsyncWritten(wordsOf(c), ctx, c).some(destHit)) return true; // (#1871: --log-file, --write-batch, --only-write-batch)
+      if (name === 'rsync' && rsyncBackups(wordsOf(c), ctx, c).some((w) => destHit(w) || (ctx.holders.length > 0 && m.pathHit(w, holderDirs(c), 'holder')))) return true; // (#1887: judged as cp's backup names are)
       if (destsOf(wordsOf(c), name, suffixEnv(c), (w) => expandRefs(w, ctx), name === 'rsync' && rsyncKeepsNames(c)).some(destHit)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync' && rsyncFillsHolder(c)) return true; // (#1696)

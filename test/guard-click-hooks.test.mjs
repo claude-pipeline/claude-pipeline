@@ -1526,3 +1526,14 @@ test('a backup that an inherited suffix puts over a project plugin manifest is c
   assert.equal(bash(bare.replace('cp ', 'SIMPLE_BACKUP_SUFFIX=json cp '), dotted), 'deny', "the command's own");
   assert.equal(bash(bare, dotted), 'allow', 'no ending given');
 });
+
+// #1887: failure caught = rsync's backup puts the old text of `.claude-plugin/plugin` (or a whole file moved below --backup-dir) into plugin.json, but only the destination was judged.
+test('a backup that rsync puts over a project plugin manifest is refused', () => {
+  const disk = onDisk({ '/repo/.claude-plugin/plugin.json': '{"name":"p"}', '/repo/.claude-plugin/plugin': HOOKED, '/repo/notes.md': 'x', '/tmp/plugin.json': HOOKED });
+  for (const cmd of [
+    'rsync -b --suffix=.json notes.md .claude-plugin/plugin', 'rsync --backup --suffix .json notes.md .claude-plugin/plugin',
+    'rsync --backup --backup-dir=/repo/.claude-plugin /tmp/new/plugin.json /tmp/out/', 'rsync --backup-dir=.claude-plugin /tmp/plugin.json ./',
+    'cp -SS --target-dir=.claude-plugin /tmp/plugin.json', // (the other form of the issue, refused since #1838)
+  ]) assert.equal(bash(cmd, disk), 'deny', cmd);
+  for (const cmd of ['rsync -b --suffix=.bak notes.md .claude-plugin/plugin', 'rsync -abn --suffix=.json notes.md .claude-plugin/plugin']) assert.equal(bash(cmd, disk), 'allow', cmd);
+});
