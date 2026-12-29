@@ -141,6 +141,8 @@ const env = testRunEnv({
   ...process.env,
   PIPELINE_MACHINE_ID: process.env.PIPELINE_MACHINE_ID || 'test-machine-id',
   PIPELINE_CODEX_USAGE_FILE: join(usageDir, 'codex-usage.jsonl'),
+  // #1459: a redacted review copy fingerprints its hidden text with a secret key kept in the account's state folder. The run's own scratch key, the same for every test file and the commands it spawns: the real one is never read or created.
+  PIPELINE_TEXT_KEY_FILE: join(usageDir, 'text-key'),
   // #472: the owner-go readers settle pending clicks (writes under the account's owner-go folder). A test must never settle the owner's real ones, so every test file runs with the switch off;
   // a test of settling asks for it with `settle: true`. Already recorded clicks still count: the switch only stops pending clicks becoming records through the readers.
   PIPELINE_CLICK_SETTLE: 'off',

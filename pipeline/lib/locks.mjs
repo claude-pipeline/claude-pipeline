@@ -99,6 +99,37 @@ function readMachineIdFile(file) {
   }
 }
 
+const TEXT_KEY_RE = /^[0-9a-f]{64}$/;
+const textKeys = new Map(); // per process, by file
+
+// The secret behind the fingerprints of a redacted review copy (ruling-rows.mjs#standInFor, #1459): 32 random bytes, created once beside machine-id, so a PR reader cannot test a guessed text against a published
+// fingerprint. Its own file (the machine id is written into lock files). NEVER print or log it, or put it in a state, comment or error text. PIPELINE_TEXT_KEY_FILE names another file (the test runner).
+// null when it can be neither read nor created, or the file is not a key (it is left as it is).
+export function textKey({ env = process.env } = {}) {
+  const file = env.PIPELINE_TEXT_KEY_FILE || path.join(os.homedir(), '.claude', 'pipeline-state', 'text-key');
+  if (textKeys.has(file)) return textKeys.get(file);
+  const read = () => {
+    try {
+      const text = fs.readFileSync(file, 'utf8').trim();
+      return TEXT_KEY_RE.test(text) ? Buffer.from(text, 'hex') : null;
+    } catch {
+      return null;
+    }
+  };
+  let key = read();
+  if (!key) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${randomBytes(32).toString('hex')}\n`, { flag: 'wx', mode: 0o600 });
+    } catch {
+      /* lost a race (EEXIST) or cannot write: read whatever is there now */
+    }
+    key = read();
+  }
+  textKeys.set(file, key);
+  return key;
+}
+
 // machineId() without its side effect: never creates the id file (a dry run writes nothing). null => hostnames only, the stricter judgement.
 export function readMachineId({ env = process.env, stateDir = path.join(os.homedir(), '.claude', 'pipeline-state') } = {}) {
   const fromEnv = String(env.PIPELINE_MACHINE_ID ?? '').trim();
