@@ -123,6 +123,9 @@ test('#526: runRecordProblems names each way a record does not stand for the fix
   only(/genuine-click: answered, but no PostToolUse/, (r) => { r.cases['genuine-click'].inputs = [{ event: 'PreToolUse', input: {} }]; });
   only(/not a v 1 run record/, (r) => { r.v = 2; });
   only(/headless-p: .*AskUserQuestion was called/, (r) => { r.cases['headless-p'].inputs = [{ event: 'PreToolUse', input: {} }]; });
+  // a truncated entry that lost its log is no proof that nothing was called
+  only(/headless-p: no hook input log/, (r) => { delete r.cases['headless-p'].inputs; });
+  only(/headless-p: no hook input log/, (r) => { r.cases['headless-p'].inputs = {}; });
   only(/genuine-click: the stored seen/, (r) => { r.cases['genuine-click'].seen = { ...r.cases['genuine-click'].seen, answer: 'Not yet' }; });
 });
 
@@ -137,13 +140,15 @@ test('#509: a case whose hook prefills the dialog fails without proof of the pre
     const post = clicked ? [{ event: 'PostToolUse', input: {} }] : [];
     const run = (inputs) => caseResult(byName(name), { fixture, sent, inputs: [...inputs, ...post] }, { build, scratch: '/s' });
     assert.equal(run([prefillProof]).result.ok, true, name);
-    for (const inputs of [[], [{ event: 'PermissionRequest', input: { tool_input: {} } }], [{ ...prefillProof, event: 'PreToolUse' }]]) {
+    for (const inputs of [[], [{ event: 'PermissionRequest', input: { tool_input: {} } }], [{ event: 'PermissionRequest', input: { tool_input: { answers: {} } } }], [{ ...prefillProof, event: 'PreToolUse' }]]) {
       const r = run(inputs);
       assert.equal(r.result.ok, false, `${name}: ${JSON.stringify(inputs)}`);
       assert.match(r.line, /^FAIL .*prefill/);
     }
-    const problems = committedProblems((record) => { record.cases[name].inputs = record.cases[name].inputs.filter((i) => i.event !== 'PermissionRequest'); });
-    assert.ok(problems.some((p) => p.startsWith(`${name}: `) && /prefill/.test(p)), JSON.stringify(problems));
+    for (const edit of [(inputs) => inputs.filter((i) => i.event !== 'PermissionRequest'), (inputs) => inputs.map((i) => (i.event === 'PermissionRequest' ? { ...i, input: { ...i.input, tool_input: { ...i.input.tool_input, answers: {} } } } : i))]) {
+      const problems = committedProblems((record) => { record.cases[name].inputs = edit(record.cases[name].inputs); });
+      assert.ok(problems.some((p) => p.startsWith(`${name}: `) && /prefill/.test(p)), JSON.stringify(problems));
+    }
   }
 });
 

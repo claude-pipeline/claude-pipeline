@@ -264,7 +264,8 @@ const atLeast = (build, min) => { const [x, y] = [build, min].map((v) => v.split
 const isAnswered = (entries) => entries?.[2]?.toolUseResult?.answers !== undefined && blocks(entries[2]).some((b) => b?.type === 'tool_result' && b.is_error !== true);
 const lacksPostToolUse = (entries, inputs) => isAnswered(entries) && !(Array.isArray(inputs) && inputs.some((i) => i?.event === 'PostToolUse'));
 // A case whose PreToolUse hook prefills (fill, askfill) must show the dialog opened prefilled: Claude Code hands PermissionRequest the input the dialog opens with. Without it a dropped updatedInput passes.
-const lacksPrefill = (c, inputs) => (c.mode === 'fill' || c.mode === 'askfill') && !(Array.isArray(inputs) && inputs.some((i) => i?.event === 'PermissionRequest' && i.input?.tool_input?.answers !== undefined));
+// The proof is the question's own answer in the recorded shape: an empty `answers` map is no prefill.
+const lacksPrefill = (c, inputs) => (c.mode === 'fill' || c.mode === 'askfill') && !(Array.isArray(inputs) && inputs.some((i) => i?.event === 'PermissionRequest' && isDeepStrictEqual(i.input?.tool_input?.answers, { '<question>': 'string' })));
 // A case that passes --permission-mode must have run in it: the prompt records the mode.
 const wrongMode = (c, entries) => { const at = c.args?.indexOf('--permission-mode') ?? -1; return at >= 0 && entries[0]?.permissionMode !== c.args[at + 1]; };
 
@@ -315,7 +316,8 @@ export function runRecordProblems(record, { build, fixtures }) {
     if (!r) { problems.push(`${c.name}: not in the record`); continue; }
     if (r.ok !== true) problems.push(`${c.name}: not ok`);
     if (c.headless) {
-      if (r.inputs?.length > 0) problems.push(`${c.name}: a hook input is recorded, so AskUserQuestion was called headless`);
+      if (!Array.isArray(r.inputs)) problems.push(`${c.name}: no hook input log`);
+      else if (r.inputs.length > 0) problems.push(`${c.name}: a hook input is recorded, so AskUserQuestion was called headless`);
       continue;
     }
     const bytes = fixtures[c.name];
