@@ -1103,15 +1103,24 @@ test('followups.collect: the comments are read again after a post, and an unknow
 
 });
 
-// Failure caught: the new comment, edited before it was read again, left a finding of the batch with neither a link nor an issue.
-test('followups.collect: the comment just posted counts as it was sent, not as it is listed', (t) => {
+// Failure caught: a finding edited out of the new comment before it was read again was recorded as collected there, so it was listed nowhere and no rerun filed it.
+test('followups.collect: the comment just posted counts as the read shows it, and as it was sent when the read does not show it', (t) => {
   const w = collectWorld(t, [idea('First', 'src/a.js'), idea('Second', 'src/a.js')]);
-  w.resetComments({ edited: true });
-  const r = w.create();
-  assertExit(r, 0, r.stderr + r.stdout);
-  const url = w.comments()[0].html_url;
-  assert.deepEqual([r.json.collected.map((c) => [c.id, c.url]), r.json.created], [[['R1-W1', url], ['R1-W2', url]], []]);
-  assert.deepEqual([w.item('R1-W1').followupIssue, w.item('R1-W2').followupIssue], [url, url]);
+  const run = (fail) => {
+    w.resetComments(fail);
+    editState(w, (s) => { for (const i of s.rounds[0].items) delete i.followupIssue; });
+    const r = w.create();
+    assertExit(r, 0, r.stderr + r.stdout);
+    const url = w.comments()[0].html_url;
+    return { json: r.json, url, links: [w.item('R1-W1').followupIssue, w.item('R1-W2').followupIssue] };
+  };
+  const hidden = run({ edited: true, hideReads: 1 });
+  assert.deepEqual([hidden.json.collected.map((c) => c.id), hidden.json.created, hidden.links], [['R1-W1', 'R1-W2'], [], [hidden.url, hidden.url]]);
+
+  const shown = run({ edited: true });
+  assert.deepEqual([shown.json.collected.map((c) => c.id), shown.json.created.map((c) => c.id)], [['R1-W1'], ['R1-W2']]);
+  assert.deepEqual(shown.links, [shown.url, 'https://github.com/acme/widgets/issues/50']);
+  assert.match(shown.json.warnings.join(), /#373 exists but no longer lists the follow-up\(s\) R1-W2/);
 });
 
 // Failure caught: a PR could reroute its own findings away from the issue list by editing the config it is reviewed with.

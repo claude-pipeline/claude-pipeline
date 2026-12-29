@@ -27,7 +27,7 @@ export const meta = {
     '  When the repository\'s outbound scan refuses an issue\'s title or body (they quote the finding), that issue is filed once with a stand-in instead: the title "[agent-suggestion] PR #N follow-up ID", and a body that keeps the first-line marker and the PR link but points to `pipeline state show --round R` (the local review state) for the finding text; its entry in created gains findingsOmitted:true and warnings names it (a refusal that remains fails outbound-scan-blocked)',
     '  A finding raised again in a later round after its fix was deferred past the round limit is linked by codex-review to the issue already filed for it (item.followupIssue, item.reraisedDeferral), the triage comment lists it under "Raised again after a deferral", and no second issue is filed (when it is accepted again its fix is made in the PR, and the line says to close the issue when the PR merges)',
     '  followups.collect (config, read only from the TRUSTED default-branch config pinned as round.trustedConfigSha; a round with none, or an unreadable one, is off): an item that would get an issue of its own and whose file matches an entry\'s paths (first match wins) is listed instead in one comment per round on that entry\'s issue; item.followupIssue is the comment\'s URL and the output has collected:[{id, issue, url}] (present only with the setting). Still an issue of its own: no file or no matching path, a file left out by a redacted copy of the state, an owner deferral or owner ruling, and a final, arbiter or judge reason containing "Real case:" (for an owner deferral, owner ruling or "Real case:" a link to a collection comment never counts as filed; a redacted finding keeps its own recorded link but never takes another finding\'s comment link)',
-    '  The comment\'s first line is <!-- claude-pipeline:followup-collection pr=N round=R fps=FINGERPRINTS -->; a finding already listed for this PR in a comment of ours on that issue keeps that comment (an issue of its own with the finding\'s marker is looked for first). After a post the comments are read again; a finding listed in several of ours takes the one with the lowest id, the others are listed in duplicates, never deleted (the comment just posted always counts, as it was sent, also when that read fails or does not show it). Findings that do not fit one comment (65,536 characters) go into further ones. When the comment cannot be posted (the issue is missing, not open, locked or a pull request, or GitHub answers any error but a rate limit) the items get issues of their own and warnings says why. A reply with the comment\'s id and no URL is a posted comment: its link is the collection issue\'s URL plus #issuecomment-ID. A rate limit, also while looking for a comment whose post failed, files nothing. A comment the outbound scan refuses is posted once with a stand-in per finding (their collected entries gain findingsOmitted:true)',
+    '  The comment\'s first line is <!-- claude-pipeline:followup-collection pr=N round=R fps=FINGERPRINTS -->; a finding already listed for this PR in a comment of ours on that issue keeps that comment (an issue of its own with the finding\'s marker is looked for first). After a post the comments are read again; a finding listed in several of ours takes the one with the lowest id, the others are listed in duplicates, never deleted (the comment just posted counts as that read shows it, and as it was sent when the read fails or does not show it; a finding it no longer lists gets an issue of its own and warnings says so). Findings that do not fit one comment (65,536 characters) go into further ones. When the comment cannot be posted (the issue is missing, not open, locked or a pull request, or GitHub answers any error but a rate limit) the items get issues of their own and warnings says why. A reply with the comment\'s id and no URL is a posted comment: its link is the collection issue\'s URL plus #issuecomment-ID. A rate limit, also while looking for a comment whose post failed, files nothing. A comment the outbound scan refuses is posted once with a stand-in per finding (their collected entries gain findingsOmitted:true)',
   ].join('\n'),
 };
 
@@ -315,6 +315,7 @@ export const run = guarded(async (argv, ctx) => {
           else pending.push(item);
         }
         if (pending.length === 0) return;
+        const dropped = []; // posted, but the comment as read back no longer lists them
         // Re-run whole on a rate limit: the listing is read again, so a comment that landed before the limit answer is not posted twice.
         // -> why the issue cannot take a comment, or null.
         const post = () => {
@@ -341,20 +342,22 @@ export const run = guarded(async (argv, ctx) => {
               body = bodyOf(part.map((e) => ({ ...e, section: standInSection(e.items[0], state.pr, n) })));
               comment = gh.createComment(target, body);
             }
-            // A reply with an id and no URL is still a posted comment: its link is built from the issue's.
-            const posted = { id: comment.id, html_url: comment.url || `${issue.html_url}#issuecomment-${comment.id}`, body };
             // GitHub has no conditional POST: another machine may have posted since the lookup, so the comments are read again. The one just
-            // posted always counts, with the body that was sent, also when that read fails or shows it differently or not at all: every finding
-            // of this part gets a link, and a posted comment never leads to an issue.
+            // posted counts with the body that read shows, or with the body that was sent when the read fails or does not show it.
             let seen = [];
             try {
               seen = ownComments(target);
             } catch (err) {
               if (!(err instanceof GhError)) throw err;
             }
-            takeListed(target, done, [...seen.filter((c) => Number(c.id) !== Number(posted.id)), posted], omitted ? { findingsOmitted: true } : {});
+            const shown = seen.find((c) => Number(c.id) === Number(comment.id));
+            // A reply with an id and no URL is still a posted comment: its link is built from the issue's.
+            const posted = { id: comment.id, html_url: comment.url || `${issue.html_url}#issuecomment-${comment.id}`, body: shown ? shown.body : body };
+            const unlisted = takeListed(target, done, [...seen.filter((c) => c !== shown), posted], omitted ? { findingsOmitted: true } : {});
+            dropped.push(...unlisted);
             pending = pending.filter((item) => !done.includes(item));
-            if (omitted) warnings.push(`the outbound scan refused the text of the follow-up(s) ${done.map((i) => i.id).join(', ')}: the comment on issue #${target} holds a stand-in for each (read the finding text with \`pipeline state show --round ${n}\` on the machine that ran the review)`);
+            const held = done.filter((item) => !unlisted.includes(item));
+            if (omitted && held.length > 0) warnings.push(`the outbound scan refused the text of the follow-up(s) ${held.map((i) => i.id).join(', ')}: the comment on issue #${target} holds a stand-in for each (read the finding text with \`pipeline state show --round ${n}\` on the machine that ran the review)`);
           }
           return null;
         };
@@ -371,6 +374,10 @@ export const run = guarded(async (argv, ctx) => {
             // Rate limited: whether the comment landed is unknown, so no issue is filed; the rerun reads the listing again.
             if (!(again instanceof GhError) || isRateLimited(again)) throw again;
           }
+        }
+        if (dropped.length > 0) {
+          warnings.push(`the comment on the collection issue #${target} exists but no longer lists the follow-up(s) ${dropped.map((i) => i.id).join(', ')}: filed as issues of their own`);
+          for (const item of dropped) fileIssue(item);
         }
         if (why === null || pending.length === 0) return;
         warnings.push(`could not list the follow-up(s) ${pending.map((i) => i.id).join(', ')} on the collection issue #${target} (${why}): filed as issues of their own`);
