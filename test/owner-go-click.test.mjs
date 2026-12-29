@@ -185,11 +185,10 @@ test('#594: every build from 2.1.323 keeps a click pending from the hook input i
   assert.ok((await click(known)).pending);
   assert.deepEqual(await click({ ...known, surprise: 'string' }), { refused: 'tool-use-shape: keys surprise' });
   assert.deepEqual(await click({ ...known, answers: { '<question>': ['string'] } }), { refused: 'tool-use-shape: answers' });
-  assert.ok((await click({ ...known, questions: [{ ...question, options: [option, { ...option, preview: 'string' }] }] })).pending, 'an option\'s preview is optional');
   // the helper puts the issued dialog in place of `questions`, so a build that changed their shape (the recorder would refuse it live) must fail here, not be repaired
   const { options, ...noOptions } = question;
   const changed = [question, [], [noOptions], [{ ...noOptions, choices: options }], [{ ...question, surprise: 'string' }], [{ ...question, multiSelect: 'string' }],
-    [{ ...question, options: [{ label: 'string' }] }], [{ ...question, options: [{ ...option, preview: {} }] }]];
+    [{ ...question, options: [{ label: 'string' }] }], [{ ...question, options: [option, { ...option, preview: 'string' }] }]];
   for (const questions of changed) await assert.rejects(click({ ...known, questions }), /genuine-click: run\.json records another questions shape/, JSON.stringify(questions));
 });
 

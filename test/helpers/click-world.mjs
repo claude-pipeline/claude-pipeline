@@ -25,19 +25,16 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 // shapes as the spike's scratch hook writes them: type names, and a list as its distinct element shapes (so the number of options does not show)
 const distinct = (list) => list.filter((x, i) => list.findIndex((y) => isDeepStrictEqual(x, y)) === i);
 const shapeOf = (v) => (v === null ? 'null' : Array.isArray(v) ? distinct(v.map(shapeOf)) : isObj(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shapeOf(x)])) : typeof v);
-// an option's `preview` is optional: taken out of both `questions` shapes before they are compared
-const noPreview = (o) => { if (o?.preview !== 'string') return o; const { preview, ...rest } = o; return rest; };
-const withoutPreviews = (questions) => (Array.isArray(questions) ? questions.map((q) => (Array.isArray(q?.options) ? { ...q, options: distinct(q.options.map(noPreview)) } : q)) : questions);
 const fromShape = (shape, question) => {
   if (Array.isArray(shape)) return shape.map((s) => fromShape(s, question));
   if (isObj(shape)) return Object.fromEntries(Object.entries(shape).map(([k, s]) => [k === '<question>' ? question : k, fromShape(s, question)]));
   return { string: 'recorded', number: 0, boolean: false, null: null }[shape];
 };
-export function hookToolInput(run, caseName, dialog, chosen) {
+export function hookToolInput(run, caseName, dialog, chosen, issued = dialog) {
   if (run === null) return { questions: [dialog] };
   const recorded = run.cases?.[caseName]?.inputs?.find((i) => i.event === 'PostToolUse')?.input?.tool_input;
   assert.ok(isObj(recorded), `run.json records no PostToolUse tool_input for ${caseName}`);
-  if (Object.hasOwn(recorded, 'questions')) assert.deepStrictEqual(withoutPreviews(recorded.questions), withoutPreviews(shapeOf([dialog])), `${caseName}: run.json records another questions shape than the dialog the test issues`);
+  if (Object.hasOwn(recorded, 'questions')) assert.deepStrictEqual(recorded.questions, shapeOf([issued]), `${caseName}: run.json records another questions shape than the dialog the test issues`);
   const known = {
     questions: () => [dialog],
     answers: (shape) => (JSON.stringify(shape) === '{"<question>":"string"}' ? { [dialog.question]: chosen } : fromShape(shape, dialog.question)),
@@ -94,7 +91,7 @@ export function world(t, { parts = mergeParts(), answer = null, fixture = 'genui
   const w = {
     home, file, issued, askId: issued.askId, dialog, prompt, use, result, session: use.sessionId, toolUseId: block.id, answeredAt, issuedAt, text,
     now: () => answeredAt + 1000,
-    input: { hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion', session_id: use.sessionId, transcript_path: file, cwd: '/work/app', tool_use_id: block.id, tool_input: hookToolInput(runRecordOf(build), OWN_INPUT.includes(fixture) ? fixture : 'genuine-click', dialog, chosen), tool_response: {} },
+    input: { hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion', session_id: use.sessionId, transcript_path: file, cwd: '/work/app', tool_use_id: block.id, tool_input: hookToolInput(runRecordOf(build), OWN_INPUT.includes(fixture) ? fixture : 'genuine-click', dialog, chosen, issued.questions[0]), tool_response: {} },
   };
   w.click = (over = {}, input = {}) => recordClick({ ...w.input, ...input }, { home, now: w.now, sleep: noSleep, hookCheck: OK, ...over });
   w.records = () => { try { return readFileSync(join(ownerGoDir(home), `${w.session}.jsonl`), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
