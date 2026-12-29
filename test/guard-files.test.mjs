@@ -3641,6 +3641,7 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     // #1874 #1899: zsh reads an option name in any case, with any underscores, and `dotglob` as `globdots`
     'unsetopt GLOB_DOTS; cp -r /tmp/x/* ~/', 'setopt NO_GLOB_DOTS; cp -r /tmp/x/* ~/', 'setopt No_Dot_Glob; cp -r /tmp/x/* ~/', 'unsetopt glob__dots; cp -r /tmp/x/* ~/',
     'cd /tmp; unsetopt GLOB_DOTS; cp -r /tmp/x/* ~/', 'unsetopt GLOB_DOTS && cp -r /tmp/x/* ~/', 'shopt -u dotglob\ncp -r /tmp/x/* ~/',
+    'unsetopt GLOB_DOTS && cp -r /tmp/x/* ~/ 2>&1', 'unsetopt GLOB_DOTS; true & cp -r /tmp/x/* ~/',
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // #1810: failure caught = blanking the disable hid dot matching that another word switches on, or a "disable" whose words are really the arguments of an enable
   for (const cmd of [
@@ -3653,6 +3654,7 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'cp -r /tmp/x/* ~/; unsetopt GLOB_DOTS', 'cp -r /tmp/x/* ~/; unsetopt globdots', 'cp -r /tmp/x/* ~/ && shopt -u dotglob', 'unsetopt GLOB_DOTS & cp -r /tmp/x/* ~/',
     'false && unsetopt GLOB_DOTS; cp -r /tmp/x/* ~/', 'cd /nope && unsetopt GLOB_DOTS; cp -r /tmp/x/* ~/', 'unsetopt GLOB_DOTS | true; cp -r /tmp/x/* ~/', 'if false; then\nunsetopt GLOB_DOTS\nfi; cp -r /tmp/x/* ~/',
     'unsetopt() { setopt "$@"; }; unsetopt globdots; cp -r /tmp/x/* ~/', 'a=(\nshopt -u dotglob\n); shopt -s "${a[2]}"; cp -r /tmp/x/* ~/', ': # "\nv=";shopt -u dotglob;"; shopt -s ${v:10:7} #"\ncp -r /tmp/x/* ~/',
+    'unsetopt GLOB_DOTS && true & cp -r /tmp/x/* ~/', 'cd /tmp; unsetopt globdots && true & cp -r /tmp/x/* ~/', // (`a && b &` runs the whole list in a subshell)
   ]) assert.equal(bash(cmd), 'deny', cmd);
   assert.equal(bash('shopt -u dotglob; cp -r /tmp/x/* ~/', { env: { BASHOPTS: 'dotglob' } }), 'deny', 'BASHOPTS still counts as on');
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script

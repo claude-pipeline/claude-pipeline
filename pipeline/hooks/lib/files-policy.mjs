@@ -3023,12 +3023,13 @@ function quoteSpans(s) {
   return spans;
 }
 // #1810 #1917: only a switch-off that surely ran, in this shell, before anything else on the line is no mention of the option: it is stepped over from the start of the text, as is a `cd` to a plain word ended by `;`
-// or a newline (after `&&` the rest might not run). Every other mention still counts as on.
+// or a newline (after `&&` the rest might not run). One ended by `&&` does not count when a single `&` may put its list in the background (a subshell). Every other mention still counts as on.
 // zsh's option names are read in any case with any underscores, `dotglob` as `globdots` (#1874 #1899); bash's `shopt` name is not.
 const DOT_OFF = /[ \t\n]*(?:cd[ \t]+[\w./~][\w./~-]*[ \t]*[;\n]|(?:shopt[ \t]+-u[ \t]+dotglob|(?:unsetopt[ \t]+|setopt[ \t]+[nN]_*[oO]_*)(?:[gG]_*[lL]_*[oO]_*[bB]_*[dD]_*[oO]_*[tT]_*[sS]|[dD]_*[oO]_*[tT]_*[gG]_*[lL]_*[oO]_*[bB]))[ \t]*(?:;|\n|&&|$))/y;
 function withoutDotOff(raw) {
+  const backgrounds = /(?<![&<>])&(?![&>])/.test(raw); // (a quoted `&` counts too: that only refuses)
   let from = 0;
-  for (DOT_OFF.lastIndex = 0; DOT_OFF.test(raw);) from = DOT_OFF.lastIndex;
+  for (DOT_OFF.lastIndex = 0; DOT_OFF.test(raw) && !(backgrounds && raw.startsWith('&&', DOT_OFF.lastIndex - 2));) from = DOT_OFF.lastIndex;
   return raw.slice(from);
 }
 function maskQuotedLet(raw, cmds, ctx) {
