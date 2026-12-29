@@ -161,7 +161,7 @@ review:
 
 # Owner 2026-12-29 (#1938, #1956): a set-aside review finding on a command-guard file (the guards threat model's list) or its tests is still
 # filed as its own issue, then closed at once (label agent-collected), so the open list stays short. Owner rulings and deferrals, accepted
-# fixes left out and a `Real case:` stay open. The owner-approval and live-database hooks are left out on purpose: their findings stay open.
+# fixes left out and a `Real case:` stay open. So do findings on the owner-approval and live-database hooks and the three owner-approval tests.
 followups:
   collect: ["pipeline/hooks/guard-files.mjs", "pipeline/hooks/guard-git.mjs",
     "pipeline/hooks/lib/command-fields.mjs", "pipeline/hooks/lib/deny-log.mjs", "pipeline/hooks/lib/files-policy.mjs",
@@ -170,6 +170,11 @@ followups:
     "pipeline/hooks/lib/script-candidates.mjs", "pipeline/hooks/lib/sed-emulate.mjs", "pipeline/hooks/lib/shell-parse.mjs",
     "pipeline/hooks/lib/sql-clients.mjs", "pipeline/lib/command-guard.mjs", "pipeline/lib/shell-words.mjs",
     "test/guard-a2-shell*", "test/guard-false-positives*", "test/guard-files*", "test/guard-followups-*", "test/guard-git*",
-    "test/guard-line-*", "test/guard-loop-*", "test/guard-npm-*", "test/guard-r*", "test/guard-script-*"]
+    "test/guard-line-*", "test/guard-loop-*", "test/guard-npm-*", "test/guard-r*", "test/guard-script-*",
+    "test/guard-assignment-*", "test/guard-budget*", "test/guard-cli-*", "test/guard-codex-*", "test/guard-corpus-*",
+    "test/guard-count-*", "test/guard-deny-*", "test/guard-env-*", "test/guard-hidden-*", "test/guard-hint-*", "test/guard-long-*",
+    "test/guard-may-*", "test/guard-no-*", "test/guard-node-*", "test/guard-overdenials*", "test/guard-parser-*",
+    "test/guard-pipeline-*", "test/guard-program-*", "test/guard-stdin-*", "test/guard-t8b*", "test/guard-verify-*",
+    "test/guard-zsh-*", "test/shell-parse.test.mjs", "test/repo-moves.test.mjs"]
 
 agent_log: docs/agent-log.md
