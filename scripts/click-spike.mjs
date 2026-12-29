@@ -335,6 +335,22 @@ export async function sendKeys(list, { phase, asked, send, sleep: wait, gapMs = 
   return n;
 }
 
+// The command that runs `claude` on a pseudo-terminal and copies its screen into the file `tty`. The file must be written at once (-t 0 on macOS, whose default is every 30 s; -f on Linux):
+// this script decides what to press from it, and a late copy shows a question that was already answered.
+export function ptyCommand(os, { tty, claude, args }) {
+  const quote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
+  return os === 'linux'
+    ? ['script', ['-q', '-f', '-c', [claude, ...args].map(quote).join(' '), tty]]
+    : ['/usr/bin/script', ['-q', '-t', '0', tty, claude, ...args]];
+}
+
+// How much of the screen counts as acted on after a trust / tip screen was dismissed: all of it, unless the AskUserQuestion call has been made, because the dialog may then be on it already.
+// The screen is read BEFORE the check: the hook reports the call before the dialog is drawn, so "not asked" after the read proves the dialog is not in what was read.
+export function seenAfterDismiss(seen, screenLength, asked) {
+  const length = screenLength();
+  return asked() ? seen : length;
+}
+
 async function runCase(c, { claude, scratch }) {
   const sid = randomUUID();
   const proj = join(scratch, c.name);
@@ -363,10 +379,7 @@ async function runCase(c, { claude, scratch }) {
     });
     return { sid, headless: true, ...run, offered: offeredIn(stdout), called: Boolean(transcript()), inputs: readJsonl(inputsFile), transcript: transcript() ?? `(no AskUserQuestion call: session ${sid})`, fixture: transcript() ? trim(readJsonl(transcript()), cwd) : null };
   }
-  const quote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
-  const [cmd, args] = platform() === 'linux'
-    ? ['script', ['-q', '-c', [claude, ...claudeArgs].map(quote).join(' '), tty]]
-    : ['/usr/bin/script', ['-q', tty, claude, ...claudeArgs]];
+  const [cmd, args] = ptyCommand(platform(), { tty, claude, args: claudeArgs });
   const env = { ...process.env, ...spikeEnv, COLUMNS: '80', LINES: '40' };
   // `script` needs a stdin it can tcgetattr: a plain pipe works, a socket does not (Node's own stdio pipe is a socket pair, and on macOS so is a
   // named pipe). So the keys go into a named pipe that `cat` copies into a shell pipe. Opened read-write first so neither open blocks.
@@ -385,8 +398,8 @@ async function runCase(c, { claude, scratch }) {
   const screen = () => (existsSync(tty) ? stripAnsi(readFileSync(tty, 'utf8')).replace(/\s+/g, '') : '');
   let seen = 0;
   const fresh = () => screen().slice(seen);
-  const consume = () => { seen = screen().length; };
-  const keys = async (list, ph) => { await sendKeys(list, { phase: ph, asked: () => Boolean(transcript()), send, sleep }); await sleep(1500); consume(); };
+  const hasAsked = () => Boolean(transcript());
+  const keys = async (list, ph) => { await sendKeys(list, { phase: ph, asked: hasAsked, send, sleep }); await sleep(1500); seen = seenAfterDismiss(seen, () => screen().length, hasAsked); };
   const answered = () => (transcript() ? trim(readJsonl(transcript()), cwd) : null);
   const deadline = Date.now() + 150_000;
   // Wait for the dialog (or, for the hook cases, the answer). Screens that can come first are dismissed: the folder-trust question (the scratch folder

@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CASES, DOWN, ENTER, HOLD_MS, HOOK, PARTIAL_EXIT, PREFILL_LABEL, WAITS_MIN_MS, caseResult, headlessVerdict, judge, offeredIn, runRecord, runRecordProblems, selectCases, sendKeys, trim, verdict } from '../scripts/click-spike.mjs';
+import { CASES, DOWN, ENTER, HOLD_MS, HOOK, PARTIAL_EXIT, PREFILL_LABEL, WAITS_MIN_MS, caseResult, headlessVerdict, judge, offeredIn, ptyCommand, runRecord, runRecordProblems, seenAfterDismiss, selectCases, sendKeys, trim, verdict } from '../scripts/click-spike.mjs';
 import { CLICK_BUILDS, HUMAN_DECISION } from '../pipeline/hooks/lib/owner-go-click.mjs';
 
 const FIX = new URL('./fixtures/click/', import.meta.url);
@@ -495,4 +495,15 @@ test('R2-F1: sendKeys re-checks "asked" before EVERY dismiss key and stops once 
   assert.deepEqual(await run('dismiss', { askedAfterSleeps: 2 }), { n: 1, out: [[DOWN, 'dismiss']] }, 'the call is made during the pause before the second key: ENTER is not sent');
   assert.deepEqual(await run('case', { askedAtStart: true }), { n: 2, out: [[DOWN, 'case'], [ENTER, 'case']] }, 'the case keys are meant for the dialog');
   assert.equal((await run('exit', { askedAtStart: true })).n, 2);
+});
+
+test('the dialog is never skipped: `script` writes the screen at once, and a dismissal does not mark a dialog drawn meanwhile as seen (the failed preview-annotations case of 2026-12-29)', () => {
+  // macOS `script` flushes its file every 30 s by default: the trust question was read late, answered twice, and the dialog fell into the part marked as seen, so it never got its keys.
+  const o = { tty: '/t/x.tty', claude: '/bin/claude', args: ['--model', "it's"] };
+  assert.deepEqual(ptyCommand('darwin', o), ['/usr/bin/script', ['-q', '-t', '0', '/t/x.tty', '/bin/claude', '--model', "it's"]]);
+  assert.deepEqual(ptyCommand('linux', o), ['script', ['-q', '-f', '-c', "'/bin/claude' '--model' 'it'\\''s'", '/t/x.tty']]);
+  assert.equal(seenAfterDismiss(10, () => 500, () => false), 500, 'no call yet: the dismissed screen is marked as seen');
+  assert.equal(seenAfterDismiss(10, () => 500, () => true), 10, 'the call was made: the dialog may be on the screen already, nothing more is marked');
+  let asked = false;
+  assert.equal(seenAfterDismiss(10, () => { asked = true; return 500; }, () => asked), 10, 'the call is checked AFTER the screen is read, so a dialog drawn between the two is not skipped');
 });
