@@ -36,8 +36,6 @@ const MAX_ALIAS_LOOKUPS = 20_000; // (#111: distinct words x directories the lin
 const MAX_REVIEW_FILE_IDS = 2000; // (#111: files of the review folder and its rounds whose inodes are collected, so a hard link to a protected one is known; past it collection STOPS silently, so a hard link to a file beyond the cap is not seen: a documented residual, not a fail-closed. Which files fall past it depends on listing order. Depth: the protected names directly in .review, and a round folder's entries two levels down)
 const MAX_ALIAS_TEXT = MAX_SCRIPT_BYTES; // (#111: a longer text is not scanned for review-folder links word by word: with a review folder it is refused; cp #691: no shorter than the largest program the guard reads, it was 200,000)
 const MAX_LINE_CHARS = 200_000; // a longer command line is not parsed (the hook has a 15 s budget)
-// cp #1845: programs that take each word as the name of a file. Any other may expand a quoted pattern its own way (find, git, rsync, pwsh), whose `*` can match a hidden name, or, as shopt and setopt, switch the shell's dot matching on in a spelling DOT_OPTION does not read.
-const SHELL_GLOB_ONLY = new Set(['rm', 'rmdir', 'mv', 'cp', 'ln', 'chmod', 'chown', 'chgrp', 'ls', 'cd', 'echo']);
 // What an unparsed or truncated line is judged by: any word that names a protected file, a switch or an installer.
 const SENSITIVE_WORDS = /\.claude|\.codex(?:\/*(?![\w.\-\/])|\W+sessions)|PIPELINE_ADMIN|disableAllHooks|CLAUDECODE|install\.|\bprotect\b|\.review\W+(?:state|round-|final-gate|substitute-attempts|prod-before|published-baseline|[\w.-]*smoke)/i;
 
@@ -1896,9 +1894,6 @@ function makeMatchers(ctx) {
   const MIN_FIRST_GLOB = 250; // (... and no first-level entry gets less than this)
   const linkGlobMemo = new Map();
   const listings = new Map(); // (a folder is listed once: a descent's walk into it, and each further `**` word of the command, ask again)
-  // cp #1845: a hidden name the shell never expands this segment into: only where the shell alone expands the line (ctx.shellGlobsOnly) with dot matching off, and for a segment that starts with a wildcard
-  // and holds no group (`.c*`, `{.cache,x}`, `\.c*`, `(.a|b)` may still name one)
-  const unexpanded = (name, seg) => ctx.shellGlobsOnly === true && ctx.dotGlob !== true && name.startsWith('.') && /^[*?[]/.test(seg) && !seg.includes('(');
   const linkGlobReadings = (raw, into) => {
     const memoKey = `${into ? '>' : ''}${raw}`;
     if (linkGlobMemo.has(memoKey)) return linkGlobMemo.get(memoKey);
@@ -1935,7 +1930,6 @@ function makeMatchers(ctx) {
         const links = []; // [name, path]
         const folders = []; // [name, path, listing (null: cannot be listed, but holds the next written name)]
         for (const e of names) {
-          if (unexpanded(e, '**')) continue; // (neither judged nor counted)
           if (spent() && !first) break;
           const child = P.join(dir, e);
           if (isLink(child)) { links.push([e, child]); continue; }
@@ -1987,7 +1981,7 @@ function makeMatchers(ctx) {
         if (!inDeep && names.length > MAX_LINK_GLOB) return giveUp();
         if (deep) return s.length > 2 || below(real, lex, names, after, depth, dotted); // (zsh `***` follows links: given up on)
         for (const e of s.startsWith('.') ? [...names, '.', '..'] : names) {
-          if (e !== s && (!re.test(e) || unexpanded(e, s))) continue; // (a folder may really be named `a[1]`)
+          if (e !== s && !re.test(e)) continue; // (a folder may really be named `a[1]`; a hidden name counts as matched: the shell's own startup may have switched dot matching on, which nothing here shows, #1845)
           if (spent()) return !inDeep && giveUp();
           const dot = e === '.' || e === '..';
           const onTheWay = dot && ((into && e === '..') || after.some((x) => x !== '' && x !== '.')); // (a last name `..` is no file to remove or copy FROM, but a destination written `into` is that parent folder)
@@ -7288,7 +7282,6 @@ function evaluateBashForFilesFrame(command, opts) {
   if (cmds.undecidable) return deny(UNDECIDABLE_HEREDOC);
   if (cmds.truncated) return deny(cmds.refused === REFUSED_WRAPPER_OUTS || cmds.refused === CARRIAGE_RETURN ? cmds.refused : cmds.refused ? `the command line uses ${cmds.refused}, which the guard does not read; ${refusalAdvice(cmds.refused)}` : 'the command line is too complex to check (the parser gave up); split it into simpler commands');
   ctx.shadowed = shadowedCommands(cmds, ctx);
-  ctx.shellGlobsOnly = opts.typedLine === true && cmds.every((c) => SHELL_GLOB_ONLY.has(c.argv[0])); // (#1845: typedLine: the Bash tool's own command only, never PowerShell or a nested text)
   // #1791: `pwd` only reads where no function can stand in for it: the Bash tool's own typed line, which defines, redefines, sources and evals nothing, from a session folder that is not protected
   ctx.plainPwd = opts.typedLine === true && !(cmds.fns?.size > 0) && cmds.redef !== true && !cmds.dynamic && !cmds.truncated && !cmds.some((c) => ['source', '.', 'eval'].includes(baseOf(c.argv[0] ?? ''))) && !cwdProtected(ctx);
   ctx.heredocPlants = /<</.test(raw) && plantsInText(raw); // (R5-F3: a heredoc body is on no command; the line's text is judged for an assigning expansion, a quoted body included)
