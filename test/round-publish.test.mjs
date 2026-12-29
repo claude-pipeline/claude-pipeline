@@ -452,7 +452,7 @@ test('publish: a rerun after a stand-in follow-up issue reuses it by its marker 
 
 const BAD_PATH = `src/${PLANTED}.js`;
 const roundPaths = (file) => ({
-  fableRequired: true, fableReasons: ['high risk', `sensitive path: ${file}`], sensitivePaths: [file], conflicted: [file], conflictedCount: 1,
+  fableRequired: true, fableReasons: ['high risk', `sensitive path: ${file}`, `default branch range: base config: sensitive path: ${file}`], sensitivePaths: [file], conflicted: [file], conflictedCount: 1,
   records: [{ path: file, types: ['CONFLICT (contents)'], messages: [`merge conflict in ${file}`], stages: { 1: { mode: '100644', oid: 'a'.repeat(40) } }, heads: [{ path: file, absent: true }] }],
   blocks: [{ path: file, block: 1, droppedTheirs: 2 }],
 });
@@ -470,7 +470,7 @@ test('publish: a refused file path at round level is left out by the second fall
   assert.ok(!w.fake.comments()[0].body.includes(PLANTED) && !JSON.stringify(copy).includes(PLANTED));
   const [round] = copy.rounds;
   assert.equal(round.pathsOmitted, true);
-  assert.deepEqual(round.fableReasons, ['high risk', 'sensitive path: (left out)']);
+  assert.deepEqual(round.fableReasons, ['high risk', 'sensitive path: (left out)', 'default branch range: base config: sensitive path: (left out)']);
   assert.deepEqual(round.blocks, [{ path: '(left out)', block: 1, droppedTheirs: 2 }]);
   assert.deepEqual([round.conflicted, round.records[0].stages[1].oid, round.records[0].heads], [['(left out)'], 'a'.repeat(40), [{ path: '(left out)', absent: true }]]);
   assert.deepEqual(redactRound(round, { omitPaths: true }), round, 'idempotent');
@@ -492,6 +492,14 @@ test('publish: the first fallback keeps the round paths and carries no marker (#
   const [round] = published(w).rounds;
   assert.equal(round.pathsOmitted, undefined);
   assert.deepEqual([round.sensitivePaths, round.blocks[0].path], [['src/clean.js'], 'src/clean.js']);
+
+  // Catches: a local copy that names another path but claims the marker and the published hash passing as the published review (the final gate's equality).
+  const held = published(w);
+  const edited = structuredClone(held);
+  Object.assign(edited.rounds[0], { sensitivePaths: ['src/other.js'], pathsOmitted: true });
+  edited.redactedHash = sha256(canonicalJson(edited.rounds));
+  assert.equal(reviewContentHash(edited), reviewContentHash(held), 'the claim itself is taken');
+  assert.equal(sameAsPublished({ state: held, hash: reviewContentHash(held) }, edited), false);
 });
 
 test('publish: a restored copy whose paths are now refused settles on what it wrote instead of rewriting it every time (#1460)', (t) => {

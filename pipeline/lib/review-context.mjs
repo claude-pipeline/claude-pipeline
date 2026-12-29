@@ -304,6 +304,7 @@ export function redactRound(round, { stamp = true, omitPaths = false } = {}) {
 // The round's file paths as STAND_IN: sensitivePaths, the 'sensitive path: ...' Fable reason (its prefix stays: arbiter.mjs#reviewSection reads it), conflicted, blocks[].path and, in records, every
 // `path` and `messages` line. Lengths, counts, block numbers, modes, object ids, types and shas stay. A round where something was replaced says so (`pathsOmitted`), which tells the comparisons to
 // project the other side the same way; an older installation ignores the key. Idempotent. ensureReviewBase uses `conflicted` for an attribute check only and accepts only the recorded tree id.
+const SENSITIVE_REASON = /^(?:[a-z ]+: )*?sensitive path: /; // after its evaluation labels, if any ('default branch range: ', 'base config: ', risk.mjs#rateBranch), which stay
 function withoutPaths(round) {
   let replaced = false;
   const hide = (v, to = STAND_IN) => {
@@ -319,7 +320,7 @@ function withoutPaths(round) {
   };
   const out = { ...round };
   for (const k of ['sensitivePaths', 'conflicted']) if (out[k] !== undefined) out[k] = each(out[k], (v) => hide(v));
-  if (out.fableReasons !== undefined) out.fableReasons = each(out.fableReasons, (r) => (String(r).startsWith('sensitive path:') ? hide(r, `sensitive path: ${STAND_IN}`) : r));
+  if (out.fableReasons !== undefined) out.fableReasons = each(out.fableReasons, (r) => { const lead = SENSITIVE_REASON.exec(r)?.[0]; return lead === undefined ? r : hide(r, lead + STAND_IN); });
   for (const k of ['blocks', 'records']) if (out[k] !== undefined) out[k] = deep(out[k]);
   return replaced ? { ...out, pathsOmitted: true } : out;
 }

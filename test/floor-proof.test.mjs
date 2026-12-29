@@ -119,8 +119,9 @@ test('mayRaiseFloor: a version folder of this home may raise the floor, only whi
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, '{}\n');
   const versions = path.join(claude, 'pipeline-versions');
-  const retained = installedCopy(path.join(versions, 'aaa-1'));
-  const current = installedCopy(path.join(versions, 'bbb-2'));
+  const finished = (dir, manifest = { complete: true, files: {} }) => { fs.writeFileSync(path.join(installedCopy(dir), MANIFEST), JSON.stringify(manifest)); return dir; };
+  const retained = finished(path.join(versions, 'aaa-1'));
+  const current = finished(path.join(versions, 'bbb-2'));
   const link = path.join(claude, 'pipeline');
   const linkType = process.platform === 'win32' ? 'junction' : 'dir';
   const relink = (at, to) => { fs.rmSync(at, { recursive: true, force: true }); fs.symlinkSync(to, at, linkType); };
@@ -129,8 +130,12 @@ test('mayRaiseFloor: a version folder of this home may raise the floor, only whi
 
   assert.equal(may(retained), true, 'a retained folder');
   assert.equal(may(current), true, 'the current folder');
-  assert.equal(may(installedCopy(path.join(retained, 'nested'))), false, 'not a direct child of pipeline-versions/');
-  assert.equal(may(installedCopy(path.join(tmp(t), '.claude', 'pipeline-versions', 'aaa-1'))), false, 'a version folder of another home');
+  const scratch = path.join(versions, 'scratch');
+  fs.mkdirSync(scratch);
+  assert.equal(may(scratch), false, 'a copy unpacked beside the versions, never installed');
+  assert.equal(may(finished(scratch, { complete: false, files: {} })), false, 'an install that never finished');
+  assert.equal(may(finished(path.join(retained, 'nested'))), false, 'not a direct child of pipeline-versions/');
+  assert.equal(may(finished(path.join(tmp(t), '.claude', 'pipeline-versions', 'aaa-1'))), false, 'a version folder of another home');
   assert.equal(may(installedCopy(path.join(tmp(t), 'pipeline'))), false, 'an installed copy elsewhere');
 
   relink(link, installedCopy(path.join(tmp(t), 'foreign')));

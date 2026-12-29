@@ -35,9 +35,11 @@ export const reviewContentHash = (state) => {
 
 // The same review as what the PR holds: equal hashes AND, when either side is a redacted copy (its hash is a self-declared `fullHash`), equal redacted projections of the rounds: the claim of a hand-edited state.json
 // cannot make other rounds look equal (hash equality means round equality again).
-// No stamps: the row digests only feed the rulings digest, which is compared on its own. Round-level paths are projected away (#1460) only for a round either side holds without them.
+// No stamps: the row digests only feed the rulings digest, which is compared on its own. Round-level paths are projected away (#1460) only for a round either side really holds without them:
+// the marker on a round that still names a path (a hand-edited copy) counts for nothing.
+const holdsNoPaths = (r) => r.pathsOmitted === true && canonicalJson(redactRound(r, { stamp: false, omitPaths: true })) === canonicalJson(redactRound(r, { stamp: false }));
 const sameProjection = (a, b) => {
-  const omitted = new Set([a, b].flatMap((s) => (s?.rounds ?? []).filter((r) => r.pathsOmitted === true).map((r) => r.n)));
+  const omitted = new Set([a, b].flatMap((s) => (s?.rounds ?? []).filter(holdsNoPaths).map((r) => r.n)));
   const hash = (s) => roundsHash({ rounds: (s?.rounds ?? []).map((r) => redactRound(r, { stamp: false, omitPaths: omitted.has(r.n) })) });
   return hash(a) === hash(b);
 };
