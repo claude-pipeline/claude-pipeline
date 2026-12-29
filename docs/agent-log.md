@@ -722,3 +722,4 @@ full record.
 - 2026-12-29 · #1943 · Commands started during an update are no longer refused, leftover session files are swept again, and a refused file path no longer blocks a review result (#1571 #1570 #1460) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · merged · Codex 7d: 470 runs (183 high)
 - 2026-12-29 · #1948 · Set-aside findings on chosen paths go into one comment on a collection issue, not one issue each (#1938) · risk high · rounds 6 · arbiter 6 (fix-verify 3, opus 5) · needs-human · Codex 7d: 480 runs (189 high)
 - 2026-12-29 · #1953 · Guard: everyday reads are no longer refused (loop words in double quotes, ls -lt after a grep) (#1937) · risk high · rounds 5 · arbiter 5 · awaiting-owner-merge · Codex 7d: 504 runs (203 high)
+- 2026-12-29 · #1964 · Guard: a file copy that keeps full paths in its backup folder is no longer refused (#1946) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 517 runs (205 high)
