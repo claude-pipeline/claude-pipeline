@@ -959,7 +959,7 @@ const key = textKey();
 process.stdout.write(key === null ? 'no key' : createHash('sha256').update(key).digest('hex'));
 `;
 
-test('textKey: processes started together on a missing key file all get the same key, and a failed read is not remembered', async () => {
+test('textKey: processes started together on a missing key file all get the same key, and one process never changes its answer', async () => {
   // Catches: a reader seeing the half-written file and publishing plain stand-ins for the rest of its life.
   const dir = tmpDir();
   const env = { ...process.env, PIPELINE_TEXT_KEY_FILE: path.join(dir, 'text-key') };
@@ -974,9 +974,10 @@ test('textKey: processes started together on a missing key file all get the same
   assert.equal(new Set(got).size, 1, got.join(' '));
   assert.deepEqual(readdirSync(dir), ['text-key'], 'no temporary file is left');
 
+  // Catches: a key that turns usable in the middle of a comparison, so the same text gets two fingerprints and an unchanged copy is quarantined.
   const later = path.join(dir, 'later');
-  writeFileSync(later, '');
+  writeFileSync(later, 'not a key');
   assert.equal(textKey({ env: { PIPELINE_TEXT_KEY_FILE: later } }), null);
   writeFileSync(later, 'a'.repeat(64));
-  assert.equal(textKey({ env: { PIPELINE_TEXT_KEY_FILE: later } })?.length, 32);
+  assert.equal(textKey({ env: { PIPELINE_TEXT_KEY_FILE: later } }), null);
 });
