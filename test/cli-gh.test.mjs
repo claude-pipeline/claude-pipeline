@@ -13,6 +13,7 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { LABELS } from '../pipeline/commands/labels.mjs';
 import { GITHUB_ACTIONS_APP_ID, foreignPins, readCurrentProtection, unpinnedChecks } from '../pipeline/commands/protect.mjs';
 import { GhError } from '../pipeline/lib/proc.mjs';
+import { claimVerdict } from '../pipeline/lib/issue-claim.mjs';
 
 const bin = join(dirname(fileURLToPath(import.meta.url)), '..', 'pipeline', 'bin', 'pipeline.mjs');
 
@@ -154,6 +155,74 @@ test('issues claim: a gh failure is a warning and exit 0, never a stop', () => {
   assertExit(unreadable, 0);
   assert.deepEqual(unreadable.json.claimed, []);
   assert.match(unreadable.json.warnings[0], /could not read the issues PR #12 closes/);
+});
+
+test('issues claim --pr: a number the body says it closes that GitHub does not list is a warning, never silence (#1231)', () => {
+  // failure caught: a stacked PR (or the second number of "Closes #170, #171") claims nothing and says nothing, so the issue stays open to picks
+  const body = ['Closes #170, #171', 'Fixes: acme/widgets#172', 'Closes other/repo#5', '```', 'Closes #9', '```'].join('\n');
+  const fake = createFakeGh([
+    REPO,
+    { match: '^pr view 12 --json closingIssuesReferences,body', stdoutJson: { closingIssuesReferences: [ref(170)], body } },
+    { match: '^issue edit ', code: 0 },
+  ]);
+  const r = cli(['issues', 'claim', '--pr', '12'], { repo: repoWith(), fake });
+  assertExit(r, 0);
+  assert.deepEqual(r.json.claimed, [170]);
+  assert.equal(r.json.warnings.length, 1);
+  assert.match(r.json.warnings[0], /says it closes #171, #172, but .*`P issues claim --issue 171,172`/);
+});
+
+// ---- issues claim --issue (#1230) ---------------------------------------------------------
+const startIssue = (number, { state = 'OPEN', labels = [], events = [] } = {}) => ({
+  match: `ClaimStart.* number=${number}$`,
+  stdoutJson: { data: { repository: { issueOrPullRequest: { __typename: 'Issue', state, labels: { nodes: labels.map((name) => ({ name })) }, timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: events } } } } },
+});
+const COMMENT_POST = { match: '^api -X POST repos/acme/widgets/issues/\\d+/comments', stdoutJson: { id: 9, html_url: 'https://x/9' } };
+const writes = (fake) => fake.lines().filter((l) => l.startsWith('issue edit') || l.startsWith('api -X'));
+
+test('issues claim --issue: an issue another session holds (or a closed one, or no issue) claims NOTHING', () => {
+  // failure caught: a second terminal builds an issue that is already being built; or half a list is claimed and left labelled by a session that then stops
+  const held = { createdAt: '2026-12-01T08:00:00Z', actor: { login: 'alice' }, label: { name: 'in-progress' } };
+  const fake = createFakeGh([REPO, startIssue(170, { labels: ['In-Progress'], events: [held] }), startIssue(171), { match: '^issue edit ', code: 0 }, COMMENT_POST]);
+  const r = cli(['issues', 'claim', '--issue', '171,170'], { repo: repoWith(), fake });
+  assertExit(r, 1);
+  assert.deepEqual([r.json.ok, r.json.error, r.json.free], [false, 'already-claimed', [171]]);
+  assert.deepEqual(r.json.taken, [{ issue: 170, by: 'alice', at: '2026-12-01T08:00:00Z' }]);
+  assert.match(r.json.message, /another session is building it, unless this session/);
+  assert.deepEqual(writes(fake), []);
+  const shut = createFakeGh([REPO, startIssue(171), startIssue(172, { state: 'CLOSED' }),
+    { match: 'ClaimStart.* number=173$', stdoutJson: { data: { repository: { issueOrPullRequest: { __typename: 'PullRequest' } } } } },
+    { match: 'ClaimStart.* number=999$', code: 1, stderr: 'gh: Could not resolve to an issue or pull request with the number of 999.' }]);
+  const n = cli(['issues', 'claim', '--issue', '171,172,173,999'], { repo: repoWith(), fake: shut });
+  assertExit(n, 1);
+  assert.deepEqual([n.json.error, n.json.issues.map((i) => i.issue)], ['not-open', [172, 173, 999]]);
+  assert.deepEqual(writes(shut), []);
+  // a malformed list must not be read as a shorter one
+  const none = createFakeGh([]);
+  for (const bad of [['--issue', '170,x'], ['--issue', '0'], ['--issue', '170,170'], ['--issue', Array.from({ length: 21 }, (_, i) => i + 1).join(',')], ['--issue', '170', '--pr', '12'], []]) {
+    assertExit(cli(['issues', 'claim', ...bad], { repo: repoWith(), fake: none }), 2);
+  }
+  assert.equal(none.calls().length, 0);
+});
+
+test('issues claim --issue: a free issue gets the label, then the marker comment; a GitHub failure is a warning, never a stop', () => {
+  // failure caught: a start claim without its marker is never released by the sweep, or a GitHub hiccup stops the build before it starts
+  const fake = createFakeGh([REPO, startIssue(170), startIssue(171), { match: '^issue edit ', code: 0 }, COMMENT_POST]);
+  const r = cli(['issues', 'claim', '--issue', '170,171'], { repo: repoWith(), fake });
+  assertExit(r, 0);
+  assert.deepEqual(r.json, { ok: true, claimed: [170, 171], warnings: [] });
+  assert.deepEqual(writes(fake).map((l) => l.split(' --input')[0]), [
+    'issue edit 170 --add-label in-progress', 'api -X POST repos/acme/widgets/issues/170/comments',
+    'issue edit 171 --add-label in-progress', 'api -X POST repos/acme/widgets/issues/171/comments',
+  ]);
+  for (const c of fake.calls().filter((x) => x.argv.includes('POST'))) assert.ok(JSON.parse(c.stdin).body.startsWith('<!-- claude-pipeline:claim-start -->\n'));
+  const flaky = createFakeGh([REPO, startIssue(170), { match: 'ClaimStart.* number=171$', code: 1, stderr: 'HTTP 502' }, { match: '^issue edit ', code: 0 },
+    { match: '^api -X POST ', code: 1, stderr: 'HTTP 403' }]);
+  const w = cli(['issues', 'claim', '--issue', '170,171'], { repo: repoWith(), fake: flaky });
+  assertExit(w, 0);
+  assert.deepEqual(w.json.claimed, [170]);
+  assert.match(w.json.warnings[0], /could not read issue #171/);
+  assert.match(w.json.warnings[1], /#170 but could not post the start comment.*hand claim/);
 });
 
 // ---- issues sweep (#1229) -----------------------------------------------------------------
@@ -417,6 +486,55 @@ test('issues sweep: a marker that is not the restore\'s own does not hide a clai
   assert.deepEqual(r.json.released, []);
   assert.equal(r.json.kept.length, 5);
   assert.deepEqual(edits, []);
+});
+
+// A start claim as the sweep reads it: alice's label event at OLD, her marker comment five seconds later, no closing PR.
+const later = (at, ms) => new Date(Date.parse(at) + ms).toISOString();
+const startComment = (over = {}) => ({ createdAt: later(OLD, 5000), author: { login: 'alice' }, body: '<!-- claude-pipeline:claim-start -->\nstarted', ...over });
+const startNode = (number, { comments = [startComment()], mentions = [], truncated = false, prs = [] } = {}) => ({
+  ...issueNode(number, prs, OLD),
+  comments: { nodes: comments },
+  mentions: { pageInfo: { hasPreviousPage: truncated }, nodes: mentions.map((source) => ({ source })) },
+});
+const OPEN_MENTION = { __typename: 'PullRequest', state: 'OPEN' };
+
+test('issues sweep: a start claim no PR followed is released after 24 h; a hand claim of any age is not (#1230)', () => {
+  // failure caught: a build given up before its PR leaves the issue out of every pick for good; or the sweep strips a hand claim, or a claim a build still holds
+  const at = (hours) => ({ now: Date.parse(OLD) + hours * 3_600_000 });
+  assert.deepEqual(claimVerdict(startNode(1), 'acme/widgets', at(25)), { release: true, start: true });
+  assert.equal(claimVerdict(startNode(1), 'acme/widgets', at(23)).release, false, 'the build may still be running');
+  const kept = {
+    'a hand claim (no marker)': startNode(2, { comments: [] }),
+    'someone else\'s marker': startNode(3, { comments: [startComment({ author: { login: 'mallory' } })] }),
+    'the label added again by hand since': { ...startNode(4), timelineItems: { nodes: [OLD, later(OLD, 600_000)].map((createdAt) => ({ createdAt, actor: { login: 'alice' }, label: { name: 'in-progress' } })) } },
+  };
+  for (const [what, node] of Object.entries(kept)) assert.deepEqual(claimVerdict(node, 'acme/widgets', at(10_000)), { release: false, why: 'no pull request closes it (a hand claim)' }, what);
+  const { r, edits } = sweepWith([
+    startNode(120, { mentions: [{ __typename: 'PullRequest', state: 'CLOSED' }, { __typename: 'Issue' }] }),
+    startNode(121, { mentions: [OPEN_MENTION] }),
+    startNode(122, { truncated: true }),
+    startNode(123, { mentions: [null] }),
+    { ...startNode(124), mentions: null },
+  ]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, [120], '121: a PR without a closing reference is open (#1231); 122-124: the mentions cannot be read whole');
+  assert.deepEqual(r.json.kept.map((k) => k.issue), [121, 122, 123, 124]);
+  assert.deepEqual(edits, ['issue edit 120 --remove-label in-progress']);
+});
+
+test('issues sweep: a PR that shows up during the removal of a start claim puts the label back, and the claim is still releasable later', () => {
+  // failure caught: a stacked PR opened in the removal window is left with its issue open to picks; or the put-back reads as a hand claim and sticks for good
+  const nodes = [130, 131, 132].map((n) => startNode(n));
+  const { r, posts } = sweepWith(nodes, { after: { 130: startNode(130, { mentions: [OPEN_MENTION] }), 131: startNode(131, { prs: [prNode(61, 'OPEN')] }), 132: startNode(132, { truncated: true }) } });
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, []);
+  assert.deepEqual(r.json.kept.map((k) => k.why.replace(/:.*/, '')), ['re-added', 're-added', 're-added']);
+  assert.deepEqual(posts.map((c) => c.route), [130, 131].map((n) => `repos/acme/widgets/issues/${n}/comments`), '132: an unread list gets no marker (it counts as a claim)');
+  const restored = {
+    ...startNode(133, { comments: [startComment(), { createdAt: later(RESTORED, 5000), author: { login: 'sweeper' }, body: `${MARKER}\nput back` }] }),
+    timelineItems: { nodes: [[OLD, 'alice'], [RESTORED, 'sweeper']].map(([createdAt, login]) => ({ createdAt, actor: { login }, label: { name: 'in-progress' } })) },
+  };
+  assert.deepEqual(sweepWith([restored]).r.json.released, [133]);
 });
 
 test('issues sweep: a GitHub error is a warning and exit 0; a failed removal does not stop the next issue', () => {
