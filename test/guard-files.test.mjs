@@ -4518,6 +4518,38 @@ test('#1840 under an unknown command folder the other writers are read from the 
   ]), []);
 });
 
+// #1954 #1955: failure caught = under an unknown folder `touch "$OUT"` (one file name with a blank in it) or `gsed -l"$W"` (a line length) is refused
+test('#1954 #1955 under an unknown command folder a quoted name is one word and an attached option value is no option', () => {
+  const OUT = 'OUT=\'old pipeline notes.txt\'; ';
+  const F = 'F=\'my pipeline\'; ';
+  // failure caught = a wholly quoted name with a blank is cut into words, and one of them is a protected name
+  assert.deepEqual(wrongRows(protectedFake(), [], [
+    ...['touch', 'tee', 'truncate -s0'].map((cmd) => `${OUT}env -C "$X" ${cmd} "$OUT"`),
+    `${F}env -C "$X" chmod a+w "$F"`, `${F}env -C "$X" find "$F" -delete`,
+    ...['--chdir="$X"', '--chdir "$X"', '-C"$X"'].map((dir) => `${OUT}env ${dir} touch "$OUT"`),
+  ]), []);
+  // failure caught = keeping a word whole where the shell (or a second reading of the text) does split it lets the line write the installed files
+  assert.deepEqual(wrongRows(protectedFake(), [
+    ...['$OUT', '""$OUT', '"$OUT" $OUT'].map((words) => `${OUT}env -C "$X" touch ${words}`),
+    'OUT=(old pipeline notes.txt); env -C "$X" touch "${OUT[@]}"', 'set -- old pipeline notes.txt; env -C "$X" touch "$@"',
+    ...['parallel touch "$OUT" ::: 1', 'watch touch "$OUT"', 'sh -c "touch $OUT"'].map((cmd) => `${OUT}env -C "$X" ${cmd}`),
+    `${OUT}eval env -C "$X" touch "$OUT"`, `${OUT}echo 1 | env -C "$X" xargs touch "$OUT"`, 'OUT=settings.json; env -C "$X" touch "$OUT"',
+    // (perl reads a switch inside one argument: `-F, -i` and `-p -i` edit in place)
+    'D=\', -i\'; env -C "$X" perl -F"$D" -pe s/a/b/ settings.json', 'O=\'-p -i\'; env -C "$X" perl "$O" -e s/a/b/ settings.json',
+  ], []), []);
+  // failure caught = the value of GNU sed's -l / --line-length or ruby's -F is taken for a possible in-place flag
+  // (the `w` command keeps a long form from passing as read-only anyway; a separate value that is all run-time, `-l "$W"`, stays refused by the home-folder check)
+  assert.deepEqual(wrongRows(protectedFake(), [], inUnknownDir([
+    'gsed -n -l"$W" l settings.json', 'gsed -n -l "-$W" l settings.json', 'sed -n -l"$W" l settings.json', 'ruby -F"$D" -ane p settings.json',
+    'gsed -n --line-length "-$W" -e \'w /tmp/o\' settings.json', 'gsed -n --line-length="-$W" -e \'w /tmp/o\' settings.json',
+  ])), []);
+  // failure caught = the same allowance for perl (`-F, -i` edits), macOS sed (-l takes no value: `-li.bak` edits) or an option nobody can tell lets an in-place edit through
+  assert.deepEqual(wrongRows(protectedFake(), inUnknownDir([
+    'perl -F"$D" -ane \'print @F\' settings.json', 'gsed -$F s/a/b/ settings.json', 'ruby -$F -pe x settings.json',
+  ]), []), []);
+  assert.deepEqual(wrongRows({ ...protectedFake(), platform: 'darwin' }, inUnknownDir(['sed -n -l"$W" l settings.json']), []), []);
+});
+
 // #1795: failure caught = `env -C sub env -C C:/Users/u/.claude rm -rf pipeline` passes on Windows: the parser read the drive path as a folder it cannot know
 test('#1795 a Windows drive path in a nested wrapper replaces the outer folder', () => {
   assert.deepEqual(wrongRows({ ...WIN, cwd: 'C:\\repo' }, ['env -C sub env -C C:/Users/u/.claude rm -rf pipeline'], ['env -C sub env -C D:/build ls', 'env -C sub env -C D:/build rm -r out']), []);
