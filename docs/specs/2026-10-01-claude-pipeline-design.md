@@ -443,8 +443,9 @@ Round N:
    adds coverage). Recorded per item.
 4. **Arbiter** (fable, high) — only when `arbiter-needed` says so (§7.3); one batched call per
    round; then `model-proof`; then `rulings-apply`.
-5. **Implement** ACCEPTED items (implementer; tests where behaviour changes) → verifier full
-   verify. FOLLOW-UP → `gh issue create -l agent-suggestion` (link back to PR + item).
+5. **Implement** ACCEPTED items (implementer; tests where behaviour changes; it checks its own
+   fix first: complete, other users of what changed, retry / lost response / two writers; #1060) →
+   verifier full verify. FOLLOW-UP → `gh issue create -l agent-suggestion` (link back to PR + item).
 6. **Exit** when no open BLOCKING and no new ACCEPTED items. After round 3 still not clean →
    `needs-human` + unresolved summary. Triage comment updated every round.
 A ruled item is not reopened unless its code changed (fingerprint = file + normalized title +

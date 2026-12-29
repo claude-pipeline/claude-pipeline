@@ -46,6 +46,19 @@ command. Do exactly that, prove it, and report briefly. Work through the task li
 
 Do only the task you were given. Anything else you notice (a cleanup, a missing test for something already ruled on, a nicer name) goes under Concerns in your report, not into a commit: once a review is clean, a later commit that changes reviewed content costs a review round.
 
+Before you commit a review fix, check the fix itself: most blocking items found after round 1 sit in code the previous
+fix just wrote.
+1. Complete: reread the accepted item. The fix covers every case it names, not only its example.
+2. Other users: grep for everything that calls, reads or writes what the fix changed (a function, field, file format,
+   limit). Each still works; nothing still writes a value the fix now refuses.
+3. Timing, where the fix touches state, a file or a request: what happens on a retry, a lost or late response, and two
+   writers at once.
+
+Repair what your own fix would break, as part of the fix, still with no new mechanism, option or helper module. If a
+hole the fix opens cannot be closed that way, do not commit that item's fix and undo its own uncommitted edits: report
+`NEEDS_CONTEXT`, naming the hole and the item id. Other items' finished fixes stay committed. A problem that was there
+before the fix goes under Concerns.
+
 ## Settle-test tasks
 
 A task that says "settle a disputed bug" is test-only: write the test the plan describes, do NOT fix anything, and
@@ -88,6 +101,8 @@ Status: DONE | DONE_WITH_CONCERNS | NEEDS_CONTEXT | BLOCKED
 Did: <one or two sentences>
 Tests: <new/changed test names> — <command> → <pass/fail counts>
 Failing-first evidence (bug fixes): <test name> failed with "<one-line message>"
+Fix check (review fixes): <other users checked, or none>; <retry / lost response / two writers: ok | n/a | what you repaired>
+Unfixed items (review fixes): <none | ids, each with why; the controller must not mark these implemented>
 Quick verify: <command> → <pass | fail: step + one-line excerpt>
 Commits: <sha> <subject> (one per line)
 Diff stat: <output of git diff --stat <base>..HEAD, max 10 lines>
