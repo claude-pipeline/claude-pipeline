@@ -2968,6 +2968,140 @@ test('#1710 a wildcard path through a symlinked folder is judged at the folder i
   }
 });
 
+// #1743: failure caught = only the folder before the first wildcard was resolved, so a wildcard that itself matched a linked folder or file (`lin*`, `lin?`) removed or overwrote the linked script the exact path refuses.
+test('#1743 a wildcard that itself matches a symlinked folder or file is judged at what it links to', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const links = { [`${S}/memory-sync.sh`]: `${M}/.setup/memory-sync.sh`, '/home/u/link': M, '/home/u/work/link': M, '/home/u/s-link': `${M}/.setup/memory-sync.sh`, '/tmp/w/deep': `${M}/home` };
+  const dirs = { '/home': ['u'], '/home/u': ['.claude', 'claude-memory', 'link', 's-link', 'work'], '/home/u/work': ['link', 'plain'], '/tmp/w': ['deep'], [S]: ['memory-sync.sh'] };
+  const fake = { readDir: (d) => dirs[d] ?? null, readlink: (p) => links[p] ?? null };
+  for (const cmd of [
+    'rm /home/u/lin*/.setup/*.sh', 'cp x /home/u/lin?/.setup/memory-sync.sh', 'cd /home/u/lin* && rm .setup/*.sh',
+    'rm /home/*/lin*/.setup/memory-sync.sh', // a second wildcard level
+    'rm /home/u/wor*/link/.setup/memory-sync.sh', // a literal link below a matched folder
+    'cp x /home/u/s-l*', 'rm -rf /home/u/lin?', // the wildcard is the last segment
+    'rm /tmp/w/dee*/../.setup/memory-sync.sh', // `..` after a matched link is the target's parent
+    'rm /home/u/work/**/.setup/memory-sync.sh',
+  ]) {
+    assert.equal(bash(cmd, fake), 'deny', cmd);
+  }
+  for (const cmd of ['rm /home/u/lin*/home/*.md', 'rm /home/u/wor*/plain/*.log', 'cp x /home/u/wor?/notes.md', 'ls /home/u/lin*/.setup/*.sh']) {
+    assert.equal(bash(cmd, fake), 'allow', cmd);
+  }
+  // `**` stands for any depth of ordinary folders: a link two or more levels down is still reached; an ordinary tree with no link stays usable
+  const tree = { '/home/u/pkgs': ['team', 'n.tmp'], '/home/u/pkgs/team': ['service'], '/home/u/pkgs/team/service': ['current', 'a.tmp'] };
+  const deep = { readDir: (d) => tree[d] ?? dirs[d] ?? null, readlink: (p) => (p === '/home/u/pkgs/team/service/current' ? `${M}/.setup` : fake.readlink(p)) };
+  assert.equal(bash('rm /home/u/pkgs/**/current/*.sh', deep), 'deny', 'a link two folders below **');
+  assert.equal(bash('rm /home/u/pkgs/**/*.tmp', { ...deep, readlink: fake.readlink }), 'allow', 'no link in the tree');
+  // Windows: a `//server/share` root is listed as written, not as `/server/share` on the current drive
+  const share = { ...WIN, readDir: (d) => (d === '//server/share/build' ? ['link'] : null), readlink: (p) => (p === '//server/share/build/link' ? 'C:/Users/u/.claude/skills' : null) };
+  assert.equal(bash('rm //server/share/build/lin*/review/SKILL.md', share), 'deny', 'a link on a UNC share');
+  // a dot wildcard can match `..`: the file reached is not the one written although no link was crossed
+  assert.equal(bash('rm /home/u/work/.?/claude-memory/.setup/memory-sync.sh', fake), 'deny', '`.?` matching `..`');
+  assert.equal(bash('rm /home/u/work/.?/claude-memory/home/notes.md', fake), 'allow', 'the same shape onto an unprotected file');
+  // a folder too big to list in full may hide the link: refused, not waved through
+  const big = { ...fake, readDir: (d) => (d === '/tmp/big' ? Array.from({ length: 4001 }, (_, i) => `f${i}`) : dirs[d] ?? null) };
+  assert.equal(bash('rm /tmp/big/lin*/x', big), 'deny', 'over the listing cap');
+  // R2-F1: failure caught = `**` over a checkout holding more than 4000 ordinary folders (any node_modules) was refused as a protected file; the nearest levels are still checked
+  const huge = (d) => {
+    if (d === '/home/u/huge') return ['team', ...Array.from({ length: 100 }, (_, i) => `p${i}`)];
+    if (d === '/home/u/huge/team') return ['current'];
+    if (d === '/home/u/huge/p0') return Array.from({ length: 4001 }, (_, i) => `f${i}.tmp`); // (one folder too big to list, met on the way down)
+    if (/^\/home\/u\/huge\/p\d+$/.test(d)) return Array.from({ length: 50 }, (_, i) => `d${i}`);
+    if (/^\/home\/u\/huge\/p\d+\/d\d+$/.test(d)) return ['a.tmp'];
+    return dirs[d] ?? null;
+  };
+  const wide = { readDir: huge, readlink: fake.readlink };
+  for (const cmd of ['rm /home/u/huge/**/*.tmp', 'rm -rf /home/u/huge/**/dist', 'rm /home/u/huge/**/lin*/x']) assert.equal(bash(cmd, wide), 'allow', cmd);
+  assert.equal(bash('rm /home/u/huge/**/current/*.sh', { ...wide, readlink: (p) => (p === '/home/u/huge/team/current' ? `${M}/.setup` : fake.readlink(p)) }), 'deny', 'a link in the first levels of a huge tree');
+  // R2-B1: failure caught = a folder that can be entered but not listed (search permission only) was read as a plain file, so the names written below it were never judged
+  const locked = { '/home/u/locked': ['team'], '/home/u/locked/team': ['service', 'n.txt'] };
+  const shut = { readDir: (d) => locked[d] ?? dirs[d] ?? null, lexists: (p) => p === '/home/u/locked/team/service/current', readlink: (p) => (p === '/home/u/locked/team/service/current' ? `${M}/.setup` : fake.readlink(p)) };
+  for (const cmd of ['rm /home/u/locked/**/current/*.sh', 'rm /home/u/locked/**/current/memory-sync.sh']) assert.equal(bash(cmd, shut), 'deny', cmd);
+  assert.equal(bash('rm /home/u/locked/**/current/*.sh', { ...shut, readlink: fake.readlink }), 'allow', 'the same folder with no link');
+  // security scan: failure caught = a dot wildcard as the LAST name of a destination can be `..`, and the copy then writes into the parent folder, which was not judged
+  const up = { ...fake, readDir: (d) => (d === '/home/u/.claude/todos' || d === '/home/u/proj' ? [] : dirs[d] ?? null) };
+  for (const cmd of ['cp -R /tmp/x/. /home/u/.claude/todos/.?', 'cp -R /tmp/x/. /home/u/.claude/todos/.?/', 'cp -t /home/u/.claude/todos/.? /tmp/x/a', 'git mv -f /tmp/x /home/u/.claude/todos/.?']) assert.equal(bash(cmd, up), 'deny', cmd);
+  for (const cmd of ['tar -C /home/u/.claude/todos/.? -xf /tmp/a.tar', 'unzip /tmp/a.zip -d /home/u/.claude/todos/.?']) assert.equal(bash(cmd, up), 'deny', cmd); // (the folder an archive is unpacked into)
+  assert.equal(bash('tar -C /home/u/.claude/todos -xf /tmp/a.tar', up), 'allow', 'unpacking into the folder itself');
+  // ... a `.*` SOURCE is no destination: decided as before (`rm .*` and `mv .* dest` were refused before this rule and still are, so they show nothing here)
+  for (const cmd of ['cp -R .* /tmp/dest/', 'cp -R /home/u/proj/.* /tmp/dest/', 'cp -R /home/u/.claude/todos/.* /tmp/dest/']) assert.equal(bash(cmd, { ...up, cwd: '/home/u/proj' }), 'allow', cmd);
+  // R3-B1: failure caught = one large folder listed early spent the whole `**` allowance, so a linked folder or file beside it was never looked at
+  const many = Array.from({ length: 8001 }, (_, i) => `f${i}.sh`);
+  const beside = (name, folders, link) => ({ readDir: (d) => ({ '/home/u/big': ['build', name], '/home/u/big/build': many, ...folders })[d] ?? dirs[d] ?? null, readlink: (p) => link[p] ?? fake.readlink(p) });
+  for (const [why, name, folders, link] of [
+    ['a linked folder listed after it', 'current', {}, { '/home/u/big/current': `${M}/.setup` }],
+    ['a linked file in a folder listed after it', 'scripts', { '/home/u/big/scripts': ['x.sh'] }, { '/home/u/big/scripts/x.sh': `${M}/.setup/memory-sync.sh` }],
+    ['a linked folder after a LINK to a large folder', 'current', { '/home/u/elsewhere': many }, { '/home/u/big/build': '/home/u/elsewhere', '/home/u/big/current': `${M}/.setup` }],
+  ]) {
+    assert.equal(bash('rm /home/u/big/**/*.sh', beside(name, folders, link)), 'deny', why);
+    assert.equal(bash('rm /home/u/big/**/*.sh', beside(name, folders, {})), 'allow', `${why}: the same tree with no link`);
+  }
+  // R3-F1: failure caught = `*.sh(N)` is read literally first and then without the qualifier; the literal reading spent the one allowance, so the real one checked no file
+  const full = { '/home/u/big/build': Array.from({ length: 9000 }, (_, i) => `f${i}.tmp`), '/home/u/big/team': ['current'] }; // (no name `*.sh` matches: only the walk into `build` spends)
+  const second = { '/home/u/big/team/current': `${M}/.setup` }; // (two levels down, and only `*.sh`, not `*.sh(N)`, reaches the script there)
+  for (const cmd of ['rm /home/u/big/**/*.sh', 'rm /home/u/big/**/*.sh(N)']) {
+    assert.equal(bash(cmd, beside('team', full, second)), 'deny', cmd);
+    assert.equal(bash(cmd, beside('team', full, {})), 'allow', `${cmd}: the same tree with no link`);
+  }
+  // R4-B1: failure caught = a first-level entry with very many matches (a link to a large folder) used up the one `**` allowance before the `*.sh` walk into a sibling, so a linked file there was never looked at
+  const job = { '/home/u/proj/scripts/job.sh': `${M}/.setup/memory-sync.sh` };
+  const lots = Array.from({ length: 8001 }, (_, i) => `f${i}.sh`);
+  for (const order of [['scripts', 'vendor'], ['vendor', 'scripts']]) {
+    for (const [why, at, vendor] of [['a link to a large folder', '/home/u/elsewhere', { '/home/u/proj/vendor': '/home/u/elsewhere' }], ['a large real folder', '/home/u/proj/vendor', {}]]) {
+      const proj = (link) => ({ readDir: (d) => ({ '/home/u/proj': order, '/home/u/proj/scripts': ['job.sh'], [at]: lots })[d] ?? dirs[d] ?? null, readlink: (p) => link[p] ?? vendor[p] ?? fake.readlink(p) });
+      assert.equal(bash('chmod +x /home/u/proj/**/*.sh', proj(job)), 'deny', `${why}: ${order}`);
+      assert.equal(bash('chmod +x /home/u/proj/**/*.sh', proj({})), 'allow', `${why}: ${order}: the same tree with no protected link`);
+    }
+  }
+  // security scan: the same last-name `..` when the destination is the folder that HOLDS a link target: the copy writes into it, over the script
+  const sub = { ...fake, readDir: (d) => (d === `${M}/.setup/sub` ? [] : dirs[d] ?? null) };
+  for (const cmd of [
+    `cp -a /tmp/x/. ${M}/.setup/sub/.?`, `cp /tmp/backup/* ${M}/.setup/sub/.?`, `rsync -a /tmp/x/ ${M}/.setup/sub/.?`,
+    `rsync -a --delete /tmp/empty/ ${M}/.setup/sub/.?`, `mv /tmp/backup/* ${M}/.setup/sub/.?`,
+  ]) assert.equal(bash(cmd, sub), 'deny', cmd);
+  // ... a SOURCE written that way is only read, and one plain file of another name may still be put there
+  for (const cmd of [`cp -a ${M}/.setup/sub/.? /tmp/dest/`, `rsync -a ${M}/.setup/sub/.? /tmp/dest/`, `cp /tmp/notes.md ${M}/.setup/sub/.?`]) assert.equal(bash(cmd, sub), 'allow', cmd);
+  // R4-B2 (#1873): failure caught = an archive unpacked into the folder that holds a link target replaces the script under a member name the command never shows. Creating and listing only read the folder.
+  const H = `${M}/.setup`;
+  const inHolder = { ...sub, cwd: H };
+  for (const cmd of [
+    'tar -tf /tmp/u.tar', 'tar -tzvf /tmp/u.tgz', 'unzip -l /tmp/u.zip', 'unzip -p /tmp/u.zip a.txt', 'tar -czf /tmp/x.tgz .', 'tar czf /tmp/x.tgz .', `tar -C ${H} -cf /tmp/x.tar .`, `tar -cf /tmp/x.tar -C ${H} .`,
+    'tar -xf /tmp/u.tar -C /tmp/stage', 'unzip /tmp/u.zip -d /tmp/stage', `tar -xf /tmp/u.tar -C ${M}/home`,
+  ]) assert.equal(bash(cmd, inHolder), 'allow', cmd);
+  for (const cmd of ['tar -xzf pkg.tgz', 'unzip a.zip', 'tar xf pkg.tar', 'tar -xzf pkg.tgz -C vendor', 'unzip -od out a.zip']) assert.equal(bash(cmd, { ...sub, cwd: '/home/u/proj' }), 'allow', cmd);
+  for (const cmd of ['tar -xzf /tmp/u.tgz', 'tar xf /tmp/u.tar', 'unzip /tmp/u.zip', 'unzip -o -j /tmp/u.zip', 'curl -s https://x.test/u.tgz | tar -xz']) assert.equal(bash(cmd, inHolder), 'deny', cmd);
+  for (const dir of [H, M, `${H}/sub/.?`]) {
+    for (const cmd of [
+      `tar -xf /tmp/u.tar -C ${dir}`, `bsdtar -xC ${dir} -f /tmp/u.tar`, `tar xCf ${dir} /tmp/u.tar`, `tar xfC /tmp/u.tar ${dir}`, `tar -xf /tmp/u.tar -C${dir}`,
+      `tar -xf /tmp/u.tar --directory=${dir}`, `gtar --extract --file=/tmp/u.tar --directory ${dir}`, `tar -xf /tmp/u.tar --dir=${dir}`, `tar -f /tmp/u.tar -C ${dir}`,
+      `unzip -o /tmp/u.zip -d ${dir}`, `unzip -od ${dir} /tmp/u.zip`, `unzip /tmp/u.zip -d${dir}`,
+    ]) assert.equal(bash(cmd, sub), 'deny', cmd);
+  }
+  for (const cmd of [`cd ${H} && unzip -o /tmp/u.zip`, `tar -C ${M} -C .setup -xf /tmp/u.tar`]) assert.equal(bash(cmd, sub), 'deny', cmd);
+  // ... the same spellings of a protected folder's parent reading
+  for (const cmd of ['tar -xC /home/u/.claude/todos/.? -f /tmp/a.tar', 'tar xCf /home/u/.claude/todos/.? /tmp/a.tar', 'unzip -od /home/u/.claude/todos/.? /tmp/a.zip', 'unzip /tmp/a.zip -d/home/u/.claude/todos/.?']) assert.equal(bash(cmd, up), 'deny', cmd);
+  // R5-B1: failure caught = a first-level allowance was divided by ALL names, so 399 plain files left the one linked folder 250 matches, and a linked script past them was never looked at
+  const flat = ['lib', ...Array.from({ length: 399 }, (_, i) => `n${i}.tmp`)];
+  const sh = Array.from({ length: 300 }, (_, i) => `s${i}.sh`);
+  const sparse = (link) => ({ readDir: (d) => ({ '/home/u/flat': flat, '/home/u/lib': sh })[d] ?? dirs[d] ?? null, readlink: (p) => ({ '/home/u/flat/lib': '/home/u/lib', ...link })[p] ?? fake.readlink(p) });
+  assert.equal(bash('chmod +x /home/u/flat/**/*.sh', sparse({ '/home/u/lib/s250.sh': `${M}/.setup/memory-sync.sh` })), 'deny', 'the 251st match of the only walked entry');
+  assert.equal(bash('chmod +x /home/u/flat/**/*.sh', sparse({})), 'allow', 'the same tree with no protected link');
+  // R5-B2: failure caught = a tar that prints members to standard output was judged as an extraction into the folder it runs in
+  for (const cmd of ['tar -xOf /tmp/package.tar README.md', 'tar xOf /tmp/package.tar README.md', 'tar -xf /tmp/package.tar --to-stdout README.md', `tar -C ${H} -xzOf /tmp/u.tgz a`]) assert.equal(bash(cmd, inHolder), 'allow', cmd);
+  // ... while an `O` inside an option's value is no option
+  for (const cmd of ['tar -xf /tmp/package.tar README.md', 'tar -xfO', 'tar -x -s/xOy/z/ -f /tmp/u.tar', 'tar -xs,a,O, -f /tmp/u.tar', 'tar -xLO -f /tmp/u.tar']) assert.equal(bash(cmd, inHolder), 'deny', cmd);
+  // security scan: failure caught = extractions into a holder read as a listing, or as writing elsewhere: after its archive unzip takes `-t` as a member name, `--` does not end its search for -d, and a letter of an
+  // old-style tar bundle that the guard does not know takes a value moves the folder to a later word
+  const through = [
+    `unzip -o /tmp/u.zip -x -t -d ${H}`, `unzip /tmp/u.zip -p -d${H}`,
+    `unzip -o -- /tmp/u.zip -d ${H}`,
+    `tar xsCf ,a,b, ${H} /tmp/u.tar`, `tar xLCf 10 ${H} /tmp/u.tar`, `tar xWCf x ${H} /tmp/u.tar`, `cd ${M} && tar xsCf ,a,b, .setup /tmp/u.tar`,
+  ];
+  assert.deepEqual(through.filter((cmd) => bash(cmd, sub) !== 'deny'), []);
+  for (const cmd of ['unzip -o /tmp/u.zip -x -t -d /tmp/stage', 'unzip -o -- /tmp/u.zip -d /tmp/stage', 'unzip -l -- /tmp/u.zip', 'tar xCf /tmp/stage /tmp/u.tar', 'tar xsCf ,a,b, /tmp/stage /tmp/u.tar']) assert.equal(bash(cmd, inHolder), 'allow', cmd);
+});
+
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
 // treated the hook as allowing. A clock that jumps past the deadline at the first link check must end the evaluation in the fail-closed "took too long" denial, with no further link check.
 test('#1598 the link-target walk polls the evaluation deadline between link checks: a deadline passing mid-walk denies (never allows) and the walk stops reading', () => {

@@ -264,8 +264,7 @@ function checkPublication({ published, root, pr, state, replaceGrants }) {
  * (a new PR); GhError is the caller's. Why: a stale or fresh checkout would otherwise count round 1 again, or build on a history the PR no longer
  * holds, and its publication would then be refused (or, before the baseline was protected, would have erased rounds and owner grants).
  */
-export function assertPublishedHistory({ gh, pr, state }) {
-  const published = readPublished(gh, pr);
+export function assertPublishedHistory({ gh, pr, state, published = readPublished(gh, pr) }) {
   if (published.undecodable) {
     if (published.newerFormat) throw new Fail(EXIT.USAGE, { ok: false, error: 'history-unreadable', newerFormat: true, message: newerFormatText(published.newerFormat) });
     throw new Fail(EXIT.USAGE, {
@@ -293,8 +292,7 @@ export function assertPublishedHistory({ gh, pr, state }) {
  * Does the PR's triage comment hold the same item decisions as `state` (review-context.mjs#decisionsDiff)? A PR with no triage comment holds none to differ from (true); a comment that cannot be read does not
  * confirm anything (false). Read only; GhError is the caller's. Why: assertPublishedHistory passes a copy whose round identities and grants match whatever decisions it holds.
  */
-export function decisionsArePublished({ gh, pr, state }) {
-  const published = readPublished(gh, pr);
+export function decisionsArePublished({ gh, pr, state, published = readPublished(gh, pr) }) {
   if (published.undecodable) return false;
   if (published.state === null) return true;
   return decisionsDiff(state, published.state).same;

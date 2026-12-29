@@ -1058,10 +1058,12 @@ test('triage round-request: the exact line, and the refusals', (t) => {
   const wrongPr = w.cli(['triage', 'round-request', '--pr', '9']);
   assertExit(wrongPr, 1, wrongPr.stdout);
   assert.match(wrongPr.json.reason, /review state is for PR #7, not #9/);
+  w.repo.write('src/c.js', 'export const c = 1;\n'); // (#1750: a head with nothing new to review is answered empty-range, not asked)
+  const h2 = w.repo.commit('more work');
   const ok = w.cli(['triage', 'round-request', '--pr', '7']);
   assertExit(ok, 0, ok.stderr + ok.stdout);
-  assert.equal(ok.json.line, `🔁 Extra review round needed #7: round 3 · head ${h1.slice(0, 12)} · repo ${w.slug}`);
-  ownerGrantsRound(w, t, { k: 3, head: h1 });
+  assert.equal(ok.json.line, `🔁 Extra review round needed #7: round 3 · head ${h2.slice(0, 12)} · repo ${w.slug}`);
+  ownerGrantsRound(w, t, { k: 3, head: h2 });
   const granted = w.cli(['triage', 'round-request', '--pr', '7']);
   assertExit(granted, 1, granted.stdout);
   assert.match(granted.json.reason, /already granted for this head: run codex-review --round 3/);

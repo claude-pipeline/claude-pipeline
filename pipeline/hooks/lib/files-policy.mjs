@@ -553,6 +553,7 @@ function makeCtx(opts) {
     frames: opts._frames ?? [], // the files each command list being evaluated writes (see line-writes.mjs), outermost first
     budget, // script reads, deadline and expansion allowance of this evaluation (shared with nested calls)
     readDir: opts.readDir ?? defaultReadDir,
+    linkReadDir: opts.readDir ?? (opts.existsSync ? () => null : defaultReadDir), // (#1743: as the link walk above, a caller that fakes the file system never has the real disk listed)
     nodePrefix: opts.nodePrefix, // #89 t3: where this node binary's npm keeps its global configuration; undefined: from process.execPath, null: none (tests)
     admin: (opts.env ?? process.env).PIPELINE_ADMIN === '1',
     env: opts.env ?? process.env,
@@ -1879,7 +1880,125 @@ function makeMatchers(ctx) {
     if (/^[A-Za-z]:$/.test(dir)) dir += '/';
     return [pathsFor().join(realOf(dir), p.slice(cut + 1)), realOf(p)];
   };
-  const pathHit = (tok, dirs, withAncestors = true, plausible = null) => {
+  // #1743: a wildcard may itself match a link (`lin*/.setup/x`, `scrip?-link`), so each entry on disk that a wildcard segment matches is read as the exact path would be. `raw` is absolute and NOT
+  // normalised: `..` after a matched link is the physical parent. -> [reading, viaLink] for the readings that went through a link (they differ from the lexical path) or through a wildcard that matched `.` / `..` on the way
+  // (`viaLink` false: judged as the folder spelled out; a `..` matched as the LAST name counts only for a word written `into`, a copy or move destination), or null past a cap / for an unreadable pattern
+  // (the caller fails closed). Caps as hitReviewGlob, except inside a `**` descent: there an allowance that runs out stops the walk and what it collected is judged, so a link further on than that may not be seen (see `below`).
+  // `**` is read as `*` (that first listing keeps the cap) and as any depth of folders (below). Residuals: a link met by `**` itself is matched as by `*` but not descended (bash globstar and zsh `**` do not
+  // follow it; zsh `***` does, and is refused); a dot folder is descended only when the line can switch dot matching on; a `..` written after a wildcard is applied only along entries that exist; below a folder
+  // that cannot be listed only a written name next is followed; zsh forms globToRe does not
+  // model (`(a|b)`, a qualifier before the last name).
+  const MAX_LINK_GLOB = 4000;
+  const MAX_DEEP_GLOB = 8000;
+  const MAX_FIRST_GLOB = 100000; // (shared evenly between the first-level entries of a `**` that are walked, so a wide folder of big ones stays well inside the guard's time budget)
+  const MIN_FIRST_GLOB = 250; // (... and no first-level entry gets less than this)
+  const linkGlobMemo = new Map();
+  const listings = new Map(); // (a folder is listed once: a descent's walk into it, and each further `**` word of the command, ask again)
+  const linkGlobReadings = (raw, into) => {
+    const memoKey = `${into ? '>' : ''}${raw}`;
+    if (linkGlobMemo.has(memoKey)) return linkGlobMemo.get(memoKey);
+    const P = pathsFor();
+    const readings = new Map(); // reading -> it came through a link
+    const note = (p, viaLink) => readings.set(p, viaLink && (readings.get(p) ?? true));
+    let work = 0;
+    let deepWork = 0; // what the `**` descents of one reading of this word have looked at
+    let inDeep = 0; // > 0 while inside one
+    // one more entry to look at. -> true: the allowance is spent (inside a descent: stop there; elsewhere: fail closed)
+    const spent = () => (inDeep ? ++deepWork > MAX_DEEP_GLOB : ++work > MAX_LINK_GLOB);
+    const listed = (p) => { checkDeadline(ctx.budget); if (!listings.has(p)) listings.set(p, ctx.linkReadDir(p)); return listings.get(p); };
+    const isLink = (p) => { checkDeadline(ctx.budget); try { const l = ctx.api.readlink(p); return typeof l === 'string' && l !== ''; } catch { return false; } };
+    // `**`: the rest is judged in every folder reached through real folders only. A queue, so the depth of the tree is no recursion depth and the nearest levels are looked at first. In each folder the links are
+    // judged first, then the real folders, the smallest listing first: below the first level that decides what the shared allowance reaches, at the first level only the order of the descent.
+    // Each first-level entry (of the folder `**` starts in, at most MAX_LINK_GLOB of them), link or real folder, has an allowance of its own for the rest of the word, which no sibling can use up: MAX_DEEP_GLOB
+    // entries, less where many are walked (MAX_FIRST_GLOB / the links and folders among them, never under MIN_FIRST_GLOB). Everything deeper shares one allowance of MAX_DEEP_GLOB entries sorted or matched (sorting the
+    // first level counts against it, the first-level walks do not). Running out stops and judges what was collected: a checkout with node_modules is no reason to refuse. NOT checked then:
+    //   - within one first-level entry, what a wildcard of the rest matches past that entry's allowance (only the word with the wildcard kept is judged): a link there, a linked file included, is not seen;
+    //   - deeper, the same for what is past the shared allowance; in the folder where it ran out only the entries already sorted are judged, and no further folder is opened.
+    const below = (top, topLex, topNames, after, depth, dotted) => {
+      const queue = [[top, topLex, topNames]];
+      // a failed listing is a plain file, or a folder that may be entered but not listed (search permission only): a name written out next is still reached in the latter
+      const next = after.find((x) => x !== '' && x !== '.');
+      const named = next === undefined || /[*?[]/.test(next) ? null : next;
+      inDeep++;
+      for (let q = 0; q < queue.length; q++) {
+        const first = q === 0 && inDeep === 1; // (only this listing is known to be capped at MAX_LINK_GLOB: a `**` inside a descent lists without that cap, and stays on the allowance)
+        if (!first && deepWork > MAX_DEEP_GLOB) break;
+        const [dir, text, names] = queue[q];
+        if (!Array.isArray(names)) return true;
+        const links = []; // [name, path]
+        const folders = []; // [name, path, listing (null: cannot be listed, but holds the next written name)]
+        for (const e of names) {
+          if (spent() && !first) break;
+          const child = P.join(dir, e);
+          if (isLink(child)) { links.push([e, child]); continue; }
+          const inside = listed(child);
+          if (inside !== null || (named !== null && ctx.api.lexists(`${child}/${named}`))) folders.push([e, child, inside]); // (else nothing to judge below it)
+        }
+        folders.sort((a, b) => (a[2]?.length ?? 0) - (b[2]?.length ?? 0));
+        const own = first ? Math.max(MIN_FIRST_GLOB, Math.min(MAX_DEEP_GLOB, Math.floor(MAX_FIRST_GLOB / (links.length + folders.length || 1)))) : 0;
+        for (const [e, child, inside] of [...links, ...folders]) {
+          if (inside !== undefined) realMemoPath.set(child, child); // (an entry of a real folder that is no link is where it says: no lookup per folder)
+          const shared = deepWork;
+          if (first) deepWork = MAX_DEEP_GLOB - own; // (R4-B1: `own` entries for this walk, whatever its siblings held)
+          const giveUp = walk(child, P.join(text, e), after, depth + 1, dotted);
+          if (first) deepWork = shared; // (nor does it eat into the allowance of the descent below)
+          if (giveUp) return true;
+          if (inside !== undefined && inside !== null && (ctx.dotGlob === true || !e.startsWith('.'))) queue.push([child, P.join(text, e), inside]);
+        }
+      }
+      inDeep--;
+      return false;
+    };
+    // `at`: where the word really is so far; `lex`: the same names joined as text; `dotted`: a wildcard stood for `.` or `..` on the way, so `lex` is not the path written. -> true: give up (fail closed)
+    const walk = (at, lex, segs, depth, dotted = false) => {
+      for (let i = 0; i < segs.length; i++) {
+        const s = segs[i];
+        if (s === '' || s === '.') continue;
+        if (s === '..') { at = P.dirname(realOf(at)); lex = P.dirname(lex); continue; }
+        if (!/[*?[]/.test(s)) { at = P.join(at, s); lex = P.join(lex, s); continue; }
+        const real = realOf(at);
+        const rest = segs.slice(i);
+        // the wildcard kept, the folder before it resolved: judged by the glob rules, which also cover a name that does not exist yet
+        if (!rest.includes('..')) {
+          const kept = P.join(real, ...rest);
+          const viaLink = kept !== P.join(lex, ...rest);
+          if (viaLink || dotted) note(kept, viaLink);
+        }
+        if (depth >= 8) return true;
+        const after = segs.slice(i + 1);
+        const deep = isDeepSeg(s);
+        if (deep) {
+          if (spent()) return !inDeep;
+          if (walk(at, lex, after, depth + 1, dotted)) return true;
+        }
+        const re = globToRe(deep ? '*' : s, ctx.ci);
+        if (re.unreadable) return true;
+        const names = listed(real);
+        if (names === null) return false;
+        if (!Array.isArray(names) || (!inDeep && names.length > MAX_LINK_GLOB)) return true;
+        if (deep) return s.length > 2 || below(real, lex, names, after, depth, dotted); // (zsh `***` follows links: given up on)
+        for (const e of s.startsWith('.') ? [...names, '.', '..'] : names) {
+          if (e !== s && !re.test(e)) continue; // (a folder may really be named `a[1]`)
+          if (spent()) return !inDeep;
+          const dot = e === '.' || e === '..';
+          const onTheWay = dot && ((into && e === '..') || after.some((x) => x !== '' && x !== '.')); // (a last name `..` is no file to remove or copy FROM, but a destination written `into` is that parent folder)
+          if (inDeep && !dot && at === real) { const hit = P.join(at, e); if (!isLink(hit)) realMemoPath.set(hit, hit); } // (no lookup per matched file of a big tree)
+          if (walk(dot ? at : P.join(at, e), dot ? lex : P.join(lex, e), dot ? [e, ...after] : after, depth + 1, dotted || onTheWay)) return true;
+        }
+        return false;
+      }
+      const real = realOf(at);
+      if (real !== lex || dotted) note(real, real !== lex);
+      return false;
+    };
+    const root = ((drivePaths && /^\/\/[^/*?[]+\/[^/*?[]+\//.exec(raw)) || /^(?:[A-Za-z]:)?\//.exec(raw))?.[0]; // (Windows: a `//server/share/` root is one piece, as drivePosix reads it)
+    // (R3-F1: each reading has the descent allowance to itself: the literal `*.sh(N)` must not use up what `*.sh` needs)
+    const over = root !== undefined && withoutQualifier(raw).some((q) => { deepWork = 0; return walk(root, root, q.slice(root.length).split('/'), 0); });
+    const got = over ? null : [...readings];
+    linkGlobMemo.set(memoKey, got);
+    return got;
+  };
+  const pathHit = (tok, dirs, withAncestors = true, plausible = null, into = false) => {
     let parts = [tok];
     if (tok.startsWith('-')) {
       const eq = tok.indexOf('=');
@@ -1910,10 +2029,14 @@ function makeMatchers(ctx) {
           // R6-F4 / R7-B2: a word that reaches a protected place through a symlink (`/tmp/link/settings.json`, the link being the home directory; `cp x s` from /tmp with s a link to a protected file) is read the way the
           // kernel resolves it too: `full` is already absolute whether the word was written absolute or joined to a directory, so this holds for every reading
           through(full);
-          for (const fl of fulls) {
-            // (R3-B3: 'holder' is asked ONLY of what a command moves or removes: the folder that holds a link target, or a glob that can match one; no other word counts as naming it)
-            if (/[*?[]/.test(fl) ? (withAncestors === 'holder' ? holderGlob(fl) : globHit(fl, !linked.has(fl))) : (ctx.hit(fl) || (withAncestors === 'holder' ? ctx.hitHolder(fl) : withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e))) return true;
-          }
+          // (R3-B3: 'holder' is asked ONLY of what a command moves or removes: the folder that holds a link target, or a glob that can match one; no other word counts as naming it)
+          const judge = (fl, viaLink) => (/[*?[]/.test(fl) ? (withAncestors === 'holder' ? holderGlob(fl) : globHit(fl, !viaLink)) : (ctx.hit(fl) || (withAncestors === 'holder' ? ctx.hitHolder(fl) : withAncestors === 'pipeline' ? ctx.hitPipelineAncestor(fl) : withAncestors && (ctx.hitAncestor(fl) || ctx.hitTranscriptDir(fl)))) && (!plausible || plausible(fl, e)));
+          if (fulls.some((fl) => judge(fl, linked.has(fl)))) return true;
+          // #1743: the entries the wildcards really match, only when nothing above refused the word (the hook runs on every tool call)
+          const raw = isAbs(e) ? e : `${trimSlashes(d)}/${e}`;
+          if (!/[*?[]/.test(raw)) continue;
+          const matched = linkGlobReadings(raw, into);
+          if (matched === null || matched.some(([fl, viaLink]) => !fulls.includes(fl) && judge(fl, viaLink))) return true;
         }
       }
     }
@@ -5069,6 +5192,64 @@ function baseDirsOf(argv) {
   else if (name === 'cp' || name === 'mv' || name === 'install' || name === 'ln') flagValue('t', 'target-directory');
   else if (name === 'rsync') { const pos = args.filter((a) => !a.startsWith('-')); if (pos.length >= 2) out.push(pos[pos.length - 1]); }
   return out;
+}
+
+// cp #1873: the folder words an extraction by tar / unzip writes into, in every spelling of the option -> { folders (none given: it writes into the folder it runs in), maybe }; null = it only creates, lists or prints. A mode that
+// cannot be told is extraction. `maybe`: an old-style tar bundle with `C` hands the words after it to its value letters in order, and `s`, `W` and `L` take one in bsdtar or GNU tar but not here, so each word they may
+// have reached is also judged as a folder of its own (the archive name among them: refused in this rare form where a folder of that name would be).
+// Not read: members named with an absolute path (-P), --one-top-level=DIR, a -C that applies only to the members written after it, and other unpackers (cpio, pax, 7z, ditto).
+const UNPACKERS = new Set(['tar', 'bsdtar', 'gtar', 'unzip']);
+const TAR_ONLY_READS = new Set(['create', 'list', 'append', 'update', 'catenate', 'concatenate', 'diff', 'compare', 'delete', 'test-label', 'help', 'version']);
+function unpackFolders(argv) {
+  const unzip = baseOf(argv[0] ?? '') === 'unzip';
+  const args = argv.slice(1);
+  const folderLetter = unzip ? 'd' : 'C';
+  const valueLetters = unzip ? 'dPOI' : 'bCfFHIKNTVXg';
+  const readLetters = unzip ? 'lvtpczZh' : 'ctrudA';
+  const folders = [];
+  const maybe = [];
+  let past = false; // (unzip, past its archive name: a word there names a member, save `-d DIR`)
+  let reads = args.length === 0;
+  let extracts = false;
+  let prints = false; // (tar `-O`: the members go to standard output and no file is written, as with `unzip -p`)
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (past) {
+      const v = a.startsWith('-d') ? a.slice(2) || args[++i] : undefined;
+      if (v !== undefined) folders.push(v);
+      continue;
+    }
+    if (a === '--' && !unzip) break; // (to unzip `--` is no end of the options)
+    if (a.startsWith('--')) {
+      if (unzip) continue;
+      const eq = a.indexOf('=');
+      const flag = a.slice(2, eq < 0 ? undefined : eq);
+      if (flag === 'cd' || (flag.length >= 3 && 'directory'.startsWith(flag))) {
+        const v = eq < 0 ? args[++i] : a.slice(eq + 1);
+        if (v !== undefined) folders.push(v);
+      } else if (flag === 'extract' || flag === 'get') extracts = true;
+      else if (flag === 'to-stdout') prints = true;
+      else if (TAR_ONLY_READS.has(flag)) reads = true;
+      continue;
+    }
+    const bundle = !unzip && i === 0 && !a.startsWith('-'); // (the old style, `tar xCf DIR a.tar`: the values follow as words, in the letters' order)
+    if (!bundle && !a.startsWith('-')) { past = unzip; continue; }
+    let taken = 0;
+    for (let k = bundle ? 0 : 1; k < a.length; k++) {
+      const ch = a[k];
+      if (valueLetters.includes(ch)) {
+        const glued = bundle ? '' : a.slice(k + 1);
+        const v = glued || args[i + 1 + taken++];
+        if (ch === folderLetter && v !== undefined) folders.push(v);
+        if (!bundle) break; // (the rest of the cluster was the value)
+      } else if (readLetters.includes(ch)) reads = true;
+      else if (ch === 'x' && !unzip) extracts = true;
+      else if (ch === 'O' && !unzip && (bundle || !/[sWL]/.test(a.slice(1, k)))) prints = true; // (after `s`, `W` or `L`, which take a value in bsdtar or GNU tar, it may be part of that value)
+    }
+    if (bundle && a.includes('C')) maybe.push(...args.slice(i + 1, i + 1 + taken + (a.match(/[sWL]/g)?.length ?? 0)));
+    i += taken;
+  }
+  return prints || (reads && !extracts) ? null : { folders, maybe };
 }
 
 // ---- prose flags -------------------------------------------------------------------------------------
@@ -8257,7 +8438,7 @@ function evaluateBashForFilesFrame(command, opts) {
     return unique([src, bare]).map((w) => [w, dots]);
   };
   const landsOnTarget = (dest, sources, ds, merges = false, globs = m) => { // (globs: the matchers a wildcard landing is judged by, see gitMovesHolder)
-    const intoHolder = m.pathHit(dest, ds, 'holder');
+    const intoHolder = m.pathHit(dest, ds, 'holder', null, true);
     return sources.flatMap(qualified).some(([src, dots]) => {
       const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
       const last = posix.basename(trimSlashes(s));
@@ -8418,6 +8599,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const plausible = opts._writesOnly === true ? (full, e) => ctx.api.existsSync(full) || (e.includes('/') && ctx.api.existsSync(pathsFor().dirname(full))) || leaves.has(posix.basename(full)) || /^\.{1,2}\/?$|\/$/.test(e) : null;
   const tokenHit = (t, anc = true) => m.rawHit(t, dirs) || m.pathHit(t, dirs, anc, plausible);
   const tokenHitAll = (t) => m.rawHit(t, dirs) || m.pathHit(t, dirs, true);
+  const destHit = (t) => m.rawHit(t, dirs) || m.pathHit(t, dirs, true, null, true); // (a word the command writes into)
   // does the command name a protected file anywhere (source or destination)?
   // (anc 'pipeline': a repo's .review folder does not count as a holder, see mentions)
   // T1.7 (b): `$_` is the last word of the previous command, a name only known at run time (`echo S; tee $_`, `cat TR; node x.mjs $_`): when the line names a protected file at all, a command that
@@ -8530,12 +8712,28 @@ function evaluateBashForFilesFrame(command, opts) {
     const ds = holderDirs(c);
     return operandReadings(wordsOf(c), name).some((r) => {
       if (r.written.slice(r.dests.length).some((l) => m.pathHit(l, ds, 'holder'))) return true;
-      if (!r.dests.some((d) => m.pathHit(d, ds, 'holder'))) return false;
+      if (!r.dests.some((d) => m.pathHit(d, ds, 'holder', null, true))) return false; // (`into` here and below: these words are written into, see destHit)
       return r.noTarget || r.sources.some((src) => {
         const s = toPosix(RUNTIME_PART.test(src) ? expandRefs(src, ctx) : src);
         const b = posix.basename(trimSlashes(s));
         return b === '.' || b === '..' || (s.endsWith('/') && ctx.platform === 'darwin');
       });
+    });
+  };
+  // cp #1873 (R4-B2): an archive unpacked into a folder writes member names the command never shows, so the folder itself is judged: a protected one, or one that holds a link target (or holds that one), where a member
+  // can replace the script. With no folder word it is the folder the command runs in. Creating and listing add nothing here.
+  const unpacksIntoProtected = (c, name) => {
+    if (tooMany || opts._writesOnly === true || !UNPACKERS.has(name)) return false;
+    const found = unpackFolders(wordsOf(c));
+    if (found === null) return false;
+    const { folders, maybe } = found;
+    const { ds } = dirsOf(c, []); // (the folder the command starts in, before its own -C)
+    if (!folders.length) return ctx.holders.length > 0 && m.pathHit('.', ds, 'holder');
+    const reaches = (at) => m.rawHit(at, ds) || m.pathHit(at, ds, true, null, true) || (ctx.holders.length > 0 && m.pathHit(at, ds, 'holder', null, true));
+    let at = '';
+    return maybe.some(reaches) || folders.some((f) => {
+      at = at && !isAbs(f) && !/^[~$]/.test(f) ? `${at}/${f}` : f; // (a later relative -C starts from the one before)
+      return reaches(at);
     });
   };
   // #1703: macOS ditto always merges the CONTENTS of a source folder into DEST (`ditto /tmp/backup .setup` replaces the script; `-x` unpacks into it), so a DEST that is a holder, or a folder above one (home and up included),
@@ -8836,8 +9034,8 @@ function evaluateBashForFilesFrame(command, opts) {
     const lands = srcs.map((w) => posix.basename(trimSlashes(toPosix(w)))).filter((b) => b && b !== '.' && b !== '..').map((b) => `${trimSlashes(dest)}/${b}`);
     // (a glob landing may expand to the script's name, so it is judged as written; not as a holder: `git mv notes/* .` would match the holder folder itself)
     const globs = lands.some((w) => /[*?[]/.test(w)) ? unforcedMatchers(c, dest) : m; // (#1709)
-    const hits = (w, by) => by.rawHit(w, ds) || by.pathHit(w, ds);
-    return hits(dest, m) || lands.some((w) => hits(w, /[*?[]/.test(w) ? globs : m)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
+    const hits = (w, by, into = false) => by.rawHit(w, ds) || by.pathHit(w, ds, true, null, into);
+    return hits(dest, m, true) || lands.some((w) => hits(w, /[*?[]/.test(w) ? globs : m)) || lands.some((w) => !/[*?[]/.test(w) && m.pathHit(w, ds, 'holder'))
       || (ctx.holders.length > 0 && landsOnTarget(dest, srcs, ds, false, globs)); // (#1695: a run-time name, a dot wildcard)
   };
   const gitMovesHolder = (c) => {
@@ -8876,7 +9074,7 @@ function evaluateBashForFilesFrame(command, opts) {
     return [true, false].some((split) => {
       const r = rsyncOperands(wordsOf(c), ctx, c, split);
       for (let i = r.pos.length - 1; i >= 1; i--) {
-        if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, from, 'holder'))) return true;
+        if ((syncedInto(c, r, i) ?? [r.pos[i]]).some((d) => m.pathHit(d, from, 'holder', null, true))) return true;
         if (!r.maybe.has(i)) break;
       }
       return false;
@@ -8907,7 +9105,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const rsyncFillsHolder = (c) => {
     if (tooMany || opts._writesOnly === true || !ctx.holders.length) return false; // (#951)
     const ds = holderDirs(c);
-    return mergesContents(c, 'rsync', (w) => m.pathHit(w, ds, 'holder'), ds);
+    return mergesContents(c, 'rsync', (w) => m.pathHit(w, ds, 'holder', null, true), ds); // (mergesContents asks it of destination words only)
   };
   // does it WRITE one? cp / rsync / install only write their destination
   const mentions = (c) => {
@@ -8922,7 +9120,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
       if (hitsFromAbove(c, name)) return true; // (#1792)
-      if (destsOf(wordsOf(c), name).some(tokenHitAll)) return true;
+      if (destsOf(wordsOf(c), name).some(destHit)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync' && rsyncFillsHolder(c)) return true; // (#1696)
       if (name === 'rsync') { const f = rsyncFlags(c.argv, ctx, c); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
@@ -8932,7 +9130,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(tokenHitAll)) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name) || editsFromAbove(c, name);
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(destHit)) || (UNPACKERS.has(name) && baseDirsOf(c.argv).some(destHit)) || unpacksIntoProtected(c, name) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name) || editsFromAbove(c, name);
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:
