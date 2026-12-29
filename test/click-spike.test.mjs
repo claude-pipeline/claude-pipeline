@@ -4,11 +4,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CASES, DOWN, ENTER, HOLD_MS, HOOK, PARTIAL_EXIT, PREFILL_LABEL, WAITS_MIN_MS, caseResult, headlessVerdict, judge, offeredIn, ptyCommand, runRecord, runRecordProblems, seenAfterDismiss, selectCases, sendKeys, trim, verdict } from '../scripts/click-spike.mjs';
+import { CASES, DOWN, ENTER, HOLD_MS, HOOK, PARTIAL_EXIT, PREFILL_LABEL, WAITS_MIN_MS, caseResult, headlessVerdict, judge, offeredIn, ptyCommand, runRecord, runRecordProblems, seenAfterDismiss, selectCases, sendKeys, sessionCall, trim, verdict } from '../scripts/click-spike.mjs';
 import { CLICK_BUILDS, HUMAN_DECISION } from '../pipeline/hooks/lib/owner-go-click.mjs';
 
 const FIX = new URL('./fixtures/click/', import.meta.url);
@@ -219,6 +219,27 @@ test('a build that refuses an option preview itself passes the preview case; any
   Object.assign(cancelled[2], { toolUseResult: 'User rejected tool use', toolDenialKind: 'user-rejected' });
   assert.equal(judge(c, cancelled, { sent }).ok, false, 'a cancel');
   assert.equal(judge(c, refusal(NAMED), { sent: [...sent, { key: DOWN, at: useAt + 3, phase: 'dismiss' }] }).ok, false, 'a dismiss key at or after the tool_use');
+});
+
+test('#1968: a call refused before any hook is found by the session id, counts as asked and is judged; a transcript with only the prompt is not asked', () => {
+  // failure caught: 2.1.357 refuses the option preview before the scratch hook runs, so the case times out with "no AskUserQuestion result"; or the transcript file alone counts as asked and the trust screen is never dismissed
+  const configDir = mkdtempSync(join(tmpdir(), 'spike-config-'));
+  const sid = '11111111-2222-3333-4444-555555555555';
+  const project = join(configDir, 'projects', '-private-tmp-click-spike-x-preview-annotations');
+  mkdirSync(project, { recursive: true });
+  const file = join(project, `${sid}.jsonl`);
+  const where = join(configDir, 'preview-annotations.where'); // not written: no hook ran
+  const fixture = load('2.1.357', 'preview-annotations');
+  const write = (entries) => writeFileSync(file, entries.map((e) => `${JSON.stringify(e)}\n`).join(''));
+  write(fixture.slice(0, 1));
+  assert.deepEqual(sessionCall({ where, configDir, sid }), { file, asked: false }, 'the file exists before any call');
+  write(fixture);
+  assert.deepEqual(sessionCall({ where, configDir, sid }), { file, asked: true });
+  const found = trim(readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)), '/work/spike');
+  const j = judge(byName('preview-annotations'), found, { sent: [{ key: ENTER, at: Date.parse(fixture[1].timestamp) - 2000, phase: 'dismiss' }] });
+  assert.deepEqual([j.ok, j.seen.previewRefused], [true, true], JSON.stringify(j.seen));
+  writeFileSync(where, '/elsewhere/t.jsonl\n');
+  assert.deepEqual(sessionCall({ where, configDir, sid }), { file: '/elsewhere/t.jsonl', asked: true }, 'the hook\'s report comes first, whatever the transcript holds yet');
 });
 
 test('trim keeps the prompt, the AskUserQuestion tool_use and its result; neutral cwd; drops usage; null without a result', () => {
