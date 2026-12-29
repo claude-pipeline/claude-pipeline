@@ -191,6 +191,29 @@ test('every allowlisted build: its committed run record is clean, and from RUN_R
   }
 });
 
+test('a build that refuses an option preview itself passes the preview case; any other error, a cancel or a key into it does not', () => {
+  // failure caught: 2.1.357 rejects the preview before any dialog, so the case fails and the build can never be allowlisted; or the pass is so wide that an unrelated failed call certifies a build
+  const c = byName('preview-annotations');
+  const NAMED = 'InputValidationError: Only an option\'s label and description are shown here, not previews.';
+  const [prompt, use, answered] = load('2.1.332', 'preview-annotations');
+  const useAt = Date.parse(use.timestamp);
+  const { permissionDecision: _stamp, ...result } = answered;
+  const refusal = (text) => [prompt, use, { ...result, timestamp: iso(use.timestamp, 6), toolUseResult: `Error: ${text}`, message: { role: 'user', content: [{ type: 'tool_result', content: `<tool_use_error>${text}</tool_use_error>`, is_error: true, tool_use_id: result.message.content[0].tool_use_id }] } }];
+  const sent = [{ key: ENTER, at: useAt - 2000, phase: 'dismiss' }, { key: '\x1b', at: useAt + 10000, phase: 'exit' }];
+  for (const run of [{}, { sent }]) {
+    const j = judge(c, refusal(NAMED), run);
+    assert.deepEqual([j.ok, j.seen.previewRefused, j.seen.keyProblem], [true, true, undefined], JSON.stringify(j.seen));
+  }
+  assert.equal(judge(c, refusal('InputValidationError: options must hold at least 2 items'), { sent }).ok, false, 'an InputValidationError that does not name previews');
+  const plain = structuredClone(refusal(NAMED));
+  for (const o of plain[1].message.content.find((b) => b.type === 'tool_use').input.questions[0].options) delete o.preview;
+  assert.equal(judge(c, plain, { sent }).ok, false, 'no option carried a preview');
+  const cancelled = refusal(NAMED);
+  Object.assign(cancelled[2], { toolUseResult: 'User rejected tool use', toolDenialKind: 'user-rejected' });
+  assert.equal(judge(c, cancelled, { sent }).ok, false, 'a cancel');
+  assert.equal(judge(c, refusal(NAMED), { sent: [...sent, { key: DOWN, at: useAt + 3, phase: 'dismiss' }] }).ok, false, 'a dismiss key at or after the tool_use');
+});
+
 test('trim keeps the prompt, the AskUserQuestion tool_use and its result; neutral cwd; drops usage; null without a result', () => {
   const [prompt, use, result] = load('2.1.323', 'genuine-click');
   const noisy = structuredClone([prompt, { type: 'assistant', message: { content: [{ type: 'text', text: 'hi' }] } }, use, { type: 'user', message: { content: 'x' } }, result]);
