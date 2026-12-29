@@ -2154,14 +2154,14 @@ function loopTextHeaders(text, cmds) {
 }
 // (#359, owner decision 2026-12-18, option (a) "literal quotes only") Is EVERY bad header the text pass found inside a provably literal quoted argument? One linear scan of `m` (the text the check read):
 // outside quotes a backslash, a backtick, `$(` `${` `$'` `$"`, a heredoc `<<`, a process substitution `<(` `>(` `=(` or a `#` that starts a word (a comment: the quotes after it are no quotes) is doubt, and
-// inside a double-quoted span a backslash, a backtick, `$(` or `${` is; the span holding the header is single-quoted (any content) or double-quoted with no `$`, backtick or backslash in it at all, and
+// inside a double-quoted span a backslash before `$`, a backtick, `"`, `\` or a newline, a backtick, `$(` or `${` is; the span holding the header is single-quoted (any content) or double-quoted with no `$`, backtick or such backslash in it at all (#1937: a backslash before any other character is two literal characters and cannot move the closing quote), and
 // closes before the end of the text; every quoted span up to it is a whole word (opens where a word starts, closes where one ends: `a'b'`, `'x''y'` (zsh RC_QUOTES) and `{a,'b'}` are doubt). Any doubt
 // before a header, or a header outside such a span, keeps the refusal. A header the shell reads as code in ANOTHER frame (`bash -c '…'`, `eval '…'`, a script the line writes and runs) is judged again there,
 // unquoted, and refused there.
 function loopHeadersLiteral({ m, heads, long }) {
   if (long || heads.length === 0) return false;
   const n = m.length;
-  const spans = []; // [open, close, whole word, double-quoted with a `$`, backtick or backslash]
+  const spans = []; // [open, close, whole word, double-quoted with a `$`, backtick or escaping backslash]
   let doubt = Infinity;
   const wordStart = (k) => k === 0 || ' \t\n;|&()'.includes(m[k - 1]);
   const wordEnd = (k) => k >= n || ' \t\n;|&()<>'.includes(m[k]);
@@ -2174,7 +2174,7 @@ function loopHeadersLiteral({ m, heads, long }) {
       for (let j = i + 1; j < n; j++) {
         if (m[j] === ch) { close = j; break; }
         if (ch === '"') {
-          if (m[j] === '\\' || m[j] === '`') { dirty = true; doubt = Math.min(doubt, j); }
+          if (m[j] === '`' || (m[j] === '\\' && (j + 1 >= n || '$`"\\\n'.includes(m[j + 1])))) { dirty = true; doubt = Math.min(doubt, j); }
           else if (m[j] === '$') { dirty = true; if (m[j + 1] === '(' || m[j + 1] === '{') doubt = Math.min(doubt, j); }
         }
       }
@@ -3474,6 +3474,7 @@ const NPM_CACHE_CHILDREN = ['_logs', '_cacache', '_npx', '_tuf', '_update-notifi
 // (#618: a quote opens a word too: `env -S 'xargs rm'`, `rg --pre 'xargs rm'`, `git -c core.pager='xargs rm'` hand the quoted text to a shell)
 const LOG_WRAPPERS = new Set(['script', 'time', 'screen']); // (#902 R4-8: the wrappers whose own file the hooks-mention rule counts as a write)
 const FAN_OUT_RE = /(?:^|[\s;&|(`'"])(?:xargs|parallel)(?=\s|$)/;
+const XARGS_LS = /^\s*xargs\s+ls(?:\s+-[A-Za-z0-9]+)*(?:\s+2>\s*\/dev\/null)?\s*$/; // (#1937: see listsGrepMatches)
 
 // #610 #617 #624: the ONLY quoted operands removed from a command's text before FAN_OUT_RE looks at it: values of options that are data, named exactly (a closed list), never a general "data head".
 // A value is removed only when it has no `$`, backtick, backslash or quote character, its quoted needle (`-e 'v'`, `--grep="v"` ...) occurs EXACTLY ONCE in the command text and stands between blanks;
@@ -7159,6 +7160,11 @@ function lineVarWordAt(w, ctx, cmds, raw) {
 }
 // #746 D': the refusal of a name that is a loop name AND assigned plainly says how to rewrite it (ctx.loopPlain: those names of the line; the words a refusal is about are looked at for them)
 const loopHintIn = (ctx, words) => (ctx.loopPlain?.size && words.some((w) => [...String(w ?? '').matchAll(/\$\{?(\w+)/g)].some((m) => ctx.loopPlain.has(m[1]) && (ctx.unknownVars.has(m[1]) || ctx.pickUnknown.has(m[1])))) ? LOOP_NAME_HINT : '');
+// #1937: zsh reads `$B:lib/a.ts` as `$B` with the `:l` modifier, so the refusal of such a word names the braced spelling
+const modifierHintIn = (ctx, words) => {
+  const n = [...zshModifiedNames(words.map((w) => String(w ?? '')))].find((k) => ctx.unknownVars.has(k) && words.some((w) => String(w ?? '').includes(`$${k}:`)));
+  return n === undefined ? '' : `. zsh reads \`$${n}:\` and a letter as a modifier: where the text after the colon is meant literally (a Git \`rev:path\`), write \`\${${n}}:path\``;
+};
 function judgeCandidateScripts(sf, dirs, ctx, opts, scanRaw) {
   const joinPath = (d, r) => (isAbs(r) ? pathsFor().normalize(r) : pathsFor().join(d, r));
   const lines = execLinesOf(sf, (w) => expandRefs(w, ctx), ctx.assigned);
@@ -7965,7 +7971,8 @@ function evaluateBashForFilesFrame(command, opts) {
   if (findDbRefsWrite(cmds, raw)) return deny('pipeline db-refs changes which databases count as live; only the owner may run it, from their own terminal (`pipeline db-refs show` is allowed)');
   {
     // (B10: a quoted command string is parsed again with the same env and deadline; its own bashState, `{ bound: true }`: a prose word that binds BASH must not force the whole-evaluation rerun above)
-    const reparse = (text) => simpleCommands(text, { env: opts.env ?? process.env, drives: ctx.platform === 'win32', bashState: { bound: true }, expired: () => opts._budget.now() > opts._budget.deadline });
+    // (#1923: the deadline is read again after the parse, a GuardLimit that denies: some readers of a `truncated` result fall back to a text test that can pass)
+    const reparse = (text) => { const out = simpleCommands(text, { env: opts.env ?? process.env, drives: ctx.platform === 'win32', bashState: { bound: true }, expired: () => budgetExpired(opts._budget) }); checkDeadline(opts._budget); return out; };
     const io = { depth: opts._depth ?? 0, cwd: opts.cwd, env: opts.env ?? process.env, home: opts.home || os.homedir(), readBytes: ctx.readBytes, platform: ctx.platform, remote: opts._remote === true };
     const dbCli = findLiveDbCli(cmds, scanRaw, readDbRefs(opts.home || os.homedir()), wordsOf, reparse, io); // #262: an agent-run supabase CLI or psql-family line, or a Management API call, that can reach a non-local database
     if (dbCli) return deny(dbCli);
@@ -8354,7 +8361,7 @@ function evaluateBashForFilesFrame(command, opts) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
       const refs = (w) => [...String(w).matchAll(/\$\{?(\w+)/g)].some((x) => ctx.unknownVars.has(x[1]) || snaps[ci]?.unknownV.has(x[1]));
       if (writeTargetsOf(c, cmds[ci + 1]).some((r) => refs(r.target ?? '') || (typeof r.chdir === 'string' && refs(r.chdir))) || (c.argv.length && !['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0])) && !isReadOnly(c, ctx) && (c.argv.some(refs) || Object.values(c.env ?? {}).some(refs)))) {
-        return deny('the command writes through a variable whose value is only known at run time (a width or integer attribute, a loop word and another value on the line, or a binder such as `export $N=…` / `printf -v $N` / `${(P)N::=…}` whose name is only known at run time), so the file it reaches cannot be checked; write the path out' + loopHintIn(ctx, [...writeTargetsOf(c, cmds[ci + 1]).flatMap((r) => [r.target, r.chdir]), ...c.argv, ...Object.values(c.env ?? {})]));
+        return deny('the command writes through a variable whose value is only known at run time (a width or integer attribute, a loop word and another value on the line, or a binder such as `export $N=…` / `printf -v $N` / `${(P)N::=…}` whose name is only known at run time), so the file it reaches cannot be checked; write the path out' + loopHintIn(ctx, [...writeTargetsOf(c, cmds[ci + 1]).flatMap((r) => [r.target, r.chdir]), ...c.argv, ...Object.values(c.env ?? {})]) + modifierHintIn(ctx, [...c.argv, ...Object.values(c.env ?? {})]));
       }
     }
   }
@@ -9828,7 +9835,11 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   const runsText = (c) => !knownNonRunner(c) || runsInlineCode(c, ctx) || WRAPPER_CMDS.has(rawHead(c)) || runWords(c).some((w) => WRAPPER_CMDS.has(baseOf(w))) || rawHead(c) !== baseOf(c.argv[0] ?? '') || runWords(c).some((w) => SHELL_NAMES.has(baseOf(w))) || runWords(c).some((w) => INTERPRETERS.test(baseOf(w)) && !INLINE_RUNNERS.test(baseOf(w))) || (baseOf(c.argv[0] ?? '') === 'find' && c.argv.some((w) => /^-(?:exec|execdir|ok|okdir)$/.test(w)));
   const fansOut = (c) => FAN_OUT_RE.test(runsText(c) ? withoutDataOperands(c, trustedCall(c)) : (withoutLiteralText(c.raw, { dqData: true }) ?? c.raw));
-  if (cmds.some((c) => fansOut(c) || (SHELL_NAMES.has(baseOf(c.argv[0] ?? '')) && !isReadOnly(c, ctx)))) return deny('the command refers to a protected pipeline file and hands work to xargs or a shell, which could modify it');
+  // (#1937: one fan-out stage is let through, `grep … | xargs ls -lt` (the matches, newest first): a plain `xargs ls` with flag words (and `2>/dev/null`), the command before it a grep, on a line where every command only
+  // reads, none writes a file through a redirect, and no name is redefined. Any other program, xargs option, wrapper or path keeps the refusal; so does `find … | xargs ls`, which #1505 pins.)
+  const listsGrepMatches = (c, k) => XARGS_LS.test(c.raw) && c.argv[0] === 'ls' && baseOf(cmds[k - 1]?.argv[0] ?? '') === 'grep'
+    && cmds.redef !== true && !(cmds.fns?.size > 0) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.every((x, i) => isReadOnly(x, ctx) && !writeTargetsOf(x, cmds[i + 1]).some(fileTarget));
+  if (cmds.some((c, k) => (fansOut(c) && !listsGrepMatches(c, k)) || (SHELL_NAMES.has(baseOf(c.argv[0] ?? '')) && !isReadOnly(c, ctx)))) return deny('the command refers to a protected pipeline file and hands work to xargs or a shell, which could modify it');
 
   const pool = unaccounted ? cmds.filter((c) => c.argv.length) : mentioning;
   const harmless = assignmentOnlyHarmless(cmds, ctx, ctx.frames.indexOf(frame) === 0);

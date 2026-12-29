@@ -20,7 +20,7 @@ import { EXIT } from './cli.mjs';
 import { assignIds, buildReviewPrompt, largeBinaryNote, renderFindingsMarkdown } from './codex.mjs';
 import { Fail } from './cmd-common.mjs';
 import {
-  GitError, NETWORK_TIMEOUT_MS, conflictReviewBase, diffFiles, effectiveReviewBase, git, headSha, isAncestor, mergeBase, resolutionReviewBase, reviewPatch, showFile,
+  GitError, conflictReviewBase, diffFiles, effectiveReviewBase, git, hasOriginRemote, headSha, isAncestor, mergeBase, resolutionReviewBase, reviewPatch, showFile,
 } from './git.mjs';
 import { createGitHub } from './github.mjs';
 import { assertPublishedHistory, decisionsArePublished, readPublished } from './review-publish.mjs';
@@ -37,7 +37,7 @@ import { confirmedAfterMark, linkDeferredFollowups, reuseRuled, reviewedRoundCou
 import { clickNotes } from '../hooks/lib/owner-go-click.mjs';
 import { claimGrantMarkers, grantIdOf, ownerGrantConfigDirHint, ownerGrantedRounds, ownerGrantGap } from '../hooks/lib/owner-go.mjs';
 import {
-  allItems, currentContentHash, ensureRoundDir, excerptWindow, refreshTrustedDefault, reviewBaseRef, roundDir, setAsideRemedy, withReviewLock, withRouteLock, writeFileAtomic, writeJson,
+  allItems, currentContentHash, ensureRoundDir, excerptWindow, fetchOriginBranch, refreshTrustedDefault, reviewBaseRef, roundDir, setAsideRemedy, withReviewLock, withRouteLock, writeFileAtomic, writeJson,
 } from './review-context.mjs';
 
 // What the prompt and the stored round carry of a proven resolution. The lists are cut to 50 (dropped blocks first, so a cut never
@@ -270,11 +270,7 @@ export function resolveForkPoint({ root, config, view, head }) {
   }
   // Best effort: a fresh origin/<base> is what "merged in from the base branch" is measured against. Offline, no remote or a
   // slow one just means the cached ref is used.
-  try {
-    git(['fetch', '--no-tags', 'origin', `+refs/heads/${prBase}:refs/remotes/origin/${prBase}`], { ...o, timeoutMs: NETWORK_TIMEOUT_MS });
-  } catch (err) {
-    if (!(err instanceof GitError)) throw err;
-  }
+  fetchOriginBranch(root, prBase);
   // The trusted fork point (rateBranch, the model, the lanes) is measured from origin/<default branch>, which is not the PR's base for a stack: refresh it too (R2-F1).
   refreshTrustedDefault(root, config, { except: prBase });
   return { prBase, forkPoint: mergeBase(reviewBaseRef(root, config, prBase), head, o) };
@@ -438,7 +434,7 @@ export function isCatchUp({ state, review, conflict, largeBinaries = [], head, b
 }
 
 // Phase one. `base` and `head` are full SHAs (head is the checked-out HEAD). Returns the admitted round (opaque to the caller except
-// for these fields): { state, view, slug, ghRepo, forkPoint, level, rated, lane, fable, lightLane, review: {base, kind}, resolution,
+// for these fields): { state, view, slug, ghRepo, prBase, forkPoint, level, rated, lane, fable, lightLane, review: {base, kind}, resolution,
 // resolutionOnly, resolutionView, conflict ({ conflicted, conflictedCount, records } of a 'conflict' round | null), resolutionIneligible, escalated, baseOnly, catchUp, patch, largeBinaries, preAdmission, priorRulings, confirmItems,
 // hashAtHead, dir } plus the inputs it was given.
 export async function admitRound({ root, config, ctx, pr, round, base, head }) {
@@ -462,7 +458,10 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
     throw err;
   }
 
+  // A clone that has an origin now, before anything is read from it, must re-read it at the save: with origin removed by then, the proof would fall back to the local branch.
+  c.hadOrigin = hasOriginRemote(o);
   const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
+  c.prBase = prBase;
   c.forkPoint = forkPoint;
   checkBase(state, c);
   const wholePr = state !== null && state.rounds.length > 0 && wholePrOwed(state);
@@ -488,13 +487,14 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   // A failed or stale fetch only leaves an older origin/<trusted default branch>, which can only make the range bigger.
   // The conflict case ('whole-pr' above): when the merge of the default branch conflicted and the resolution only chose lines the
   // two sides had, the range is the resolution alone and the round is free of the cap (resolutionReviewBase has every rule).
-  const baseBranchRef = reviewBaseRef(root, config, prBase);
-  c.tryResolution = () => resolutionReviewBase({ from: base, forkPoint, head, baseRef: baseBranchRef }, o);
+  // (looked up at each proof: the save-time fetch of recordRound can create origin/<base> where admission fell back to the local branch)
+  const baseBranchRef = () => reviewBaseRef(root, config, prBase);
+  c.tryResolution = () => resolutionReviewBase({ from: base, forkPoint, head, baseRef: baseBranchRef() }, o);
   // The conflict case when the resolution proof refused (typed text, an own commit after the merge, a conflict that is not plain text): a COUNTED round on the PR's own changes plus
   // the evidence of how each conflict was resolved, where conflictReviewBase can show it all; anywhere else the whole-PR range stays.
-  c.tryConflict = () => conflictReviewBase({ from: base, forkPoint, head, baseRef: baseBranchRef }, o);
+  c.tryConflict = () => conflictReviewBase({ from: base, forkPoint, head, baseRef: baseBranchRef() }, o);
   // What a 'synthetic' range leaves out is what forkPoint brought: still the base branch's only while that branch holds it (#1707).
-  c.forkStillOnBase = () => isAncestor(forkPoint, baseBranchRef, o);
+  c.forkStillOnBase = () => isAncestor(forkPoint, baseBranchRef(), o);
   // A PR the judge has been reviewing that now needs Fable (it gained a hit or a sensitive path, or grew past risk.high_lines): this round reviews the
   // WHOLE PR, so the Fable pass sees everything the judge-only rounds covered (never a resolution-only round: that is a slice by definition).
   const escalated = state?.rounds.length > 0 && state.reviewer === 'judge' && lane.reviewer === 'fable';
@@ -503,6 +503,8 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   const { review, resolution, conflict, resolutionIneligible, baseMergeOwed } = classifyReview({
     state, wholePr, base, forkPoint, trusted: prBase === rated.defaultBranch && rated.untrusted === null, escalated, head, tryResolution: c.tryResolution, tryConflict: c.tryConflict,
   }, o);
+  // Asked again after the proofs: an origin configured since the first look may have been fetched and proven against, so the save must re-read it too.
+  c.hadOrigin ||= hasOriginRemote(o);
   c.resolutionIneligible = resolutionIneligible;
   const resolutionOnly = resolution !== null;
   // Large binary documents would overflow the buffer; they are named at the end of the patch and in the prompt instead.
@@ -763,6 +765,15 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
     if (headSha(o) !== head) throw headMoved();
     // The cap waiver rests on the proof above. from (checkBase), head and forkPoint are pinned, but origin/<default> may have moved
     // while the reviewer ran, and it is one of the proof's inputs: prove it again, and only accept the very range it was shown.
+    // #1912: the free rounds whose proof reads the base branch fetch it first, since another checkout may have rewound it on the remote: unread is unproven. No origin remote at admission or now: nothing to fetch.
+    const waiver = adm.baseOnly ? 'base-only-changed' : adm.resolutionOnly ? 'resolution-changed' : adm.catchUp ? 'catch-up-changed' : adm.testOnly && ['conflict', 'synthetic'].includes(adm.review.kind) ? 'test-only-changed' : null;
+    if (waiver !== null && (adm.hadOrigin || hasOriginRemote(o)) && fetchOriginBranch(root, adm.prBase) !== null) {
+      throw new Fail(EXIT.USAGE, { ok: false, error: waiver, message: `origin/${adm.prBase} could not be re-read from the remote, so the free round cannot be proven; run the round again` });
+    }
+    // A base-only round is a 'synthetic' range with nothing left in it, and no reviewer runs for it: what it leaves out must still be the base branch's.
+    if (adm.baseOnly && !adm.forkStillOnBase()) {
+      throw new Fail(EXIT.USAGE, { ok: false, error: waiver, message: `origin/${adm.prBase} no longer holds what was merged in from it, so there is something to review; run the round again` });
+    }
     // An item marked fixed by a base merge while the reviewer ran is a confirmation the fresh state owes (classifyReview refuses the free proof for it): the free rounds below are re-judged with it.
     const baseMergeOwed = baseMergeConfirmItems(fresh, head, o);
     if (adm.resolutionOnly && (adm.tryResolution().base !== adm.review.base || baseMergeOwed.length > 0)) {
@@ -835,6 +846,8 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
       ...(adm.conflict ? { conflicted: adm.conflict.conflicted, conflictedCount: adm.conflict.conflictedCount, records: adm.conflict.records } : {}),
       ...(reviewer === 'fable' && !adm.baseOnly ? { fableRequired: true, fableReasons: reasons, sensitivePaths: adm.lane.sensitivePaths.slice(0, 50) } : {}),
     });
+    // The fetch above can take NETWORK_TIMEOUT_MS and the review lock does not stop a commit: HEAD is read again before anything is written, claimed or saved.
+    if (headSha(o) !== head) throw headMoved();
     writeJson(path.join(dir, 'codex.json'), { findings, items: ruled });
     writeFileAtomic(path.join(dir, 'codex.md'), renderFindingsMarkdown(findings, round, ruled));
     claimGrant();

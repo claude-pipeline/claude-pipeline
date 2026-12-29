@@ -27,8 +27,8 @@ import { baseConfigAt } from '../lib/config.mjs';
 import { readReviewGate } from '../lib/model-floor.mjs';
 import { gatherRoundStatus, predictNextRound, reviewedDiff, trustedBaseConfig } from '../lib/round-status.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
-import { askFields, clickGate } from '../lib/click-ask.mjs';
-import { RULING_HEAD_BOUND_VARIANTS, RULING_VARIANT_LEGACY, RULING_WARNINGS, clickNotes, followUpClickState, readAsk, roundAsk, rulingAsk, rulingPickRow, rulingVariantFor, rulingWhyRow } from '../hooks/lib/owner-go-click.mjs';
+import { askFields, clickGate, cutAtWord } from '../lib/click-ask.mjs';
+import { ASK_TEXT_MAX, RULING_HEAD_BOUND_VARIANTS, RULING_VARIANT_LEGACY, RULING_WARNINGS, clickNotes, followUpClickState, readAsk, roundAsk, rulingAsk, rulingPickRow, rulingVariantFor, rulingWhyRow, questionLength } from '../hooks/lib/owner-go-click.mjs';
 import { readRepoMoves } from '../hooks/lib/repo-moves.mjs';
 import { grantIdOf, ownerGrantLookups, ownerGrantedRounds, ownerRulingGap, ownerRulingRecords, rulingConfigDirHint } from '../hooks/lib/owner-go.mjs';
 import {
@@ -62,6 +62,7 @@ export const meta = {
     'pipeline triage light-lane --round R [--repo DIR]',
     'pipeline triage ruling-request --pr N --ids ID[,ID…] [--ask] [--recommend accept|follow-up|reject --why CODE] [--repo DIR]',
     '  -> {ok, line}: the LAST line of the reply that asks the owner to rule, `⚖️ Owner ruling needed #N: ID, ID · content <digest12> · repo owner/name`; the digest covers the text of exactly those items in the current review state (exit 1 for an unknown id, a --pr that is not the review state\'s, or a repository off github.com; exit 1 {ok:false, reason, unaskable:[{id, why}], askable:[ids]} when no owner ruling can be recorded for some asked id (settled or implemented): ask again with only `askable`, or ask nothing when it is empty)',
+    '  -> --ask with a question over 1,900 characters: each item row\'s title is cut and its file left out; the output adds askShortened: true and itemRows (the full rows, which the reply must print). The recommendation rows and the last line are never cut. Still too long with the shortest titles: ask: null, askSkipped says to ask again in smaller batches of ids (line is still printed)',
     '  -> --ask (click-to-approve #261, owner_approval: chat): also {ask: {askId, questions}}: a choice question (Not now | Accept all | Follow-up all | Reject all; with an accepted --recommend the recommended one is first and labelled "(Recommended)", see below) whose text is the item summaries and then exactly that line, written as an ask file (one-time use, expires after 24 h, superseded by a newer ask for the same PR); the review skill passes it to AskUserQuestion verbatim and the owner-go hook records a human click as the same ruling a typed `ID: accept|follow-up|reject` per asked id records; otherwise ask: null and askSkipped (owner_approval is not chat | owner_go.click is off | Claude Code build unknown or not allowlisted for clicks | dialog hooks not approved: the owner runs `pipeline owner-go approve-dialog-hooks` once | the ask could not be issued)',
     '  -> --recommend accept|follow-up|reject --why CODE (only together; cp #771, #944): the controller\'s recommendation for ALL the asked ids, as researched. CODE is one of accept: real-problem | unclear-safe; follow-up: minor-later | fix-separately; reject: not-a-bug | already-handled | no-user-impact | owner-decided, the last for behaviour a dated owner decision or an earlier ruling chose on purpose (a code of another decision is a usage error; the code\'s text is fixed, never free prose). The CLI decides only whether it may be SHOWN (triage.mjs#rulingRecommendationRefusal): every id must be one `owner-ruling` could record for that decision; minor-later (the row says the pipeline rates it low) only when every item is low severity (itemSeverity, as round-request / defer-fixes judge it) and waits for a human on low confidence or is an open deferrable ACCEPT; fix-separately and reject (Claude\'s own rating, no severity claim, BLOCKING included) only for items waiting for a human (fix-separately also an open deferrable ACCEPT the owner raised the deferral of, but only when it is low severity, as for minor-later; a serious accepted fix still gets Claude\'s pick, with the not-low-severity warning), never an implemented one, a malfunction wait, an item whose second review says ACCEPT (unless its final is that second review\'s forced ACCEPT: then fix-separately and reject are shown, no severity check and the same-on-base scope check run on the final the second review overruled, with one extra row naming the second review\'s ACCEPT before the Claude recommends row, so both are visible), a round-cap deferral, or (fix-separately) one whose same-on-base scope the PR diff contradicted. Accepted: the dialog is ruling-v3-accept / ruling-v3-follow-up (minor-later) / ruling-v3-follow-up-any (fix-separately) / ruling-v3-reject (v 2 ask; the ruling-v2-* ones stay verifiable for asks already issued), the recommended option first as `Accept all (Recommended)` / `Follow-up all (Recommended)` / `Reject all (Recommended)` with the fixed text of CODE opening ITS description (cp #1453), and the question gains one row `Claude recommends <Accept|Follow-up|Reject> all (when asked): <the fixed text of CODE>` just before the closing line; each item row shows its category, why it waits and any second review. Probe first without --ask (recommendRefused reports a refusal and issues nothing), issue once with --ask, and pass ask.questions to AskUserQuestion unchanged: an edited dialog is refused and the owner has to type. When the items need different rulings, ask one id per dialog in sequence. Refused for an OPINION (cp #1453: the second review says ACCEPT, not low severity or severity unknown, not waiting for a human, scope contradicted or unknown, a waiting reason other than low confidence): the pick is still shown, first as `Follow-up all (Claude\'s pick)` / `Reject all (Claude\'s pick)` (ruling-v3-follow-up-warned / ruling-v3-follow-up-any-warned / ruling-v3-reject-warned), its description the fixed text of CODE plus the fixed warning of the cause (installed table, e.g. `Warning: the second review said ACCEPT.`), the question carrying the pick row and the same warning row; a click records what the plain label records; output adds recommendWarned (the cause) and recommendWarnedReason (the full reason, for you; say it in the reply) and no recommendRefused. Refused as UNRECORDABLE (a settled or implemented item, a malfunction wait, a round-cap deferral, or two different opinion causes in one batch: the one warning row cannot name both) or no --recommend: exit 0 with the legacy ruling-v1 dialog, recommend null and recommendRefused (the reason) when refused; an id no decision can be recorded for is the exit 1 `unaskable` refusal above, never a dialog: say in the reply that no bulk ruling can be recommended and per-item typed answers may be needed. Output adds {recommend, why, dialogVariant, recommendRefused?, recommendWarned?, recommendWarnedReason?} with and without --ask. A recommendation records nothing: only the owner\'s click or typed answer does',
     'pipeline triage round-request --pr N [--ask [--recommend yes|park|follow-up --why TEXT]] [--past] [--after-process-review] [--repo DIR]',
@@ -1044,15 +1045,32 @@ const contentOfState = (state) => (ids) => {
 // One item's row in the ruling question (unverified text: the hook reads only the last line and the one recommendation row). The waiting cause is fixed text (needsHumanCause is one of a fixed list), never
 // final.reason (a test-security wait carries test output, which could pose as a second-review verdict in a dialog that may recommend Reject); bucket, category and a second review's verdict show only a known value.
 // The rest goes through oneLine: a newline in a stored field would break the question's line structure.
+// `titleMax` (#1936, a question over the limit): the title cut to that length and the file left out.
 const known = (list, x, fallback) => (list.includes(x) ? x : fallback);
-function summaryRow(i) {
+function summaryRow(i, titleMax = null) {
   const waits = i.final?.needsHuman === true ? ` · waits: ${needsHumanCause(i)}` : '';
   // (#1815: an ACCEPT counted as a deferral says so: a plain FOLLOW-UP would contradict the dialog's "the second review said ACCEPT" warning)
   const said = (sr) => (sr.answered === 'ACCEPT' ? 'ACCEPT, same on base, counted as FOLLOW-UP' : known(DECISIONS, sr.decision, 'unknown'));
   const second = i.secondReview !== null && typeof i.secondReview === 'object' ? ` · second review: ${said(i.secondReview)} (${known(CONFIDENCES, i.secondReview.confidence, 'unknown')})` : '';
-  return `${i.id} · ${known(BUCKETS, i.bucket, 'other')} · ${known(CATEGORIES, i.category, 'other')} · ${oneLine(i.title)}${i.file ? ` · ${oneLine(i.file)}${i.line ? `:${i.line}` : ''}` : ''}${isDeferrableAccept(i) || isOwnerDeferral(i) ? ` · ${deferNote(i, { id: false })}` : ''}${waits}${second}`;
+  const title = titleMax === null ? oneLine(i.title) : cutAtWord(oneLine(i.title), titleMax);
+  const file = i.file && titleMax === null ? ` · ${oneLine(i.file)}${i.line ? `:${i.line}` : ''}` : '';
+  return `${i.id} · ${known(BUCKETS, i.bucket, 'other')} · ${known(CATEGORIES, i.category, 'other')} · ${title}${file}${isDeferrableAccept(i) || isOwnerDeferral(i) ? ` · ${deferNote(i, { id: false })}` : ''}${waits}${second}`;
 }
-const oneLine = (x) => String(shownText(x) ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+const TITLE_MAX = 120; // what oneLine keeps of a stored field
+const TITLE_MIN = 20; // a title cut shorter than this says nothing
+const oneLine = (x) => String(x ?? '').replace(/\s+/g, ' ').trim().slice(0, TITLE_MAX);
+// #1936: the ruling dialog `build(itemRows)` makes, with full rows when that fits under ASK_TEXT_MAX; else with the longest titles that do; undefined when even the shortest do not (no ask then: a question
+// that named no item would let a click rule on findings nobody was shown, since the click binds the last line alone). The forced, recommendation and last lines are always whole.
+function fitRulingAsk(build, items) {
+  const fits = (parts) => parts === null || questionLength(parts) <= ASK_TEXT_MAX;
+  const full = build(items.map((i) => summaryRow(i)));
+  if (fits(full)) return full;
+  for (let max = TITLE_MAX; max >= TITLE_MIN; max--) {
+    const parts = build(items.map((i) => summaryRow(i, max)));
+    if (fits(parts)) return parts;
+  }
+  return undefined;
+}
 const deferNote = (item, { id = true } = {}) => `${id ? `${item.id}: ` : ''}ACCEPTED by ${item.final?.ownerDeferral?.accepted ?? item.final?.by}, NOT fixed; follow-up = defer the fix to an issue; only when it is not a regression vs the default branch`;
 
 // Why the controller's recommendation may not be shown, or null (cp #771, #944). `code` is the RULING_WHY code. Only minor-later judges severity, so only it reads the reviewed diff and the trusted base config
@@ -1169,10 +1187,17 @@ async function rulingRequest(rest, ctx) {
     // cp #1413: a second review's forced ACCEPT is overruled by a differing recommendation, so the dialog says both (fixed text and ids only; the row must not start with the recommendation row's prefix, the installed check counts those).
     const forcedIds = recommended && values.recommend !== 'accept' ? items.filter(isSecondReviewForcedAccept).map((i) => i.id) : [];
     const forcedRow = forcedIds.length > 0 ? [`${SECOND_REVIEW_ROW}${forcedIds.join(', ')}; Claude's recommendation below differs, so both are shown for you to choose.`] : [];
-    const block = [...items.map(summaryRow), ...forcedRow, ...(recommended ? (warned ? [rulingPickRow(values.recommend, values.why), warningRow] : [rulingWhyRow(values.recommend, values.why)]) : []), line].join('\n');
-    const built = rulingAsk({ repo: slug, pr, ids: items.map((i) => i.id), line: block, variant: variantNow, ...(recommended ? { code: values.why, ...(warned ? { warning: verdict.cause } : {}) } : {}) });
-    const parts = built !== null && heads !== null ? { ...built, ...heads } : built;
-    return { exitCode: EXIT.OK, output: { ok: true, line, ...(notes.length > 0 ? { notes } : {}), ...fieldsNow, ...askFields({ gate, parts, ctx }) } };
+    const after = [...forcedRow, ...(recommended ? (warned ? [rulingPickRow(values.recommend, values.why), warningRow] : [rulingWhyRow(values.recommend, values.why)]) : []), line];
+    const build = (itemLines) => {
+      const built = rulingAsk({ repo: slug, pr, ids: items.map((i) => i.id), line: [...itemLines, ...after].join('\n'), variant: variantNow, ...(recommended ? { code: values.why, ...(warned ? { warning: verdict.cause } : {}) } : {}) });
+      return built !== null && heads !== null ? { ...built, ...heads } : built;
+    };
+    const itemRows = items.map((i) => summaryRow(i));
+    const parts = fitRulingAsk(build, items);
+    const asked = askFields({ gate, parts, ctx, ...(parts === undefined ? { unaskable: `the question is over ${ASK_TEXT_MAX} characters even with each title cut short: ask again in smaller batches of ids` } : {}) });
+    // (#1936) a shortened question: the reply must print `itemRows` above the dialog, so the owner still sees what each item is
+    const shortened = asked.ask && parts.block !== build(itemRows).block ? { askShortened: true, itemRows } : {};
+    return { exitCode: EXIT.OK, output: { ok: true, line, ...(notes.length > 0 ? { notes } : {}), ...fieldsNow, ...asked, ...shortened } };
   }, pr));
 }
 

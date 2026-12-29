@@ -14,7 +14,7 @@ import {
   OWNER_GO_REL, approvalGap, approvedPr, claimGrantMarkers, grantIdOf, ownerGoDir, ownerGrantedRounds, ownerRuled, presentedRequests, readApprovals, verifyOwnerGrant,
 } from '../pipeline/hooks/lib/owner-go.mjs';
 import {
-  ASKS_REL, CLICK_BUILDS, HUMAN_DECISION, MIN_ANSWER_MS, asksDir, canonicalDialog, clickEvidence, clickProvenance, dialogSha256, issueAsk, mergeAsk, mergeManyAsk, readAsk, recordClick, roundAsk, rulingAsk, rulingPickRow, rulingWhyRow, RULING_WARNINGS, RULING_WHY,
+  ASKS_REL, CLICK_BUILDS, HUMAN_DECISION, MIN_ANSWER_MS, asksDir, canonicalDialog, clickEvidence, clickProvenance, dialogSha256, issueAsk, mergeAsk, mergeManyAsk, questionLength, readAsk, recordClick, roundAsk, rulingAsk, rulingPickRow, rulingWhyRow, RULING_WARNINGS, RULING_WHY,
 } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { mergeRequest, roundRequest, rulingRequest, rulingRequestWithRow } from './helpers/owner-go.mjs';
 import { HEAD, ITEMS, OK, OLDEST, REPO, forgeAsk, hookToolInput, loadFixture, mergeParts, noSleep, world } from './helpers/click-world.mjs';
@@ -595,6 +595,18 @@ test('R1-F4: an ask file with a relabelled dialog (\'Skip #58 for now?\', Yes =>
   }
   // issueAsk itself refuses a dialog that is not one of the installed ones
   assert.match(issueAsk({ ...relabelled, home: mkdtempSync(join(tmpdir(), 'owner-go-click-')) }).error, /unknown-dialog/);
+  // a ready line with a condition on it is no installed dialog: the parser keeps only the PR number of a line with no hold, so a click would approve the merge without the condition
+  for (const ending of ['— only after CI passes', '— say "merge" once CI passes']) {
+    const conditional = mergeAsk({ repo: REPO, pr: 58, closing: mergeRequest(58, HEAD, ITEMS, REPO).replace(/— say "merge"$/, ending) });
+    assert.match(issueAsk({ ...conditional, home: mkdtempSync(join(tmpdir(), 'owner-go-click-')) }).error ?? 'issued', /unknown-dialog/, ending);
+    const forged = world(t, { parts: conditional, forge: true });
+    assert.equal(readAsk(forged.askId, { home: forged.home }).reason, 'invalid', ending);
+  }
+  // both forms the pipeline writes are issued: the plain one above, and the one that lifts a hold
+  const held = `Hold LE_1 by octo-owner at 2026-11-05T09:00:00Z\nHead ${HEAD.slice(0, 12)} · items ${ITEMS} · hold LE_1 · repo ${REPO}\n🔀 Ready to merge #58 and lift its needs-human hold — say "merge"`;
+  const liftHome = mkdtempSync(join(tmpdir(), 'owner-go-click-'));
+  const lift = issueAsk({ ...mergeAsk({ repo: REPO, pr: 58, closing: held }), home: liftHome, now: () => 1 });
+  assert.equal(readAsk(lift.askId, { home: liftHome }).ok, true, lift.error);
 });
 
 test('canonicalDialog: fixed key order, multiSelect defaults to false, no preview, no unknown keys', () => {
@@ -606,6 +618,22 @@ test('canonicalDialog: fixed key order, multiSelect defaults to false, no previe
   assert.equal(canonicalDialog({ ...c, options: [] }), null);
   assert.equal(dialogSha256({ ...c, options: [{ ...c.options[0], preview: 'x' }] }), null);
   assert.equal(dialogSha256({ ...c, multiSelect: false }), dialogSha256({ question: 'q', header: 'h', options: c.options }));
+});
+
+test('issueAsk refuses a question (title and ask id included), a label or a description over 1900 characters', () => {
+  // failure caught (#1936): an ask Claude Code cuts off or rejects, so the owner gets no button and no word why
+  const home = mkdtempSync(join(tmpdir(), 'owner-go-click-'));
+  const withRow = (n) => mergeAsk({ repo: REPO, pr: 58, closing: mergeRequest(58, HEAD, ITEMS, REPO), variant: 'merge-v2-claude-merge', row: `Claude recommends merge because ${'x'.repeat(n)}.` });
+  const spare = 1900 - questionLength(withRow(0));
+  const fits = issueAsk({ ...withRow(spare), home });
+  assert.equal(fits.questions?.[0].question.length, 1900, JSON.stringify(fits.error));
+  assert.match(issueAsk({ ...withRow(spare + 1), home }).error, /^question-too-long: 1901 characters/);
+  const parts = mergeParts();
+  for (const over of [{ description: 'x'.repeat(1901) }, { label: 'x'.repeat(1901) }]) {
+    const options = [parts.options[0], { ...parts.options[1], ...over }];
+    const actions = { [options[0].label]: null, [options[1].label]: 'merge' };
+    assert.match(issueAsk({ ...parts, options, actions, home }).error, /^question-too-long/);
+  }
 });
 
 test('issueAsk: question = title (askId) + blank line + block; an unbindable closing is never issued; the file is private and exact-create', (t) => {
