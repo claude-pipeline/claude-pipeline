@@ -68,8 +68,8 @@ export const checkPublished = ({ gh, pr, state, flags }) => {
   }
 };
 
-// The catch-up waiver also rests on the local item decisions (isCatchUp reads no accepted or unruled item); a copy whose decisions are not the PR's published ones (another checkout ruled meanwhile) cannot prove that,
-// so its round counts (false). GhError is exit 3, as checkPublished.
+// The catch-up and test-only waivers also rest on the local item decisions (no accepted or unruled item, no Fable pass owed); a copy whose decisions or proven passes are not the PR's published ones (another checkout ruled meanwhile,
+// or a pass proven here is not published) cannot prove that, so its round counts (false). GhError is exit 3, as checkPublished.
 export const decisionsPublished = ({ gh, pr, state }) => {
   try {
     return decisionsArePublished({ gh, pr, state });
@@ -493,6 +493,8 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   // The conflict case when the resolution proof refused (typed text, an own commit after the merge, a conflict that is not plain text): a COUNTED round on the PR's own changes plus
   // the evidence of how each conflict was resolved, where conflictReviewBase can show it all; anywhere else the whole-PR range stays.
   c.tryConflict = () => conflictReviewBase({ from: base, forkPoint, head, baseRef: baseBranchRef }, o);
+  // What a 'synthetic' range leaves out is what forkPoint brought: still the base branch's only while that branch holds it (#1707).
+  c.forkStillOnBase = () => isAncestor(forkPoint, baseBranchRef, o);
   // A PR the judge has been reviewing that now needs Fable (it gained a hit or a sensitive path, or grew past risk.high_lines): this round reviews the
   // WHOLE PR, so the Fable pass sees everything the judge-only rounds covered (never a resolution-only round: that is a slice by definition).
   const escalated = state?.rounds.length > 0 && state.reviewer === 'judge' && lane.reviewer === 'fable';
@@ -776,11 +778,19 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
         throw new Fail(EXIT.USAGE, { ok: false, error: 'catch-up-changed', message: 'the round no longer qualifies as a catch-up round (a ruling or the base branch changed while Codex was reviewing); run the round again' });
       }
     }
-    // The free test-only waiver rests on git (the round's own changes) and on the fresh state (at most one per PR): both are measured again here, on the very range it was shown.
-    if (adm.testOnly && !(isFreeTestRound({ state: fresh, review: adm.review, conflict: adm.conflict, largeBinaries: adm.largeBinaries, baseMergeOwed, head, configs: roundConfigs(config, adm.rated, root) }, o)
-      && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh }))) {
-      throw new Fail(EXIT.USAGE, { ok: false, error: 'test-only-changed', message: 'the round no longer qualifies as the free test-only round (the state or the range changed while Codex was reviewing); run the round again' });
+    // The free test-only waiver rests on git (the round's own changes) and on the fresh state (at most one per PR): both are measured again here, on the very range it was shown. What a 'conflict' or 'synthetic'
+    // range left out must still be on the base branch too (#1707: origin/<default> rewound while the reviewer ran): the conflict proof is made again, the synthetic fork point looked up again.
+    if (adm.testOnly) {
+      const proven = adm.review.kind === 'conflict' ? adm.tryConflict() : null;
+      const onBase = proven ? proven.unavailable === undefined && proven.base === adm.review.base : adm.review.kind !== 'synthetic' || adm.forkStillOnBase();
+      const again = onBase && isFreeTestRound({ state: fresh, review: adm.review, conflict: proven, largeBinaries: adm.largeBinaries, baseMergeOwed, head, configs: roundConfigs(config, adm.rated, root) }, o)
+        && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh });
+      if (!again) {
+        throw new Fail(EXIT.USAGE, { ok: false, error: 'test-only-changed', message: 'the round no longer qualifies as the free test-only round (the state, the range or the base branch changed while Codex was reviewing); run the round again' });
+      }
     }
+    // The two waivers above read the triage comment again: the history is read LAST, as at admission, so a round another checkout published in between is refused (PR #1911 R1-B2).
+    if (adm.catchUp || adm.testOnly) checkPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh, flags });
     if (!fresh && adm.slug === undefined) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'state-changed', message: '.review/state.json disappeared while Codex was reviewing; run the round again' });
     }

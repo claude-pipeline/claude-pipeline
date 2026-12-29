@@ -361,6 +361,15 @@ test('decisionsDiff: cache provenance counts only for an ACCEPT (triage.mjs#isNe
   assert.deepEqual(decisionsDiff(pub('ACCEPT', 'cache'), pub('ACCEPT', 'judge')), { same: false, differing: ['R1-B1'] }, 'a cached ACCEPT is not a new accept');
 });
 
+// Failure caught (#1657): a Fable pass proven in this checkout only, with no items on either side, compared "same", so a free round was admitted while another checkout could still add ACCEPTs to that round.
+test('decisionsDiff: a round one side still owes its Fable pass differs, although neither side holds an item', () => {
+  const state = (arbiter) => ({ rounds: [{ n: 1, items: [], fableRequired: true, ...(arbiter ? { arbiter } : {}) }] });
+  const proven = state({ proofOk: true });
+  assert.deepEqual(decisionsDiff(proven, state()), { same: false, differing: ['R1'] }, 'proven here, owed on the PR');
+  assert.deepEqual(decisionsDiff(state({ proofOk: false }), proven), { same: false, differing: ['R1'] }, 'owed here, proven on the PR');
+  assert.deepEqual(decisionsDiff(proven, proven), { same: true, differing: [] });
+});
+
 test('adoptPublishedGrants: copies the PR\'s grant (and its admission) onto an identity-equal round and touches nothing else', () => {
   const pub = history(3, { grants: { 3: GRANT } });
   const local = change(history(4), 'R1-B1', { reason: 'local decision' });
