@@ -37,6 +37,7 @@
 // scripts/test.mjs (test/test-runner.test.mjs does) cannot delete or overwrite the outer run's timing files.
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MAX_SHARDS, parseShard, shardFiles, weigh } from './lib/shard.mjs';
@@ -151,6 +152,8 @@ const env = testRunEnv({
   // #1615: the guard hooks log every deny to the account's real guard log (pipeline-state/guard-log.jsonl) unless this is '0'; tests that run a hook entry point would fill it with test noise. Off unless the caller chose (the few tests of the log itself set their own).
   PIPELINE_GUARD_LOG: process.env.PIPELINE_GUARD_LOG ?? '0',
 }, { tempRoot: runRoot });
+// Created before the tests start: the files run side by side, so none of them depends on winning the first use.
+writeFileSync(env.PIPELINE_TEXT_KEY_FILE, `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
 const gitWarning = gitVersionWarning(spawnSync('git', ['--version'], { encoding: 'utf8', env }).stdout);
 if (gitWarning) console.error(gitWarning);
 const timesOut = process.env.CP_TEST_TIMES;

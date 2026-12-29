@@ -104,7 +104,8 @@ const textKeys = new Map(); // per process, by file
 
 // The secret behind the fingerprints of a redacted review copy (ruling-rows.mjs#standInFor, #1459): 32 random bytes, created once beside machine-id, so a PR reader cannot test a guessed text against a published
 // fingerprint. Its own file (the machine id is written into lock files). NEVER print or log it, or put it in a state, comment or error text. PIPELINE_TEXT_KEY_FILE names another file (the test runner).
-// null when it can be neither read nor created, or the file is not a key (it is left as it is).
+// It appears under its name only when written whole (a temporary file, hard-linked into place; the first writer wins), so a reader never sees half of it. A found key is kept for the process, a failure is not.
+// null when it can be neither read nor created (also where hard links are not supported), or the file is not a key (it is left as it is).
 export function textKey({ env = process.env } = {}) {
   const file = env.PIPELINE_TEXT_KEY_FILE || path.join(os.homedir(), '.claude', 'pipeline-state', 'text-key');
   if (textKeys.has(file)) return textKeys.get(file);
@@ -118,15 +119,23 @@ export function textKey({ env = process.env } = {}) {
   };
   let key = read();
   if (!key) {
+    const temp = `${file}.${randomUUID()}.tmp`;
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, `${randomBytes(32).toString('hex')}\n`, { flag: 'wx', mode: 0o600 });
+      fs.writeFileSync(temp, `${randomBytes(32).toString('hex')}\n`, { flag: 'wx', mode: 0o600 });
+      fs.linkSync(temp, file);
     } catch {
-      /* lost a race (EEXIST) or cannot write: read whatever is there now */
+      /* lost a race (EEXIST), no hard links, or cannot write: read whatever is there now */
+    } finally {
+      try {
+        fs.rmSync(temp, { force: true });
+      } catch {
+        /* the folder is not one */
+      }
     }
     key = read();
   }
-  textKeys.set(file, key);
+  if (key) textKeys.set(file, key);
   return key;
 }
 
