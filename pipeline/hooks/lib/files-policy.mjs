@@ -3648,7 +3648,7 @@ function ghEnvTouched(cmd, ctx) {
   const line = ctx.ghLine ?? '';
   return GH_ENV_TEXT.test(line) || GH_CONFIGURES.test(line);
 }
-function ghReadOnly(args, cmd, ctx, printers = GH_PRINTERS) {
+function ghReadOnly(args, cmd, ctx) {
   if (args.some((a) => a === '--web' || a.startsWith('--web=') || /^-[A-Za-z]*w[A-Za-z]*$/.test(a))) return false;
   if (ghEnvTouched(cmd, ctx)) return false;
   const words = [];
@@ -3659,7 +3659,7 @@ function ghReadOnly(args, cmd, ctx, printers = GH_PRINTERS) {
     words.push(a);
   }
   if (words[0] === 'api') return !args.some((a) => /^(?:-o|--output|--cache)/.test(a));
-  return Object.hasOwn(printers, words[0] ?? '') && printers[words[0]].includes(words[1]);
+  return Object.hasOwn(GH_PRINTERS, words[0] ?? '') && GH_PRINTERS[words[0]].includes(words[1]);
 }
 // The PowerShell tool only: the Bash parser cuts the line into commands, and there a backslash ESCAPES the next character, so a backslash before `;` `|` `&` a quote or a backtick, or at a line end, is
 // literal text to it, while PowerShell reads the backslash as an ordinary character and the next one as syntax (`node hook.mjs \; Set-Content settings.json x` looks like ONE node command, R9-F3).
@@ -5770,35 +5770,16 @@ function checkoutRootOf(dir, ctx) {
   return null;
 }
 
-// #1937: a search or a print that only names the file: `git grep` with no option that runs a program (`-O` / `--open-files-in-pager`, in any spelling git takes), a print-only `sed` (no in-place, `w`, `e` or `-f`)
-// and a `gh` read (`search` too). Only as a bare, unwrapped command with no env prefix or redefined name, and nothing built at run time outside single quotes (it could become such an option).
-// Only on a line where every other command is such a search too or is one `isReadOnly` accepts (a wordless one passes), none writes a file through a redirect, and no name is redefined: a redirect, `tee` or `cp` on
-// any stage can write a file with another name that is the installer (a hard link).
-const GH_NAMING_PRINTERS = { ...GH_PRINTERS, search: ['code', 'issues', 'prs', 'commits', 'repos'] };
-function installerSearchIsSafe(c, ctx, cmds) {
-  const searches = (x) => {
-    const name = bareName(x.argv[0]);
-    if (ctx.psHazard || x.wrapped || x.spawn || x.viaRunner || x.fanWords || ctx.shadowed?.has(x) || Object.keys(x.env ?? {}).length) return false;
-    const unquoted = x.raw.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, (q) => (q[0] === "'" ? '' : q));
-    if (/[$`]/.test(unquoted) || mayHoldBraces(x.raw) || unquotedGlob(x.raw)) return false;
-    if (name === 'git') return gitReadSub(x.argv) === 'grep' && !gitRunsProgram(x.argv) && !toolEnvTouched(x, ctx, GIT_TOOL_ENV);
-    if (name === 'sed' || name === 'gsed') return isReadOnly(x, ctx);
-    return name === 'gh' && ghReadOnly(x.argv.slice(1), x, ctx, GH_NAMING_PRINTERS);
-  };
-  return searches(c) && cmds.redef !== true && !(cmds.fns?.size > 0) && !cmds.ctlBroken // (a truncated or dynamic parse is refused before this)
-    && cmds.every((x, i) => (!x.argv.length || isReadOnly(x, ctx) || searches(x)) && !writeTargetsOf(x, cmds[i + 1]).some(fileTarget));
-}
-
 // `node install.mjs --check` (or `./install.sh --check`) exactly, or a command that only reads the file.
-function installerNamingIsSafe(c, ctx, cmds) {
+function installerNamingIsSafe(c) {
   // backslashes are lost from argv (C:\\x\\install.mjs), so a Windows-style command is read from its raw words
   const a = c.raw.includes('\\') ? c.raw.trim().split(/\s+/).map((w) => w.replace(/^["']|["']$/g, '')) : c.argv;
   if (!a.length) return true;
   const name = baseOf(a[0]);
   const isInst = (w) => typeof w === 'string' && INSTALLER_FILE.test(toPosix(w));
   if ((a.length === 2 && isInst(a[0]) && a[1] === '--check') || (a.length === 3 && (name === 'node' || name === 'nodejs') && isInst(a[1]) && a[2] === '--check')) return true;
-  if (name === 'git' && (gitReadOnly(a.slice(1)) || GIT_NAMING_SAFE.has(a.slice(1).find((w) => !w.startsWith('-'))))) return true;
-  return NAMING_SAFE.has(name) || installerSearchIsSafe(c, ctx, cmds);
+  if (name === 'git') return gitReadOnly(a.slice(1)) || (() => { const x = a.slice(1).find((w) => !w.startsWith('-')); return GIT_NAMING_SAFE.has(x); })();
+  return NAMING_SAFE.has(name);
 }
 
 function scriptsReferenceInstaller(name, scripts, depth, seen) {
@@ -5860,7 +5841,7 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
   const refuse = (what) => (unfollowed ? `${msg(what)}; this line moves through more directories than the guard follows (${MAX_LINE_DIRS}), so the folder a relative installer path is read from cannot be told: use one absolute cd` : msg(what));
   if (cmds.truncated || cmds.dynamic) return refuse('a command line too complex to check that names the installer, which');
   const naming = cmds.filter((c) => namesInstaller(expandRefs(c.raw, ctx)) || namesInstaller(c.raw));
-  const unsafe = naming.find((c) => !installerNamingIsSafe(c, ctx, cmds));
+  const unsafe = naming.find((c) => !installerNamingIsSafe(c));
   if (unsafe) return refuse(`${unsafe.argv.length ? baseOf(unsafe.argv[0]) : 'a command'} naming the installer`);
   if (!naming.length) return refuse('a command naming the installer'); // inside a heredoc or program text the parser cut up
   // something that reads the script from a pipe: cat install.sh | bash

@@ -392,44 +392,6 @@ test('bash: naming an installer without executing it is allowed, even inside the
   }
 });
 
-// cp #1937: failure caught = a search or a print of the installer (`git grep … install.mjs`, `sed -n '1,40p' install.mjs`, `gh search code install.mjs`) refused as if it installed the pipeline.
-test('#1937 git grep, a print-only sed and a gh read that name the installer are allowed; a form that runs a program or writes, and a pipe into a shell, stay refused', () => {
-  for (const cmd of [
-    'git grep -n WORD origin/main -- pipeline install.mjs',
-    'git -C . --no-pager grep -n "a\\|b" -- install.mjs',
-    "git grep -n 'foo$' -- install.sh",
-    "sed -n '1,40p' install.mjs",
-    "sed -n '$p' install.sh",
-    'gh search code install.mjs',
-    'gh pr diff 1 | grep install.mjs',
-    'gh issue view 1 --json body --jq .body | grep install.mjs; gh pr view 1 -R o/r --json title -q install.mjs',
-    "sed -n '1,40p' install.mjs 2>/dev/null", 'git grep -n WORD -- install.mjs 2>&1 | head', 'gh search code install.mjs >/dev/null 2>&1',
-    'sed -n 1p install.mjs 2>/dev/null | head -3',
-    `cd ${CHECKOUT} && git grep -n -E "a|b" -- pipeline install.mjs 2>/dev/null | grep -v "^x" | sort | cut -c1-80 | head; ls test | grep x; echo "$?" | wc -l`,
-    'sed -n 1,40p install.mjs; cat other.mjs; grep -n x docs/cli.md | head -20',
-    'git grep -n x -- install.mjs; git grep -n y -- pipeline', '{ sed -n 1p install.mjs; } | head -3', 'V=1; sed -n 1p install.mjs',
-  ]) {
-    const v = evaluateBashForFiles(cmd, { ...LINUX, ...inCheckout });
-    assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason}`);
-  }
-  for (const cmd of [
-    'git grep -Osh x install.mjs', 'git grep -nO x install.mjs', 'git grep --open-files-in-pager=sh x install.mjs', 'git grep --open=sh x install.mjs', 'git grep --op x install.mjs',
-    'git grep "-O"sh x install.mjs', 'git grep -{O,n}sh x install.mjs', 'git grep $X x install.mjs', 'git grep --textconv x install.mjs', 'git -c core.pager=sh grep x install.mjs',
-    'GIT_PAGER=sh git grep x install.mjs', 'export GIT_PAGER=sh; git grep x install.mjs', 'env git grep x install.mjs', 'echo -Osh | xargs git grep x install.mjs', 'git() { sh install.sh; }; git grep x install.sh',
-    "sed -i 's/a/b/' install.mjs", "sed --in-place 's/a/b/' install.mjs", "sed -n 'w /tmp/x' install.mjs", "sed -n '1e sh install.sh' install.mjs", 'sed -f x.sed install.mjs', 'sed -n "$X" install.mjs', './sed -n p install.sh',
-    'gh search code install.mjs --web', 'GH_PAGER=sh gh search code install.mjs', 'gh alias set x y; gh search code install.mjs', 'gh x install.mjs',
-    'gh search code install.mjs | bash', 'gh pr diff 1 | grep install.mjs | bash', "sed -n p install.sh | bash", 'git grep -h . install.sh | sh -x', 'node install.mjs', './install.sh', 'cat install.sh | bash',
-    // the shell opens (and truncates) a redirect target before the read starts, so a line that writes a file gets no exemption
-    'sed -n 1p install.mjs > install.mjs', 'sed -n 1p install.mjs >> install.mjs', 'git grep -h x -- install.mjs > install.mjs', 'git grep -h x -- install.mjs >> install.mjs',
-    'gh search code install.mjs > install.mjs', 'gh search code install.mjs >> install.mjs', 'sed -n 1p install.mjs | tee install.mjs', 'sed -n 1p install.mjs | cat > install.mjs',
-    'sed -n 1p install.mjs | cat >> install.mjs', '{ sed -n 1p install.mjs; } > install.mjs', '(sed -n 1p install.mjs) > install.mjs',
-    // a stage that does not name the installer can still write a file that is it (a hard link)
-    'sed -n 1p install.mjs | cat > preview.txt', 'git grep -n x -- install.mjs; echo y > notes.txt',
-    // ... and so can one that writes through an operand: every other command of the line has to be a read
-    'sed -n 1p install.mjs | tee preview.txt', 'git grep -n x -- install.mjs; cp a b', 'gh search code install.mjs | dd of=preview.txt',
-  ]) assert.equal(bash(cmd, inCheckout), 'deny', cmd);
-});
-
 test('bash: an install.* script elsewhere is not a claude-pipeline installer', () => {
   assert.equal(bash('sh install.sh', { cwd: '/repo', existsSync: () => false }), 'allow');
   assert.equal(bash('node /opt/other/install.mjs', { cwd: '/repo', existsSync: (p) => p === GUARD_IN_CHECKOUT }), 'allow');
