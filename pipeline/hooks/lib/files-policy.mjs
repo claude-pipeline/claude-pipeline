@@ -9311,22 +9311,25 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1878: the options of these writers that take a value, as the next word (first) or attached (second): a run-time word there is no option
   const SED_VALUES = [/^(?:-[Enarsuz]*[ef]|--(?:expression|file))$/, /^(?:-[Enarsuz]*[ef]|--(?:expression|file)=)/];
   const PERL_VALUES = [/^-[acnpsSwW]*[eEIMmr]$/, /^-[acnpsSwW]*[eEIMmr]/];
-  // #1955: GNU sed's -l takes a value and ruby's -F the rest of its word. Left out: macOS sed's -l takes none (`-li.bak` edits in place), and perl reads a switch inside its -F word (`-F, -i`)
-  const GSED_VALUES = [/^(?:-[Enarsuz]*[efl]|--(?:expression|file|line-length))$/, /^(?:-[Enarsuz]*[efl]|--(?:expression|file|line-length)=)/];
-  const RUBY_VALUES = [PERL_VALUES[0], /^-[acnpsSwW]*[eEIMmrF]/];
+  // #1955: GNU sed's -l takes a value and ruby's -F the rest of its word; trusted only for a word that surely stays one (`-l$W` can split into `-l5 -i`). Left out: macOS sed's -l takes none (`-li.bak` edits in place), and perl reads a switch inside its -F word (`-F, -i`)
+  const GNU_SED_ONE = [/^(?:-[Enarsuz]*l|--line-length)$/, /^(?:-[Enarsuz]*l|--line-length=)/];
+  const RUBY_ONE = [null, /^-[acnpsSwW]*F/];
+  const oneWordOf = (c, w) => envFolderRun(c, ctx) && c.quotedWords?.has(w) === true && !ctx.envPartQuoted.has(w) && !RSYNC_LIST_WORD.test(w);
   const CH_VALUES = [/^--(?:reference|from)$/, /^--(?:reference|from)=/];
   const FIND_VALUES = [/^-(?:i?(?:name|path|wholename|regex|lname)|[ac]?newer(?:[aBcm][aBcmt])?|[acmB](?:min|time)|size|user|group|uid|gid|perm|x?type|(?:max|min)depth|inum|links|samefile|used|fstype|context|regextype|printf|fprint0?|fprintf|fls|D)$/];
-  const EDIT_VALUES = { sed: SED_VALUES, gsed: GSED_VALUES, perl: PERL_VALUES, ruby: RUBY_VALUES, chmod: CH_VALUES, chown: CH_VALUES, chgrp: CH_VALUES, chflags: CH_VALUES, find: FIND_VALUES };
+  const EDIT_VALUES = { sed: SED_VALUES, gsed: SED_VALUES, perl: PERL_VALUES, ruby: PERL_VALUES, chmod: CH_VALUES, chown: CH_VALUES, chgrp: CH_VALUES, chflags: CH_VALUES, find: FIND_VALUES };
   // #1878: where a word only known at run time may be an option (`$F`, `-$F`). A literal `$p`, the value of a known option and a word after `--` (find reads on) are none
   const openOptions = (c, name, args) => {
-    const gnuSed = name === 'sed' && (ctx.platform === 'linux' || ctx.platform === 'win32');
-    const [value, attached] = gnuSed ? GSED_VALUES : Object.hasOwn(EDIT_VALUES, name) ? EDIT_VALUES[name] : [];
+    const gnuSed = name === 'gsed' || (name === 'sed' && (ctx.platform === 'linux' || ctx.platform === 'win32'));
+    const [value, attached] = Object.hasOwn(EDIT_VALUES, name) ? EDIT_VALUES[name] : [];
+    const [oneValue, oneAttached] = gnuSed ? GNU_SED_ONE : name === 'ruby' ? RUBY_ONE : [];
     const at = new Set();
     for (let k = 0; value && k < args.length; k++) {
       const a = args[k];
       if (a === '--' && name !== 'find') break;
       if (value.test(a)) k += a === '-fprintf' ? 2 : 1;
-      else if (/^[-$`]/.test(a) && RUN_TIME.test(a) && !c.litWords?.has(a) && !attached?.test(a)) at.add(k);
+      else if (oneValue?.test(a) && oneWordOf(c, args[k + 1])) k++;
+      else if (/^[-$`]/.test(a) && RUN_TIME.test(a) && !c.litWords?.has(a) && !attached?.test(a) && !(oneAttached?.test(a) && oneWordOf(c, a))) at.add(k);
     }
     return at;
   };
@@ -9338,9 +9341,8 @@ function evaluateBashForFilesFrame(command, opts) {
     const fill = (w) => (RUNTIME_PART.test(w) && !c.litWords?.has(w) ? expandRefs(w, ctx) : w);
     const whole = written.map(fill);
     // #1954: a wholly quoted word stays whole there too. Not for perl / ruby: they read a switch inside one argument (`' -i'`), which only the split words show
-    const kept = !['perl', 'ruby'].includes(name) && envFolderRun(c, ctx);
-    const oneWord = (w) => kept && c.quotedWords?.has(w) && !ctx.envPartQuoted.has(w) && !RSYNC_LIST_WORD.test(w);
-    const split = written.flatMap((w) => { const e = fill(w); return e === w || oneWord(w) ? [e] : e.split(/[ \t\n]+/).filter(Boolean); });
+    const kept = !['perl', 'ruby'].includes(name);
+    const split = written.flatMap((w) => { const e = fill(w); return e === w || (kept && oneWordOf(c, w)) ? [e] : e.split(/[ \t\n]+/).filter(Boolean); });
     return [whole, split].some((args) => editsAs(c, name, args, args, openOptions(c, name, args)));
   };
   const editsAs = (c, name, args, operands, open) => {

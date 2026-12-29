@@ -4546,6 +4546,8 @@ test('#1954 #1955 under an unknown command folder a quoted name is one word and 
   // failure caught = the same allowance for perl (`-F, -i` edits), macOS sed (-l takes no value: `-li.bak` edits) or an option nobody can tell lets an in-place edit through
   assert.deepEqual(wrongRows(protectedFake(), inUnknownDir([
     'perl -F"$D" -ane \'print @F\' settings.json', 'gsed -$F s/a/b/ settings.json', 'ruby -$F -pe x settings.json',
+    // (unquoted, the value may split: `-l5 -i`)
+    'gsed -l$W s/a/b/ settings.json', 'gsed -l -$W s/a/b/ settings.json', 'sed -l$W s/a/b/ settings.json', 'ruby -F$D -pe x settings.json', 'gsed -l"$W" -$W s/a/b/ settings.json',
   ]), []), []);
   assert.deepEqual(wrongRows({ ...protectedFake(), platform: 'darwin' }, inUnknownDir(['sed -n -l"$W" l settings.json']), []), []);
 });
