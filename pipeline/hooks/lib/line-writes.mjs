@@ -924,6 +924,9 @@ const SED_LEGACY_S = /s([^\sA-Za-z0-9\\])((?:\\.|(?!\1)[^\\])*)\1((?:\\.|(?!\1)[
 const SED_LEGACY_Y = /y([^\sA-Za-z0-9\\])(?:\\.|(?!\1)[^\\])*\1(?:\\.|(?!\1)[^\\])*\1/g;
 const SED_LEGACY_ADDR = /\/(?:\\.|[^/\\])*\/[IM]*/g;
 const SED_LEGACY_CMD = /(?:^|[;{}\s\d$!,])([wWe])/g;
+// (#359 C) an address at the very start of the program, and one right after its comma: blanked for the first reading below, where the `w` of a word inside it (`/a worktree/p`) is no command.
+// An address holding `[` stays (GNU and BSD sed may end it in different places).
+const SED_LEGACY_LEAD = /^\/(?:\\[^\n[]|[^/\\\n[])*\/[IM]*(?:,\/(?:\\[^\n[]|[^/\\\n[])*\/[IM]*)?/;
 function sedParse(prog, brackets) {
   const out = { runs: false, writes: [], reads: [], unknown: false };
   const n = prog.length;
@@ -1029,7 +1032,7 @@ function sedLegacyScan(prog) {
   out = out.replace(SED_LEGACY_Y, ' ');
   // w / W: read before the address regexes are cut out (`1w/home/u/x` is not an address) and after (`/re/w file`); e only after (`/error/p`)
   const noAddr = out.replace(SED_LEGACY_ADDR, ' ');
-  for (const [text, withE] of [[out, false], [noAddr, true]]) {
+  for (const [text, withE] of [[out.replace(SED_LEGACY_LEAD, ' '), false], [noAddr, true]]) {
     SED_LEGACY_CMD.lastIndex = 0;
     for (let m = SED_LEGACY_CMD.exec(text); m; m = SED_LEGACY_CMD.exec(text)) {
       if (m[1] === 'e') { if (withE) runs = true; continue; }

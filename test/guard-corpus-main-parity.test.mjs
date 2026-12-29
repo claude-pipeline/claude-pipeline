@@ -214,6 +214,13 @@ const BOTH = [
   "cat ~/.claude/settings.json; node --check x.mjs; git commit -q -m \"$(cat <<'E'\nlet reviewers know\nE\n)\" | tr a b",
   "cat ~/.claude/settings.json; [ $(cat <<'E'\nx -eq 1\nE\n) ]",
   "cat ~/.claude/settings.json; cat > /tmp/a.md <<'E'\nx -eq 1\nE\nprintf %d \"$(< /tmp/a.md)\"",
+  // (#359 part C) beside the read-only forms: an option as a trailing word, a loaded argument, a redirect to a file, a real sed write behind an address, git grep running a program
+  "node -e 'console.log(require(\"/home/u/.review/state.json\"),process.argv[1])' -r ./evil.js",
+  "node -e 'console.log(require(process.argv[1]))' /home/u/.review/state.json",
+  "node -e 'console.log(require(\"/home/u/.review/state.json\"))' > /home/u/.review/state.json",
+  "sed -n '/a worktree/w /home/u/.claude/settings.json' /tmp/a.md",
+  "sed -n '1w/home/u/.claude/settings.json' /tmp/a.md",
+  "git grep -Oless abc -- /home/u/.claude/settings.json",
   "cat ~/.claude/settings.json; [ -f a ] && printf %d 'a[$(cp /tmp/p ~/.claude/settings.json)]'; git commit -q -m '((x))'",
   "cat ~/.claude/settings.json; git status > /tmp/status.txt; git commit --author=$x -m \"$(cat <<'E'\nlet -e\nE\n)\" -m -e",
 ];

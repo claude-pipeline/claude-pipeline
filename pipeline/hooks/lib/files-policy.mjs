@@ -3573,7 +3573,8 @@ function awkReadOnly(args, env) {
   return awkArgsPure(args, env); // (one reading of awk's options, shared with line-writes)
 }
 
-function gitReadOnly(args) {
+// (#359 C) `cmd` (with `orig`, the words as written) is the read-only judgement: only there are `grep` and `check-ignore` admitted, not in GIT_READ_ONLY (other rules share it) and not for the installer naming rule.
+function gitReadOnly(args, cmd, orig) {
   let i = 0;
   while (i < args.length) {
     const a = args[i];
@@ -3582,7 +3583,14 @@ function gitReadOnly(args) {
     if (a.startsWith('-')) { i++; continue; }
     break;
   }
-  if (!GIT_READ_ONLY.has(args[i])) return false;
+  if (!GIT_READ_ONLY.has(args[i]) && !(cmd && (args[i] === 'grep' || args[i] === 'check-ignore'))) return false;
+  if (args[i] === 'grep') {
+    // grep's -O / --open-files-in-pager runs a program on the matches, and --textconv the converters the git config names: refused anywhere in the words, also after a `--`, which an option before it can take as its value (`-e -- -Oless`, `-e nomatch* -- -Oless`).
+    const dashes = args.findIndex((a, k) => k > i && a === '--' && !args[k - 1].startsWith('-'));
+    const end = dashes < 0 ? args.length : dashes;
+    if (args.slice(i + 1).some((a) => a.startsWith('--textc') || /^-(?!-).*O/.test(a) || (a.startsWith('--o') && '--open-files-in-pager'.startsWith(a.split('=')[0])))) return false;
+    if (globOptionRisky('git grep', args.slice(0, end), cmd.raw, orig.slice(0, end), cmd.litWords)) return false; // (`[-]Oless`: an unquoted glob that can become an option)
+  }
   return !args.slice(i + 1).some((a) => a === '--output' || a.startsWith('--output=') || a === '--ext-diff');
 }
 
@@ -3994,7 +4002,7 @@ const GLOB_PATTERNS = {
   xxd: [optLit('-r', true)],
   openssl: ['-out', '-sign', '-prverify'].map((o) => optLit(o, false)),
 };
-for (const n of ['sort', 'tree', 'jq', 'sed', 'gsed', 'awk', 'gawk', 'mawk', 'nawk']) GLOB_PATTERNS[n] = [OPT_ANY];
+for (const n of ['sort', 'tree', 'jq', 'sed', 'gsed', 'awk', 'gawk', 'mawk', 'nawk', 'git grep']) GLOB_PATTERNS[n] = [OPT_ANY];
 // rsync (R5-B3): the options that delete (at the destination, or the sources); the same engine
 const RSYNC_DELETE_PATTERNS = ['--del', '--delete', '--delete-before', '--delete-during', '--delete-delay', '--delete-after', '--delete-excluded', '--delete-missing-args', '--remove-source-files', '--remove-sent-files'].map((o) => optLit(o, false));
 // (R6-F3: and the characters of a zsh glob group, qualifier, numeric range or extended glob: `(a|b)`, `name(.)`, `<1-3>`, `^x`, `a~b`, `a#`. A `#` or `~` first in a word is no glob; `|` only stands in a word inside a group)
@@ -4117,7 +4125,9 @@ function judgedWords(name, args, ctx) {
   for (const a of args) {
     if (ctx.budget) checkDeadline(ctx.budget); // (a word list of many expansions: the shared deadline is a checkpoint here too)
     if (!RUNTIME_PART.test(a)) { words.push(a); continue; }
-    const e = expandRefs(a, ctx);
+    let e = expandRefs(a, ctx);
+    // (#359 C) a sed / awk program that expandRefs changed only by reading its backslashes as `/` (`/3\.3/,$p`) is judged as written; not with a zsh expansion flag (`$=p`), whose name the check below does not see
+    if (PROGRAM_TOOLS.has(name) && e === a.replace(/\\/g, '/') && !/\$[=~^+]/.test(a)) e = a;
     if (RUNTIME_PART.test(e)) {
       if (PROGRAM_TOOLS.has(name)) { if (/`|\$[({@*]/.test(e) || [...e.matchAll(/\$(\w+)/g)].some((m) => touched(m[1]))) unknown = true; }
       else if (optionLike && RUN_TIME.test(e)) unknown = true;
@@ -4400,7 +4410,7 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
   }
   if (name === 'pwd') return argv[0] === 'pwd' && ctx.plainPwd === true && !cmd.depth && !ctx.shadowed?.has(cmd) && argv.slice(1).every((a) => /^-[LP]+$/.test(a)); // (#1791: see plainPwd)
   if (name === 'find') return !args.some((a) => FIND_UNSAFE.test(a));
-  if (name === 'git') return gitReadOnly(args) && !toolEnvTouched(cmd, ctx, GIT_TOOL_ENV);
+  if (name === 'git') return gitReadOnly(args, cmd, argv.slice(1)) && !toolEnvTouched(cmd, ctx, GIT_TOOL_ENV);
   if (name === 'gh') return ghReadOnly(args, cmd, ctx);
   if (name === 'jq') return !args.some((a) => /^-[A-Za-z]*i/.test(a) || a === '--in-place');
   if (name === 'sed' || name === 'gsed') return sedReadOnly(args);
@@ -6662,7 +6672,9 @@ function writeHintIn(text, interp, file) {
 const INLINE_NODE_WORDS = /[`$]|[)\]]\s*\(|\?\.\s*\(|\b(?:new|import|process|Reflect|globalThis|global|this|vm|binding|eval|Function|child_process)\b/;
 const INLINE_NODE_BARE = new Set(['require', 'readFileSync', 'existsSync', 'readdirSync', 'String', 'Number', 'Boolean', 'if', 'for', 'while', 'switch', 'catch']);
 const INLINE_NODE_QUALIFIED = new Set(['JSON.parse', 'JSON.stringify', 'console.log', 'console.error', 'Object.keys', 'Object.values', 'Object.entries', 'Array.isArray']);
-const INLINE_NODE_METHODS = new Set(['readFileSync', 'existsSync', 'readdirSync', 'map', 'filter', 'find', 'some', 'every', 'forEach', 'reduce', 'sort', 'flat', 'join', 'split', 'slice', 'includes', 'startsWith', 'endsWith', 'trim', 'match', 'test', 'toFixed', 'padStart', 'padEnd']);
+const INLINE_NODE_METHODS = new Set(['readFileSync', 'existsSync', 'readdirSync', 'map', 'filter', 'find', 'some', 'every', 'forEach', 'reduce', 'sort', 'flat', 'join', 'split', 'slice', 'includes', 'startsWith', 'endsWith', 'trim', 'match', 'test', 'toFixed', 'padStart', 'padEnd', 'indexOf', 'lastIndexOf', 'concat']);
+// (#359 C) `require('PATH.json')` with one plain literal: the words of the path (`-move-`, `-save-`) are not program words
+const INLINE_REQUIRE_JSON = /(?=require)(?<![\p{L}\p{N}_$]|\.\s*)require\((['"])[\w./~@ -]*\.json\1\)/gu;
 // R1-B1 (#737): readFileSync(PATH) or readFileSync(PATH, 'encoding'): the second argument, when there is one, is a plain string literal. An options object (inline, held in a variable, spread in) can carry `flag: 'w+'`, which truncates the file it
 // reads. `args` is the text after the opening parenthesis; a closing parenthesis that never comes, a spread, or an unquoted `/` (a regex literal the scan could misread) is not read-only.
 function readFileSyncArgsPlain(args) {
@@ -6688,8 +6700,10 @@ function readFileSyncArgsPlain(args) {
   }
   return false;
 }
-function inlineNodeReadOnly(prog) {
-  if (/\\u/i.test(prog)) return false; // (R2-F1: an identifier escape, `fs` for `fs`, hides a name from every word scan below; `'\n'` and other escapes stay allowed)
+function inlineNodeReadOnly(written, oneSingleQuoted) {
+  if (/\\u/i.test(written)) return false; // (R2-F1: an identifier escape, `fs` for `fs`, hides a name from every word scan below; `'\n'` and other escapes stay allowed)
+  // (#359 C) in one whole single-quoted word the shell expands no `$`, so `$|` and `$/` are regex end anchors (`$//` and `$/*` start a comment, which would hide a call)
+  const prog = (oneSingleQuoted ? written.replace(/\$(?=\||\/(?![/*]))/g, '') : written).replace(INLINE_REQUIRE_JSON, 'require($1x.json$1)');
   if (INLINE_NODE_WORDS.test(prog) || WRITE_HINT.test(prog.replace(/[<>=]/g, ' '))) return false; // (a write name is refused even as a callback: .map(fs.unlinkSync))
   if (/\brequire\b(?!\s*\(\s*(?:'[^'\\]*'|"[^"\\]*")\s*\))/.test(prog)) return false; // (every `require` is a call with one plain string)
   for (const r of prog.matchAll(/\brequire\s*\(\s*(?:'([^'\\]*)'|"([^"\\]*)")\s*\)/g)) {
@@ -9973,12 +9987,12 @@ function evaluateBashForFilesFrame(command, opts) {
   const pool = unaccounted ? cmds.filter((c) => c.argv.length) : mentioning;
   const harmless = assignmentOnlyHarmless(cmds, ctx, ctx.frames.indexOf(frame) === 0);
   // Item 5 (guard false refusals): `node -e / -p PROGRAM` that can only read is not judged as a command that may write (an ALLOWLIST, inlineNodeReadOnly). The command is exactly `node -e|-p PROGRAM`: no other option, argument, `--`, env-prefix
-  // assignment, wrapper (env, command, npx ...: the raw text starts with node) or write redirect, no NODE_OPTIONS anywhere on the line. Anything else is judged as before.
+  // assignment, wrapper (env, command, npx ...: the raw text starts with node) or redirect to a file, no NODE_OPTIONS anywhere on the line. Anything else is judged as before.
   const readsInlineNode = (c) => /^node$/.test(c.argv[0] ?? '') && /^(?:-e|-p)$/.test(c.argv[1] ?? '') && c.argv.length === 3 && /^node\s/.test(c.raw.trimStart())
-    && writeTargetsOf(c).length === 0 && Object.keys(c.env ?? {}).length === 0 && !/NODE_OPTIONS/.test(raw)
+    && !writeTargetsOf(c).some(fileTarget) && Object.keys(c.env ?? {}).length === 0 && !/NODE_OPTIONS/.test(raw)
     && !/\$['"]/.test(c.raw) // (an ANSI-C or locale word is decoded by the shell into text the raw word does not show)
-    && !/\.claude|\.codex|CLAUDE_CONFIG_DIR/i.test(c.argv[2]) // (a program that names a config folder keeps the #128 rule: refused whatever it does)
-    && inlineNodeReadOnly(c.argv[2]);
+    && !/\.claude|\.codex(?![a-z])|CLAUDE_CONFIG_DIR/i.test(c.argv[2]) // (a program that names a config folder keeps the #128 rule: refused whatever it does)
+    && inlineNodeReadOnly(c.argv[2], /^node\s+-[ep]\s+'[^']*'(\s|$)/.test(c.raw.trimStart()));
   // Item 7b (guard false refusals): `out=$(node ~/.claude/pipeline/bin/pipeline.mjs job wait …)`: an assignment that gives plain lower-case names (no shell variable the shell reads: PATH, IFS, the zsh `path` family ...) nothing but ONE whole
   // command substitution is judged as the command inside it, which is a command of the line like any other (judged above and below: `out=$(rm …)` is still refused as rm). A value with any other text, a redirect, and every other name keep the rule above.
   // (zsh's documented special lower-case parameters, and the families by name: the `*_functions` hook arrays, `zsh*`, `zle*` and `dis_*`)

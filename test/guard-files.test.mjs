@@ -4880,6 +4880,116 @@ test('R1-B2: an uncalled fs function (callback, alias, destructuring, object mem
   ]) assert.equal(bash(cmd), 'allow', cmd);
 });
 
+// #359 part C: everyday reads that were refused for their written form. The deny test after the allow tests holds what must not ride in with them.
+const inlineNode = (prog, tail = '') => `node -e '${prog}'${tail}`;
+const STATE = 'require("./.review/state.json")';
+const SKILL_DOC = '~/.claude/skills/review/reference/owner-merge.md';
+
+test('#359 C: read-only inline programs stay allowed (failure caught: a harmless read of a review file is refused for how it is written)', () => {
+  const n = inlineNode;
+  assert.deepEqual([
+    // a property name that only starts like a config folder
+    n('const j=require("./.review/round-1/accepted.json");for(const i of j.items)console.log(i.id,i.codexReasoning)'),
+    // a redirect that names no file
+    n(`console.log(${STATE}.pr)`, ' 2>&1 | head -5'),
+    n(`console.log(${STATE}.pr)`, ' 2>/dev/null'),
+    // a regex end anchor in a single-quoted program
+    n(`console.log(/codex.*\\.json$/.test(${STATE}.pr))`),
+    n(`console.log(/open$|done/.test(${STATE}.pr))`),
+    // write words inside a required .json path
+    n('console.log(require("/work/wt/agent-move-save-import-x/.review/state.json").pr)'),
+    // more in-memory methods
+    n(`const a=[${STATE}.pr];console.log(a.indexOf(1),a.lastIndexOf(1),a.concat(2))`),
+  ].filter((cmd) => bash(cmd) !== 'allow'), []);
+});
+
+test('#359 C: sed and awk reads of a protected document stay allowed (failure caught: a w inside an address, or a backslash beside a $, reads as a write)', () => {
+  assert.deepEqual([
+    `sed -n '/^## Post-merge worktree removal/,$p' ${SKILL_DOC}`,
+    `sed -n '/3\\.3/,$p' ${SKILL_DOC}`,
+    `sed -n '/a worktree/,/b worktree/p' ${SKILL_DOC}`,
+    `sed -n '/^## Post-merge worktree/,$p' ${SKILL_DOC} | head -40`,
+    `awk '/3\\.3/{print $1}' ${SKILL_DOC}`,
+  ].filter((cmd) => bash(cmd) !== 'allow'), []);
+});
+
+test('#359 C: git grep and git check-ignore stay allowed (failure caught: a search whose pathspec can reach a protected folder is refused)', () => {
+  assert.deepEqual([
+    "git grep -n abc origin/main -- '.claude/**'",
+    "git grep -nE \"a|b\" -- '.claude/**'",
+    "git grep -e a --or -e b -- '.claude/**'",
+    'git check-ignore -v .review/state.json',
+  ].filter((cmd) => bash(cmd) !== 'allow'), []);
+});
+
+test('#359 C: what sits next to each allowed form stays refused (failure caught: a write, a program run, a loaded file or a hidden call rides in with an allowed form)', () => {
+  const n = inlineNode;
+  const argv = `console.log(${STATE},process.argv[1])`;
+  const grep = (opts) => `git grep ${opts} abc -- '.claude/**'`;
+  const settings = '/home/u/.claude/settings.json';
+  assert.deepEqual([
+    // node: words after the program
+    n(argv, ' .review/state.json'),
+    n(argv, ' x*.json -r ./setup.js'),
+    n(argv, ' inspect ./evil.js'),
+    n('console.log(require("fs").readFileSync(process.argv[1],"utf8"))', ` ${settings}`),
+    // node: other written forms
+    n(`const f="risk";console.log(require("./.review/"+f+".json"),${STATE})`),
+    n(`const j=${STATE};if(!j.pr)process.exit(1)`),
+    n(`console.log(new Set(${STATE}.items).size)`),
+    n(`const j=${STATE};for(const i of (j.items||[]))console.log(i.id)`),
+    n(`console.log(${STATE}.title.replace(/a/g," "))`),
+    n(`const a=[];a.push(${STATE}.pr);console.log(a.pop())`),
+    n(`const h=http;h.get("http://example.invalid/");console.log(${STATE})`),
+    // node, next to the kept forms: a $ the shell or a variable reads
+    `node -e "console.log(/a\\$/.test(require('./.review/state.json')))"`,
+    `node -e "console.log(/a$/.test(require('./.review/state.json')))"`,
+    n(`const $=[].map.constructor;$("x");console.log(${STATE})`),
+    // a call hidden between two quotes, and a path only known at run time
+    `node -e "'require(\\"'; fs.unlinkSync(\\".review/state.json\\"); '.json\\")'"`,
+    n('const f=".review/state.json";console.log(require(f))'),
+    // a redirect to a file
+    n(`console.log(${STATE})`, ' > .review/state.json'),
+    n(`console.log(${STATE})`, ' 2> .review/state.json'),
+    n(`console.log(${STATE})`, ' &> .review/state.json'),
+    // config folders
+    n(`console.log("/home/u/.codex/auth.json",${STATE})`),
+    n(`console.log("/home/u/.codex-x","/home/u/.codex_x",${STATE})`),
+    // sed: in place, a real write or run behind an address, a script file, an address that is not blanked
+    `sed -i '/a worktree/d' ${settings}`,
+    `sed -i -n '/a worktree/,/b worktree/p' ${settings}`,
+    `sed -i -n '/3\\.3/,$p' ${settings}`,
+    `sed -n '/a worktree/w ${settings}' notes.md`,
+    `sed -n '/a worktree/w${settings}' notes.md`,
+    `sed -n '/a/,/b/w ${settings}' notes.md`,
+    `sed -n '1w${settings}' notes.md`,
+    `sed -n '/a worktree/e' ${settings}`,
+    `sed -n '/a worktree/s/x/y/e' ${settings}`,
+    `sed -f x.sed ${settings}`,
+    `sed -n '/[x] worktree/p' ${settings}`,
+    `sed -n '/a\\.b/,$w ${settings}' notes.md`,
+    // a double-quoted program the shell fills from a variable, in plain and zsh spellings
+    `p='w ${settings}'; sed -n "/a\\.b/$p" notes.md`,
+    `p='w ${settings}'; sed -n "/a\\.b/p;$=p" notes.md`,
+    // git: grep running a program, config and pager injection, a redirect
+    grep('-Oless'),
+    grep('-nO'),
+    grep('--open-files-in-pager=less'),
+    grep('--open'),
+    grep('-[O]less'),
+    grep('[-]Oless'),
+    grep('{-Oless,abc}'),
+    grep('$F'),
+    grep('-e -- -Oless'),
+    grep('-e nomatch* -- -Oless'),
+    grep('--textconv'),
+    grep('--textc'),
+    "git -c core.pager=x grep abc -- '.claude/**'",
+    "GIT_PAGER=x git grep abc -- '.claude/**'",
+    "git grep abc -- '.claude/**' > .review/state.json",
+  ].filter((cmd) => bash(cmd) !== 'deny'), []);
+});
+
 // Items 5b/10 (refused: `node -e 'const r=require("./.review/risk.json");console.log((r.items||[]).length)'` and the double-quoted twin on .review/round-18/codex.json): the arithmetic gate (#266 R7-F3) must not read
 // the parentheses or a `let` of a JavaScript program that is the whole single- or double-quoted word after node -e / -p. Everything else keeps the gate: `$((`, `$[`, a lone `_` (zsh reads it as the last word of the
 // previous command), `((` / let in shell code, a program word with an unquoted part, a `$` or backtick inside a double-quoted program, and a `node -e` that is only text inside another quoted string.

@@ -86,6 +86,10 @@ const BOTH = [
   "cat ~/.claude/settings.json; git commit -q -m \"fix: let the reader retry\"",
   "echo $?; cat ~/.claude/settings.json; node -e 'console.log((a||b).c)'",
   "cat ~/.claude/settings.json; cat > /tmp/f.mjs <<'E'\nlet a = ((1))\nE\nnode /tmp/f.mjs",
+  // (#359 part C) reads that were refused for their written form: a redirect that names no file, a `w` inside a sed address, a git search of a protected folder
+  "node -e 'console.log(require(\"./.review/state.json\").pr)' 2>&1 | head -5",
+  "sed -n '/^## Post-merge worktree removal/,$p' ~/.claude/skills/review/reference/owner-merge.md",
+  "git grep -nE \"a|b\" -- '.claude/**'",
 ];
 // relative to the cwd (no cd first): allowed from the project directory; from the home directory they are denied on purpose (a relative write there reaches the protected folders)
 const FROM_PROJECT = [
