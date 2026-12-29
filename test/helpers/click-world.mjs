@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import { approvalGap, ownerGoDir } from '../../pipeline/hooks/lib/owner-go.mjs';
 import { MIN_ANSWER_MS, asksDir, canonicalDialog, dialogSha256, issueAsk, mergeAsk, recordClick } from '../../pipeline/hooks/lib/owner-go-click.mjs';
 import { mergeRequest } from './owner-go.mjs';
@@ -17,9 +18,16 @@ export const OK = () => ({ ok: true, hookLayersSha256: null });
 export const noSleep = async () => {};
 export const mergeParts = (pr = 58, head = HEAD) => mergeAsk({ repo: REPO, pr, closing: mergeRequest(pr, head, ITEMS, REPO) });
 
-// (#594) The tool_input of the PostToolUse event, with the keys a real hook was handed on that build: the spike's run.json records their shape for the genuine (or multiselect) click. A key this helper
-// does not know, or `answers` in another shape, gets a placeholder of the recorded type, so that the recorder refuses it and the test goes red: the harness changed. No run.json: `questions` alone.
+// (#594) The tool_input of the PostToolUse event, with the keys a real hook was handed on that build: the spike's run.json records their shape per case (multiselect and default-mode clicks their own, every
+// other fixture the genuine click's). `questions` in another shape than the issued dialog's fails here, before the dialog takes its place; a key this helper does not know, or `answers` in another shape, gets a
+// placeholder of the recorded type, so that the recorder refuses it and the test goes red: the harness changed. No run.json: `questions` alone.
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+// shapes as the spike's scratch hook writes them: type names, and a list as its distinct element shapes (so the number of options does not show)
+const distinct = (list) => list.filter((x, i) => list.findIndex((y) => isDeepStrictEqual(x, y)) === i);
+const shapeOf = (v) => (v === null ? 'null' : Array.isArray(v) ? distinct(v.map(shapeOf)) : isObj(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shapeOf(x)])) : typeof v);
+// an option's `preview` is optional: taken out of both `questions` shapes before they are compared
+const noPreview = (o) => { if (o?.preview !== 'string') return o; const { preview, ...rest } = o; return rest; };
+const withoutPreviews = (questions) => (Array.isArray(questions) ? questions.map((q) => (Array.isArray(q?.options) ? { ...q, options: distinct(q.options.map(noPreview)) } : q)) : questions);
 const fromShape = (shape, question) => {
   if (Array.isArray(shape)) return shape.map((s) => fromShape(s, question));
   if (isObj(shape)) return Object.fromEntries(Object.entries(shape).map(([k, s]) => [k === '<question>' ? question : k, fromShape(s, question)]));
@@ -29,6 +37,7 @@ export function hookToolInput(run, caseName, dialog, chosen) {
   if (run === null) return { questions: [dialog] };
   const recorded = run.cases?.[caseName]?.inputs?.find((i) => i.event === 'PostToolUse')?.input?.tool_input;
   assert.ok(isObj(recorded), `run.json records no PostToolUse tool_input for ${caseName}`);
+  if (Object.hasOwn(recorded, 'questions')) assert.deepStrictEqual(withoutPreviews(recorded.questions), withoutPreviews(shapeOf([dialog])), `${caseName}: run.json records another questions shape than the dialog the test issues`);
   const known = {
     questions: () => [dialog],
     answers: (shape) => (JSON.stringify(shape) === '{"<question>":"string"}' ? { [dialog.question]: chosen } : fromShape(shape, dialog.question)),
@@ -36,6 +45,7 @@ export function hookToolInput(run, caseName, dialog, chosen) {
   };
   return Object.fromEntries(Object.entries(recorded).map(([k, shape]) => [k, Object.hasOwn(known, k) ? known[k](shape) : fromShape(shape, dialog.question)]));
 }
+const OWN_INPUT = ['multiselect-click', 'genuine-click-default-mode']; // the other click cases whose recorded hook input a world uses
 const runRecordOf = (build) => (existsSync(new URL(`${build}/run.json`, FIX)) ? JSON.parse(readFileSync(new URL(`${build}/run.json`, FIX), 'utf8')) : null);
 
 // An ask file written by hand the way a copy of the lib minted outside the three commands would (R1-F4): any title, options and actions, a consistent dialog hash.
@@ -84,7 +94,7 @@ export function world(t, { parts = mergeParts(), answer = null, fixture = 'genui
   const w = {
     home, file, issued, askId: issued.askId, dialog, prompt, use, result, session: use.sessionId, toolUseId: block.id, answeredAt, issuedAt, text,
     now: () => answeredAt + 1000,
-    input: { hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion', session_id: use.sessionId, transcript_path: file, cwd: '/work/app', tool_use_id: block.id, tool_input: hookToolInput(runRecordOf(build), fixture === 'multiselect-click' ? fixture : 'genuine-click', dialog, chosen), tool_response: {} },
+    input: { hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion', session_id: use.sessionId, transcript_path: file, cwd: '/work/app', tool_use_id: block.id, tool_input: hookToolInput(runRecordOf(build), OWN_INPUT.includes(fixture) ? fixture : 'genuine-click', dialog, chosen), tool_response: {} },
   };
   w.click = (over = {}, input = {}) => recordClick({ ...w.input, ...input }, { home, now: w.now, sleep: noSleep, hookCheck: OK, ...over });
   w.records = () => { try { return readFileSync(join(ownerGoDir(home), `${w.session}.jsonl`), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
