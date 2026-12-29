@@ -4090,6 +4090,8 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'git mv -n "/home/u/claude-memory/staging/$F" .setup/', 'git mv -n "résumés/$F" .setup/', 'git rm -n -r .setup "/home/u/docs/${F}.md"',
     // #1786: an earlier command may keep its own output in a data file
     'git status --short > /tmp/status.txt && git rm -n -r .setup', 'git status --short > /tmp/status.txt; git rm -n -r .setup', 'git log --oneline >> /tmp/log.txt; git mv -n .setup x',
+    // #1914: the braces of a plain `${NAME}` are no shell group, so both of the above may stand on one line
+    'git status --short > /tmp/status.txt && git rm -n -r .setup "/home/u/docs/${F}.md"', 'git status --short > /tmp/status.txt; git mv -n "staging/${F}" .setup/',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   for (const cmd of [
     // #1734: without -n it is the move itself, and the last of -n / --no-dry-run still decides
@@ -4142,6 +4144,9 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'for i in 1; do git status > /tmp/s.txt; git rm -n -r .setup; done > /tmp/p.txt', 'for i in 1; d\\\no git status > /tmp/s.txt; git rm -n -r .setup; done > /tmp/p.txt',
     'git status > /tmp/s.txt; git rm -n -r .setup > /tmp/p.txt', 'git status > /tmp/s.txt; git rm -r .setup', 'echo x > /tmp/bin/git; git rm -n -r .setup',
     'git status > "$X"; git rm -n -r .setup', "git status > $'/tmp/bin/git\\0.txt'; git rm -n -r .setup", 'git status > .setup/memory-sync.sh; git rm -n -r .setup',
+    // #1914: a real group beside a `${NAME}`, a target held in a variable, an expansion that is not plain, no -n, an unquoted name
+    '{ git status; git rm -n -r .setup "docs/${F}"; } > /tmp/p.txt', 'git status > "/tmp/${F}.txt"; git rm -n -r .setup', 'git status > /tmp/s.txt; git rm -n -r .setup "docs/${F:-x}"',
+    'git status > /tmp/s.txt; git rm -r .setup "docs/${F}"', 'git status > /tmp/s.txt; git rm -n -r .setup ${F}',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // a pager the session already exports does not page `git rm` / `git mv` without -p
   assert.equal(bash('git rm -n -r .setup', { ...fake, env: { PAGER: 'sh', GIT_PAGER: 'delta' } }), 'allow');

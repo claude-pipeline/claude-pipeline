@@ -9206,7 +9206,8 @@ function evaluateBashForFilesFrame(command, opts) {
     if (!/^(?:\/(?:usr\/|usr\/local\/|opt\/homebrew\/)?bin\/)?git(?:\.exe)?$/.test(c.argv[0])) return false;
     // #1766 R1-F1: a preview prints runnable `rm '…'` lines: not sure unless every other command is a non-writer or read-only (`source` / `.` run what they read) and no stdout on the line goes to a file
     // #1786: ... except an earlier command's, into a data file, on a line with no group, loop or function, whose redirect would take the preview too
-    const flat = !/[(){}`]|\$['"]|\b(?:exec|eval|coproc|function|do|then|case)\b/.test(raw.replace(/\\\n/g, ''));
+    // #1914: the braces of a plain `${NAME}` (the same as `$NAME`) are no group
+    const flat = !/[(){}`]|\$['"]|\b(?:exec|eval|coproc|function|do|then|case)\b/.test(raw.replace(/\\\n/g, '').replace(/\$\{[A-Za-z_]\w*\}/g, ''));
     const at = cmds.indexOf(c);
     const keepsData = (x, i) => flat && i < at && !['', 'source', '.', 'exec'].includes(baseOf(x.argv[0] ?? '')) && x.redirects.filter(stdoutToFile).every((r) => ['>', '>>', '>|'].includes(r.op) && DATA_FILE.test(r.target));
     if (!cmds.every((x, i) => (!(x.redirects ?? []).some(stdoutToFile) || keepsData(x, i)) && (x === c || !x.argv.length || isReadOnly(x, ctx) || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0])))))) return false;
