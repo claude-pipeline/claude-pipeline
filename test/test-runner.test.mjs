@@ -4,11 +4,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { accessSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shardFiles } from '../scripts/lib/shard.mjs';
+import { shimHomeLookups } from '../scripts/lib/home-lookup-preload.mjs';
 import { descendantsOf, fileLimitMs, handleStopped, killTree, limitMessage, pidAlive, procTable, psTable, startWatchdog, stopOverdueFiles } from '../scripts/lib/file-watchdog.mjs';
 import { RUN_MARKER, gitVersionWarning, makeRunRoot, sweepStaleRunRoots, testRunEnv } from '../scripts/lib/test-env.mjs';
 import { buildManifest, collectFileTimes, extractManifest, extractTimes, fileListHash, medianWeights, validateRun, MANIFEST_BEGIN, MANIFEST_END, MARK_BEGIN, MARK_END } from '../scripts/lib/file-times.mjs';
@@ -1022,4 +1023,42 @@ test('the per-file limit: CP_TEST_FILE_LIMIT_MS overrides the 30 min default, an
   for (const bad of ['', '0', '-5', 'abc', '1.5', 'Infinity']) assert.equal(fileLimitMs(bad), 30 * 60 * 1000, bad);
   assert.equal(limitMessage('/x/test/slow.test.mjs', 30 * 60 * 1000), 'FAIL: slow.test.mjs passed the per-file limit of 30 min and was stopped');
   assert.equal(limitMessage('/x/y/slow.test.mjs', 90000), 'FAIL: slow.test.mjs passed the per-file limit of 1.5 min and was stopped');
+});
+
+// ---- #1978: lookups below the made-up home /home/u must not ask the macOS automounter ------------------------------------------------------------
+test('home-lookup preload: below /home a lookup answers like a missing path and never reaches the real fs, else the guard tests pass the 10 s limit on a busy Mac (#1978)', () => {
+  const calls = [];
+  const fake = {};
+  for (const name of ['lstatSync', 'statSync', 'existsSync', 'realpathSync', 'readFileSync', 'readdirSync', 'openSync', 'accessSync', 'readlinkSync']) fake[name] = (p) => { calls.push(p); return name === 'readdirSync' ? [] : 'real'; };
+  fake.realpathSync.native = (p) => { calls.push(p); return 'real'; };
+  const untouched = fake.lstatSync;
+  assert.equal(shimHomeLookups(fake, { platform: 'linux' }), false);
+  assert.equal(shimHomeLookups({ ...fake, readdirSync: () => ['someone'] }, { platform: 'darwin' }), false, 'a machine with a real /home is left alone');
+  assert.equal(fake.lstatSync, untouched);
+  assert.equal(shimHomeLookups(fake, { platform: 'darwin' }), true);
+  calls.length = 0;
+
+  const dir = mkdtempSync(join(tmpdir(), 'cp-home-'));
+  try {
+    const gone = join(dir, 'gone');
+    const thrown = (fn) => { try { fn(); } catch (e) { return e; } return assert.fail('did not throw'); };
+    const real = { lstatSync, statSync, readFileSync, readdirSync, openSync, accessSync, readlinkSync, realpathSync, 'realpathSync.native': realpathSync.native };
+    for (const [name, fn] of Object.entries(real)) {
+      const shimmed = name === 'realpathSync.native' ? fake.realpathSync.native : fake[name];
+      for (const p of ['/home/u/x', '/System/Volumes/Data/home/u']) {
+        const want = thrown(() => fn(gone));
+        const got = thrown(() => shimmed(p));
+        assert.deepEqual([got.code, got.errno, got.syscall, got.path], [want.code, want.errno, want.syscall, p], name);
+      }
+    }
+    assert.equal(fake.existsSync('/home/u'), false);
+    assert.equal(fake.statSync('/home/u', { throwIfNoEntry: false }), undefined);
+    assert.equal(fake.lstatSync('/home/u', { throwIfNoEntry: false }), undefined);
+    assert.deepEqual(calls, [], 'nothing below /home reached the real fs');
+    const others = ['/home', '/home/', '/homes/u', '/home/u/..', join(dir, 'x'), Buffer.from('/home/u'), pathToFileURL(dir), 3];
+    for (const p of others) assert.equal(fake.readFileSync(p), 'real');
+    assert.deepEqual(calls, others, 'everything else passes through as given');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
