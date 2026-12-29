@@ -291,9 +291,9 @@ export function xxdOperands(args) {
   }
   return args.slice(i);
 }
-// Whether an argument is plain text (a leading `~/` is), so certainly ONE word of the run command. Anything else, quoted or not, may be several (`""$F`, "$@", `{1..2}`, a wildcard beside a quoted folder):
+// Whether an argument is plain text (a leading `~/` is, and so is a last `~`, as in a backup's name, #1888), so certainly ONE word of the run command. Anything else, quoted or not, may be several (`""$F`, "$@", `{1..2}`, a wildcard beside a quoted folder):
 // xxd and json.tool, whose second operand is the output, are read-only only when every word passes.
-export const plainWord = (w) => !/[$`*?[(^<{]|.[#~]/.test(w);
+export const plainWord = (w) => !/[$`*?[(^<{]|.#|.~(?=[^])/.test(w);
 // `file` as read from inside `dir`; an absolute, `~`, drive or run-time-led name may be a place of its own and is left as it is
 const underDir = (dir, file) => (dir && !/^(?:[/\\~$`]|[A-Za-z]:)/.test(file) ? `${dir.replace(/\/+$/, '')}/${file}` : file);
 // `name` as read from each of `froms`: a run-time-led name may be relative to one or a place of its own, so both readings are kept (one more per name, never double)

@@ -469,6 +469,9 @@ table('read-only', [
   'python3 -m json.tool --indent 2 ~/.claude/settings.json',
   'python3 -m json.tool --sort-keys --indent=2 ~/.claude/settings.json',
   'python -m json.tool < ~/.claude/settings.json',
+  // #1888: a trailing backup `~` is part of the one file name
+  'xxd "/home/u/.claude/pipeline/package.json~"',
+  'python3 -m json.tool "/home/u/.claude/pipeline/package.json~"',
   'md5sum ~/.claude/settings.json',
   'cp ~/.claude/settings.json /tmp/bak',
   'cp -r ~/.claude/pipeline /tmp/pipeline-copy',
@@ -528,6 +531,12 @@ table('still non-read-only', [
   // a dash-led word that is no switch of json.tool is the input file
   'python3 -m json.tool -1.json ~/.claude/settings.json',
   "python3 -m json.tool '-a b' ~/.claude/settings.json",
+  // #1888: only a last `~` is plain; the output operand still counts, and so do `~` inside a name and `#`
+  'xxd ~/.claude/pipeline/package.json~ /tmp/out',
+  'xxd /tmp/x ~/.claude/pipeline/package.json~',
+  'python3 -m json.tool ~/.claude/pipeline/package.json~ /tmp/out.json',
+  'xxd "/home/u/.claude/pipeline/a~b"',
+  'xxd "/home/u/.claude/pipeline/a#"',
   'python3 -m http.server --directory ~/.claude',
   'cp /tmp/x ~/.claude/settings.json',
   'cp ~/.claude/settings.json ~/.claude/pipeline/x',
