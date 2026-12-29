@@ -5772,17 +5772,21 @@ function checkoutRootOf(dir, ctx) {
 
 // #1937: a search or a print that only names the file: `git grep` with no option that runs a program (`-O` / `--open-files-in-pager`, in any spelling git takes), a print-only `sed` (no in-place, `w`, `e` or `-f`)
 // and a `gh` read (`search` too). Only as a bare, unwrapped command with no env prefix or redefined name, and nothing built at run time outside single quotes (it could become such an option).
-// Not when any command of the line writes a file: the shell opens (and truncates) a redirect target before the read starts, and a file with another name can be the installer (a hard link).
+// Only on a line where every other command is such a search too or is one `isReadOnly` accepts (a wordless one passes), none writes a file through a redirect, and no name is redefined: a redirect, `tee` or `cp` on
+// any stage can write a file with another name that is the installer (a hard link).
 const GH_NAMING_PRINTERS = { ...GH_PRINTERS, search: ['code', 'issues', 'prs', 'commits', 'repos'] };
 function installerSearchIsSafe(c, ctx, cmds) {
-  const name = bareName(c.argv[0]);
-  if (cmds.some((x, i) => writeTargetsOf(x, cmds[i + 1]).some(fileTarget))) return false;
-  if (ctx.psHazard || c.wrapped || c.spawn || c.viaRunner || c.fanWords || ctx.shadowed?.has(c) || Object.keys(c.env ?? {}).length) return false;
-  const unquoted = c.raw.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, (q) => (q[0] === "'" ? '' : q));
-  if (/[$`]/.test(unquoted) || mayHoldBraces(c.raw) || unquotedGlob(c.raw)) return false;
-  if (name === 'git') return gitReadSub(c.argv) === 'grep' && !gitRunsProgram(c.argv) && !toolEnvTouched(c, ctx, GIT_TOOL_ENV);
-  if (name === 'sed' || name === 'gsed') return isReadOnly(c, ctx);
-  return name === 'gh' && ghReadOnly(c.argv.slice(1), c, ctx, GH_NAMING_PRINTERS);
+  const searches = (x) => {
+    const name = bareName(x.argv[0]);
+    if (ctx.psHazard || x.wrapped || x.spawn || x.viaRunner || x.fanWords || ctx.shadowed?.has(x) || Object.keys(x.env ?? {}).length) return false;
+    const unquoted = x.raw.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, (q) => (q[0] === "'" ? '' : q));
+    if (/[$`]/.test(unquoted) || mayHoldBraces(x.raw) || unquotedGlob(x.raw)) return false;
+    if (name === 'git') return gitReadSub(x.argv) === 'grep' && !gitRunsProgram(x.argv) && !toolEnvTouched(x, ctx, GIT_TOOL_ENV);
+    if (name === 'sed' || name === 'gsed') return isReadOnly(x, ctx);
+    return name === 'gh' && ghReadOnly(x.argv.slice(1), x, ctx, GH_NAMING_PRINTERS);
+  };
+  return searches(c) && cmds.redef !== true && !(cmds.fns?.size > 0) && !cmds.ctlBroken // (a truncated or dynamic parse is refused before this)
+    && cmds.every((x, i) => (!x.argv.length || isReadOnly(x, ctx) || searches(x)) && !writeTargetsOf(x, cmds[i + 1]).some(fileTarget));
 }
 
 // `node install.mjs --check` (or `./install.sh --check`) exactly, or a command that only reads the file.
