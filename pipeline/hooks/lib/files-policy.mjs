@@ -5940,9 +5940,18 @@ function isListedReader(c, ctx) {
     return args[i] === 'grep' && !toolEnvTouched(c, ctx, GIT_TOOL_ENV) && listedOperands(args.slice(i + 1), GIT_GREP_OPTIONS) !== null;
   }
   if (name === 'sed' || name === 'gsed') {
-    const options = args.filter((w) => w.startsWith('-') && w !== '-');
-    const script = args.find((w) => !w.startsWith('-'));
-    return options.every((w) => /^-[nEr]+$/.test(w)) && options.some((w) => w.includes('n')) && script !== undefined && SED_PRINT_ONLY.test(script);
+    // (#1971) The script is the first operand, or every `-e` word (`-e`, `-ne`); with `-e` the operands are files. An operand before the first `-e` is refused: BSD sed reads no option after it and runs it as the script.
+    const options = [], scripts = [], operands = [];
+    for (let i = 0; i < args.length; i++) {
+      const w = args[i];
+      if (w === '-' || !w.startsWith('-')) { operands.push(w); continue; }
+      options.push(w);
+      if (!/^-[nEr]*e$/.test(w)) continue;
+      if (!scripts.length && operands.length) return false;
+      scripts.push(args[++i]);
+    }
+    if (!scripts.length) scripts.push(operands.find((w) => w !== '-'));
+    return options.every((w) => /^-(?:[nEr]+|[nEr]*e)$/.test(w)) && options.some((w) => w.includes('n')) && scripts.every((s) => s !== undefined && SED_PRINT_ONLY.test(s));
   }
   if (name === 'gh') return Object.hasOwn(GH_NAMED_READS, args[0] ?? '') && GH_NAMED_READS[args[0]].includes(args[1]) && !ghEnvTouched(c, ctx) && listedOperands(args.slice(2), GH_READ_OPTIONS) !== null;
   const operands = Object.hasOwn(PLAIN_READERS, name ?? '') ? listedOperands(args, PLAIN_READERS[name]) : null;
