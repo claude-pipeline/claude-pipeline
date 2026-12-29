@@ -26,8 +26,8 @@ export const meta = {
     '  (the scan reads 100 per page under its own 180 s limit and, when the PR creation time is readable, only issues updated since 1 h before it)',
     '  When the repository\'s outbound scan refuses an issue\'s title or body (they quote the finding), that issue is filed once with a stand-in instead: the title "[agent-suggestion] PR #N follow-up ID", and a body that keeps the first-line marker and the PR link but points to `pipeline state show --round R` (the local review state) for the finding text; its entry in created gains findingsOmitted:true and warnings names it (a refusal that remains fails outbound-scan-blocked)',
     '  A finding raised again in a later round after its fix was deferred past the round limit is linked by codex-review to the issue already filed for it (item.followupIssue, item.reraisedDeferral), the triage comment lists it under "Raised again after a deferral", and no second issue is filed (when it is accepted again its fix is made in the PR, and the line says to close the issue when the PR merges)',
-    '  followups.collect (config, read only from the TRUSTED default-branch config pinned as round.trustedConfigSha; a round with none, or an unreadable one, is off): an item that would get an issue of its own and whose file matches an entry\'s paths (first match wins) is listed instead in one comment per round on that entry\'s issue; item.followupIssue is the comment\'s URL and the output has collected:[{id, issue, url}] (present only with the setting). Still an issue of its own: no file or no matching path, a file left out by a redacted copy of the state, an owner deferral or owner ruling, and a final, arbiter or judge reason containing "Real case:" (a link to a collection comment is never carried over to one of the last three)',
-    '  The comment\'s first line is <!-- claude-pipeline:followup-collection pr=N round=R fps=FINGERPRINTS -->; a finding already listed for this PR in a comment of ours on that issue keeps that comment (an issue of its own with the finding\'s marker is looked for first). After a post the comments are read again; a finding listed in several of ours takes the one with the lowest id, the others are listed in duplicates, never deleted (when that read fails, the comment just posted is the link). Findings that do not fit one comment (65,536 characters) go into further ones. When the comment cannot be posted (the issue is missing, not open, locked or a pull request, or GitHub answers any error but a rate limit) the items get issues of their own and warnings says why. A reply with no comment URL counts as such an error; a rate limit, also while looking for a comment whose post failed, files nothing. A comment the outbound scan refuses is posted once with a stand-in per finding (their collected entries gain findingsOmitted:true)',
+    '  followups.collect (config, read only from the TRUSTED default-branch config pinned as round.trustedConfigSha; a round with none, or an unreadable one, is off): an item that would get an issue of its own and whose file matches an entry\'s paths (first match wins) is listed instead in one comment per round on that entry\'s issue; item.followupIssue is the comment\'s URL and the output has collected:[{id, issue, url}] (present only with the setting). Still an issue of its own: no file or no matching path, a file left out by a redacted copy of the state, an owner deferral or owner ruling, and a final, arbiter or judge reason containing "Real case:" (for an owner deferral, owner ruling or "Real case:" a link to a collection comment never counts as filed; a redacted finding keeps its own recorded link but never takes another finding\'s comment link)',
+    '  The comment\'s first line is <!-- claude-pipeline:followup-collection pr=N round=R fps=FINGERPRINTS -->; a finding already listed for this PR in a comment of ours on that issue keeps that comment (an issue of its own with the finding\'s marker is looked for first). After a post the comments are read again; a finding listed in several of ours takes the one with the lowest id, the others are listed in duplicates, never deleted (the comment just posted always counts, as it was sent, also when that read fails or does not show it). Findings that do not fit one comment (65,536 characters) go into further ones. When the comment cannot be posted (the issue is missing, not open, locked or a pull request, or GitHub answers any error but a rate limit) the items get issues of their own and warnings says why. A reply with the comment\'s id and no URL is a posted comment: its link is the collection issue\'s URL plus #issuecomment-ID. A rate limit, also while looking for a comment whose post failed, files nothing. A comment the outbound scan refuses is posted once with a stand-in per finding (their collected entries gain findingsOmitted:true)',
   ].join('\n'),
 };
 
@@ -166,6 +166,9 @@ const needsOwnIssue = (item) => isOwnerRuled(item) || isOwnerDeferral(item)
 // May this link stand as the item's filing? A shared collection comment never does for one that needs an issue of its own.
 const COMMENT_ANCHOR = /#issuecomment-\d+$/;
 const servesAsFiled = (item, url) => Boolean(url) && !(COMMENT_ANCHOR.test(url) && needsOwnIssue(item));
+// The same for a link taken from another finding with its fingerprint: a redacted copy has lost its reasons, so whether it needs an issue of
+// its own cannot be told, and it never takes a comment link over (the link recorded on the item itself still counts).
+const mayBorrow = (item, url) => servesAsFiled(item, url) && !(item.file === STAND_IN && COMMENT_ANCHOR.test(url));
 // The collection issue for this item, or null when it gets an issue of its own (also a redacted copy: its file and reasons are gone).
 function collectionIssueFor(item, collect) {
   if (!item.file || item.file === STAND_IN || needsOwnIssue(item)) return null;
@@ -197,7 +200,7 @@ export const run = guarded(async (argv, ctx) => {
     const todo = [];
     for (const item of ready) {
       if (servesAsFiled(item, item.followupIssue)) skipped.push(item.id);
-      else if (item.fingerprint && servesAsFiled(item, filed.get(item.fingerprint))) {
+      else if (item.fingerprint && mayBorrow(item, filed.get(item.fingerprint))) {
         state = updateItems(state, n, [{ ...item, followupIssue: filed.get(item.fingerprint) }]);
         saveState(root, state);
         skipped.push(item.id);
@@ -234,7 +237,7 @@ export const run = guarded(async (argv, ctx) => {
       // Two items of this round can share a fingerprint: the first one's record serves both.
       const takeFiled = (item) => {
         const url = item.fingerprint ? filed.get(item.fingerprint) : undefined;
-        if (!servesAsFiled(item, url)) return false;
+        if (!mayBorrow(item, url)) return false;
         record([item], url);
         skipped.push(item.id);
         return true;
@@ -338,18 +341,18 @@ export const run = guarded(async (argv, ctx) => {
               body = bodyOf(part.map((e) => ({ ...e, section: standInSection(e.items[0], state.pr, n) })));
               comment = gh.createComment(target, body);
             }
-            // An answer without a URL is no success: it goes the way of a lost answer, below.
-            if (!comment.url) throw new GhError({ code: 0, stderr: 'the reply to the comment POST had no comment URL', args: ['api', '-X', 'POST', `repos/${gh.repo().slug}/issues/${target}/comments`] });
+            // A reply with an id and no URL is still a posted comment: its link is built from the issue's.
+            const posted = { id: comment.id, html_url: comment.url || `${issue.html_url}#issuecomment-${comment.id}`, body };
             // GitHub has no conditional POST: another machine may have posted since the lookup, so the comments are read again. The one just
-            // posted counts even when that read fails or does not show it yet: a posted comment never leads to an issue.
+            // posted always counts, with the body that was sent, also when that read fails or shows it differently or not at all: every finding
+            // of this part gets a link, and a posted comment never leads to an issue.
             let seen = [];
             try {
               seen = ownComments(target);
             } catch (err) {
               if (!(err instanceof GhError)) throw err;
             }
-            if (!seen.some((c) => Number(c.id) === Number(comment.id))) seen.push({ id: comment.id, html_url: comment.url, body });
-            takeListed(target, done, seen, omitted ? { findingsOmitted: true } : {});
+            takeListed(target, done, [...seen.filter((c) => Number(c.id) !== Number(posted.id)), posted], omitted ? { findingsOmitted: true } : {});
             pending = pending.filter((item) => !done.includes(item));
             if (omitted) warnings.push(`the outbound scan refused the text of the follow-up(s) ${done.map((i) => i.id).join(', ')}: the comment on issue #${target} holds a stand-in for each (read the finding text with \`pipeline state show --round ${n}\` on the machine that ran the review)`);
           }

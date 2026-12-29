@@ -915,7 +915,7 @@ test('followups create: a page failing mid-pagination is the existing exit 3 and
 
 const COLLECT_YML = `${pipelineYml()}followups:\n  collect:\n    - { paths: ["src/a.js"], issue: 373 }\n`;
 const COMMENTS_GH = `node "${join(dirname(fakeGhPath), 'fake-gh-comments.mjs')}"`;
-const OPEN_ISSUE = { stdoutJson: { number: 373, state: 'open', locked: false } };
+const OPEN_ISSUE = { stdoutJson: { number: 373, state: 'open', locked: false, html_url: 'https://github.com/acme/widgets/issues/373' } };
 const collectScript = ({ listed = [], target = OPEN_ISSUE } = {}) => [
   ...GH, { match: '^api user', stdout: 'me\n' }, { match: ISSUES_URL, stdoutJson: listed },
   { match: '^api -X POST repos/acme/widgets/issues ', stdoutJson: { number: 50, html_url: 'https://github.com/acme/widgets/issues/50' } },
@@ -1053,13 +1053,24 @@ test('followups.collect: a comment link is not taken over by a finding that need
   }
 });
 
-// Failure caught: a state restored from the redacted triage comment holds "(left out)" for the file and the reasons, so a catch-all path collected a real case.
+// Failure caught: a state restored from the redacted triage comment holds "(left out)" for the file and the reasons, so a real case was collected, or took an earlier finding's comment link.
 test('followups.collect: a finding whose file was redacted gets an issue of its own', (t) => {
-  const w = collectWorld(t, [idea('Odd spelling', 'src/a.js')], { yml: COLLECT_YML.replace('"src/a.js"', '"**"') });
-  editState(w, (s) => { s.rounds[0].items[0].file = '(left out)'; });
-  const r = w.create();
-  assertExit(r, 0, r.stderr + r.stdout);
-  assert.deepEqual([r.json.created.map((c) => c.id), r.json.collected, commentPosts(w).length], [['R1-W1'], [], 0]);
+  const w = collectWorld(t, [idea('Odd spelling', 'src/a.js'), idea('Restored', 'src/a.js')], { yml: COLLECT_YML.replace('"src/a.js"', '"**"') });
+  const run = (edit) => {
+    editState(w, (s) => edit(...s.rounds[0].items));
+    const r = w.create();
+    assertExit(r, 0, r.stderr + r.stdout);
+    return r.json;
+  };
+  const first = run((_, restored) => { restored.file = '(left out)'; });
+  assert.deepEqual([first.collected.map((c) => c.id), first.created.map((c) => c.id)], [['R1-W1'], ['R1-W2']]);
+
+  const same = run((one, restored) => { restored.fingerprint = one.fingerprint; delete restored.followupIssue; });
+  assert.deepEqual([same.created.map((c) => c.id), same.skipped], [['R1-W2'], ['R1-W1']]);
+
+  // Its own recorded link still counts: a restored copy must not file it twice.
+  const own = run((one, restored) => { restored.followupIssue = one.followupIssue; });
+  assert.deepEqual([own.created, own.skipped], [[], ['R1-W1', 'R1-W2']]);
 });
 
 // Failures caught: two machines each link their own comment; a comment recorded as filed with no link to it; an issue filed for a finding that may already be listed.
@@ -1070,10 +1081,10 @@ test('followups.collect: the comments are read again after a post, and an unknow
     editState(w, (s) => { delete s.rounds[0].items[0].followupIssue; });
     return w.create(env);
   };
-  const ok = (name, fail) => {
+  const ok = (name, fail, link) => {
     const r = run(fail);
     assertExit(r, 0, `${name}: ${r.stderr}${r.stdout}`);
-    const urls = w.comments().map((c) => c.html_url);
+    const urls = link ? [link] : w.comments().map((c) => c.html_url);
     assert.deepEqual([r.json.collected, r.json.created, r.json.warnings], [[{ id: 'R1-W1', issue: 373, url: urls[0] }], [], undefined], name);
     assert.equal(w.item('R1-W1').followupIssue, urls[0], name);
     return { r, urls };
@@ -1082,17 +1093,25 @@ test('followups.collect: the comments are read again after a post, and an unknow
   assert.deepEqual(two.r.json.duplicates, [{ id: 'R1-W1', canonical: two.urls[0], others: [two.urls[1]] }]);
   ok('the read after the post fails', { relist: 'gh: Server Error (HTTP 502)' });
   ok('the read after the post is rate limited', { relist: 'gh: You have exceeded a secondary rate limit (HTTP 403)' });
-  ok('the answer has no URL and the comment is listed', { noUrl: true });
+  ok('the answer has no URL', { noUrl: true }, 'https://github.com/acme/widgets/issues/373#issuecomment-1001');
+  ok('the answer has no URL and the read does not show the comment', { noUrl: true, hideReads: 1 }, 'https://github.com/acme/widgets/issues/373#issuecomment-1001');
   assert.equal(posts(w).length, 0);
 
   const limited = run({ write: true, relist: 'gh: You have exceeded a secondary rate limit (HTTP 403)' }, { PIPELINE_GH_RETRY_MS: '0' });
   assertExit(limited, 3, limited.stderr + limited.stdout);
   assert.deepEqual([posts(w).length, w.item('R1-W1').followupIssue ?? null], [0, null], 'nothing is filed while the outcome is unknown');
 
-  const unseen = run({ noUrl: true, hideReads: 1 });
-  assertExit(unseen, 0, unseen.stderr + unseen.stdout);
-  assert.deepEqual([unseen.json.collected, unseen.json.created.map((c) => c.id)], [[], ['R1-W1']]);
-  assert.match(unseen.json.warnings.join(), /no comment URL/);
+});
+
+// Failure caught: the new comment, edited before it was read again, left a finding of the batch with neither a link nor an issue.
+test('followups.collect: the comment just posted counts as it was sent, not as it is listed', (t) => {
+  const w = collectWorld(t, [idea('First', 'src/a.js'), idea('Second', 'src/a.js')]);
+  w.resetComments({ edited: true });
+  const r = w.create();
+  assertExit(r, 0, r.stderr + r.stdout);
+  const url = w.comments()[0].html_url;
+  assert.deepEqual([r.json.collected.map((c) => [c.id, c.url]), r.json.created], [[['R1-W1', url], ['R1-W2', url]], []]);
+  assert.deepEqual([w.item('R1-W1').followupIssue, w.item('R1-W2').followupIssue], [url, url]);
 });
 
 // Failure caught: a PR could reroute its own findings away from the issue list by editing the config it is reviewed with.

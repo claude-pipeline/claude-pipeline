@@ -1,6 +1,6 @@
 // A stand-in for `gh` that remembers the PR's comments, for the publication tests (test/review-publish.test.mjs, test/cli-triage-claude.test.mjs).
 // Same script format and call log as fake-gh.mjs (PIPELINE_FAKE_GH_SCRIPT, PIPELINE_FAKE_GH_LOG) plus a state file (PIPELINE_FAKE_GH_STATE):
-//   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed>, lostAnswer?: true, emptyAnswer?: true, hideReads?: <n>, noUrl?: true, rival?: true, relist?: "<stderr>" }, frozen?: [comments] }
+//   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed>, lostAnswer?: true, emptyAnswer?: true, hideReads?: <n>, noUrl?: true, rival?: true, relist?: "<stderr>", edited?: true }, frozen?: [comments] }
 // `frozen`: the listing answers THIS list (a stale read) while writes still land on the live comments: a writer that read before another one wrote.
 // Routes: `api user` (the viewer), GET .../issues/N/comments --paginate, POST .../issues/N/comments, PATCH .../issues/comments/ID. Anything else is
 // answered by the script. A state file shared by two checkouts is how two worktrees of one PR see each other's publications.
@@ -103,6 +103,8 @@ if (/^api user/.test(joined)) {
     // fail.rival: another writer of the same account posts the same text first (a lower id), after this caller's lookup
     if (state.fail?.rival) add();
     const id = add();
+    // fail.edited: the stored comment's marker loses its last fingerprint before anyone reads it again
+    if (state.fail?.edited) state.comments.at(-1).body = state.comments.at(-1).body.replace(/,[^, ]+ -->/, ' -->');
     if (state.fail?.hideReads) state.hidden = { id, reads: state.fail.hideReads };
     // fail.lostAnswer: the comment IS written but the caller gets an error (a response lost on the way back)
     if (state.fail?.lostAnswer) outSaved(undefined, 1, 'gh: Server Error (HTTP 502)');
