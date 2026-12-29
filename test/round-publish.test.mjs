@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,9 @@ import { reviewContentHash, sameAsPublished } from '../pipeline/lib/review-publi
 import { canonicalJson, decisionsDiff, redactItem, redactRound, sha256, stateExtends } from '../pipeline/lib/review-context.mjs';
 import { SCOPE_CONTRADICTED_REASON, needsHumanCause, ownerRulingRefusal } from '../pipeline/lib/triage.mjs';
 import { triageComment } from '../pipeline/lib/render.mjs';
+import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
+import { reviewCompletionCheck } from '../pipeline/lib/finalgate.mjs';
+import { loadConfig } from '../pipeline/lib/config.mjs';
 import { PLANTED, PLANTED_ESCAPED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -403,6 +406,56 @@ test('publish: the same retry still fails stale-publication when the PR holds th
   const again = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
   assert.equal(again.json.error, 'stale-publication');
   assert.equal(decodeFromComment(w.fake.comments()[0].body).fullHash, 'f'.repeat(64), 'the other checkout\'s comment is untouched');
+});
+
+test('review-complete: a rerun on a restored redacted copy reuses the full checkout\'s marker; another row digest posts a new one (#1535)', async (t) => {
+  // Catches: the restored copy posting a newer marker with a rulingsDigest of its stand-in rows, which the full checkout's completion check then refuses.
+  const w = scannedWorld(t);
+  // a dismissed security item, so the marker carries rulings digests
+  w.edit((s) => { Object.assign(s.rounds[0].items.find((i) => i.id === 'R1-S1'), { category: 'security', final: { decision: 'REJECT', by: 'arbiter', needsHuman: false, reason: 'unreachable' } }); });
+  assertExit(pub(w), 0);
+  const complete = () => {
+    const r = w.cli(['review-complete', '--pr', '7']);
+    assertExit(r, 0, r.stdout + r.stderr);
+    return r.json;
+  };
+  const markers = () => w.fake.comments().filter((c) => c.body.startsWith(REVIEW_COMPLETE_MARKER));
+  const { config } = await loadConfig(w.repo.dir);
+  const passes = async (where) => {
+    const r = await reviewCompletionCheck({ root: w.repo.dir, config, pr: 7, gh: { viewer: () => 'me', listComments: () => w.fake.comments() }, sleep: async () => {}, env: {} });
+    assert.equal(r.ok, true, `${where}: ${r.detail}`);
+  };
+  const first = complete();
+  const full = w.stateText();
+  const stateFile = join(w.repo.dir, '.review', 'state.json');
+  rmSync(stateFile); // another checkout: it has only the PR
+  rmSync(join(w.repo.dir, '.review', 'published-baseline.json'));
+  assertExit(w.cli(['state', 'show', '--pr', '7']), 0);
+  assert.equal(w.state().redacted, true);
+  const restored = w.stateText();
+
+  const again = complete();
+  assert.equal(again.reused, true);
+  assert.equal(markers().length, 1, 'no new marker');
+  assert.deepEqual(again.review, first.review, 'the record reported is the reused comment\'s');
+  await passes('restored copy');
+  writeFileSync(stateFile, full);
+  await passes('full copy');
+
+  const gh = JSON.parse(readFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, 'utf8'));
+  const marker = gh.comments.find((c) => c.body.startsWith(REVIEW_COMPLETE_MARKER));
+  marker.body = marker.body.replace(first.review.rulingsRowDigest, 'e'.repeat(64));
+  writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify(gh));
+  writeFileSync(stateFile, restored);
+  assert.equal(complete().posted, true);
+  assert.equal(markers().length, 2, 'a marker over other rows is not reused');
+
+  // Catches: the full checkout reusing that restored copy's marker, whose rulingsDigest its own completion check then refuses on every rerun.
+  writeFileSync(stateFile, full);
+  const own = complete();
+  assert.equal(own.posted, true, 'the full copy never reuses a marker with another rulings digest');
+  assert.equal(own.review.rulingsDigest, first.review.rulingsDigest);
+  await passes('full copy over a restored copy\'s marker');
 });
 
 test('compare: the stand-in view applies only to published rounds that are themselves redacted (a round published in full keeps its text) (#1424)', () => {
