@@ -787,7 +787,10 @@ async function main(argv, env) {
       }
       // #1525: when <home>/pipeline is already our link into pipeline-versions/, a running process keeps loading its own version's files, so nothing running
       // defers the install. Only the install that moves a real directory (or anything else) to that layout still waits for a quiet moment.
-      if (pipelineLayout(home).kind !== 'ours') {
+      // #1570: dead lease files are swept on both layouts. On ours nothing waits for the scan, so the sweep is best effort: it must not stop an update.
+      if (pipelineLayout(home).kind === 'ours') {
+        try { await sweepDeadLeases({ env }); } catch (err) { process.stderr.write(`install.mjs: could not sweep finished review leases (${err?.message ?? err}); the next update tries again\n`); }
+      } else {
         const delay = Number(testSeam('PIPELINE_INSTALL_SCAN_DELAY_MS', env));
         if (Number.isFinite(delay) && delay > 0) await sleep(delay);
         let live;
