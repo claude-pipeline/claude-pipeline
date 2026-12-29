@@ -312,6 +312,11 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       return { number: r.number, url: r.html_url };
     },
 
+    // One PATCH of an issue (`followups create` closes the issue it just filed under followups.collect, or reopens one).
+    issueUpdate(number, fields) {
+      api('PATCH', `repos/${self.repo().slug}/issues/${number}`, fields);
+    },
+
     listLabels: () => getJson(['label', 'list', '--json', 'name,color,description', '--limit', '200']),
     createLabel: ({ name, color, description }) => (scanOut(() => labelText(name, description)), ok(['label', 'create', name, '--color', color, '--description', description])),
     editLabel: ({ name, color, description }) => (scanOut(() => labelText(name, description)), ok(['label', 'edit', name, '--color', color, '--description', description])),
