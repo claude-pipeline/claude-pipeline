@@ -110,6 +110,42 @@ test('mayRaiseFloor: only the installed copy at <home>/.claude/pipeline, or a ch
   assert.equal(may({ transcript: path.join(projects, 'missing.jsonl') }).ok, false, 'a transcript that does not exist');
 });
 
+// #1571: failure caught = a command still running from a retained version folder (the link moved on) silently never raising the floor; the denies keep a copy that is
+// not this home's install from raising it.
+test('mayRaiseFloor: a version folder of this home may raise the floor, only while <home>/.claude/pipeline is our link into pipeline-versions/', (t) => {
+  const home = tmp(t);
+  const claude = path.join(home, '.claude');
+  const transcript = path.join(claude, 'projects', 'agent-a.jsonl');
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.writeFileSync(transcript, '{}\n');
+  const versions = path.join(claude, 'pipeline-versions');
+  const retained = installedCopy(path.join(versions, 'aaa-1'));
+  const current = installedCopy(path.join(versions, 'bbb-2'));
+  const link = path.join(claude, 'pipeline');
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  const relink = (at, to) => { fs.rmSync(at, { recursive: true, force: true }); fs.symlinkSync(to, at, linkType); };
+  const may = (root) => mayRaiseFloor({ transcript, projectsDirGiven: false, env: NO_ENV, home, root }).ok;
+  relink(link, current);
+
+  assert.equal(may(retained), true, 'a retained folder');
+  assert.equal(may(current), true, 'the current folder');
+  assert.equal(may(installedCopy(path.join(retained, 'nested'))), false, 'not a direct child of pipeline-versions/');
+  assert.equal(may(installedCopy(path.join(tmp(t), '.claude', 'pipeline-versions', 'aaa-1'))), false, 'a version folder of another home');
+  assert.equal(may(installedCopy(path.join(tmp(t), 'pipeline'))), false, 'an installed copy elsewhere');
+
+  relink(link, installedCopy(path.join(tmp(t), 'foreign')));
+  assert.equal(may(retained), false, 'the link is not ours');
+  fs.rmSync(link, { recursive: true, force: true });
+  installedCopy(link);
+  assert.equal(may(retained), false, 'the old layout: a real pipeline/ directory');
+  fs.rmSync(link, { recursive: true, force: true });
+  const moved = path.join(tmp(t), 'versions');
+  fs.renameSync(versions, moved);
+  relink(versions, moved);
+  relink(link, path.join(versions, 'bbb-2'));
+  assert.equal(may(path.join(versions, 'aaa-1')), false, 'pipeline-versions/ is itself a link');
+});
+
 test('an installed copy ignores the floor-folder override and every test seam: its floor enforcement is proven here with an injected home', async (t) => {
   const home = tmp(t);
   const installed = installedCopy(path.join(home, '.claude', 'pipeline'));
