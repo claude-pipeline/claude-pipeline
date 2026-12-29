@@ -407,6 +407,8 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     'git grep -h TODO -- install.mjs | sort | uniq -c | sort -rn | head', `${named} | uniq -c -f 1`, `${named} | tr a b`, `${named} | nl`, `${named} | column -t`,
     // #1957: its two commands as written
     'git grep -n "^TODO$" -- install.mjs', "gh search code install.mjs --json path,repository --jq '.[] | {path, repository}'",
+    // a redirect that does not write into the installer, on a line of names that were allowed before
+    'cat install.mjs > /tmp/copy.txt', 'grep x install.mjs > out.txt', 'grep x install.mjs 2>/dev/null', 'git diff install.mjs > p.diff',
   ]) {
     const v = evaluateBashForFiles(cmd, { ...LINUX, ...inCheckout });
     assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason}`);
@@ -422,9 +424,11 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     // a redirect on any stage or group, and an input from a file or a process
     'sed -n 1p install.mjs > install.mjs', 'sed -n 1p install.mjs >> install.mjs', 'gh search code install.mjs > install.mjs', `${named} > x`, `${named} | head > x`, `{ ${named}; } > x`, `(${named}) > x`,
     'sed -n 1p install.mjs | cat > preview.txt', `${named}; echo y > notes.txt`, `${named} < x`, `${named}; cat <(sh x)`, `${named} >/dev/null"x"`,
+    // a no-break space stays in the word (`>&1` then writes a file); the shell empties the installer before `grep` reads it
+    `${named} >&1 `, 'grep -n TODO install.mjs > install.mjs', 'cat other >> ./install.mjs', '{ grep -n x install.mjs; } > install.mjs',
     // a command that is no plain reader, or a reader with an operand or option that writes or runs
     `${named} | tee x`, `${named}; cp a b`, 'gh search code install.mjs | dd of=preview.txt', `${named} | less`, `${named} | less -o install.mjs`, `${named} | rg --pre sh x`, `${named} | xargs grep y`,
-    `${named} | uniq -c - install.mjs`, `${named}; uniq in out`, `${named} | sort -o install.mjs`, `${named} | sort --outp=x`,
+    `${named} | uniq -c - install.mjs`, `${named}; uniq in out`, `${named} | uniq -- -f install.mjs`, `${named} | sort -o install.mjs`, `${named} | sort --outp=x`,
     'git grep -n "$X" -- install.mjs', 'git grep -n {a,b} -- install.mjs',
   ]) assert.equal(bash(cmd, inCheckout), 'deny', cmd);
 });

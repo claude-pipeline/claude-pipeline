@@ -5885,15 +5885,15 @@ const PLAIN_READERS = {
 const SED_PRINT_PART = String.raw`(?:(?:\d+|\$)(?:,(?:\d+|\$))?|/(?:[^/\\\n\[]|\\.)*/)?p`; // (no `[` in a /regex/: BSD and GNU sed disagree where `[/]` ends it)
 const SED_PRINT_ONLY = new RegExp(`^${SED_PRINT_PART}(?:[ \\t]*;[ \\t]*${SED_PRINT_PART})*$`);
 
-// the operands of `words` when every option among them is listed, else null. A value in the next word never starts with `-`, so an option whose arity is wrong here hides no other; `--` is passed over, so
-// the words after it are judged like the rest (that only refuses more).
+// the operands of `words` when every option among them is listed, else null. A value in the next word never starts with `-`, so an option whose arity is wrong here hides no other. `--` ends the options:
+// every word after it is an operand (`uniq -- -f FILE` writes FILE).
 function listedOperands(words, { flags = '', takes = '', long = '', digits = false }) {
   const longs = long.split(' ');
   const isValue = (v) => v !== undefined && (v === '-' || !v.startsWith('-'));
   const operands = [];
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
-    if (w === '--') continue;
+    if (w === '--') return [...operands, ...words.slice(i + 1)];
     if (w === '-' || !w.startsWith('-')) { operands.push(w); continue; }
     if (w.startsWith('--')) {
       const eq = w.indexOf('=');
@@ -5935,9 +5935,9 @@ function isListedReader(c, ctx) {
 function lineOnlyReads(cmds, raw, ctx) {
   if (ctx.shell === 'powershell' || ctx.psHazard || cmds.ctlBroken || raw.includes('\\\n')) return false;
   // What is left when every escape and quoted piece is one letter is the shell's own syntax. A double-quoted piece with a backtick, or a `$` that may start an expansion, is not taken: its quote is left over.
-  // The only redirects dropped from it are to /dev/null and onto a descriptor.
+  // The only redirects dropped from it are to /dev/null and onto a descriptor. Only a blank, newline or operator ends the target: JS `\s` also takes NBSP and others the shell keeps in the word.
   const syntax = raw.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|\$(?=["|)\\ ])|[^"\\$`])*"/g, 'Q')
-    .replace(/(?:\d?>>?|&>>?)[ \t]*\/dev\/null(?=[\s;&|]|$)|\d?>&\d(?=[\s;&|]|$)/g, ' ');
+    .replace(/(?:\d?>>?|&>>?)[ \t]*\/dev\/null(?=[ \t\n;&|]|$)|\d?>&\d(?=[ \t\n;&|]|$)/g, ' ');
   if (/[$`'"<>(){}[*?#]/.test(syntax)) return false; // (expansion, redirect, process substitution, group, function, glob, brace, comment)
   return cmds.every((c) => !c.wrapped && !c.spawn && !c.viaRunner && !c.fanWords && !Object.keys(c.env ?? {}).length && !ctx.shadowed?.has(c) && isListedReader(c, ctx));
 }
@@ -6003,6 +6003,10 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
   const naming = cmds.filter((c) => namesInstaller(expandRefs(c.raw, ctx)) || namesInstaller(c.raw));
   const unsafe = naming.find((c) => !installerNamingIsSafe(c));
   if (unsafe && !lineOnlyReads(cmds, raw, ctx)) return refuse(`${unsafe.argv.length ? baseOf(unsafe.argv[0]) : 'a command'} naming the installer`);
+  // The shell empties a redirect's target before any reader runs (`grep x install.mjs > install.mjs`), whichever command or group on the line carries it.
+  if (cmds.some((c) => (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && INSTALLER_FILE.test(expandRefs(r.target ?? '', ctx))))) {
+    return 'a redirect on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
+  }
   if (!naming.length) return refuse('a command naming the installer'); // inside a heredoc or program text the parser cut up
   // something that reads the script from a pipe: cat install.sh | bash
   const feeder = cmds.find((c) => c.argv.length && !naming.includes(c) && ((STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'))) || FAN_OUT_RE.test(c.raw)));
