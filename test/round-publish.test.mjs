@@ -507,7 +507,11 @@ test('publish: a restored copy whose paths are now refused settles on what it wr
   });
   const gh = JSON.parse(readFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, 'utf8'));
   writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify({ ...gh, comments: [] }));
+  const files = ['state.json', 'published-baseline.json'].map((name) => join(w.repo.dir, '.review', name));
+  const before = files.map((f) => readFileSync(f, 'utf8'));
   assert.equal(triage(w).json.action, 'created');
+  assert.equal(triage(w).json.action, 'unchanged');
+  files.forEach((f, i) => writeFileSync(f, before[i])); // a crash right after the write (#1469): the retry knows its own comment, no stale-publication
   assert.equal(triage(w).json.action, 'unchanged');
   assert.equal(reviewContentHash(w.state()), reviewContentHash(published(w)));
 });

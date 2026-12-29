@@ -259,7 +259,7 @@ export function canonicalJson(value) {
 // What stands in for reviewer- or model-written free text in a REDACTED copy of the review state: the copy the triage comment embeds when the repository's outbound scan refused the full state.
 // Every string under one of these keys, anywhere inside an item (its judge / arbiter / final (and final.claude.overruled) / secondReview / test / settle records), is free text. Kept: ids, rounds, buckets,
 // categories, decisions, confidences, fingerprints, booleans, numbers, heads, hashes, models, the transcript path, the owner's own words (ownerQuote, grant quotes) and issue links.
-// Left alone on purpose (a refusal there still fails closed): modelProof.transcript (the review-complete marker publishes it and the gates read it) and substitute.resetText (clock words matched by a pattern,
+// Left alone on purpose (a refusal there still fails closed): modelProof.transcript and arbiter.transcript (the review-complete marker publishes the first and the gates read it) and substitute.resetText (clock words matched by a pattern,
 // never a path). The ROUND's own file paths are kept too, unless the scan refuses the copy that keeps them (redactRound's `omitPaths`, #1460).
 // `evidence` is not in the list: under final / secondReview it is a code (test, quota, model, budget, governor) the rules read, so it stays; it is free text only inside the item's `test` record.
 const FREE_TEXT_KEYS = new Set(['title', 'detail', 'file', 'codexReasoning', 'reason', 'reasoning', 'plan', 'advice', 'cmd']);
