@@ -1105,8 +1105,9 @@ export function markLightLane(items) {
 // maxRounds. Nor does a round that is only the resolution of a merge conflict with the base branch (resolutionOnly: git.mjs#
 // resolutionReviewBase proved the resolver only chose lines the two sides already had). That one IS a real review (Codex, triage
 // and Fable all run), only the cap is waived. Nor does a Fable refresh round (fableRefresh: state fable-refresh re-runs ONLY the Fable pass on a head
-// whose Fable proof is older than MIN_FABLE; it asks Codex nothing). Nor does a catch-up round (catchUp, #716: a fully reviewed 'conflict' round with no own commit, no non-text conflict,
-// no accepted item waiting for its fix and at most 20 added lines: review-round.mjs#isCatchUp). Only the other rounds are counted by the cap.
+// whose Fable proof is older than MIN_FABLE; it asks Codex nothing). Nor does a catch-up round (catchUp, #716: a fully reviewed 'conflict' round with no own commit, no non-text conflict, no binary change,
+// no item waiting for its fix, a ruling or a human, decisions that are the published ones, and at most 20 lines, added plus removed outside the conflict blocks (in a conflicted file too):
+// review-round.mjs#isCatchUp and decisionsPublished). Only the other rounds are counted by the cap.
 export const countsTowardCap = (r) => r?.baseOnly !== true && r?.resolutionOnly !== true && r?.fableRefresh !== true && r?.catchUp !== true && r?.testOnly !== true;
 // The rounds that reviewed the PR's OWN commits (so the accepts before them have had their fix checked): the counted ones and the free test-only round (#728), which is reviewed in full but not counted.
 // NOT the cap's predicate: a baseOnly / resolutionOnly / fableRefresh / catchUp round reviewed nothing of the PR's own.
