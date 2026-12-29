@@ -726,3 +726,4 @@ full record.
 - 2026-12-29 · #1959 · Long live-database questions fit on screen, and a review that straddles an update counts the newer reviewer at once (#1942 #1950 #1951) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 520 runs (205 high)
 - 2026-12-29 · #1973 · Set-aside findings on chosen paths are filed and closed at once, so the open list stays short (#1938 #1956) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 550 runs (216 high)
 - 2026-12-29 · #1974 · Skills: verify follows the newer test rule; setup approves by the owner's "merge" · risk high · rounds 3 · arbiter 3 (fix-verify 2, opus 2) · awaiting-owner-merge · Codex 7d: 551 runs (217 high)
+- 2026-12-29 · #1963 · Approving an extra round no longer pushes aside another copy's unpublished review work (#1459) · risk high · rounds 6 · arbiter 6 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 551 runs (217 high)
