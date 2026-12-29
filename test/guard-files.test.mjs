@@ -3100,6 +3100,9 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   ];
   assert.deepEqual(through.filter((cmd) => bash(cmd, sub) !== 'deny'), []);
   for (const cmd of ['unzip -o /tmp/u.zip -x -t -d /tmp/stage', 'unzip -o -- /tmp/u.zip -d /tmp/stage', 'unzip -l -- /tmp/u.zip', 'tar xCf /tmp/stage /tmp/u.tar', 'tar xsCf ,a,b, /tmp/stage /tmp/u.tar']) assert.equal(bash(cmd, inHolder), 'allow', cmd);
+  // cp #1896: failure caught = each value word of an old-style bundle with `C` was also judged alone, so a relative second `C` was read from the folder the command starts in, though tar applies it below the first
+  assert.equal(bash('tar xfCC /tmp/a.tar /tmp/stage .', inHolder), 'allow', 'both directory changes end in /tmp/stage');
+  assert.equal(bash(`tar xfCC /tmp/u.tar ${M} .setup`, inHolder), 'deny', 'the second directory change ends in the holder');
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
