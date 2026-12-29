@@ -129,7 +129,7 @@ export function writeBaseline(root, pr, hash, state) {
 }
 
 // The admission of a round with no owner grant is not in the content key and no grant decides it: this copy must hold the PR's.
-const sameAdmissions = (published, state) => {
+export const sameAdmissions = (published, state) => {
   const mine = new Map((state?.rounds ?? []).map((r) => [r.n, r]));
   return (published.rounds ?? []).every((p) => (p.ownerGrant ?? mine.get(p.n)?.ownerGrant ?? null) !== null || (mine.get(p.n)?.admission ?? null) === (p.admission ?? null));
 };

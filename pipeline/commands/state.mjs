@@ -22,7 +22,7 @@ import { roundStats } from '../lib/round-stats.mjs';
 import { hashBranch, prBaseBranch, trustedDefaultBranch } from '../lib/risk.mjs';
 import { addRound, loadState, lowerCapTo, saveState, updateItems } from '../lib/state.mjs';
 import { DEFERRABLE_ACCEPT_BY, arbiterFailures, capLowItems, countsTowardCap, finalIsReopenable, isDeferrableAccept, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isProtectedFinal, reviewedRoundCount, opusRoundsNeedingReview, roundOutcome, staleFableRounds, staleSubstituteFableRounds } from '../lib/triage.mjs';
-import { newerFormatText, pastRoundHistoryProblem, publishTriage, readBaseline, readPublished, reviewContentHash, sameAsPublished, seenByThisCopy, writeBaseline } from '../lib/review-publish.mjs';
+import { contentKey, newerFormatText, pastRoundHistoryProblem, publishTriage, readBaseline, readPublished, reviewContentHash, sameAdmissions, sameAsPublished, seenByThisCopy, writeBaseline } from '../lib/review-publish.mjs';
 import { adoptPublishedGrants, allItems, canonicalJson, comparableRounds, currentContentHash, decidedItemsKey, findItem, findRound, followupsPending, newStaleDir, quarantineReviewDir, refreshBaseRef, requireState, reviewBaseRef, roundDir, setAsideRemedy, stateExtends, withStateLock } from '../lib/review-context.mjs';
 
 export const meta = {
@@ -244,7 +244,7 @@ function equalsPublishedApartFromGrants(local, published) {
     kept.push({ ...bare, ...(q.ownerGrant === undefined ? {} : { ownerGrant: q.ownerGrant }), ...(q.admission === undefined ? {} : { admission: q.admission }) });
     held.push(q);
   }
-  return held.length === theirs.size && canonicalJson(kept) === canonicalJson(held);
+  return held.length === theirs.size && canonicalJson(kept) === canonicalJson(held) && sameAdmissions(published, local); // (which rule let a round start is grant metadata only where a grant is held)
 }
 
 // The repository identity the owner's recorded approval is checked against: the gh slug (what past-round-grant and the gates use), read from the client that already
@@ -383,11 +383,11 @@ async function showLocked(values, n, pr, root, ctx) {
         grantsRestored = adopted.restored;
       }
       // The baseline follows the PR only when this copy has seen everything the PR holds: the PR had not moved off it (this also repairs a crash between saving an adopted grant and this write), or this copy
-      // equals the PR apart from grants; a copy that merely extends the PR may still lack a round-level proof or a decision the PR holds, and its next publication would erase it. Without either, and with a
-      // baseline, this copy can never publish: say so.
-      const equal = equalsPublishedApartFromGrants(state, found.state);
-      if (seen || (grantsRestored !== undefined && equal)) writeBaseline(root, pr, found.hash, found.state);
-      else if (!equal && readBaseline(root, pr) !== null) {
+      // equals the PR apart from grants (a crash between a publication and its baseline write; with a PLAIN stand-in on the PR the equality rests on unknown text, so only an adopted grant counts, as before). A copy
+      // that merely extends the PR may still lack a round-level proof or a decision the PR holds, and its next publication would erase it. Without either, and with a baseline, this copy can never publish: say so.
+      const equal = (grantsRestored !== undefined || contentKey(found.state) !== null) && equalsPublishedApartFromGrants(state, found.state);
+      if (seen || equal) writeBaseline(root, pr, found.hash, found.state);
+      else if (readBaseline(root, pr) !== null && !seenByThisCopy(root, pr, found, state)) {
         warnings.push(`this copy cannot publish: the PR's triage comment changed, in text or round data this copy does not hold, since this copy last published or restored it (publication answers stale-publication, and running this again changes nothing). Continue in a clean checkout restored from the PR: \`git worktree add --detach <new folder> HEAD\`, then \`pipeline state show --pr ${pr} --repo <new folder>\`; this copy's review files stay as they are`);
       }
     }
