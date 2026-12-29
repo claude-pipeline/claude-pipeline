@@ -13,9 +13,9 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { ymlFor } from './helpers/gate-env.mjs';
 import { seedRegistry } from './helpers/db-refs-owner.mjs';
 import { run as runLiveDb } from '../pipeline/commands/live-db.mjs';
-import { buildBlock, canonicalDataSql, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
+import { buildBlock, canonicalDataSql, liveDbGoOutcome, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
 import { claimLiveDbGo, evaluateSupabaseMcp } from '../pipeline/hooks/lib/live-db-guard.mjs';
-import { asksDir, clickProvenance, liveDbAsk, issueAsk, matchesInstalledDialog, readAsk, recordClick } from '../pipeline/hooks/lib/owner-go-click.mjs';
+import { ASK_TEXT_MAX, asksDir, clickProvenance, dialogSha256, liveDbAsk, issueAsk, matchesInstalledDialog, readAsk, recordClick } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { readRecords } from '../pipeline/hooks/lib/owner-go.mjs';
 import { clickHookLine } from '../pipeline/hooks/lib/owner-go-click-hook.mjs';
 
@@ -37,9 +37,9 @@ const text = (es) => `${es.map((e) => JSON.stringify(e)).join('\n')}\n`;
 // `rebase`: shift every fixture timestamp so the answer lands seconds before the real clock (for a test that spawns the real hook, which reads Date.now()).
 // `reply`: the entries printed before the dialog, or a function (block, dir) -> items (default: the block `present` printed, pasted last). An item is a text (an assistant entry), `{ blocks }` (an assistant entry with
 // these content blocks), `{ result }` (a tool_result user entry) or `{ prompt }` (another owner prompt); `own: false` keeps it out of the dialog's own chain, `uuid` / `parent` set its place in the chain.
-// `promptOver`: fields written over the fixture's prompt entry (its provenance).
+// `promptOver`: fields written over the fixture's prompt entry (its provenance). `tweak`: the parts as the agent would forge them before the ask is issued. `old`: the ask as issued before #1942 (the full block in the question, however long).
 const dir0 = (repo) => repo.dir;
-async function world(t, { op = 'migration', answer = null, flush = false, modelAnswers = false, reply = null, flag = false, rebase = false, promptOver = null, dataText = 'update t set a = 1 where id = 7', sql: SQL = DEFAULT_SQL } = {}) {
+async function world(t, { op = 'migration', answer = null, flush = false, modelAnswers = false, reply = null, flag = false, rebase = false, promptOver = null, tweak = (p) => p, old = false, dataText = 'update t set a = 1 where id = 7', sql: SQL = DEFAULT_SQL } = {}) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'cp-live-db-click-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(join(home, '.claude'), { recursive: true });
@@ -60,9 +60,18 @@ async function world(t, { op = 'migration', answer = null, flush = false, modelA
     for (const e of [prompt, use, result]) e.timestamp = new Date(Date.parse(e.timestamp) + shift).toISOString();
   }
   const issuedAt = Date.parse(use.timestamp) - 10000;
-  const issued = issueAsk({ ...parts, home, now: () => issuedAt });
+  const issued = issueAsk({ ...tweak(parts), home, now: () => issuedAt });
   assert.ok(issued.askId, JSON.stringify(issued));
-  const dialog = issued.questions[0];
+  let dialog = issued.questions[0];
+  if (old) {
+    const askPath = join(asksDir(home), `${issued.askId}.json`);
+    const stored = JSON.parse(readFileSync(askPath, 'utf8'));
+    stored.dialog.question = `${stored.dialog.question.split('\n\n')[0]}\n\n${block}`;
+    stored.dialog.options[0].description = `Apply exactly the SQL shown above to ${LABEL} (${REF})${op === 'migration' ? ' for #7' : ''}, the same as typing "go ${op} ${arg}". One go, used once.`;
+    stored.dialogSha256 = dialogSha256(stored.dialog);
+    writeFileSync(askPath, `${JSON.stringify(stored)}\n`);
+    dialog = stored.dialog;
+  }
   const chosen = answer ?? Object.keys(parts.actions).find((l) => parts.actions[l] !== null);
   const tu = use.message.content.find((b) => b.type === 'tool_use');
   tu.input = modelAnswers ? { questions: [dialog], answers: { [dialog.question]: chosen } } : { questions: [dialog] };
@@ -107,6 +116,7 @@ test('a click on the dialog records the typed go\'s record plus via ask, and the
   const w = await world(t, { flush: true });
   assert.equal(w.dialog.question, `Apply migration ${NAME} (#7) to ${LABEL} (${REF})? (${w.askId})\n\n${w.block}`);
   assert.deepEqual(w.dialog.options.map((o) => o.label), [`Yes, apply ${NAME}`, 'Not yet']);
+  assert.equal(w.dialog.options[0].description, `Apply exactly the SQL shown above to ${LABEL} (${REF}) for #7, the same as typing "go migration ${NAME}". One go, used once.`, 'a block that fits keeps its dialog byte for byte');
   const r = await w.hook();
   assert.equal(r.recorded?.via, 'ask', JSON.stringify(r));
   assert.equal(r.kind, 'live-db');
@@ -266,7 +276,8 @@ test('live-db present --ask: prints the block as before plus ask = title + blank
   assert.equal(data.output.ask?.questions[0].question.split('\n\n')[0], `Run data SQL ${sha256Of(w.dataSql).slice(0, 12)} on ${LABEL} (${REF})? (${data.output.ask.askId})`, JSON.stringify(data.output));
 });
 
-test('live-db present --ask: a migration whose ask file would be over the 64 KB readers accept gets no ask (askSkipped names the size), so the owner types the go (R6-F2)', async (t) => {
+test('live-db present --ask: a big migration gets an ask with the short question; one whose short question is still too long gets no ask (askSkipped), so the owner types the go', async (t) => {
+  // Failure caught: an ask over the question limit still issued (Claude Code cuts it off or refuses it, so the owner gets no button), or a big file left without a button though its short form fits.
   const w = await world(t);
   mkdirSync(join(w.repo.dir, '.claude'), { recursive: true });
   writeFileSync(join(w.repo.dir, '.claude', 'pipeline.yml'), `${ymlFor()}owner_approval: chat\n`);
@@ -278,10 +289,20 @@ test('live-db present --ask: a migration whose ask file would be over the 64 KB 
   const before = readdirSync(asksDir(w.home)).length;
   const r = await runLiveDb(['present', '--op', 'migration', '--pr', '7', '--file', bigFile, '--project', REF, '--summary', 'big', '--ask'], ctx);
   assert.equal(r.output.ok, true, JSON.stringify(r.output));
-  assert.ok(r.output.block.includes(bigName), 'the block is still printed for the typed go');
-  assert.equal(r.output.ask, null);
-  assert.match(r.output.askSkipped, /too-large: \d+ bytes/);
-  assert.equal(readdirSync(asksDir(w.home)).length, before, 'no ask file written');
+  assert.ok(r.output.block.includes('x'.repeat(280)), 'the printed block keeps the whole SQL');
+  assert.ok(r.output.ask?.questions[0].question.length <= ASK_TEXT_MAX, `${r.output.ask?.questions[0].question.length} ${r.output.askSkipped}`);
+  assert.equal(readdirSync(asksDir(w.home)).length, before + 1);
+  // many statements: the Statements line stays whole in the short form, so even that does not fit
+  const manyName = '20261117000003_many';
+  const manyFile = `supabase/migrations/${manyName}.sql`;
+  w.repo.write(manyFile, Array.from({ length: 280 }, (_, i) => `alter table t add column c${i} int;\n`).join(''));
+  const manyHead = w.repo.commit('many');
+  const none = await runLiveDb(['present', '--op', 'migration', '--pr', '7', '--file', manyFile, '--project', REF, '--summary', 'many', '--ask'], { ...ctx, gh: { prView: () => ({ headRefOid: manyHead }) } });
+  assert.equal(none.output.ok, true, JSON.stringify(none.output));
+  assert.ok(none.output.block.includes(manyName), 'the block is still printed for the typed go');
+  assert.equal(none.output.ask, null);
+  assert.match(none.output.askSkipped, /question-too-long/);
+  assert.equal(readdirSync(asksDir(w.home)).length, before + 1, 'no ask file written');
 });
 
 // ---- auto-apply, Task 2: the click's go time on a project whose owner switched auto-apply on ---------------------------------------------------------------------------------
@@ -407,8 +428,9 @@ test('#983: a dialog whose message holds only a progress note is accepted when t
 
 test('#989: a progress-note click on a block over the guard\'s row limit is refused at the click, naming the recovery; a block within the limit stays silent', async (t) => {
   // Failure caught (#989): the click hook saying nothing (then "the click is recorded") for a 45-line block the guard will refuse at the write, so the agent finds out only when the write is denied.
-  const dataText = Array.from({ length: 45 }, (_, i) => `update t set a = ${i} where id = 7;`).join('\n');
+  const dataText = [...Array.from({ length: 45 }, (_, i) => `-- ${i}`), 'update t set a = 1 where id = 7'].join('\n');
   const long = await world(t, { op: 'data', flush: true, reply: [progress], dataText });
+  assert.ok(long.dialog.question.includes(dataText), 'the question still holds the whole block');
   const line = await clickHookLine(long.input, { home: long.home, now: () => long.t, sleep: noSleep, pollMs: 0, check: OK });
   assert.match(line ?? '', /will not be accepted.*progress note.*40 screen rows.*end the reply with its block as text/);
   assert.equal(long.claim().status, 'unverified', 'the guard does refuse it');
@@ -527,8 +549,9 @@ test('R4-B2: a click on commit A still pending when apply runs from commit B is 
 
 test('R1-F1: a block longer than the fallback bound is not claimed on a progress note; the same block shown as reply text still is', async (t) => {
   // Failure caught: a long block (up to the line cap) approved on a dialog that may clip a tall question, so the owner never read all of the SQL.
-  const dataText = Array.from({ length: 45 }, (_, i) => `update t set a = ${i} where id = 7;`).join('\n');
+  const dataText = [...Array.from({ length: 45 }, (_, i) => `-- ${i}`), 'update t set a = 1 where id = 7'].join('\n');
   const long = await world(t, { op: 'data', flush: true, reply: [progress], dataText });
+  assert.ok(long.dialog.question.includes(dataText), 'the question still holds the whole block');
   assert.ok(long.block.split('\n').length > 40);
   assert.ok((await long.hook()).recorded);
   const c = long.claim();
@@ -539,7 +562,8 @@ test('R1-F1: a block longer than the fallback bound is not claimed on a progress
   assert.equal(shown.claim().status, 'claimed');
   // R2-B1: few newlines but one very wide line (about 43 rows in an 80-column terminal) is just as tall
   const wide = `update t set a = 1 where id = 7 and b in (${'1,'.repeat(1700)}1)`;
-  const tall = await world(t, { op: 'data', flush: true, reply: [progress], dataText: wide });
+  // (`old`: a block this wide no longer fits a question, so these are asks that hold the full block, issued before #1942)
+  const tall = await world(t, { op: 'data', flush: true, reply: [progress], dataText: wide, old: true });
   assert.ok(tall.block.split('\n').length < 40);
   assert.ok((await tall.hook()).recorded);
   const tc = tall.claim();
@@ -553,7 +577,7 @@ test('R1-F1: a block longer than the fallback bound is not claimed on a progress
     ['indented words', Array.from({ length: 13 }, () => `${' '.repeat(70)}${'a'.repeat(41)} ${'b'.repeat(41)}`).join('\n')],
     // R5-B1: any whitespace or control character but a plain space and newline keeps the fallback closed (a no-break space can no longer reach here: #1499, canonicalDataSql refuses it, asserted below; the tab covers the guard's own check)
     ['a tab in a short block', 'update t set a = 1,\tb = 2 where id = 7']]) {
-    const x = await world(t, { op: 'data', flush: true, reply: [progress], dataText: sql });
+    const x = await world(t, { op: 'data', flush: true, reply: [progress], dataText: sql, old: true });
     assert.ok((await x.hook()).recorded, what);
     const xc = x.claim();
     assert.equal(xc.status, 'unverified', what);
@@ -655,9 +679,104 @@ test('B1b: reply A, then another visible turn shows block B only in a tool resul
   assert.match(c.reason, /another turn showed a live-database block between the reply and the dialog/);
 });
 
-test('a live-db ask longer than the other asks may be is still issued and verifies: its question must hold the SQL', async (t) => {
-  // failure caught (#1936): the question limit refusing a migration's ask, so the owner's click could no longer apply it
-  const w = await world(t, { sql: `${DEFAULT_SQL}${'-- a synthetic comment line that only makes the block long\n'.repeat(40)}` });
-  assert.ok(w.dialog.question.length > 1900, `${w.dialog.question.length}`);
-  assert.equal(readAsk(w.askId, { home: w.home }).ok, true);
+// ---- #1942: a question the full block does not fit in carries its short form --------------------------------------------------------------------------------------------
+
+const LONG_SQL = `${DEFAULT_SQL}${'-- a synthetic comment line that only makes the block long\n'.repeat(40)}`;
+const LONG_DATA = Array.from({ length: 30 }, (_, i) => `update t set note = 'synthetic row ${i} ${'x'.repeat(40)}' where id = ${i};`).join('\n');
+const bodyOf = (dialog) => dialog.question.slice(dialog.question.indexOf('\n\n') + 2);
+const spentFile = (w) => join(asksDir(w.home), `${w.askId}.spent`);
+const hookLine = (w) => clickHookLine(w.input, { home: w.home, now: () => w.t, sleep: noSleep, pollMs: 0, check: OK });
+const otherBlock = (dir) => buildBlock({ op: 'data', ref: REF, label: LABEL, repo: 'acme/widgets', dir, sql: 'update t set a = 2 where id = 7', summary: 'fix' }).join('\n');
+
+test('#1942 a long migration and a long data fix: the question fits and names the reply for the SQL, the click records the go and the guard lets exactly that apply through once', async (t) => {
+  // Failure caught: a question over about 2,000 characters, which Claude Code cuts off or refuses (no button), or a short one no click path accepts.
+  for (const [op, over, lines, bytes] of [['migration', { sql: LONG_SQL }, 41, Buffer.byteLength(LONG_SQL)], ['data', { op: 'data', dataText: LONG_DATA }, 30, Buffer.byteLength(LONG_DATA)]]) {
+    const w = await world(t, { flush: true, ...over });
+    const full = w.block.split('\n');
+    assert.ok(w.dialog.question.length <= ASK_TEXT_MAX, `${op}: ${w.dialog.question.length}`);
+    assert.deepEqual(bodyOf(w.dialog).split('\n'), [...full.slice(0, 3), `SQL is in the reply right above (${lines} lines, ${bytes} bytes): this question leaves it out`, ...full.slice(-3)], op);
+    assert.match(w.dialog.options[0].description, /^Apply exactly the SQL shown in the reply above \(its hash is in the block\)/, op);
+    assert.ok(matchesInstalledDialog(readAsk(w.askId, { home: w.home }).ask, w.home), op);
+    assert.doesNotMatch(await hookLine(w), /will not be accepted|could not be verified/, op);
+    assert.equal(w.records().length, 1, op);
+    assert.equal(w.claim({ sqlSha256: sha256Of('drop table t;') }).status, 'none', op);
+    if (op === 'migration') assert.equal(w.apply({ query: LONG_SQL }).decision, 'allow');
+    else assert.equal(w.claim().status, 'claimed');
+    assert.equal(w.claim({ sqlSha256: sha256Of(op === 'migration' ? LONG_SQL : LONG_DATA) }).status, 'spent', op);
+  }
+  // 2.1.323 write order: pending at the hook, checked and recorded when the claim settles it
+  const later = await world(t, { op: 'data', dataText: LONG_DATA });
+  assert.match(await hookLine(later), /the owner's click is received and is verified when it is used/);
+  later.flush();
+  assert.equal(later.claim().status, 'claimed');
+});
+
+test('#1942 a short question is refused with nothing consumed unless the reply right above ends with the block it stands for: no block, another block, no text, only a progress note', async (t) => {
+  // Failure caught: a Yes on a question that shows no SQL, admitted though the owner was never shown the SQL.
+  const cases = [['no block', () => ['I will now ask you.']], ['another block', (b, dir) => [otherBlock(dir)]], ['no text', () => []], ['only a progress note', () => [progress]], ['text after the block', (b) => [b, 'Here is the dialog.']]];
+  for (const [what, reply] of cases) {
+    for (const over of [{ sql: LONG_SQL }, { op: 'data', dataText: LONG_DATA }]) {
+      const w = await world(t, { flush: true, reply, ...over });
+      assert.deepEqual(await w.hook(), { refused: 'sql-not-shown' }, what);
+      assert.equal(existsSync(spentFile(w)), false, what);
+      assert.equal(w.records().length, 0, what);
+      assert.match(await hookLine(w), /will not be accepted.*end the reply with its block as text.*show the dialog again/, what);
+    }
+    // the same on a click that is still pending at the hook: said at once, and refused when it is settled
+    const p = await world(t, { op: 'data', dataText: LONG_DATA, reply });
+    assert.match(await hookLine(p), /if it approves the guard will not accept it.*If the owner chose to apply, run live-db present again/, what);
+    p.flush();
+    const c = p.claim();
+    assert.equal(c.status, 'unverified', what);
+    assert.match(c.reason, /run live-db present again/, what);
+    assert.equal(existsSync(spentFile(p)), false, what);
+    assert.equal(p.records().length, 0, what);
+  }
+});
+
+test('#1942 a short data question whose Statements line or summary differs from the block in the reply is refused; a migration\'s false short form is never issued', async (t) => {
+  // Failure caught: the question naming harmless statements or another summary than the block the owner read, with a click on it binding the SQL of that block.
+  for (const [what, from, to] of [['statements', 'Statements: UPDATE', 'Statements: SELECT'], ['summary', "Claude's summary: fix", "Claude's summary: only reads"]]) {
+    const w = await world(t, { op: 'data', flush: true, dataText: LONG_DATA, tweak: (parts) => ({ ...parts, block: parts.block.replace(from, to) }) });
+    assert.ok(bodyOf(w.dialog).includes(to), what);
+    assert.deepEqual(await w.hook(), { refused: 'sql-not-shown' }, what);
+    assert.equal(existsSync(spentFile(w)), false, what);
+  }
+  const m = await world(t, { sql: LONG_SQL });
+  for (const [from, to] of [['Statements: ALTER', 'Statements: SELECT'], ['41 lines', '1 lines']]) {
+    const block = bodyOf(m.dialog).replace(from, to);
+    assert.notEqual(block, bodyOf(m.dialog), from);
+    assert.ok(issueAsk({ ...m.parts, block, home: m.home, now: () => m.answeredAt - 5000 }).error, from);
+  }
+});
+
+test('#1942 the claim compares the short question with the block in the reply again: a reply block that says something else is not claimed', async (t) => {
+  // Failure caught: the claim matching only the bound fields, so a reply whose block differs from the question (its summary) still spends the go.
+  const w = await world(t, { op: 'data', flush: true, dataText: LONG_DATA });
+  assert.ok((await w.hook()).recorded);
+  const entries = readFileSync(w.file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  for (const e of entries) for (const b of e.type === 'assistant' ? e.message.content : []) if (b.type === 'text') b.text = b.text.replace("Claude's summary: fix", "Claude's summary: something else");
+  writeFileSync(w.file, text(entries));
+  assert.equal(w.claim().status, 'unverified');
+});
+
+test('#1942 a typed go under a reply that ends with only the short form is not recorded', async (t) => {
+  // Failure caught: the short form (no SQL) accepted as the block of a typed go.
+  const w = await world(t, { sql: LONG_SQL });
+  const [prompt, use] = fixture();
+  const typed = (reply) => {
+    writeFileSync(w.file, text([prompt, { ...structuredClone(use), uuid: 'u-reply', parentUuid: prompt.uuid, message: { role: 'assistant', content: [{ type: 'text', text: reply }] } }, { ...structuredClone(prompt), uuid: 'u-go', parentUuid: 'u-reply', promptId: 'pid-go', message: { role: 'user', content: `go migration ${NAME}` } }]));
+    return liveDbGoOutcome({ hook_event_name: 'UserPromptSubmit', session_id: w.session, transcript_path: w.file, cwd: w.repo.dir, prompt: `go migration ${NAME}`, prompt_id: 'pid-go' }, { home: w.home });
+  };
+  const short = typed(bodyOf(w.dialog));
+  assert.equal(short.record, undefined, JSON.stringify(short));
+  assert.ok(typed(w.block).record, 'the control: the full block in the same place is recorded');
+});
+
+test('#1942 an ask issued before the limit (the full long block in its question) still verifies', async (t) => {
+  // Failure caught: the readers shortening or length-checking a question an earlier version issued, so the owner's click on it is lost.
+  const w = await world(t, { flush: true, sql: LONG_SQL, old: true });
+  assert.ok(w.dialog.question.length > ASK_TEXT_MAX);
+  assert.ok((await w.hook()).recorded);
+  assert.equal(w.apply({ query: LONG_SQL }).decision, 'allow');
 });
