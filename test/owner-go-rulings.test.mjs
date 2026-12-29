@@ -803,8 +803,8 @@ test('the one-line form binds no rulings on the typed path: a typed "merge" afte
   }
 });
 
-test('a shortened question is approved only when the list was in the reply above the dialog: without it the click is refused rulings-not-shown and consumes nothing; a progress note alone is admitted', async (t) => {
-  // failure caught: a click approving dismissals the owner was never shown; a refusal that burns the ask (the owner could then only type); or a build that records no reply text losing every click (#983)
+test('a shortened question is approved only when the list was in the reply above the dialog: without it the click is refused rulings-not-shown and consumes nothing, also when only a progress note was recorded there', async (t) => {
+  // failure caught: a click approving dismissals the owner was never shown (the short question and a progress note name no finding); or a refusal that burns the ask (the owner could then only type)
   const state = manyRulings();
   const { w, closing } = shortWorld(t, state);
   const spent = () => existsSync(join(asksDir(w.home), `${w.askId}.spent`));
@@ -823,6 +823,28 @@ test('a shortened question is approved only when the list was in the reply above
   assert.equal(w.live(state), 'ok');
   const note = shortWorld(t, state);
   note.w.reply('', { note: true });
-  assert.equal((await note.w.answer()).kind, 'merge');
-  assert.equal(note.w.live(state), 'ok');
+  assert.deepEqual(await note.w.answer(), { refused: 'rulings-not-shown' });
+  assert.equal(note.w.records().length, 0);
+});
+
+test('a shortened question takes the list from the closing block the reply ENDS with: the live list earlier in a reply that ends with another request is refused', async (t) => {
+  // failure caught: the reply shows the live list, then corrects itself with another closing block, and the click still approves the earlier one (not what the owner was last shown)
+  const state = manyRulings();
+  const { w, closing } = shortWorld(t, state);
+  const endings = {
+    'another list': closing.replace('roster import screen', 'another screen'),
+    'no rulings': [HEADLINE, READY].join('\n'),
+    'another head': closing.replace(HEADLINE, HEADLINE.replace(/head [0-9a-f]+/i, `Head ${'b'.repeat(12)}`)),
+    'an added areas line': closing.replace(HEADLINE, `Areas auth\n${HEADLINE}`),
+    'a line after the request': `${closing}\nOne more thing.`,
+  };
+  for (const [why, ending] of Object.entries(endings)) {
+    assert.notEqual(ending, closing, why);
+    w.reply(`${closing}\n\nCorrection, the request is:\n\n${ending}`);
+    assert.deepEqual(await w.answer(), { refused: 'rulings-not-shown' }, why);
+    assert.equal(w.records().length, 0, why);
+  }
+  w.reply(`${endings['another list']}\n\nCorrection, the request is:\n\n${closing}`);
+  assert.equal((await w.answer()).kind, 'merge');
+  assert.equal(w.live(state), 'ok');
 });

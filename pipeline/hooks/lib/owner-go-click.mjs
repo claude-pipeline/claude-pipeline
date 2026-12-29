@@ -15,7 +15,7 @@
 // What binds is the question TEXT: it is the typed path's closing block, so the answer goes through the SAME parsers the typed prompt does (approvalBinding, roundBinding, rulingBinding in
 // owner-go.mjs), and the ask file supplies only what a typed prompt cannot: one-time use, supersession, expiry, the dialog hash and the issue-time hook fingerprint.
 // (#1936) Claude Code cannot show a question over about 2,000 characters, so no ask is issued over ASK_TEXT_MAX (live-db excepted). A merge question too long with its Rulings block names the list in ONE
-// line instead; the block is then in the reply above the dialog, which admitClick checks, and the record binds the list's digest, header digits and count.
+// line instead; the block is then in the closing lines of the reply above the dialog, which admitClick checks, and the record binds the list's digest, header digits and count.
 // Write order (#472). On 2.1.322 the answer's entry is in the transcript within 100-200 ms of the PostToolUse hook starting, so recordClick finds it by polling and records at once. On 2.1.323 it is written
 // only AFTER the PostToolUse hooks return, so every click fails `not-in-transcript` there. recordClick then keeps the click PENDING: it runs every check that needs no transcript and writes
 // `asks/<askId>.<clickId>.pending`, a pointer that admits nothing. settlePendingClicks (called by the readers in owner-go.mjs, never by the read-only paths) verifies it later, through the same clickEvidence /
@@ -29,7 +29,7 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdi
 import path from 'node:path';
 import { isTranscriptFile } from '../../lib/paths.mjs';
 import {
-  MAX_AGE_MS, SESSION_RE, accountHome, appendRecord, approvalBinding, grantIdOf, markCoveredGrant, ownerGoDir, readGrantMarker, readRecords, realDirChain, replyBeforeToolUse, repoKey, roundBinding, rulingBinding, rulingsIn, scanBackwards, textShowsRulings,
+  MAX_AGE_MS, SESSION_RE, accountHome, appendRecord, approvalBinding, grantIdOf, markCoveredGrant, ownerGoDir, presentedRequests, readGrantMarker, readRecords, realDirChain, replyBeforeToolUse, repoKey, roundBinding, rulingBinding, rulingsIn, scanBackwards,
 } from './owner-go.mjs';
 import { LIVE_DB_KIND, SQL_NOT_SHOWN, parseGo, verifyBlock } from './live-db-go.mjs';
 import { readRepoMoves, sameRepo } from './repo-moves.mjs';
@@ -676,13 +676,16 @@ function bindAnswer(ask, text, question, home = accountHome()) {
 }
 
 // #1936: a merge question that names its rulings in ONE line is only honest when the list itself was in the reply right above the dialog, so a click that approves is refused without it, before anything is
-// consumed (the owner can answer the same dialog again, or type). When Claude Code recorded only a progress note there (#983) there is no text to look at: the click is admitted, and the record still binds
-// the list's digest, header digits and count. Every other state that cannot be read refuses. Not part of clickProvenance: that reads at any age, and the tail read may no longer reach the reply.
+// consumed (the owner can answer the same dialog again, or type). The list is the one in the closing block the reply ENDS with (the typed path's reading), which must show this same request: a list anywhere
+// earlier in the reply is not what the owner was last shown. No recorded reply text refuses, also when Claude Code recorded only a progress note there (#983): neither it nor the short question names a finding.
+// Not part of clickProvenance: that reads at any age, and the tail read may no longer reach the reply.
 function rulingsNotShown({ requests, transcriptPath, toolUseId }) {
   const short = requests?.find((r) => r.rulingsList !== undefined);
   if (short === undefined) return false;
   const shown = replyBeforeToolUse(transcriptPath, toolUseId);
-  return shown.text === undefined ? shown.progressNote !== true : !textShowsRulings(shown.text, short);
+  if (shown.text === undefined) return true;
+  const [last, ...more] = presentedRequests(shown.text).requests;
+  return !(last !== undefined && more.length === 0 && ['pr', 'head', 'items', 'repo', 'areas', 'hold', 'holdBlock', 'rulingsHead'].every((k) => last[k] === short[k]) && last.rulings?.startsWith(short.rulingsList));
 }
 
 // The record a click writes: the typed record's shape, `ts` = the answer's own time (C3), `via: 'ask'` and the click's identity.

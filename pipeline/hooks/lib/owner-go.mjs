@@ -177,7 +177,7 @@ export const rulingsBlockDigest = (text) => {
   return lines.length === 0 ? 'none' : createHash('sha256').update(lines.join('\n')).digest('hex');
 };
 // #1936: the ONE line a merge question carries instead of the block when the block does not fit the dialog: the header digits, the row count and the first 12 of the block's digest. The rows are then in the
-// reply above the dialog (the click recorder looks, textShowsRulings). Read only with `shortRulings` (the click path): a typed "merge" after a reply that ends with it binds no rulings.
+// closing block of the reply above the dialog (the click recorder looks, owner-go-click.mjs#rulingsNotShown). Read only with `shortRulings` (the click path): a typed "merge" after a reply that ends with it binds no rulings.
 const RULINGS_SHORT = /^\s*Rulings\s+([0-9a-f]{12})\s+·\s+([1-9]\d{0,3}) rulings?, listed in full in the reply above\s+·\s+list\s+([0-9a-f]{12})\s*$/;
 // The short line for a full block, or null when `block` is not a header with rows.
 export const shortRulingsLine = (block) => {
@@ -185,17 +185,6 @@ export const shortRulingsLine = (block) => {
   const head = RULINGS_HEADER.exec(header ?? '')?.[1];
   if (head === undefined || rows.length === 0 || !rows.every((l) => RULINGS_ROW.test(l))) return null;
   return `Rulings ${head} · ${rows.length} ${rows.length === 1 ? 'ruling' : 'rulings'}, listed in full in the reply above · list ${rulingsBlockDigest(block).slice(0, 12)}`;
-};
-// Does `text` hold, somewhere, the whole block a short line stands for (`request`: what presentedRequests read from that line): the header with those digits and, directly under it, rows whose digest starts with the list's?
-export const textShowsRulings = (text, { rulingsHead, rulingsList }) => {
-  const lines = String(text ?? '').split(/\r?\n/).filter((l) => l.trim() !== '');
-  const isRow = (l) => l !== undefined && !l.includes('\r') && RULINGS_ROW.test(l);
-  return lines.some((l, k) => {
-    if (l.includes('\r') || RULINGS_HEADER.exec(l)?.[1] !== rulingsHead) return false;
-    let end = k + 1;
-    while (isRow(lines[end])) end++;
-    return rulingsBlockDigest(lines.slice(k, end).join('\n')).startsWith(rulingsList);
-  });
 };
 export function presentedRequests(text, { shortRulings = false } = {}) {
   const none = (prs) => ({ prs, requests: [] });
