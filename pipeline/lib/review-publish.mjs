@@ -2,7 +2,9 @@
 // Why: the triage comment is what survives the machine and what the owner-go / merge checks compare the local state with. Two checkouts of one
 // PR can both reach "the same revision number" with different decisions, so a counter proves nothing; what is compared is the CONTENT of every round.
 //   reviewContentHash(state)   sha256 of the canonical JSON of the whole `rounds` array.
-//   .review/published-baseline.json {pr, hash}   (local only, not part of the state) what THIS copy last published or restored.
+//   .review/published-baseline.json {pr, hash, heldHash?}   (local only, not part of the state) what THIS copy last published or restored;
+//                              heldHash = the hash of the rounds exactly as the PR's comment held them then (a redacted copy: its stand-ins), so `state show` can tell
+//                              a later grant-only advance of a redacted publication (#1459).
 //   readPublished(gh, pr)      what the PR holds: the newest viewer-authored triage state, its hash, and the facts the merge check needs.
 //   publishTriage(...)         under the review lock: publish only when the PR holds nothing, holds what this copy last saw (baseline), or already
 //                              holds this very copy (a retry after a crash between the upsert and the baseline write; a restored redacted copy whose
@@ -23,7 +25,7 @@ import { SUPPORTED_STATE_VERSION, decodeFromComment, loadState, newerFormatInCom
 import { REVIEW_COMPLETE_MARKER, latestReviewComment } from './review-marker.mjs';
 import { canonicalJson, compareHistory, decisionsDiff, historyDiff, historyPreserved, redactRound, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
 
-const roundsHash = (state) => sha256(canonicalJson(state?.rounds ?? []));
+export const roundsHash = (state) => sha256(canonicalJson(state?.rounds ?? []));
 const HEX64 = /^[0-9a-f]{64}$/;
 // The hash of the whole review (every round). A REDACTED copy (`redacted: true`, #1424: the triage comment's embedded state without the reviewers' free text) hashes as the FULL state it was made from
 // (`fullHash`) for as long as its own rounds are the ones it was published with (`redactedHash`): the compare-and-swap, the owner-go equality and the review-complete marker then see the same state as
@@ -90,19 +92,23 @@ export function readPublished(gh, pr) {
 
 const baselineFile = (root) => path.join(reviewDir(root), 'published-baseline.json');
 
-// The hash this copy last published or restored for PR `pr`; null when there is no baseline file, it is unreadable, or it is for another PR.
-export function readBaseline(root, pr) {
+const baselineField = (root, pr, key) => {
   try {
     const b = JSON.parse(readFileSync(baselineFile(root), 'utf8'));
-    return b && b.pr === pr && typeof b.hash === 'string' && /^[0-9a-f]{64}$/.test(b.hash) ? b.hash : null;
+    return b && b.pr === pr && typeof b[key] === 'string' && HEX64.test(b[key]) ? b[key] : null;
   } catch {
     return null;
   }
-}
+};
 
-export function writeBaseline(root, pr, hash) {
+// The hash this copy last published or restored for PR `pr`; null when there is no baseline file, it is unreadable, or it is for another PR.
+export const readBaseline = (root, pr) => baselineField(root, pr, 'hash');
+// The rounds hash of what the PR's comment held then (no `fullHash` claim); null as above, or for a file written without it.
+export const readBaselineHeld = (root, pr) => baselineField(root, pr, 'heldHash');
+
+export function writeBaseline(root, pr, hash, heldHash) {
   mkdirSync(reviewDir(root), { recursive: true });
-  writeJson(baselineFile(root), { pr, hash });
+  writeJson(baselineFile(root), { pr, hash, ...(heldHash === undefined ? {} : { heldHash }) });
 }
 
 /**
@@ -115,7 +121,7 @@ export function establishBaseline({ gh, root, pr, state, published }) {
   if (readBaseline(root, pr) !== null) return false; // checked first: with a baseline there is nothing to establish, so no GitHub read
   published ??= readPublished(gh, pr);
   if (!sameAsPublished(published, state)) return false;
-  writeBaseline(root, pr, published.hash);
+  writeBaseline(root, pr, published.hash, roundsHash(published.state));
   return true;
 }
 
@@ -192,14 +198,17 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   let result;
   let findingsOmitted = false;
   let baseline = mine;
+  let held; // the rounds as the PR's comment holds them after this call
   if (sameAsPublished(published, state)) {
     result = { action: 'unchanged' };
     baseline = reviewContentHash(state); // a claim adopted by the check above changed what this copy hashes as
+    held = roundsHash(published.state);
   } else {
     // One PATCH by the id the last read found, or one POST when it found none. A gh without updateComment / createComment (a test fake) falls back to the upsert, which lists again.
     const chosen = candidate ?? pickCandidate();
     const { body, omitted } = chosen;
     baseline = reviewContentHash(chosen.state);
+    held = roundsHash(chosen.state);
     findingsOmitted = omitted;
     let r;
     if (published.targetId != null && typeof gh.updateComment === 'function') r = gh.updateComment(published.targetId, MARKERS.triage, body);
@@ -208,7 +217,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
     result = { action: r.action, url: r.url, id: r.id, ...(findingsOmitted ? { findingsOmitted: true } : {}) };
     if (published.state === null || roundsHash(published.state) === roundsHash(chosen.state)) adoptWrittenClaim(root, state, chosen.state);
   }
-  writeBaseline(root, pr, baseline);
+  writeBaseline(root, pr, baseline, held);
   return result;
 }
 

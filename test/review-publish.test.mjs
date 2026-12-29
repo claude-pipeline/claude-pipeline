@@ -24,6 +24,7 @@ import { rowDigestCandidates, rowsCover } from '../pipeline/lib/ruling-rows.mjs'
 import { reviewEligibilityProblems, rulingContentDigest, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsRowDigests, rulingsStandOnStamps } from '../pipeline/lib/triage.mjs';
 import { OutboundScanBlocked } from '../pipeline/lib/cli.mjs';
 import { buildReviewPrompt } from '../pipeline/lib/codex.mjs';
+import { PLANTED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const bin = join(here, '..', 'pipeline', 'bin', 'pipeline.mjs');
@@ -545,7 +546,7 @@ test('two worktrees: B publishes after restoring, A is refused as stale, and rec
   const restored = w.show(w.B);
   assertExit(restored, 0, restored.stdout + restored.stderr);
   assert.equal(restored.json.source, 'published');
-  assert.deepEqual(w.baseline(w.B), { pr: 7, hash: reviewContentHash(s0) });
+  assert.deepEqual(w.baseline(w.B), { pr: 7, hash: reviewContentHash(s0), heldHash: reviewContentHash(s0) });
 
   const sB = change(s0, 'R1-B1', { final: decided({ reason: 'B decided' }) });
   saveState(w.B, sB);
@@ -567,6 +568,43 @@ test('two worktrees: B publishes after restoring, A is refused as stale, and rec
   assert.equal(reviewContentHash(w.state(w.A)), reviewContentHash(sB));
   assert.equal(w.baseline(w.A).hash, reviewContentHash(sB));
   assert.equal(w.comment(w.A).json.action, 'unchanged');
+});
+
+test('state show: over a REDACTED publication, a grant-only advance keeps another checkout\'s pending work; a changed decision still quarantines it (#1459)', (t) => {
+  // Catches: the grant-only test hashing the stand-in rounds against a baseline of the FULL hash, so an owner grant published elsewhere moves a copy's unpublished work to .review/stale-*.
+  for (const decisionToo of [false, true]) {
+    const w = world(t);
+    writeScanConfig(w.fake.scanHome, { 'acme/widgets': { command: makeScanner(join(w.scratch, 'scan'), 'scan').command } });
+    const s0 = mk([it('R1-B1', { title: `Title ${PLANTED}` }), it('R1-B2')]);
+    saveState(w.A, s0);
+    const first = w.comment(w.A);
+    assertExit(first, 0, first.stdout + first.stderr);
+    assert.equal(first.json.findingsOmitted, true, 'published redacted');
+    saveState(w.B, s0);
+    assertExit(w.show(w.B), 0);
+
+    const ahead = change(s0, 'R1-B2', { implemented: true });
+    saveState(w.A, ahead);
+    const granted = { ...s0, rounds: [{ ...s0.rounds[0], ownerGrant: { ...GRANT, k: 1 }, admission: 'owner' }] };
+    saveState(w.B, decisionToo ? change(granted, 'R1-B1', { final: decided({ decision: 'REJECT' }) }) : granted);
+    assertExit(w.comment(w.B), 0);
+
+    const r = w.show(w.A);
+    assertExit(r, 0, r.stdout + r.stderr);
+    if (decisionToo) {
+      assert.equal(r.json.source, 'quarantined', 'a moved decision is not a grant-only advance');
+      continue;
+    }
+    assert.equal(r.json.source, 'local-ahead');
+    assert.equal(r.json.quarantinedTo, undefined);
+    assert.deepEqual(r.json.grantsRestored, [1]);
+    assert.equal(w.state(w.A).rounds[0].items[1].implemented, true, 'the mark is kept');
+    assertExit(w.comment(w.A), 0);
+    const now = w.pub();
+    assert.equal(now.rounds[0].items[1].implemented, true, 'the mark is published');
+    assert.deepEqual(now.rounds[0].ownerGrant, { ...GRANT, k: 1 }, 'and the grant stays');
+    assert.equal(reviewContentHash(now), reviewContentHash(w.state(w.A)));
+  }
 });
 
 test('comment --kind triage takes the review lock: a holder in another worktree blocks it, and nothing is published', async (t) => {
@@ -833,7 +871,7 @@ test('state show (R5-B2): with no baseline file and a local state equal to the p
   const same = w.show(w.A);
   assertExit(same, 0, same.stdout + same.stderr);
   assert.equal(same.json.source, 'local');
-  assert.deepEqual(w.baseline(w.A), { pr: 7, hash: reviewContentHash(s0) });
+  assert.deepEqual(w.baseline(w.A), { pr: 7, hash: reviewContentHash(s0), heldHash: reviewContentHash(s0) });
   saveState(w.A, change(s0, 'R1-B1', { secondReview: verdict() }));
   assert.equal(w.show(w.A).json.source, 'local-ahead', 'the first decision on a published item is kept');
   // a stale baseline of an equal state is refreshed too
@@ -1028,7 +1066,7 @@ test('state show: owner grants the PR holds are copied onto the local rounds, lo
   assert.equal(after.rounds[1].admission, 'owner');
   assert.equal(after.rounds.length, 3, 'the trailing round is kept');
   assert.equal(reviewContentHash({ rounds: after.rounds.slice(0, 2) }), reviewContentHash(pub), 'the published rounds are as published now');
-  assert.deepEqual(w.baseline(w.A), { pr: 7, hash: reviewContentHash(pub) });
+  assert.deepEqual(w.baseline(w.A), { pr: 7, hash: reviewContentHash(pub), heldHash: reviewContentHash(pub) });
   // and the copy can publish now, adding its trailing round
   assert.equal(w.comment(w.A).json.action, 'updated');
   assert.equal(w.pub().rounds.length, 3);
