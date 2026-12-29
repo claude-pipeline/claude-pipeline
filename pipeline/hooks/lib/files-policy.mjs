@@ -5987,19 +5987,29 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
 
   // A write INTO a checkout's installer, read from the parsed targets so that no spelling of the operator hides it (`>install.mjs`): the shell empties the file before any reader runs. In any case: macOS and Windows open the same file.
   const installerTarget = new RegExp(INSTALLER_FILE.source, 'i');
+  // (every target is resolved before its name is read: a link may carry any name, and the shell follows it; a path is resolved once per line)
+  const landed = new Map();
+  const landsOnInstaller = (t, d) => {
+    const key = isAbs(t) ? t : `${d}/${t}`;
+    let hit = landed.get(key);
+    if (hit === undefined) {
+      checkDeadline(ctx.budget);
+      const at = { ...ctx, cwd: d };
+      const lexical = lexicalTarget(t, at);
+      hit = unique([lexical, realResolve(lexical, ctx.api, 0, ctx.budget), ...physicalTargets(t, at)])
+        .some((p) => installerTarget.test(p) && checkoutRootOf(pathsFor().dirname(p), ctx) !== null);
+      landed.set(key, hit);
+    }
+    return hit;
+  };
   for (const [i, c] of cmds.entries()) {
     for (const r of writeTargetsOf(c, cmds[i + 1])) {
       if (!fileTarget(r)) continue;
       const t = expandRefs(r.target, ctx);
-      if (!installerTarget.test(t)) continue;
       const cd = typeof r.chdir === 'string' ? expandRefs(r.chdir, ctx) : r.chdir; // (a wrapper that changed the directory writes from there; null or run-time: it cannot be told)
       const from = cd === undefined ? dirs : dirs.map((d) => (isAbs(cd ?? '') ? cd : pathsFor().join(d, cd ?? '.')));
       const unknown = ctx.dirsFull === true || cd === null || /[$`]/.test(cd ?? '');
-      const lands = isAbs(t) ? [pathsFor().normalize(t)] : from.map((d) => pathsFor().join(d, t));
-      const inCheckout = (p) => checkoutRootOf(pathsFor().dirname(p), ctx);
-      // (a landing path that is a link to a checkout's installer: the shell follows it)
-      const linked = (p) => { const real = realResolve(p, ctx.api, 0, ctx.budget); return installerTarget.test(real) && inCheckout(real); };
-      if ((!isAbs(t) && unknown) || lands.some((p) => inCheckout(p) || linked(p))) return 'a redirect or output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
+      if ((installerTarget.test(t) && !isAbs(t) && unknown) || from.some((d) => landsOnInstaller(t, d))) return 'a redirect or output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
     }
   }
 

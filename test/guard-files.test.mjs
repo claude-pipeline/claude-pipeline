@@ -434,10 +434,15 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     `${named} | uniq -c - install.mjs`, `${named}; uniq in out`, `${named} | uniq -- -f install.mjs`, `${named} | sort -o install.mjs`, `${named} | sort --outp=x`,
     'git grep -n "$X" -- install.mjs', 'git grep -n {a,b} -- install.mjs',
   ]) assert.equal(bash(cmd, inCheckout), 'deny', cmd);
-  // an outside path that is a file symlink to the checkout's installer: the shell follows it and empties the source
-  const link = '/tmp/staging/install.mjs';
-  const linked = { cwd: CHECKOUT, existsSync: (p) => p === GUARD_IN_CHECKOUT || p === link, realpath: (p) => (p === link ? `${CHECKOUT}/install.mjs` : p) };
-  assert.equal(bash(`cat install.mjs > ${link}`, linked), 'deny');
+  // an outside path that reaches the checkout's installer through a link, whatever the link is called: the shell follows it and empties the source
+  const links = new Map([
+    ['/tmp/staging/install.mjs', `${CHECKOUT}/install.mjs`], ['/tmp/staging/preview.mjs', `${CHECKOUT}/install.mjs`],
+    ['/tmp/d', `${CHECKOUT}/pipeline`], ['/tmp/staging/other.mjs', '/tmp/elsewhere.txt'],
+  ]);
+  const linked = { cwd: CHECKOUT, existsSync: (p) => p === GUARD_IN_CHECKOUT || links.has(p), realpath: (p) => links.get(p) ?? p };
+  const through = ['cat install.mjs > /tmp/staging/install.mjs', 'cat install.mjs > /tmp/staging/preview.mjs', 'cat install.mjs > /tmp/d/../install.mjs'];
+  assert.deepEqual(through.filter((cmd) => bash(cmd, linked) !== 'deny'), []);
+  assert.equal(bash('cat install.mjs > /tmp/staging/other.mjs', linked), 'allow'); // (a link to an ordinary file)
 });
 
 test('bash: an install.* script elsewhere is not a claude-pipeline installer', () => {
