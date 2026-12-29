@@ -485,6 +485,16 @@ test('codex-review: the default branch rewound on the remote before a base-only 
   assert.doesNotMatch(r.json.message, /Codex|review(er|ing)/);
   assert.equal(w.state().rounds.length, 1, 'no round recorded');
 });
+// Failure caught (R2-B1): `origin` removed while admission was still running was not remembered as there, so the save skipped the fetch and proved the round on the local main, which still held the rewound commit.
+test('codex-review: origin rewound and removed during admission of a base-only round is refused (base-only-changed), nothing recorded', (t) => {
+  const { w, bare, from, to } = freeRoundWithOrigin(t, 'base-only');
+  w.repo.git(['config', 'remote.origin.uploadpack', uploadpack(w, `git -C "${bare}" update-ref refs/heads/main ${w.base} && git -C "${w.repo.dir}" remote remove origin`)]);
+  const r = w.codex(2, findingsOf(), { from, to });
+  assert.equal(w.repo.git(['remote']).trim(), '', 'precondition: admission\'s fetch removed origin');
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'base-only-changed');
+  assert.equal(w.state().rounds.length, 1, 'no round recorded');
+});
 // Failure caught (R1-B1): `origin` was removed during the review after a remote rewind, so the save skipped the fetch and proved the round on the local main, which still held the rewound commit.
 for (const [kind, error] of [['resolution', 'resolution-changed'], ['test-only synthetic', 'test-only-changed']]) {
   test(`codex-review: origin rewound and then removed while a free round runs (${kind}) is refused (${error}), never proven on the local branch`, (t) => {

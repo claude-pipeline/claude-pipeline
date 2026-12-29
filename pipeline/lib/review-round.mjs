@@ -458,6 +458,8 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
     throw err;
   }
 
+  // A clone that has an origin now, before anything is read from it, must re-read it at the save: with origin removed by then, the proof would fall back to the local branch.
+  c.hadOrigin = hasOriginRemote(o);
   const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
   c.prBase = prBase;
   c.forkPoint = forkPoint;
@@ -487,8 +489,6 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   // two sides had, the range is the resolution alone and the round is free of the cap (resolutionReviewBase has every rule).
   // (looked up at each proof: the save-time fetch of recordRound can create origin/<base> where admission fell back to the local branch)
   const baseBranchRef = () => reviewBaseRef(root, config, prBase);
-  // A clone that has an origin now must re-read it at the save: with origin removed by then, the proof would fall back to the local branch.
-  c.hadOrigin = hasOriginRemote(o);
   c.tryResolution = () => resolutionReviewBase({ from: base, forkPoint, head, baseRef: baseBranchRef() }, o);
   // The conflict case when the resolution proof refused (typed text, an own commit after the merge, a conflict that is not plain text): a COUNTED round on the PR's own changes plus
   // the evidence of how each conflict was resolved, where conflictReviewBase can show it all; anywhere else the whole-PR range stays.
