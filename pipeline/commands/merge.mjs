@@ -18,10 +18,10 @@ import { createRunRecorder, inFlightSince, resumedRunState } from '../lib/run-pr
 import { bringUpToDate, updateTiming } from '../lib/updatebranch.mjs';
 import { loadState } from '../lib/state.mjs';
 import { capLowItems, substituteInventory } from '../lib/triage.mjs';
-import { approvalConfigDirHint, approvalGap, areasBlock, holdBlock, holdDigest, queuedApprovalAt, readyLine } from '../hooks/lib/owner-go.mjs';
-import { MERGE_DONE_PREFIX, MERGE_PICKS, MERGE_PICK_VARIANTS, MERGE_PICK_WORDS, clickNotes, mergeAsk, mergeManyAsk } from '../hooks/lib/owner-go-click.mjs';
+import { approvalConfigDirHint, approvalGap, areasBlock, holdBlock, holdDigest, queuedApprovalAt, readyLine, shortRulingsLine } from '../hooks/lib/owner-go.mjs';
+import { ASK_TEXT_MAX, MERGE_DONE_PREFIX, MERGE_PICKS, MERGE_PICK_VARIANTS, MERGE_PICK_WORDS, clickNotes, mergeAsk, mergeManyAsk, questionLength } from '../hooks/lib/owner-go-click.mjs';
 import { asciiLine } from '../lib/triage.mjs';
-import { askFields, clickConfigRefusal, clickGate } from '../lib/click-ask.mjs';
+import { askFields, clickConfigRefusal, clickGate, cutAtWord } from '../lib/click-ask.mjs';
 import { listWorktrees } from '../lib/local-branches.mjs';
 import { RESTORE_NOTE, findOrphanedLift, holdTiming, mergeInProgress, parkNoteOf, readEligibleHold, recoverOrphanedLift, withHoldLifted, withMergeLock } from '../lib/hold.mjs';
 import {
@@ -745,7 +745,7 @@ function ownerNeedsEye(ownerStep) {
   return Boolean(ownerStep?.rulings || ownerStep?.substitute || ownerStep?.areaIds?.includes('substitute'));
 }
 
-// One PR: the dry run's output plus the merge ask. The ask's question is EXACTLY ownerStep.closing, so what a click binds is what the typed closing lines would have bound. Nothing is issued while
+// One PR: the dry run's output plus the merge ask. The ask's question is EXACTLY ownerStep.closing (#1936: unless that is too long, fitMergeAsk), so what a click binds is what the typed closing lines would have bound. Nothing is issued while
 // the dry run lists a blocker (the skill's rule: a request with blockers is not made; a merge on it would only be refused and the owner's word spent).
 // #1437: Claude's own pick on the merge dialog, from `--recommend merge|not-yet --why TEXT`: null without one, else { pick, reason }. A usage error (exit 2, nothing changed) for one flag without the other, an unknown value, no --ask,
 // several PRs (--prs: one question for all of them, no single pick) or a --why that is blank or over MERGE_WHY_MAX characters. `reason` is the sanitised ASCII line the row carries (untrusted text).
@@ -800,13 +800,47 @@ export function whatWasDoneOf(body) {
   const end = level.findIndex((n, i) => i > start && n > 0 && n <= level[start]);
   const flat = lines.slice(start + 1, end < 0 ? undefined : end).join(' ').replace(/[\u2013\u2014]/g, '-').replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/\u2026/g, '...').replace(/\u2192/g, '->');
   const text = asciiLine(flat, Number.MAX_SAFE_INTEGER);
-  if (text === '') return null;
-  if (text.length <= MERGE_DONE_MAX) return text;
-  const cut = text.slice(0, MERGE_DONE_MAX - 3);
-  const space = cut.lastIndexOf(' ');
-  return `${(space > 0 ? cut.slice(0, space) : cut).replace(/[\s,;:]+$/, '')}...`;
+  return text === '' ? null : cutAtWord(text, MERGE_DONE_MAX);
 }
 const doneRow = (text) => (typeof text === 'string' && text !== '' ? `${MERGE_DONE_PREFIX}${text}` : undefined);
+
+// #1936: fitting a merge question under ASK_TEXT_MAX. Only the "What was done" rows are ever cut and only the Rulings block is ever replaced by its one-line form: the Areas, Hold, Head and 🔀 lines stay.
+const DONE_KEEP = 200; // the least of the row that must stay while the whole Rulings block does
+const DONE_MIN = 40; // a row cut shorter than this says nothing: it is dropped
+const fitsAsk = (parts) => questionLength(parts) <= ASK_TEXT_MAX;
+// The row cut at a word to `room` characters; undefined when there is none, or fewer than `min` characters of it would stay (a row that fits stays whole).
+function cutDoneRow(row, room, min) {
+  if (row === undefined || row.length <= room) return row;
+  if (room < min) return undefined;
+  const cut = `${MERGE_DONE_PREFIX}${cutAtWord(row.slice(MERGE_DONE_PREFIX.length), room - MERGE_DONE_PREFIX.length)}`;
+  return cut.length >= min ? cut : undefined;
+}
+// The one-PR dialog `ask(closing, done)` builds, unchanged when it fits. Else, the first that does: the whole Rulings block with the row cut; the one-line form with the row whole; that form with the row cut or
+// dropped. Still too long: issueAsk refuses it and the owner types.
+function fitMergeAsk(ask, { closing, rulings, done }) {
+  const full = ask(closing, done);
+  if (full === null || fitsAsk(full)) return full;
+  const roomBeside = (text) => ASK_TEXT_MAX - questionLength(ask(text, undefined)) - 1; // (what is left for the row and its newline)
+  const line = rulings ? shortRulingsLine(rulings) : null;
+  if (line === null) return ask(closing, cutDoneRow(done, roomBeside(closing), DONE_MIN));
+  const kept = cutDoneRow(done, roomBeside(closing), Math.min(DONE_KEEP, done?.length ?? 0));
+  if (kept !== undefined && fitsAsk(ask(closing, kept))) return ask(closing, kept);
+  const short = closing.replace(rulings, () => line);
+  const whole = ask(short, done);
+  return fitsAsk(whole) ? whole : ask(short, cutDoneRow(done, roomBeside(short), DONE_MIN));
+}
+// The several-PR dialog: every row cut to one common length, the largest that fits; all dropped when that would be under DONE_MIN.
+function fitManyAsk(ask, entries) {
+  const full = ask(entries);
+  if (full === null || fitsAsk(full)) return full;
+  for (let max = Math.max(0, ...entries.map((e) => e.done?.length ?? 0)) - 1; max >= DONE_MIN; max--) {
+    const parts = ask(entries.map((e) => (e.done === undefined ? e : { ...e, done: cutDoneRow(e.done, max, DONE_MIN) })));
+    if (fitsAsk(parts)) return parts;
+  }
+  return ask(entries.map(({ done: _done, ...e }) => e));
+}
+// `askShortened` is said only for an ask that was issued: the reply must then print the whole closing block above the dialog.
+const askOutput = (fields, shortened) => (shortened && fields.ask ? { ...fields, askShortened: true } : fields);
 
 export function withAsk(result, { root, config, pr, slug, ctx, pick = null }) {
   const { ownerStep, blockers } = result.output;
@@ -821,9 +855,11 @@ export function withAsk(result, { root, config, pr, slug, ctx, pick = null }) {
   const variant = pick === null ? (base === 'merge-v1' ? undefined : base) : MERGE_PICK_VARIANTS[base][pick.pick];
   const row = pick === null ? undefined : `Claude recommends ${MERGE_PICK_WORDS[pick.pick]} because ${pick.reason}.`;
   const done = doneRow(result.output.whatWasDone);
-  const parts = unaskable === null ? mergeAsk({ repo: slug, pr, closing: ownerStep.closing, ...(variant === undefined ? {} : { variant }), ...(row === undefined ? {} : { row }), ...(done === undefined ? {} : { done }) }) : null;
+  const build = (closing, doneText) => mergeAsk({ repo: slug, pr, closing, ...(variant === undefined ? {} : { variant }), ...(row === undefined ? {} : { row }), ...(doneText === undefined ? {} : { done: doneText }) });
+  const parts = unaskable === null ? fitMergeAsk(build, { closing: ownerStep.closing, rulings: ownerStep.rulings, done }) : null;
+  const shortened = parts !== null && parts.block !== build(ownerStep.closing, done).block;
   const pickFields = pick === null ? {} : { claudeRecommend: pick.pick, claudeWhy: pick.reason, ...(parts === null ? {} : { dialogVariant: variant }) };
-  return { ...result, output: { ...result.output, ...pickFields, ...askFields({ gate, parts, unaskable, ctx }) } };
+  return { ...result, output: { ...result.output, ...pickFields, ...askOutput(askFields({ gate, parts, unaskable, ctx }), shortened) } };
 }
 
 // The worktree of this repository that has the PR's branch checked out (the --owner-go dry run reads the LOCAL head, so it must run there), or null.
@@ -870,8 +906,10 @@ export async function dryRunMany({ root, config, prs, ctx, dryRunOf }) {
   // Each included PR's Areas / Head lines, `#N`-prefixed (presentedRequests' several-PR form), then the ONE 🔀 line.
   const entries = included.map((r) => ({ pr: r.pr, lines: [r.ownerStep.areas, r.ownerStep.line].filter(Boolean).map((l) => `#${r.pr} ${l}`), ...(doneRow(r.whatWasDone) === undefined ? {} : { done: doneRow(r.whatWasDone) }) }));
   const slug = createGitHub({ cwd: root, env: ctx.env }).repo().slug;
-  const parts = included.length >= 2 ? mergeManyAsk({ repo: slug, entries, ready: readyLine(included.map((r) => r.pr)) }) : null;
-  return { exitCode: EXIT.OK, output: { ok: true, dryRun: true, mode: 'owner-go', prs: rows, ...askFields({ gate, parts, unaskable: 'fewer-than-two-ready', ctx }) } };
+  const build = (list) => mergeManyAsk({ repo: slug, entries: list, ready: readyLine(included.map((r) => r.pr)) });
+  const parts = included.length >= 2 ? fitManyAsk(build, entries) : null;
+  const shortened = parts !== null && parts.block !== build(entries).block;
+  return { exitCode: EXIT.OK, output: { ok: true, dryRun: true, mode: 'owner-go', prs: rows, ...askOutput(askFields({ gate, parts, unaskable: 'fewer-than-two-ready', ctx }), shortened) } };
 }
 
 async function dryRunMerge({ root, config, pr, gh, ctx, ownerGo }) {
