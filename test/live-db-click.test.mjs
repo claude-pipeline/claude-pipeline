@@ -654,3 +654,10 @@ test('B1b: reply A, then another visible turn shows block B only in a tool resul
   assert.equal(c.status, 'unverified');
   assert.match(c.reason, /another turn showed a live-database block between the reply and the dialog/);
 });
+
+test('a live-db ask longer than the other asks may be is still issued and verifies: its question must hold the SQL', async (t) => {
+  // failure caught (#1936): the question limit refusing a migration's ask, so the owner's click could no longer apply it
+  const w = await world(t, { sql: `${DEFAULT_SQL}${'-- a synthetic comment line that only makes the block long\n'.repeat(40)}` });
+  assert.ok(w.dialog.question.length > 1900, `${w.dialog.question.length}`);
+  assert.equal(readAsk(w.askId, { home: w.home }).ok, true);
+});

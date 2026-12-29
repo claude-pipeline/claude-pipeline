@@ -16,6 +16,7 @@ import { asksDir, issueAsk, readAsk, roundAsk } from '../pipeline/hooks/lib/owne
 import { run as mergeRun, dryRunMany, withAsk, whatWasDoneOf } from '../pipeline/commands/merge.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
 import { UsageError } from '../pipeline/lib/cli.mjs';
+import { world as clickWorld } from './helpers/click-world.mjs';
 
 const homes = [];
 process.on('exit', () => { for (const h of homes) rmSync(h, { recursive: true, force: true }); });
@@ -434,11 +435,12 @@ test('merge-many: a PR whose own worktree has owner_go.click off, or is not in c
 // ---- triage round-request / ruling-request ---------------------------------------------------------------------------------------------------------
 
 // A repo at PR 12 whose review state is at the round cap (max_rounds 1, one reviewed round with open items) and holds two items to rule on.
-function triageWorld(yml = CHAT(), over = {}, { secondRound = false } = {}) {
+function triageWorld(yml = CHAT(), over = {}, { secondRound = false, titles = ['Missing check', 'Another\nmultiline   finding'] } = {}) {
   const s = scenario({ yml, report: null, state: null });
   let st = emptyState({ repo: 'acme/widgets', pr: PR, branch: 'agent/feature', risk: 'high', maxRounds: 1 });
   const item = (id, title) => ({ id, source: 'codex', bucket: 'BLOCKING', category: 'security', title, file: 'src/app.js', line: 1, detail: 'detail', codexReasoning: 'why', final: null, ...over });
-  st = addRound(st, { n: 1, fromHead: 'a', toHead: s.head, contentHashAtToHead: s.hash, items: [item('R1-B1', 'Missing check'), item('R1-S3', 'Another\nmultiline   finding')] });
+  const ids = titles.length === 2 ? ['R1-B1', 'R1-S3'] : titles.map((_, i) => `R1-B${i + 1}`);
+  st = addRound(st, { n: 1, fromHead: 'a', toHead: s.head, contentHashAtToHead: s.hash, items: titles.map((t, i) => item(ids[i], t)) });
   if (secondRound) st = addRound(st, { n: 2, fromHead: s.head, toHead: s.head, contentHashAtToHead: s.hash, items: [item('R2-B1', 'Second missing check')] }); // a second reviewed round: with trip_wire_extra_rounds 1 (max_rounds 1 + 1) the trip-wire fires
   saveState(s.repo.dir, st);
   s.fake.setScript([REPO, { match: '^pr view 12 --json headRefOid', stdoutJson: { headRefOid: s.head } }]); // (a recommended Reject / fix-separately ask records the PR head on GitHub)
@@ -1090,4 +1092,110 @@ test('whatWasDoneOf: heading look-alikes inside certain top-level fences no long
   // failure caught (R3-F1): an unclosed comment hides the rest of the body on GitHub, so its heading must not become the row
   assert.equal(whatWasDoneOf('<!--\n## In plain English\nHidden text.'), null);
   assert.equal(whatWasDoneOf('## In plain English\nReal.\n\n<!-- never closed'), null);
+});
+
+// ---- #1936: no question over 1900 characters (Claude Code shows 2000 at most, and newer builds reject more, so the owner got no button) ---------------------------------------------------------------
+
+// The owner answers the issued ask with `answer`; `reply` = the text above the dialog. -> what the recorder said.
+function clickOn(t, home, ask, { answer, reply = null }) {
+  const w = clickWorld(t, { answer, issuedAsk: { home, ...ask } });
+  if (reply !== null) w.reply(reply);
+  const { hookLayersSha256 } = readAsk(w.askId, { home }).ask;
+  return w.click({ hookCheck: () => ({ ok: true, hookLayersSha256 }) });
+}
+const longRow = `What was done: ${'guards can now see their own shift list. '.repeat(20)}`.slice(15, 615);
+const rulingsOf = (n) => ['Rulings 0123456789ab', ...Array.from({ length: n }, (_, i) => `R1-B${i + 1} · REJECT · BLOCKING · security · by arbiter · content 0123456789ab · "Unchecked input in the roster import" · why: the caller already checks it`)].join('\n');
+const HELD_HEAD = `Head ${'a'.repeat(12)} · items none · hold LE_1 · repo acme/widgets`;
+const HELD = { areas: 'Areas auth rls', hold: 'Hold LE_1 by octo-owner at 2026-11-05T09:00:00Z', line: HELD_HEAD, ready: readyLine([5], { lift: true }) };
+const askArgs = (home, extra = {}) => ({ root: tmpdir(), config: OK_CONFIG, pr: 5, slug: 'acme/widgets', ctx: { home, env: { AI_AGENT: 'claude-code_2-1-323_agent' }, managedPaths: [] }, ...extra });
+const heldStep = (rulings) => ({ kind: 'say-merge', ...HELD, rulings, closing: [rulings, HELD.areas, HELD.hold, HELD.line, HELD.ready].join('\n') });
+
+test('withAsk: 40 rulings, a long done row, areas, a hold and a long --why give a question under 1900 that keeps the Areas / Hold / Head / 🔀 lines, verifies and records the click', async (t) => {
+  // failure caught: the question over the dialog's limit (no button, or the Head and 🔀 lines cut off the screen), or a shortened one the installed verifier or the recorder refuses
+  const home = newHome();
+  const step = heldStep(rulingsOf(40));
+  const why = 'the fix is small and checked '.repeat(20).slice(0, 300);
+  const out = withAsk({ exitCode: 0, output: { ownerStep: step, blockers: [], whatWasDone: longRow } }, askArgs(home, { pick: { pick: 'not-yet', reason: why } })).output;
+  assert.ok(out.ask, out.askSkipped);
+  assert.equal(out.askShortened, true);
+  const { question } = out.ask.questions[0];
+  assert.ok(question.length <= 1900, `${question.length}`);
+  assert.ok(question.endsWith(`\n${HELD.areas}\n${HELD.hold}\n${HELD.line}\n${HELD.ready}`), question);
+  assert.ok(question.includes(`\n\nWhat was done: ${longRow}\nClaude recommends not yet because ${why}.\nRulings 0123456789ab · 40 rulings, listed in full in the reply above · list `), question);
+  assert.equal(out.ownerStep.closing, step.closing, 'what the reply prints is unchanged');
+  assert.equal(readAsk(out.ask.askId, { home }).ok, true);
+  const r = await clickOn(t, home, out.ask, { answer: 'Merge', reply: step.closing });
+  assert.equal(r.recorded?.via, 'ask', JSON.stringify(r));
+});
+
+test('withAsk: a question only slightly too long keeps the whole Rulings block and cuts just the done row; one that fits is not marked shortened', () => {
+  // failure caught: the rows (what the owner is judging) replaced by one line when cutting the summary was enough
+  const step = heldStep(rulingsOf(8));
+  const run = (whatWasDone) => withAsk({ exitCode: 0, output: { ownerStep: step, blockers: [], whatWasDone } }, askArgs(newHome())).output;
+  assert.ok(step.closing.length < 1650 && step.closing.length + longRow.length > 1900, `the fixture is slightly too long: ${step.closing.length}`);
+  const out = run(longRow);
+  const { question } = out.ask.questions[0];
+  assert.ok(question.length <= 1900 && question.length > 1850, `${question.length}`);
+  assert.ok(question.endsWith(`...\n${step.closing}`), question);
+  assert.equal(out.askShortened, true);
+  const short = run('Guards see their shifts.');
+  assert.equal('askShortened' in short, false);
+  assert.ok(short.ask.questions[0].question.endsWith(`What was done: Guards see their shifts.\n${step.closing}`));
+});
+
+test('merge-many: four PRs with long done rows fit under 1900 and the question still binds all four; rows that cannot be kept are dropped', async () => {
+  // failure caught: a several-PR question over the limit (no button for any of them), or a cut that breaks the block the hook reads
+  const prs = [12, 13, 14, 15];
+  const steps = (over) => Object.fromEntries(prs.map((pr) => [pr, manyStep(pr, { whatWasDone: longRow, ...over })]));
+  const { r, home } = await many(prs, steps());
+  assert.ok(r.output.ask, r.output.askSkipped);
+  assert.equal(r.output.askShortened, true);
+  const q = r.output.ask.questions[0].question;
+  assert.ok(q.length <= 1900 && q.length > 1800, `${q.length}`);
+  assert.deepEqual(presentedRequests(q).requests.map((x) => x.pr), prs);
+  assert.deepEqual(q.split('\n').filter((l) => /^#\d+ What was done: .+\.\.\.$/.test(l)).length, 4, q);
+  assert.equal(readAsk(r.output.ask.askId, { home }).ok, true);
+  const areas = `Areas ${Array.from({ length: 9 }, (_, i) => `protected-area-number-${i}-of-the-pipeline`).join(' ')}`;
+  const full = await many(prs, steps({ areas }));
+  const bare = full.r.output.ask.questions[0].question;
+  assert.ok(bare.length <= 1900 && !bare.includes('What was done'), `${bare.length}`);
+  assert.deepEqual(presentedRequests(bare).requests.map((x) => x.pr), prs);
+});
+
+const rulingAskFor = async (titles, ...more) => {
+  const s = triageWorld(CHAT(), { final: LOW_CONFIDENCE }, { titles });
+  const home = newHome();
+  const ids = titles.map((_, i) => `R1-B${i + 1}`);
+  const r = await triage(s, home, 'ruling-request', '--pr', String(PR), '--ids', ids.join(','), '--ask', ...more);
+  assert.ok(r.output.ask, r.output.askSkipped ?? JSON.stringify(r.output));
+  return { r, home, ids, q: r.output.ask.questions[0].question };
+};
+const titlesOf = (n) => Array.from({ length: n }, (_, i) => `Finding ${i + 1}: the roster import accepts a file without checking who sent it`);
+
+test('triage ruling-request --ask: items too long for one question keep their ids with cut titles, then give way to one row; the last line and the recommendation stay whole, itemRows holds every row and the click records', async (t) => {
+  // failure caught: a batch ruling with no button, or a shortened question whose last line, recommendation or click binding was lost, or whose items the reply can no longer print
+  const cut = await rulingAskFor(titlesOf(16));
+  assert.ok(cut.q.length <= 1900, `${cut.q.length}`);
+  assert.equal(cut.r.output.askShortened, true);
+  assert.equal(cut.r.output.itemRows.length, 16);
+  assert.match(cut.r.output.itemRows[0], /sent it · src\/app\.js:1 · waits: low-confidence$/);
+  assert.match(cut.q, /\nR1-B16 · BLOCKING · security · Finding 16: [^\n]*\.\.\. · waits: low-confidence\n/);
+  const all = await rulingAskFor(titlesOf(40), '--recommend', 'reject', '--why', 'not-a-bug');
+  assert.ok(all.q.length <= 1900, `${all.q.length}`);
+  assert.equal(all.r.output.itemRows.length, 40);
+  assert.match(all.q, /\n\n40 items to rule on, each listed in the reply above\.\nClaude recommends Reject all \(when asked\): [^\n]+\n⚖️ Owner ruling needed #12: [^\n]+$/);
+  assert.ok(all.q.endsWith(`\n${all.r.output.line}`));
+  const rec = await clickOn(t, all.home, all.r.output.ask, { answer: 'Reject all (Recommended)' });
+  assert.equal(rec.recorded?.kind, 'ruling', JSON.stringify(rec));
+  assert.deepEqual(rec.recorded.ids, all.ids);
+  const few = await rulingAskFor(titlesOf(3));
+  assert.equal('itemRows' in few.r.output, false);
+});
+
+test('triage round-request --ask: the longest --why still fits the question', async () => {
+  // failure caught: the round dialog refused as too long, so an extra round could only be typed
+  const home = newHome();
+  const r = await triage(triageWorld(), home, 'round-request', '--pr', String(PR), '--ask', '--recommend', 'park', '--why', 'w'.repeat(300));
+  assert.ok(r.output.ask, r.output.askSkipped);
+  assert.ok(r.output.ask.questions[0].question.length <= 1900);
 });

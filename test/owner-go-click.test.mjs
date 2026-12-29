@@ -14,7 +14,7 @@ import {
   OWNER_GO_REL, approvalGap, approvedPr, claimGrantMarkers, grantIdOf, ownerGoDir, ownerGrantedRounds, ownerRuled, presentedRequests, readApprovals, verifyOwnerGrant,
 } from '../pipeline/hooks/lib/owner-go.mjs';
 import {
-  ASKS_REL, CLICK_BUILDS, HUMAN_DECISION, MIN_ANSWER_MS, asksDir, canonicalDialog, clickEvidence, clickProvenance, dialogSha256, issueAsk, mergeAsk, mergeManyAsk, readAsk, recordClick, roundAsk, rulingAsk, rulingPickRow, rulingWhyRow, RULING_WARNINGS, RULING_WHY,
+  ASKS_REL, CLICK_BUILDS, HUMAN_DECISION, MIN_ANSWER_MS, asksDir, canonicalDialog, clickEvidence, clickProvenance, dialogSha256, issueAsk, mergeAsk, mergeManyAsk, questionLength, readAsk, recordClick, roundAsk, rulingAsk, rulingPickRow, rulingWhyRow, RULING_WARNINGS, RULING_WHY,
 } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { mergeRequest, roundRequest, rulingRequest, rulingRequestWithRow } from './helpers/owner-go.mjs';
 import { HEAD, ITEMS, OK, OLDEST, REPO, forgeAsk, hookToolInput, loadFixture, mergeParts, noSleep, world } from './helpers/click-world.mjs';
@@ -606,6 +606,22 @@ test('canonicalDialog: fixed key order, multiSelect defaults to false, no previe
   assert.equal(canonicalDialog({ ...c, options: [] }), null);
   assert.equal(dialogSha256({ ...c, options: [{ ...c.options[0], preview: 'x' }] }), null);
   assert.equal(dialogSha256({ ...c, multiSelect: false }), dialogSha256({ question: 'q', header: 'h', options: c.options }));
+});
+
+test('issueAsk refuses a question (title and ask id included), a label or a description over 1900 characters', () => {
+  // failure caught (#1936): an ask Claude Code cuts off or rejects, so the owner gets no button and no word why
+  const home = mkdtempSync(join(tmpdir(), 'owner-go-click-'));
+  const withRow = (n) => mergeAsk({ repo: REPO, pr: 58, closing: mergeRequest(58, HEAD, ITEMS, REPO), variant: 'merge-v2-claude-merge', row: `Claude recommends merge because ${'x'.repeat(n)}.` });
+  const spare = 1900 - questionLength(withRow(0));
+  const fits = issueAsk({ ...withRow(spare), home });
+  assert.equal(fits.questions?.[0].question.length, 1900, JSON.stringify(fits.error));
+  assert.match(issueAsk({ ...withRow(spare + 1), home }).error, /^question-too-long: 1901 characters/);
+  const parts = mergeParts();
+  for (const over of [{ description: 'x'.repeat(1901) }, { label: 'x'.repeat(1901) }]) {
+    const options = [parts.options[0], { ...parts.options[1], ...over }];
+    const actions = { [options[0].label]: null, [options[1].label]: 'merge' };
+    assert.match(issueAsk({ ...parts, options, actions, home }).error, /^question-too-long/);
+  }
 });
 
 test('issueAsk: question = title (askId) + blank line + block; an unbindable closing is never issued; the file is private and exact-create', (t) => {
