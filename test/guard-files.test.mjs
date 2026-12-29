@@ -2861,6 +2861,7 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
       'rsync -a --exclude *.tmp --exclude --exclude -n /tmp/x/ ~/', 'rsync -a --exclude * -v -n /tmp/x/ ~/', 'rsync -a --exclude *.a --exclude *.b -v -n /tmp/x/ ~/', // (#1794)
       'rsync -a **/-e -n /tmp/x/ ~/', 'rsync -a **/* -n /tmp/x/ ~/', 'rsync -a --exclude **/* -v -n /tmp/x/ ~/', 'rsync -a --exclude **/-e -v -n /tmp/x/ ~/', // (`**` can match no folder: the word may become `-e`)
       'rsync -a --delay-updates /tmp/backup/subdir/.. ~/', 'rsync -a /tmp/backup/subdir/.. ~/', // (a `..` source is the parent folder's contents)
+      'rsync -a --delete -n --no-n /tmp/x/ ~/', 'rsync -a --delete --dry-run --no-dry-run /tmp/x/ ~/', // (#1926: a cancelled preview is a real run)
     ]) assert.equal(home(cmd, cwd), 'deny', `${cmd} (${cwd})`);
     for (const cmd of [
       ...['\'*.tmp\'', '"*.tmp"', '\\*.tmp', '"$D/*.tmp"'].map(run), 'rsync -a --exclude=\'*.tmp\' -n /tmp/x/ ~/', 'rsync -a --exclude=*.tmp -n /tmp/x/ ~/', 'rsync -a -n --exclude *.tmp /tmp/x/ ~/',
@@ -2868,6 +2869,7 @@ test('#1755 a quoted list expansion or a -n that is only sometimes set makes no 
       'rsync -a /tmp/{a..c}/ -n ~/', 'rsync -a *.txt -n ~/', 'S=/tmp/x; rsync -a --exclude \'*.{a,b}\' -n "${S}/" ~/', 'rsync -a -n -{e..e} /tmp/x/ ~/', // (#1800: no option that takes the -n)
       'rsync -a --delete ~/notes/*.md -n ~/', 'rsync -a ~/x/{1..3} -n ~/', 'rsync -a --exclude={1..3} -n /tmp/x/ ~/',
       'rsync -a --exclude-from /tmp/filters/*.lst -v -n /tmp/src/ ~/', 'rsync -a --exclude *.tmp -v -n /tmp/x/ ~/', 'rsync -a --delete --exclude *.tmp -v -n /tmp/x ~/', // (#1794)
+      'rsync -an --delete /tmp/x/ ~/', 'rsync -a --delete --no-n -n /tmp/x/ ~/', // (#1926: the last of -n and --no-n wins)
     ]) assert.equal(home(cmd, cwd), 'allow', `${cmd} (${cwd})`);
   }
 });
@@ -3594,6 +3596,8 @@ test('#1887 a backup that rsync writes is judged as a written file', () => {
     'rsync -b --suffix=.json /tmp/x /home/u/.claude/settings', 'rsync -b --suffix=.json /tmp/x .review/state',
     'env -C "$X" rsync -b --suffix=.json /tmp/x settings',
     'rsync -abn --no-n --suffix=.sh /tmp/x .setup/memory-sync', // the preview is switched off again
+    'rsync -abn --no-n --backup-dir=/home/u /tmp/stage/ /tmp/out/', 'env -C "$X" rsync -abn --no-n --suffix=.json /tmp/x settings',
+    'rsync $O --suffix=.sh /tmp/x .setup/memory-sync', 'rsync $(echo -b) --suffix=.sh /tmp/x .setup/memory-sync', // the word may bring the -b itself
     // (the other form of the issue, `cp -SS --target-dir`, is refused since #1838)
     'cp -SS --target-dir=.setup /tmp/memory-sync.sh', 'mv -SS --target-dir=.setup /tmp/memory-sync.sh', 'ln -SS --target-dir=.setup /tmp/memory-sync.sh', 'install -SS --target-dir=.setup /tmp/memory-sync.sh',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
@@ -3605,7 +3609,10 @@ test('#1887 a backup that rsync writes is judged as a written file', () => {
     'SIMPLE_BACKUP_SUFFIX=.sh rsync -b /tmp/x .setup/memory-sync', // rsync does not read it
     // a preview renames nothing
     'rsync -abn --suffix=.sh /tmp/x .setup/memory-sync', 'rsync -ab --list-only --suffix=.sh /tmp/x .setup/memory-sync', `rsync -a --dry-run --backup-dir=${D} /tmp/stage/ /tmp/out/`,
+    'A=/tmp/old; rsync -ab --backup-dir="$A" src/ /tmp/out/', 'rsync -a $O src/ /tmp/out/', 'rsync --suffix=.sh --exclude="$P" /tmp/x .setup/memory-sync',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+  // a variable holding a relative backup folder is below the destination too, not only below the working folder
+  assert.equal(bash(`A=.setup; rsync -b --backup-dir="$A" /tmp/new/report ${M}/memory-sync.sh`, { ...fake, cwd: '/repo' }), 'deny');
 });
 
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only

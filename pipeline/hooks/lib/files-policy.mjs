@@ -4620,7 +4620,9 @@ function rsyncBackupNames({ pos, expanded, maybe, relative }, { dir, suffix = di
     let olds;
     if (dir === undefined) olds = [...(folder ? [] : [d]), ...below.map((b) => `${d}/${b}`)];
     else {
-      const bases = /^(?:[/~$`]|[A-Za-z]:)/.test(dir) ? [dir] : unique([d, ...(folder ? [] : [posix.dirname(d)])]).map((b) => `${b}/${dir}`);
+      const fixed = /^(?:[/~]|[A-Za-z]:)/.test(dir);
+      // (a `$` or backtick start may hold an absolute folder or a relative one: both readings)
+      const bases = [...(fixed || /^[$`]/.test(dir) ? [dir] : []), ...(fixed ? [] : unique([d, ...(folder ? [] : [posix.dirname(d)])]).map((b) => `${b}/${dir}`))];
       dirs.push(...bases);
       olds = bases.flatMap((base) => [...(folder ? [] : [posix.basename(d)]), ...below].map((n) => `${trimSlashes(base)}/${n}`));
     }
@@ -4683,7 +4685,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   const written = []; // (#1871: the files that options write, see RSYNC_FILE_LONG)
   const backup = { asked: false, dir: undefined, suffix: undefined, anySuffix: false }; // (#1887)
   let listedAt = Infinity; // (#1887: a listing renames nothing either)
-  let dryOff = false; // (#1887: `--no-n` / `--no-dry-run` may switch the dry run off again)
+  let dryOff = false; // (#1887, #1926: `--no-n` / `--no-dry-run` switches the dry run off again, until a later -n)
   let shifted = false; // (an unknown or ambiguous long option may take a value, which shifts every later option and value: no later word is surely one)
   let filesFrom = false;
   let relative = false; // (#464: the last of -R / --relative and --no-relative / --no-R wins; one that holds a substitution is only known at run time, so it sets and never clears)
@@ -4703,6 +4705,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   const noteShift = ([w, e, n]) => {
     if ((!SURE_START.test(words[n + 1]) && unquotedBrace(words[n + 1], BRACE_GROUP)) || (e[0] !== '-' && globWord(w) && GLOB_IN_WORD.test(e) && !harmlessGlob(e))) loose = Math.min(loose, n);
   };
+  const attached = (w) => rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value';
   for (let i = 0; i < items.length; i++) {
     const [w, e] = items[i];
     const unsure = after; // (this word follows an unknown or ambiguous long option: it is never read as a dry-run flag, and it may be an operand)
@@ -4722,11 +4725,14 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
     };
     if (unsure) noteGlobValue();
     const option = !rest && e.length > 1 && e[0] === '-';
-    if (!rest && /^[-$`]/.test(e) && !e.includes('/') && RUN_TIME.test(e)) backup.anySuffix = true; // (#1887: it may be a --suffix, as cp's reading takes such a word; one with a `/` is none rsync accepts)
+    const mayBeOption = !rest && /^[-$`]/.test(e) && RUN_TIME.test(e);
+    if (mayBeOption && !e.includes('/')) backup.anySuffix = true; // (#1887: it may be a --suffix, as cp's reading takes such a word; one with a `/` is none rsync accepts)
+    // (it may be the -b too; a `/` inside a substitution makes it no path, and a quoted `--exclude="$P"` or `-e"$SSH"` is one value)
+    if (mayBeOption && !e.replace(/\$\([^()]*\)|`[^`]*`/g, '').includes('/') && !(oneWord(w) && (attached(w) || /^-[^-$`efBTM@]*[efBTM@]/.test(w)))) backup.mayAsk = true;
     // (an option whose NAME is an unquoted glob can become another one, which takes the next word: neither it nor a later word is surely the dry-run flag)
     if (option) noteGlobValue(e.split('=', 1)[0]);
     if (!rest) noteShift(items[i]);
-    const preview = () => { dry = true; dryAt = Math.min(dryAt, items[i][2]); };
+    const preview = () => { dry = true; dryOff = false; dryAt = Math.min(dryAt, items[i][2]); };
     const sure = !unsure && items[i][2] < loose; // (only then can this word be the dry-run flag)
     after = false;
     if (!rest && e === '--') { rest = true; continue; }
@@ -4742,7 +4748,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
         else if (name === 'backup-dir' && value) { backup.asked = true; backup.dir = value; } // (--backup-dir asks for the backup itself)
         else if (name === 'suffix') backup.suffix = value;
         else if (name === 'list-only' && !sub && sure) listedAt = Math.min(listedAt, items[i][2]);
-        if (o === 'no-n' || (o.length >= 4 && 'no-dry-run'.startsWith(o))) dryOff = true;
+        if (o === 'no-n' || (o.length >= 4 && 'no-dry-run'.startsWith(o))) { dry = false; dryAt = Infinity; dryOff = true; }
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
         if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) takeNext(); } // (its value is the next word)
         else if (o === 'dry-run' && eq < 0 && !sub && sure) preview();
@@ -4771,7 +4777,6 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
     expanded.push(e || '.');
   }
   // own: the words that may be an option of rsync: all but a quoted word that is an option's value, on its own (`--exclude "$P"`) or attached (`--exclude="$P"`): one argument whatever it holds
-  const attached = (w) => rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value';
   // (#1757: a dropped word leaves a placeholder, so a `--` after it is not read as the value of the option before it)
   const own = words.slice(1).map((w, n) => (oneWord(w) && (values.has(n) || rsyncLongKind(/^--([a-z0-9-]+)=/.exec(w)?.[1] ?? 'no') === 'value') ? 'x' : w));
   // #1755: a preview is sure on its own when its flag is a literal word and every word before it is literal or a one-word quoted value of an option (else only rsyncDryRun can tell)
@@ -4779,7 +4784,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   const readTo = unread < 0 ? Infinity : unread;
   const surely = dryAt < readTo;
   const preview = !dryOff && Math.min(dryAt, listedAt) < readTo;
-  const backups = backup.asked && !preview ? rsyncBackupNames({ pos, expanded, maybe, relative }, backup) : { names: [], dirs: [] };
+  const backups = (backup.asked || (backup.mayAsk && backup.suffix !== undefined)) && !preview ? rsyncBackupNames({ pos, expanded, maybe, relative }, backup) : { names: [], dirs: [] };
   // #1744: an empty word that is surely an option's value. An allow-list: every word before it is plain, or surely one literal or quoted word, so no shell can change which option takes it.
   // (#1799: an unquoted brace may still be expanded (`-{e}`), and xargs / parallel can fill a word with anything, `-e` included)
   const emptyValues = new Set();
