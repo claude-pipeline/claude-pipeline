@@ -409,6 +409,8 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     'git grep -n "^TODO$" -- install.mjs', "gh search code install.mjs --json path,repository --jq '.[] | {path, repository}'",
     // #1971: the script given by -e
     "sed -n -e '1,40p' install.mjs", "sed -ne '1,40p' install.mjs", "sed -n -e 1p -e '5,9p' install.mjs",
+    // #1972: a variable name searched for sets nothing
+    'gh search code GH_TOKEN --filename install.mjs',
     // a redirect that does not write into the installer, on a line of names that were allowed before
     'cat install.mjs > /tmp/copy.txt', 'grep x install.mjs > out.txt', 'grep x install.mjs 2>/dev/null', 'git diff install.mjs > p.diff',
     'cat install.mjs > /tmp/install.mjs', 'git show main:install.mjs > /tmp/install.mjs', // (the same file name outside a checkout)
@@ -437,6 +439,8 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     'git grep -n "$X" -- install.mjs', 'git grep -n {a,b} -- install.mjs',
     // #1971: every -e expression only prints, and no operand comes before the first one (BSD sed would run it as the script)
     "sed -n -e 'w out' install.mjs", "sed -n -e 1p -e 'w out' install.mjs", 'sed -i -n -e 1p install.mjs', "sed 'w out' -n -e p install.mjs", 'sed -e 1p install.mjs',
+    // #1972: gh's variables and configuration set on the line
+    'GH_PAGER=x gh search code GH_TOKEN --filename install.mjs', 'export GH_PAGER=x; gh search code a --filename install.mjs', 'gh config set pager x; gh search code a --filename install.mjs',
   ]) assert.equal(bash(cmd, inCheckout), 'deny', cmd);
   // an outside path that reaches the checkout's installer through a link, whatever the link is called: the shell follows it and empties the source
   const links = new Map([
