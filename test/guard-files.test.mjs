@@ -2458,12 +2458,13 @@ test('#1669 / #1672 a quoted prose word next to a harmless stage or an escaped q
     // (#1704: a stage that cannot run text: true / false / :, a plain `sed -n` print, an awk program that runs and opens nothing)
     `rg 'let x' ${P} || true`, `rg 'let x' ${P} || false`, `rg 'let x' ${P}; :`, `rg -n 'let x' ${P} | sed -n '1,40p'`, `rg -n 'let x' ${P} | gsed -n '3,$p'`, `rg -n 'let x' ${P} | awk '{print}'`,
     `rg -n 'let x' ${P} | awk -F: '{print $1}'`, `rg -n 'let x' ${P} | /usr/bin/awk -F : '{print $1}'`,
+    `rg 'let x' ${P} || true x`, // (#359 PR B: the quoted search word is data, and `true` runs nothing)
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `eval 'let' x=1; cat ${P}`, `rg -w 'let' ${P}; eval 'let' x=1`, `rg -w 'let' ${P} | bash -c 'l''et x=1'`, `rg 'let' ${P} && sh -c "integer n=y"`, `rg -w 'let' ${P}; eval 'typeset' -i n=y`,
     // (#1704: any other sed / awk form, and a no-evaluator list with one evaluator in it)
     `rg 'let x' ${P} | sed e`, `rg 'let x' ${P} | sed -n '1e'`, `rg 'let x' ${P} | sed 's/x/y/e'`, `rg 'let x' ${P} | sed -n p -e e`, `rg 'let x' ${P} | awk '{system($0)}'`,
-    `rg 'let x' ${P} | awk '{print | "sh"}'`, `rg 'let x' ${P} | awk -f run.awk`, `rg 'let x' ${P} | awk -F: -f run.awk`, `rg 'let x' ${P} | awk '{getline x; print x}'`, `rg 'let x' ${P} | awk '{print}' run.awk`, `rg 'let x' ${P} || true x`,
+    `rg 'let x' ${P} | awk '{print | "sh"}'`, `rg 'let x' ${P} | awk -f run.awk`, `rg 'let x' ${P} | awk -F: -f run.awk`, `rg 'let x' ${P} | awk '{getline x; print x}'`, `rg 'let x' ${P} | awk '{print}' run.awk`,
     `eval 'let x=1'; rg y ${P} | awk '{print}'`,
     // (a let hidden in a substitution inside a searcher's argument is still looked at)
     `rg "$(eval 'let' x=1)" ${P}`,
@@ -2510,16 +2511,242 @@ test('#1642 #1649 a quoted let word in a search under $HOME/ is prose; another e
   }
 });
 
+// cp #359 PR B: the lines below name a protected file (READ_359) and hold `((`, `let` or `-lt` in text. A heredoc is written by `heredoc359`.
+const READ_359 = 'cat ~/.codex/sessions/2026/11/20/a.jsonl; ';
+const CLI_359 = 'node ~/.claude/pipeline/bin/pipeline.mjs';
+// `tail`: what follows the delimiter on the first line (a pipe, a redirect)
+const heredoc359 = (head, body, q = "'E'", tail = '') => `${head} <<${q}${tail}\n${body}\nE`;
+const message359 = (body = 'let reviewers retry') => `"$(cat <<'E'\n${body}\nE\n)"`;
+const arithRefused = (command) => {
+  const r = evaluateBashForFiles(command, { ...LINUX, cwd: '/repo' });
+  return r.decision === 'deny' && /arithmetic context/.test(r.reason);
+};
+
+// Failure caught = such a line refused as "holds an arithmetic context" although the word is JavaScript / Python in a quoted heredoc or an inline program, a pipeline message or a search pattern.
+test('#359 PR B arithmetic-looking words in quoted data are not shell arithmetic', () => {
+  const R = READ_359;
+  const refused = [
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\nnode /tmp/f.mjs`,
+    `${R}${heredoc359('python3 -', 'print((1))')}`,
+    `${R}${heredoc359('node -', 'let a = ((1))')}`,
+    `echo $?; ${R}node -e 'console.log((a||b).c)'`,
+    `${R}python3 -c "print((1))"`,
+    `${R}${CLI_359} agent-log publish --line 'kept the -lt case'`,
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\n${CLI_359} job start t -- npx vitest run x`,
+    `${R}rg -n '((x))' notes.md`,
+    `${R}gh pr view 1 --json body -q '.body | ((length))'`,
+    `${R}${heredoc359('cat > /tmp/a.md', 'if x -eq 1 then let')}\ngit add /tmp/a.md`,
+    // the plain forms of the judged commands: a path assignment, a loop, a single `uniq` operand, a type check, a program's own log file
+    `W=/tmp/x; ${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}`,
+    `${R}${heredoc359('cat > /tmp/a.md', 'let x')}\nfor f in a b; do git add /tmp/a.md; done`,
+    `${R}${heredoc359('cat > /tmp/a.md', 'let x')}\nuniq /tmp/a.md`,
+    `${R}${heredoc359('cat > /tmp/f.ts', 'let a = ((1))')}\nnpx tsc --noEmit -p tsconfig.json`,
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\nnode /tmp/f.mjs > /tmp/out.log`,
+    // listed imports, a written test file's own imports, and output that only a lister reads
+    `${R}${heredoc359('python3 -', 'import json, re as r\nfrom pathlib import Path\nprint((1))')}`,
+    `${R}node -e 'const fs = require("node:fs"); require("./a.json"); let a = ((1))'`,
+    `${R}${heredoc359('cat > /tmp/f.test.ts', 'import { test } from "vitest";\nimport { a } from "../a";\nlet b = ((1))')}\nnpx vitest run /tmp/f.test.ts`,
+    `${R}rg -n '((x))' notes.md | head -5`,
+    // a system bin spelling of a read-only command stays trusted
+    `${R}/usr/bin/git log -1; ${heredoc359('cat > /tmp/a.md', 'let x')}`,
+    // a heredoc written to a file stays hidden with a plain commit on the same line (the commit's own words are never hidden)
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))')}\nnode /tmp/f.mjs; git commit -q -m "plain words"`,
+    `${R}${heredoc359('cat > /tmp/a.md', 'let x')}\ngit add /tmp/a.md && git commit -q -m "plain words"`,
+    // the plain commit (listed flags and quoted messages, nothing else: its words are data, not editor options) and the one hidden heredoc of a substitution, an assignment's whole value
+    'cat ~/.claude/settings.json; git commit -q -m "fix: let the reader retry"',
+    "cat ~/.claude/settings.json; rg -n '((x))' notes.md; git commit -m 'Update docs' -m '- describe retries'",
+    `cat ~/.claude/settings.json; ${heredoc359('body="$(cat', 'let reviewers retry')}\n)"`,
+    // (blanks between `<<` and the quoted delimiter, and a `-C` folder that is one whole quoted literal: the same data)
+    `cat ~/.claude/settings.json; ${heredoc359('body="$(cat', 'let reviewers retry', " 'E'")}\n)"`,
+    `cat ~/.claude/settings.json; git -C '/tmp/my repo' commit -m 'let reviewers retry'`, `cat ~/.claude/settings.json; git -C "/tmp/my repo" commit -m 'let reviewers retry'`,
+    ...[`git commit -q -m "fix: let the reader retry"`, `git commit -qm 'let it be'`, `git commit -m 'why?' -m '- let it retry'`, `git commit -q -m '- let reviewers know'`,
+      `git commit -m '- let reviewers retry?'`, `[ -f README.md ] && git commit -m 'keep $HOME ((as is))'`, `[ -f README.md ] && git commit -m 'Document $HOME in config((value))'`,
+      `git commit --amend --no-edit -m 'let it be'`, `git -C ~/x commit -m 'let it be'`, `git commit -anm 'let it be' --message "let -e" --allow-empty --signoff`,
+      `if true; then git commit -q -m 'let it be'; fi`, `x=${message359()}`].map((line) => `${R}${line}`),
+  ].filter((cmd) => bash(cmd) !== 'allow');
+  assert.deepEqual(refused, []);
+});
+
+// Failure caught = hiding the words lets text reach a shell (run later, piped, evaluated, written where a shell or npm runs it), or hides them where the proof that they are data does not hold.
+test('#359 PR B the same words keep the arithmetic refusal wherever a shell can read them or the proof is in doubt', () => {
+  const R = READ_359;
+  const data = (file = '/tmp/f.txt', body = '(( x ))') => `${R}${heredoc359(`cat > ${file}`, body)}`;
+  const allowed = [
+    // run later on the same line
+    `${data()}\nsource /tmp/f.txt`, `${data()}\n. /tmp/f.txt`, `${data()}\nbash /tmp/f.txt`, `${data()}\nzsh /tmp/f.txt`,
+    `${R}${heredoc359('tee /tmp/f.txt', '(( x ))')}\n. /tmp/f.txt`, `${R}echo '(( x ))' > /tmp/f.txt; . /tmp/f.txt`,
+    `echo 'a[$(cp /tmp/p ~/.claude/settings.json)]' > /tmp/v; x=$(cat /tmp/v); ${heredoc359('cat > /tmp/f', '(( x ))')}\nsource /tmp/f`,
+    // handed to a shell
+    `${R}${heredoc359('bash', '(( x ))')}`,
+    // text that expands
+    `${R}${heredoc359('cat > /tmp/f.txt', '$((x))', 'E')}`, `${R}git commit -q -m "let $((1+1))"`, `${R}git commit -q -m "x $((_))"`,
+    // written where a shell or npm runs it
+    data('/tmp/f'), data('/tmp/f.sh'), `${data('/tmp/d/package.json', '{"t":"let x"}')}\nnpm test`, `${R}echo '(( x ))' > /tmp/f.sh`, `${R}echo '(( x ))' | uniq > /tmp/f.sh`,
+    `${data()}\ngit mv /tmp/f.txt /tmp/f.sh`,
+    // a shadowed consumer
+    `cat(){ sh; }; ${R}${heredoc359('cat', '(( x ))')}`, `alias cat=sh; ${R}${heredoc359('cat', '(( x ))')}`, `PATH=/tmp:$PATH; ${R}${heredoc359('cat', '(( x ))')}`,
+    // the pipeline CLI running a command
+    `${R}${CLI_359} job start x -- bash -c '(( x ))'`, `${data()}\n${CLI_359} job start x -- bash -c 'true'`, `${data()}\n${CLI_359} job start x -- sh /tmp/f.txt`,
+    `${data()}\n${CLI_359} job start x -- env sh /tmp/f.txt`, `${data()}\nnode /tmp/x/pipeline.mjs job start x -- sh /tmp/f.txt`, `${R}${CLI_359} job start x -- echo '(( x ))'`,
+    // a program that can start a shell
+    `${R}${heredoc359('python3 -', 'import os\nos.system("let x")')}`, `${R}node -e 'require("child_process").execSync("test 1 -lt 2")'`, `${R}python3 -c 'import os; os.system("((x))")'`, `${R}echo 'require("child_process").execSync("let x")' | node`,
+    `${data('/tmp/f.txt', 'let x')}\nnode -e 'require("child_process").execSync(require("fs").readFileSync("/tmp/f.txt"))'`, data('/tmp/f.mjs', 'require("child_process").execSync("let x")'),
+    // zsh code inside a word of a listed command: a glob qualifier, an evaluating or globbing expansion, a short `for`
+    `${data()}\nls /tmp/f.txt(+run)`, `${data()}\nx='$(. /tmp/f.txt)'; echo \${(e)x}`, `${data()}\nx='$(. /tmp/f.txt)'; echo "\${(e)x}"`, `${data()}\necho $~v`,
+    // words the shell itself reads, and a lone _ even in data
+    `${R}printf %d "_"`, `${R}printf %d 1 -lt`, `${R}[ 1 -lt 2 ]`, data('/tmp/f.txt', 'let a = _'),
+    // no proof: an env prefix, a glob qualifier, a trap, find -exec, a run-time command word, PowerShell, a bare redirect, a tool variable
+    `x='let y' cat ~/.codex/sessions/2026/11/20/a.jsonl`, `${R}ls 'a' *(e:'(( x ))':)`, `${R}ls *(e:'(( x ))':)`, `${R}trap 'let x=1' EXIT`, `${R}find /tmp -name a -exec sh -c 'let x' \\;`,
+    `${R}pwsh -c 'gc a'; echo '(( x ))' | cat`, `${R}< /tmp/f.txt; python3 -c "print((1))"`, `${R}NODE_OPTIONS=--require=/tmp/x python3 -c "print((1))"`,
+    // an environment that names a program: a prefix on any command with words, or a name set for a later command
+    `${data('/tmp/f.md')}\nEDITOR='sh /tmp/f.md' git commit`, `${data('/tmp/f.md')}\nVISUAL='sh /tmp/f.md' git commit`, `${data('/tmp/f.md')}\nEDITOR=vi git commit`, `${data('/tmp/f.md')}\nBASH_ENV=/tmp/f.md npm test`,
+    `${data('/tmp/f.md')}\nPYTHONSTARTUP=/tmp/f.md python3 -c 'print(1)'`, `${data('/tmp/f.md')}\nEDITOR='sh /tmp/f.md'; git commit`, `${data('/tmp/f.md')}\nBASH_ENV=/tmp/f.md; npm test`, `${data('/tmp/f.md')}\npath=/tmp; git commit -m x`,
+    `${data('/tmp/f.md')}\nfor EDITOR in 'sh /tmp/f.md'; do git commit; done`, `${data('/tmp/f.md')}\nprintf -v EDITOR 'sh /tmp/f.md'; git commit`,
+    `${data('/tmp/f.md')}\ngit -c core.editor='sh /tmp/f.md' commit`, `${data('/tmp/f.md')}\n${CLI_359.slice(5)} job start x -- sh /tmp/f.md`,
+    // a program that reaches a spawn API through a computed name
+    `${data('/tmp/f.md')}\nnode -e 'require("child_"+"process")["ex"+"ecSync"]("sh /tmp/f.md")'`, `${data()}\npython3 -c 'import os; getattr(os,"sys"+"tem")("sh /tmp/f.txt")'`,
+    ...['__import__("o"+"s")', 'import importlib', 'eval("1")', 'exec("1")', 'new Function("return 1")()', 'Function("return 1")()', 'require(name)', 'require("a" + b)', 'await import(name)', 'process.binding("x")', 'process["x"]', 'globalThis["x"]']
+      .map((code) => `${R}${heredoc359('cat > /tmp/f.mjs', `let a = ((1))\n${code}`)}\nnode /tmp/f.mjs`),
+    // a program runs on the line: a body written to anything but a program source is not hidden
+    `${data('/tmp/f.md')}\nnode /tmp/x.mjs`, `${data('/tmp/f.sql')}\nnpm test`, `${data('/tmp/f.json')}\nnpx vitest run x`, `${R}cat <<'E' | tr a b > /tmp/f.md\n(( x ))\nE\nnode /tmp/x.mjs`,
+    // a listed command that writes a file it is given, or opens an editor
+    `${data('/tmp/f.txt')}\nuniq /tmp/f.txt /tmp/f.sh`, `${data()}\nuniq - /tmp/f.sh`, `${data()}\nuniq -- /tmp/f.txt /tmp/f.sh`,
+    `${data('/tmp/f.ts')}\nnpx tsc --outFile /tmp/f.sh /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx tsc /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx tsc --noEmit false /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx tsc --noEmit @/tmp/o.txt`,
+    `${data('/tmp/f.ts')}\nnpx eslint -f json -o /tmp/f.sh /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx eslint --output-file=/tmp/f.sh /tmp/f.ts`, `${data('/tmp/f.ts')}\nnpx vitest run --outputFile=/tmp/f.sh`, `${data('/tmp/f.ts')}\nnpx vitest list --json=/tmp/f.sh`,
+    `${data()}\ngit add -e`, `${data()}\ngit add -p`, `${data()}\ngit commit -t /tmp/f.txt`, `${data()}\ngit commit -qe -m x`, `${data()}\ngit commit --templ=/tmp/f.txt`, `${data()}\ngit stash show -p --output=/tmp/f.sh`,
+    `${data()}\nrg --hostname-bin /tmp/f.txt x`, `${data()}\nfile -C -m /tmp/f.txt`,
+    // program text the guard sees: an import that is not on the short list, or a way round one
+    ...['from os import execlp', 'import os\nvars(os)["sys" + "tem"]', 'from pathlib import os', 'import shutil', 'if 1: import json', 'from json import *', 'import sys\nsys.modules', 'import pathlib\npathlib.os', 'e = exec', '().__class__', 'ｅxec("1")', '# coding: utf-7', 'globals()', 'locals()']
+      .map((code) => `${R}${heredoc359('python3 -', `${code}\nprint((1))`)}`),
+    ...['import v from "node:vm"', 'import x from "child\\x5fprocess"', 'const r = require; r("vm")', 'require("module")', 'export * from "vm"', 'export { "a" as b } from "vm"', 'await import("fs")', 'import.meta', '\\u0072equire("vm")', '({}).constructor', 'process.getBuiltinModule("vm")', 'process.execve("/bin/sh")', 'const e = eval; e(s)', '(0, Function)(s)']
+      .map((code) => `${R}${heredoc359('node -', `${code}\nlet a = ((1))`)}`),
+    `${R}${CLI_359} job start t -- node -e 'require("vm"); let a = ((1))'`,
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'import "./x.mjs";\nlet a = ((1))')}\nnode /tmp/f.mjs`, `${R}${heredoc359('cat > /tmp/f.test.mjs', 'import { test } from "node:test";\nlet a = ((1))')}\nnode --test /tmp/f.test.mjs`,
+    `${R}${heredoc359('cat > /tmp/f.mjs', 'import v from "vm";\nlet a = ((1))')}`,
+    // program text the guard does not see: piped in, expanded, written by another command, or run by the other interpreter
+    `${R}${heredoc359('cat', 'let a = ((1))', "'E'", ' | node')}`, `${data('/tmp/f.mjs', 'let a = ((1))')}\necho 'x' | node`, `${data('/tmp/f.mjs', 'let a = ((1))')}\nnode -e "$x"`,
+    `${data('/tmp/f.mjs', 'let a = ((1))')}\necho 'x' > /tmp/g.mjs; node /tmp/g.mjs`, `${R}cat <<'E' | tr a b > /tmp/f.mjs\nlet a = ((1))\nE\nnpx vitest run x`,
+    `${data('/tmp/f.py', 'require("vm") // ((1))')}\nnode /tmp/f.py`, `${data('/tmp/f.mjs', 'let a = ((1))')}\npython3 /tmp/f.mjs`,
+    // an expansion that assigns
+    `${data()}\nx=\${EDITOR:=/tmp/f.txt}; git commit -m x`, `${data()}\nx="\${EDITOR:=/tmp/f.txt}"; git commit -m x`, `${data()}\nx=\${EDITOR=/tmp/f.txt}; git commit -m x`, `${data()}\nx=\${a[$i]:=1}; git commit -m x`,
+    // words that leave a message command as output: into a file, or down a pipe to anything but a lister
+    ...[`jq -rn '"(( x ))"' > /tmp/f.md`, `gh pr view 1 --json body -q '"((x))"' > /tmp/f.txt`, `rg -r '((x))' y notes.md > /tmp/f.txt`, `jq -rn '"(( x ))"' | node /tmp/x.mjs`, `(jq -rn '"(( x ))"') | node /tmp/x.mjs`,
+      `jq -rn '"(( x ))"' | cat > /tmp/f.md; npm test`, `jq -rn '"(( x ))"' | { cat; node /tmp/x.mjs; }`, `git commit -q -m "let x" > /tmp/f.md; npm test`, `grep -o 'let x' n.md > /tmp/f.md; npm test`]
+      .map((line) => `${R}${line}`),
+    // a command named like a read-only one in another folder is the repository's own program
+    ...['./tools/cat --version', './script/test', './bin/git status'].map((own) => `${R}${own}; git commit -q -m 'let the reader retry'`),
+    // a `cat` body that goes down a pipe or into a program's argument, with that program on the line
+    ...['node /tmp/x.mjs', 'python3 /tmp/tool.py', 'npm run build'].map((to) => `${R}${heredoc359('cat', '(( x ))', "'E'", ` | ${to}`)}`),
+    `${R}node /tmp/x.mjs "$(cat <<'E'\n(( x ))\nE\n)"`, `${R}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))', "'E'", ' | node /tmp/x.mjs')}`,
+    // a commit beside a substituted body, its output leaving the terminal directly or through a variable
+    `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" > /tmp/summary.log`, `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" | npx vitest run x`,
+    `${R}x=$(cat <<'E'\nlet reviewers know\nE\n); git commit -q -m "$x" > /tmp/summary.log`,
+    // a quoted `-C` folder that the shell expands, or with text glued to it
+    `${R}git -C "$d/my repo" commit -m 'let reviewers retry'`, `${R}git -C '/tmp/a'$X commit -m 'let reviewers retry'`,
+    // a real editor or prompt option, after or beside a message
+    ...['-m x -e', '-mx -e', '-em x', '-qm x -t /tmp/f.txt', '-m x -p', '-m x -c HEAD', '-m x --edit', '--author -m -e', '--auth -m -e', '-U -m -e'].map((args) => `${data()}\ngit commit ${args}`),
+    // a spawn word keeps a body visible wherever it can be program text or the message leaves the terminal
+    `${R}${heredoc359('git commit -q -F -', 'let the system retry')}\nnpm test`, `${R}${heredoc359('git commit -q -F -', 'let the system retry', "'E'", ' > /tmp/summary.log')}`,
+    data('/tmp/f.txt', 'let the system retry'), `${R}git commit -q -m "$(cat <<'E'\nlet the system retry\nE\n)"`,
+    // an unquoted word that can vanish or split shifts every option after it
+    ...['-m $unset -m -e', '-m $(true) -m -e', '$x -m -t/tmp/f.txt', '-m `true` -m -e', '-m x$y -m -e', '-m ~x -m -e', '-m *.none -m -e', '-m ? -m -e', '-m [z] -m -e', '-m {,} -m -e',
+      // ... also beside a quoted twin of the same text, before or after it
+      `-m '$x' -m $x -m -e`, `-m $x -m -e -m '$x'`, '-m "$x" -m -e', `-m 'why?' $x -m -t/tmp/f.txt`].map((args) => `${data()}\ngit commit ${args}`),
+    `${R}${CLI_359} job start x -- git commit -m *.none -m -e; rg -n '((x))' notes.md`,
+    // a substituted message with another command's output in a file, the commit's own output leaving by redirect or pipe
+    ...[
+      ...['> /tmp/summary.log', '| npx vitest run x', '| cat > /tmp/f.md', '| tail -3 | tr a b', '| { cat; tr a b; }', '| (cat; tr a b)', '> >(tr a b)'].map((to) => `git commit -q -m ${message359()} ${to}`),
+      ...['{ @; git status; } | tr a b', '{ @; git status; } 2>&1 | tr a b', '(@; git status) | tr a b', 'for f in a; do @; done | tr a b', 'if true; then @; fi | tr a b'].map((group) => group.replace('@', () => `git commit -q -m ${message359()}`)),
+      `git commit -q -m ${message359()} \\\n| tr a b`, `{ git commit -q -m ${message359()}; git status; } \\\n| tr a b`,
+      // other spellings of the message word
+      ...[`-F <(cat <<'E'\nlet reviewers retry\nE\n)`, `-m "x $(cat <<'E'\nlet reviewers retry\nE\n)"`, `-m "$(cat <<'E'\nlet reviewers retry\nE\n) y"`, `-m ${message359()}y`, `--message=${message359()}`,
+        `-m ${message359().slice(1, -1)}`, `-m "$(cat <<'E'\nlet reviewers retry\nE\n)$(cat <<'E'\nlet it be\nE\n)"`, `--author ${message359()} -m x`, `-F ${message359()}`, `$x -m ${message359()}`, `-- -m ${message359()}`,
+        // the quotes around the substitution close before it (it splits), or the whole is inside another quote
+        ...['""@""', 'x""@""', '"a"@"b"', `''"@"''`, `' "@" '`].map((word) => `-m ${word.replace('@', () => message359('let -e').slice(1, -1))}`)].map((args) => `git commit -q ${args}`),
+      // or not a commit's argument at all
+      `x=$(cat <<'E'\nlet reviewers retry\nE\n); git commit -q -m "$x"`, `npx vitest run ${message359()}`, `echo ${message359()} > /tmp/f.md`, `x=$(git commit -q -m ${message359()})`,
+    ].map((line) => `${R}git status > /tmp/status.txt; ${line}`),
+    // a body that becomes words or a value, then read as arithmetic or split
+    ...(() => {
+      const quoted = message359('x -eq 1'); // `"$(cat …)"`
+      const bare = quoted.slice(1, -1);
+      return [
+        ...[`test ${bare}`, `[ ${bare} ]`, `/bin/test ${bare}`, `/usr/bin/printf %d ${bare}`, `printf %d ${bare}`, `printf %d ${quoted}`, `test ${quoted}`, `[ ${quoted} ]`,
+          `exit ${bare}`, `exit ${quoted}`, `break ${bare}`, `continue ${bare}`, `sleep ${bare}`, `sleep ${quoted}`],
+        ...[`git commit -q -m ${bare}`, `git commit -q -m ""${bare}""`, `echo ${bare}`, `echo ""${bare}""`, `echo x${quoted}`, `echo x=${bare}`, `ls ${bare}`],
+        // a value the line keeps, then evaluates
+        ...[`x=${bare}; [ $x ]`, `x=${quoted}; printf %d x`, `x=${bare}; exit x`, `x=${bare}; echo \${b[$x]}`, `x=${bare}; echo $b[$x]`, `x=${bare}; s=abc; echo \${s:$x}`, `SECONDS=${bare}`,
+          `x=${quoted}; RANDOM=x`, `for SECONDS in ${quoted}; do :; done`, `git commit -q -m ${quoted}; printf %d "$(git log -1 --format=%B)"`],
+      ];
+    })().map((line) => `${R}${line}`),
+    // ... and a file the line writes, read back where its text is evaluated
+    ...['[ $(cat /tmp/a.md) ]', '[ "$(< /tmp/a.md)" -eq 1 ]', 'printf %d "$(< /tmp/a.md)"', 'exit $(cat /tmp/a.md)', 'x=$(cat /tmp/a.md); printf %d x', `printf %d 'a[$(cat /tmp/a.md)]'`,
+      'x=$(cat /tmp/a.md); echo ${b[$x]}', 'SECONDS=$(cat /tmp/a.md)'].map((use) => `${data('/tmp/a.md', 'x -eq 1')}\n${use}`),
+    // a depth-0 command's own quoted words, and another substitution's
+    `${R}[ 'x -eq 1' ]`, `${R}printf %d '1 -lt 2'`, `${R}test "$(jq -rn '"x -eq 1"')"`,
+    // beside a test, a `$` anywhere makes a run-time value
+    ...[`git log "--grep=$y"`, 'ls $y', 'ls `y`', `printf %d 'a[$(cmd)]'`, `[ 'x[$(cmd)]' -eq 1 ]`, `x='a[$(cmd)]'; [ $x -eq 1 ]`, `x='a[$(cmd)]'; printf %d x`,
+      `x='a[$(cmd)]' ls`, `for x in 'a[$(cmd)]'; do printf %d x; done`].map((use) => `${R}[ -f a ] && ${use}; git commit -q -m '((x))'`),
+    ...['> /tmp/f', '| tr a b'].map((to) => `${R}[ -f a ] && git commit -q -m 'keep $HOME ((x))' ${to}`),
+    `${R}[ -f a ] && x=$(git commit -q -m 'keep $HOME ((x))')`, `${R}[ -f a ] && git commit -q -m "keep $HOME" -m '((x))'`,
+    // a quote attached to a long option
+    `${R}git status > /tmp/status.txt; git commit --author=$x -m ${message359()} -m -e`,
+    `${data()}\ngit commit --author="a" -t /tmp/f.txt -m 'let y'`,
+    ...['--author=x"a b"', '--author="a"b', '--template="a b"', '--message="a b"', '--author="$(x) y"', '--author="`x` y"'].map((arg) => `${R}git status > /tmp/status.txt; git commit ${arg} -m ${message359()}`),
+    // a body read in any other substitution form stays visible, and so does an assignment's where its name or the line is in doubt
+    ...[`x=${message359().slice(1, -1)}`, `echo ${message359()}`, `EDITOR=${message359()}`, `SECONDS=${message359()}`, `x=${message359()} cmd`, `x=${message359()}; [ $x ]`,
+      `x="a${message359().slice(1)}`, `x=${message359()} > /tmp/s.log`, `x=${message359()}; git status | tr a b`, `x=${message359()}; y=${message359()}`].map((line) => `${R}${line}`),
+    // a commit that is not the plain form keeps the refusal
+    ...[`-m $x -m 'let y'`, `-m "let $x"`, `-m 'let y'x`, `-m ""'let y'`, `-e -m 'let y'`, `-t /tmp/f.txt -m 'let y'`, `-c HEAD -m 'let y'`, `--author="a" -m 'let y'`, `-F /tmp/f.txt -m 'let y'`,
+      `-m 'let y' > /tmp/s.log`, `-m 'let y' 2>&1`, `-m '((y))' | tr a b`, `-m 'let y' -- a.txt`, `-m 'let y' a.txt`].map((args) => `${R}git commit ${args}`),
+    ...[`git -c core.editor=x commit -m 'let y'`, `EDITOR=x git commit -m 'let y'`, `x=$(git commit -m 'let y')`, `{ git commit -m 'let y'; } > /tmp/s.log`].map((line) => `${R}${line}`),
+    // a message passed by a heredoc or a substitution, or beside another option
+    ...[heredoc359('git commit -q -F -', 'let the system retry'), `git commit -q -m "$(cat <<'E'\nfix: let it be\nE\n)"`,
+      `git commit -q -m "$(echo ${message359()})"`,
+      `node --check app.js && git commit -q -m ${message359()}`, `git status --short > /tmp/status.txt && git commit -q -m ${message359()}`,
+      `git status > /tmp/status.txt; git commit --author="A B <a@example.org>" -m ${message359()}`,
+      `[ -f README.md ] && git commit --author="A B <a@example.org>" -m 'Document $HOME in config((value))'`,
+      `[ -f README.md ] && git commit -m 'Document $HOME' -m ${message359()}`]
+      .map((line) => `${R}${line}`),
+  ].filter((cmd) => !arithRefused(cmd));
+  assert.deepEqual(allowed, []);
+  // (refused by an earlier rule as well: pinned so that hiding never opens them)
+  for (const cmd of [
+    `${R}cat <<'E' | sh\n(( x ))\nE`, `${R}echo '(( x ))' | sh`, `${R}eval "$(cat <<'E'\n(( x ))\nE\n)"`, `${R}$(cat <<'E'\n(( x ))\nE\n)`, `${R}l=let; $l 'let x'`, `${R}echo '(( x ))'; $l y`, `${data()}\nfor x (1) . /tmp/f.txt`,
+    `${data()}\n: \${EDITOR:=sh /tmp/f.txt}; git commit`, `${data()}\necho "\${EDITOR::=sh /tmp/f.txt}"; git commit`, `${data()}\ngit commit -m x > \${EDITOR:=/tmp/o.log}`,
+    `${R}git commit -q -m "$(cat <<'E'\nlet reviewers know\nE\n)" | node /tmp/x.mjs`, `${R}${heredoc359('git commit -q -F -', 'let the system retry')}\nnode /tmp/x.mjs`,
+    `${R}git commit -m 'let y' | node /tmp/x.mjs`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// Failure caught = the view of the line costs more than linear time, so a long harmless line runs into the guard's deadline.
+test('#359 PR B hiding words in quoted data stays linear', () => {
+  for (const [what, command] of [
+    ['let lines', `${READ_359}${heredoc359('cat > /tmp/f.mjs', 'let a = ((1))\n'.repeat(12_800))}`],
+    ['a ( run', `${READ_359}${heredoc359('cat > /tmp/f.mjs', '('.repeat(190_000))}`],
+    ['-lt words', `${READ_359}echo '${' -lt'.repeat(48_000)}'`],
+    ['listed imports', `${READ_359}${heredoc359('cat > /tmp/f.mjs', `${'import "fs";\n'.repeat(6_000)}let a = ((1))`)}`],
+    ['commit messages', `${READ_359}git commit -q${" -m 'let x'".repeat(2_400)}`], // (past 5,000 words the line is refused whatever it holds)
+    ['one long message', `${READ_359}git commit -q -m '${'let x '.repeat(30_000)}'`],
+  ]) {
+    assert.ok(command.length < 200_000, what);
+    const t0 = Date.now();
+    assert.equal(bash(command), 'allow', what);
+    assert.ok(Date.now() - t0 < 3000, `${what} took ${Date.now() - t0} ms`);
+  }
+});
+
 // cp #1678: failure caught = `cd "$HOME/.claude/pipeline" && rg -F "let x=1" .` refused as arithmetic while the `~` spelling was allowed: the `$` made the cd no plain directory change.
-test('#1678 a cd into a $HOME/ folder is a plain cd; another expansion, an extra operand or an evaluating command keeps the refusal', () => {
+test('#1678 a cd into a $HOME/ folder is a plain cd; a command run in the path or an evaluating command keeps the refusal', () => {
   const D = '.claude/pipeline';
   const S = 'rg -F "let x=1" .';
   for (const cmd of [
     `cd "$HOME/${D}" && ${S}`, `cd $HOME/${D} && ${S}`, `cd "\${HOME}/${D}" && ${S}`, `cd -- "$HOME/${D}" && ${S}`, `cd -- \${HOME}/${D} && ${S}`,
+    // (#359 PR B: whatever the folder is, the search word is quoted data that only rg reads)
+    `cd "$X/${D}" && ${S}`, `cd "\${HOME:-x}/${D}" && ${S}`, `cd "$HOME/$HOME/${D}" && ${S}`, `cd "$HOME/${D}" extra && ${S}`, `cd -- "$HOME/${D}" extra && ${S}`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
-    `cd "$X/${D}" && ${S}`, `cd "\${HOME:-x}/${D}" && ${S}`, `cd "$HOME/$(id)/${D}" && ${S}`, `cd "$HOME/$HOME/${D}" && ${S}`,
-    `cd "$HOME/${D}" extra && ${S}`, `cd -- "$HOME/${D}" extra && ${S}`, `cd "$HOME/${D}" && eval "let x=1"`,
+    `cd "$HOME/$(id)/${D}" && ${S}`, `cd "\${X:=y}/${D}" && ${S}`, `cd "$HOME/${D}" && eval "let x=1"`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
@@ -3367,6 +3594,35 @@ test('#1606 #1696 an rsync that empties or overwrites the folder of a link targe
   assert.equal(bash('rsync -a backup:report.txt ~/', inHome), 'allow');
 });
 
+// #1871: failure caught = `rsync -a --log-file=.setup/memory-sync.sh backup:notes .setup/` writes rsync's log over the linked script, but only the destination was judged, never the files that --log-file,
+// --write-batch and --only-write-batch write (FILE.sh too, for a batch). A preview writes its log all the same.
+test('#1871 a file that an rsync option writes is judged as a written file', () => {
+  const S = '/home/u/.claude/scripts';
+  const M = '/home/u/claude-memory';
+  const fake = { readDir: (d) => ({ '/home/u': ['.claude', 'claude-memory'], [S]: ['memory-sync.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/memory-sync.sh` ? `${M}/.setup/memory-sync.sh` : null), cwd: M };
+  for (const cmd of [
+    'rsync -a --log-file=.setup/memory-sync.sh backup:notes .setup/', // the issue's command
+    'rsync -a --log-file .setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'rsync -a --write-batch=.setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'rsync -a --only-write-batch .setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'rsync -a --write-b=.setup/memory-sync.sh /tmp/src/ /tmp/out/', 'rsync -a --only-w .setup/memory-sync.sh /tmp/src/ /tmp/out/', // abbreviations
+    'rsync -a --write-batch=.setup/memory-sync /tmp/src/ /tmp/out/', 'rsync -a --only-write-batch .setup/memory-sync /tmp/src/ /tmp/out/', // writes memory-sync.sh beside the batch
+    'rsync -an --log-file=.setup/memory-sync.sh /tmp/src/ /tmp/out/', 'rsync -a --dry-run --log-file .setup/memory-sync.sh /tmp/src/ /tmp/out/',
+    'F=.setup/memory-sync.sh; rsync -a --log-file="$F" /tmp/src/ /tmp/out/',
+    'env -C "$X" rsync -a --log-file=memory-sync.sh /tmp/src/ /tmp/out/', // (#1792: a folder only known at run time may be .setup)
+    // other protected files take the same path
+    'rsync -a --log-file=/home/u/.claude/settings.json /tmp/src/ /tmp/out/', 'rsync -a --log-file=.review/state.json /tmp/src/ /tmp/out/',
+  ]) assert.equal(bash(cmd, fake), 'deny', cmd);
+  // (#1871: a run-time name is judged as a destination of that spelling is)
+  assert.equal(bash('rsync -a /tmp/notes.md "$V/.claude/settings.local.json"', fake), 'deny', 'control: the name as a destination');
+  assert.equal(bash('rsync -a --log-file="$V/.claude/settings.local.json" /tmp/src/ /tmp/out/', fake), 'deny');
+  assert.equal(bash('rsync -a --log-file="$TMPDIR/rsync.log" src/ /tmp/out/', fake), 'allow');
+  for (const cmd of [
+    'rsync -a --log-file=/tmp/rsync.log src/ /tmp/out/', 'rsync -a --write-batch=/tmp/b src/ /tmp/out/', 'rsync -a --read-batch=/tmp/b /tmp/out/',
+    'rsync -a --log-file-format=%f src/ /tmp/out/', 'rsync -a --log-file-format=.setup/memory-sync.sh src/ /tmp/out/', // a format, no file: the exact name wins over --log-file
+  ]) assert.equal(bash(cmd, fake), 'allow', cmd);
+});
+
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
 // destination it reports is `.setup/`, which (R3-B3) is no longer judged as a holder. A contents copy (source `/.`, or a trailing slash on macOS, or -T) into a holder, or a folder that holds one, is refused; a copy of one
 // plain file into it, a folder copy that lands as a named subfolder, and a contents copy elsewhere stay open.
@@ -3459,6 +3715,8 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
   ]) assert.equal(bash(cmd), 'deny', cmd);
   for (const cmd of [
     'cp dir/* ~/', 'cp -r dir/* ~/', 'cp /tmp/x/*(N) ~/', 'shopt -s dotglob; cp -r /tmp/x/* /tmp/out/', 'shopt -s dotglob; cp -r /tmp/x/notes* ~/',
+    // #1810: failure caught = a command that switches dot matching OFF was read as switching it on, so an everyday copy into home was refused
+    'shopt -u dotglob; cp -r /tmp/x/* ~/', 'unsetopt globdots && cp -r /tmp/x/* ~/', 'cd /tmp\nsetopt no_glob_dots\ncp -r /tmp/x/* ~/',
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // #1827: failure caught = `cp -a /tmp/x/sub/.. ~/` copies the CONTENTS of /tmp/x into home, as `/tmp/x/.` does, but a `..` source was counted only for a holder
   for (const cmd of ['cp -a /tmp/x/sub/.. ~/', 'cp -r /tmp/x/sub/.. ~']) assert.equal(bash(cmd), 'deny', cmd);
@@ -3500,6 +3758,12 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     'PWD=/tmp/y; cp -a /tmp/x/. "${PWD%/}"', 'PWD=/tmp/y; cp -a /tmp/x/. "${PWD:-.}"', 'cp -a /tmp/x/. "$(cd /tmp/y; pwd)"',
   ]) assert.equal(bash(cmd, atHome), 'allow', cmd);
   assert.equal(bash('PWD=/tmp/y; cp -a /tmp/x/. "$(pwd)"', atHome), 'deny'); // (pwd names the shell's folder whatever the variable holds)
+  // #1810: failure caught = blanking the disable hid dot matching that another word switches on, or a "disable" whose words are really the arguments of an enable
+  for (const cmd of [
+    'shopt -u dotglob; shopt -s dotglob; cp -r /tmp/x/* ~/', 'shopt -s dotglob; shopt -u dotglob; cp -r /tmp/x/* ~/', 'shopt -$X dotglob; cp -r /tmp/x/* ~/', 'shopt -u -s dotglob; cp -r /tmp/x/* ~/',
+    'shopt -s \\\nshopt -u dotglob; cp -r /tmp/x/* ~/', 'shopt -s x >&shopt -u dotglob; cp -r /tmp/x/* ~/', 'v=";shopt -u dotglob;"; shopt -s ${v:10:7}; cp -r /tmp/x/* ~/',
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  assert.equal(bash('shopt -u dotglob; cp -r /tmp/x/* ~/', { env: { BASHOPTS: 'dotglob' } }), 'deny', 'BASHOPTS still counts as on');
   // R1-B1 of #1726: failure caught = `cp -r backup/job* .` merges a folder `jobs` of the source into the existing `jobs`, which holds a linked script
   const jobs = { readDir: (d) => ({ '/home/u': ['.claude', 'repo'], [S]: ['x.sh'] })[d] ?? null, readlink: (p) => (p === `${S}/x.sh` ? '/home/u/repo/jobs/x.sh' : null), cwd: '/home/u/repo' };
   for (const cmd of [
@@ -3924,6 +4188,7 @@ test('#1703 a ditto into the folder of a link target, or a folder above it, is r
 });
 
 // #1694 #1724: failure caught = `git mv -n` / `git rm --dry-run`, which only report, were refused as the move or removal they preview.
+// #1786 #1907: ... also next to another command's data-file redirect, or with an absolute or non-ASCII folder; the preview's own lines must never reach a file or a shell.
 test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target is allowed; anything that may run for real is refused', () => {
   const S = '/home/u/.claude/scripts';
   const M = '/home/u/claude-memory';
@@ -3945,6 +4210,10 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     'git rm -n -r .setup | head', 'git rm -n -r .setup | grep x', 'git rm -n -r .setup && echo ok', 'git rm -n -r .setup; git status', 'git rm -n -r .setup 2>&1 | head', 'git rm -n -r .setup > /dev/null',
     // #1734: a word wholly in double quotes that starts with a literal folder, with plain `$NAME` / `${NAME}` after it, is one word and no option
     'git mv -n "staging/$F" .setup/', 'git mv --dry-run "staging/${F}" .setup/', 'git rm -n -r .setup "docs/$F"', 'git rm -n -r .setup "My Notes/$A-${B}.md"',
+    // #1907: the folder may be absolute, or hold non-ASCII letters
+    'git mv -n "/home/u/claude-memory/staging/$F" .setup/', 'git mv -n "résumés/$F" .setup/', 'git rm -n -r .setup "/home/u/docs/${F}.md"',
+    // #1786: an earlier command may keep its own output in a data file
+    'git status --short > /tmp/status.txt && git rm -n -r .setup', 'git status --short > /tmp/status.txt; git rm -n -r .setup', 'git log --oneline >> /tmp/log.txt; git mv -n .setup x',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   for (const cmd of [
     // #1734: without -n it is the move itself, and the last of -n / --no-dry-run still decides
@@ -3990,6 +4259,13 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     // an escape in $'…' may be a NUL, which ends the word for the shell but not for the guard: the rest is then --no-dry-run
     "git rm -n -r .setup $'\\0/'--no-dry-run*", "git rm -n -r .setup $'\\0'--no-dry-run", "git rm -n -r .setup $'\\x00'--no-dry-run", "git rm -n -r .setup $'\\400'--no-dry-run", "git rm -n -r .setup $\\\n'\\0'--no-dry-run",
     'git rm -n -r --pathspec-from-file docs/*.txt .setup', 'git -C ./* rm -n -r .setup', 'git --literal-pathspecs -p rm -n -r .setup', 'git --literal-pathspecs rm -r .setup', 'git --no-optional-locks rm -n -r .setup',
+    // #1907: still the move itself without -n; no list, no name without a folder, nothing unquoted
+    'git mv "/home/u/claude-memory/staging/$F" .setup/', 'git mv "résumés/$F" .setup/', 'git rm -n -r .setup "/docs/$@"', 'git rm -n -r .setup "é$F"', 'git mv -n /home/u/claude-memory/staging/$F .setup/',
+    // #1786: a redirect that would take the preview too, comes after it, or writes anything but a literal data file
+    'exec > /tmp/p.txt; git rm -n -r .setup', 'ex""ec > /tmp/p.txt; git rm -n -r .setup', '{ git status; git rm -n -r .setup; } > /tmp/p.txt', '(git status; git rm -n -r .setup) > /tmp/p.txt',
+    'for i in 1; do git status > /tmp/s.txt; git rm -n -r .setup; done > /tmp/p.txt', 'for i in 1; d\\\no git status > /tmp/s.txt; git rm -n -r .setup; done > /tmp/p.txt',
+    'git status > /tmp/s.txt; git rm -n -r .setup > /tmp/p.txt', 'git status > /tmp/s.txt; git rm -r .setup', 'echo x > /tmp/bin/git; git rm -n -r .setup',
+    'git status > "$X"; git rm -n -r .setup', "git status > $'/tmp/bin/git\\0.txt'; git rm -n -r .setup", 'git status > .setup/memory-sync.sh; git rm -n -r .setup',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   // a pager the session already exports does not page `git rm` / `git mv` without -p
   assert.equal(bash('git rm -n -r .setup', { ...fake, env: { PAGER: 'sh', GIT_PAGER: 'delta' } }), 'allow');
@@ -4089,11 +4365,16 @@ test('#1840 under an unknown command folder the other writers are read from the 
     ...inUnknownDir([
       'tee settings.json', 'sed -i s/a/b/ settings.json', 'touch pipeline/hooks/x.mjs', 'chmod -R a+w pipeline', 'chmod -R a+w skills', 'truncate -s 0 settings.json',
       'dd if=/tmp/x of=settings.json', 'perl -i -pe s/a/b/ settings.json', 'shred settings.json', 'find pipeline -delete', 'sh -c \'tee settings.json\'',
+      // #1859: a protected file that is written, or a line where the reference value cannot be told (BSD reads no option after an operand; chmod -r is a mode)
+      'touch -r /tmp/x settings.json', 'touch out -r settings.json', 'touch -tr settings.json', 'touch -- -r settings.json', 'touch -r {x,settings.json}', 'touch -r $R settings.json',
+      'chmod -r settings.json', 'chmod --reference /tmp/x settings.json', 'touch $O -r settings.json', 'xargs touch -r settings.json',
     ]),
     'sudo -D "$X" tee settings.json',
   ], inUnknownDir([
     'tee out.log', 'sed s/a/b/ settings.json', 'sed -i s/a/b/ hooks/useThing.ts', 'chmod +x scripts/build.sh', 'chmod a+w skills', 'dd if=settings.json of=/tmp/x',
     'perl -Mstrict -ne print settings.json', 'find pipeline -name x', 'node scripts/build.mjs', 'npm run pipeline', 'touch README.md',
+    // #1859: the reference file is only read
+    'touch -r settings.json /tmp/build.stamp', 'touch -cr settings.json /tmp/x', 'touch --reference settings.json /tmp/x', 'chmod --reference settings.json /tmp/out', 'truncate -r settings.json /tmp/out',
   ])), []);
   // #1866: failure caught = there `find … -fprint settings.json` or sed's `w settings.json` still overwrote the installed file, and `find -O3 pipeline -delete` still emptied the folder
   assert.deepEqual(wrongRows(protectedFake(), inUnknownDir([
@@ -4215,6 +4496,18 @@ test('#1772 #1816 a backup suffix before the first operand is no operand and no 
   ], [
     'cp -b -S .bak notes.md .setup/notes.md', 'cp -S .sh notes.md /tmp/x/job', 'cp notes.md /tmp/x/job --suffix=.sh', 'cp -b -S "$X" notes.md /tmp/x/job', 'cp -b -S .bak /tmp/x/*.md /tmp/y/', 'install -b -B .sh notes.md /tmp/x/job', 'cp -b -S "$X" /tmp/x/notes.md .', // `.` is never renamed
   ]), []);
+  // #1869: the ending comes from the environment, the option is in a variable, or the destination ends in an unbraced `$NAME` that the ending would join
+  const env = 'SIMPLE_BACKUP_SUFFIX';
+  const to = 'notes.md .setup/memory-sync';
+  assert.deepEqual(wrongRows(inRepo, [
+    `${env}=.sh cp -b ${to}`, `export ${env}=.sh; cp -b ${to}`, `${env}=.sh; cp --backup ${to}`, `env ${env}=.sh cp -b ${to}`, `${env}="$X" cp -b ${to}`,
+    `${env}=.sh mv -vb ${to}`, `${env}=.sh ln -f --back=simple ${to}`, `${env}=.sh install -b ${to}`,
+    `O=-S; cp -b $O .sh ${to}`,
+    'D=.setup/memory-sync.; cp -b -S sh notes.md $D',
+  ], [
+    `${env}=.bak cp -b a.txt b.txt`, `${env}=.sh cp ${to}`, 'cp -b $F /tmp/out/', 'cp -b -S .bak a.txt b.txt', `${env}=.sh cp -b -S .bak ${to}`, `${env}=a/.sh cp -b ${to}`,
+  ]), []);
+  assert.deepEqual(wrongRows({ ...inRepo, env: { [env]: '.sh' } }, [`cp -b ${to}`], [`cp ${to}`, `cp -b -S .bak ${to}`, `${env}=.bak cp -b ${to}`]), [], 'the hook environment');
 });
 
 // #1791: failure caught = `cd ~/.claude; pwd` is refused as a write in the protected tree, so a session cannot ask where it is; or `pwd` passes where a function may stand in for it

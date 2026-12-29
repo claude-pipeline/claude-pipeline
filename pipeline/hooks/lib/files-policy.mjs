@@ -26,7 +26,7 @@ import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
 import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, envUnset, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED, unwrapWords } from './shell-parse.mjs';
-import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, xxdOperands, plainWord, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
+import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, xxdOperands, plainWord, flowStart, inFlow, mayNotRun, lineEnvOf, envSetting } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
 
@@ -912,17 +912,19 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       const redirects = writeTargetsOf(c, cmds[idx + 1]).filter((r) => fileTarget(r) && !r.dir).flatMap((r) => (r.kind === 'wrapper' && typeof r.chdir === 'string' && !/^[/~]/.test(r.target) ? [r.target, `${r.chdir.replace(/\/+$/, '')}/${r.target}`] : [r.target]));
       const name = c.argv.length > 0 ? baseOf(c.argv[0]) : '';
       const writer = name !== '' && !NOT_WRITERS.has(name) && !isReadOnly(c, ctx);
-      if (!writer && redirects.length === 0) continue;
+      // (R1-B1 of #1890) what rsync's --log-file / --write-batch / --only-write-batch write (a preview's log too): nobody knows that text, and the line's records hold only a loose write for it, which is not read below
+      const blind = new Set(name === 'rsync' ? rsyncWritten(io.wordsOf(c), ctx, c) : []);
+      if (!writer && redirects.length === 0 && blind.size === 0) continue;
       let words = [];
       if (writer && !DELETERS.has(name) && !(name === 'git' && GIT_NO_CONTENT.has(gitSubcommand(c.argv)))) {
         const own = isInterpreterCmd(c.argv) ? [...c.argv, ...Object.values(c.env ?? {})] : io.wordsOf(c); // (R9-F3: an interpreter's `-t VALUE` is a word that can be a target, not prose)
-        words = DEST_ONLY.has(name) || MOVERS.has(name) ? destsOf(own, name) : own.slice(1);
+        words = DEST_ONLY.has(name) || MOVERS.has(name) ? destsOf(own, name, io.suffixEnv(c)) : own.slice(1);
       } else if (writer && name === 'git' && GIT_NO_CONTENT.has(gitSubcommand(c.argv))) {
         // (R3-F1) log / show / diff ... write nothing into the tree except through --output: its value is a target
         const own = io.wordsOf(c);
         words = own.flatMap((w, i) => (w === '--output' && i + 1 < own.length ? [own[i + 1]] : typeof w === 'string' && w.startsWith('--output=') ? [w] : []));
       }
-      words = [...words, ...redirects];
+      words = [...words, ...redirects, ...blind];
       // an option's attached value (`-ofile`, `--output=file`, `of=file`; after a cluster of flags, `-so.claude/x`: every tail of the word, R3-F1)
       words = words.flatMap((w) => (typeof w !== 'string' ? [] : /^--?[A-Za-z][\w-]*=./.test(w) || /^[A-Za-z_]+=./.test(w) ? [w, w.slice(w.indexOf('=') + 1)] : /^-[A-Za-z]./.test(w) ? [w, ...Array.from({ length: w.length - 2 }, (_, i) => w.slice(i + 2))] : [w])).filter((w) => w !== '');
       total += words.length;
@@ -937,16 +939,17 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
         for (const q of frame.locate(e, idx).filter((x) => isAbs(x))) {
           const lex = pathsFor().normalize(q);
           checkDeadline(ctx.budget); // (#1033: the lookup below is per located path)
-          for (const x of new Set([lex, realResolve(lex, ctx.api, 0, ctx.budget)])) if (surfaceKind(x) !== null) found.set(x, { word: q, idx });
+          for (const x of new Set([lex, realResolve(lex, ctx.api, 0, ctx.budget)])) if (surfaceKind(x) !== null) found.set(x, { word: q, idx, blind: blind.has(w) || found.get(x)?.blind });
         }
       }
     }
     if (unpinned.length > 0) return `the command writes ${unpinned[0]}, which can be a file that can declare hooks, at a place only known at run time`;
     for (const [P, at] of found) {
       const w = writtenTo(ctx.frames, P, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: true, genericAsUnknown: true });
-      if (w === null) continue; // nothing on the line writes it (a read, or a command that only names it)
+      if (w === null && !at.blind) continue; // nothing on the line writes it (a read, or a command that only names it)
       const kind = surfaceKind(P);
       if (kind === 'plugin') return `the command writes ${P}, a plugin's hooks file: a hook there could run on the owner's dialogs`;
+      if (at.blind) return `the command writes ${P}, a file that can declare hooks, with content only known when it runs, so it cannot be compared with the file`;
       // (R2-F3) what a copy brings is read from the file as it is on disk: a command the guard does not model that runs before it may have written or rewritten that file
       frame.i = at.idx;
       const unmodelled = unmodelledBefore(ctx.frames);
@@ -3032,6 +3035,18 @@ function quoteSpans(s) {
   }
   return spans;
 }
+// #1810: a command that surely switches dot matching OFF is no mention of the option, so it is blanked before the line is searched for one. Only a whole, literal simple command: at the line's start or after `;`, `&`
+// or a newline (none escaped or part of a redirect), ending at one of those or at the end of the line, outside quotes (and never on a line with a heredoc). Every other mention still counts as on: no order or scope is read.
+const DOT_OFF = /(^|(?<![\\<>])[;&\n])[ \t]*(?:shopt[ \t]+-u[ \t]+dotglob|unsetopt[ \t]+(?:glob_?dots|dotglob)|setopt[ \t]+no_?glob_?dots)(?=[ \t]*(?:[;&\n]|$))/g;
+function withoutDotOff(raw) {
+  const spans = raw.includes('<<') ? null : quoteSpans(raw);
+  if (!spans) return raw;
+  let k = 0; // (the matches and the spans are both in order: one pass over each)
+  return raw.replace(DOT_OFF, (all, sep, at) => {
+    while (k < spans.length && spans[k][1] < at) k++;
+    return k < spans.length && spans[k][0] < at ? all : sep;
+  });
+}
 function maskQuotedLet(raw, cmds, ctx) {
   if (raw.search(QUOTED_WORD) < 0 || /<<|[<>]\(/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
   const spans = quoteSpans(raw);
@@ -3058,6 +3073,327 @@ function arithView(line, cmds, ctx) {
     if (double.includes('\\')) return all;
     return `${head}"${double.replace(/\((?=\()/g, '( ').replace(/(?<!\w)let(?=\s)/g, 'lXt')}"`; // (R1-B2 #1621: the same `let` mask as the single-quoted program; this branch already has no `$`, backtick or backslash)
   });
+}
+// #359 PR B: the arithmetic gate reads a view of the line in which `((`, the let / integer words and the numeric operator words are hidden (same length) ONLY inside text proven to be data: JavaScript in a quoted heredoc or `node -e`, a
+// pipeline, `gh` or `jq` argument, a search pattern. All of it is needed: a complete parse, nothing shadowed, EVERY command at every depth running no text as shell (noShellText), literal text with a proven owner (a quoted heredoc body outside every substitution, or a
+// whole-word literal quote in a command tiled onto the line) and a consumer that only reads it. Any doubt hides nothing. `$((`, `$[` and a lone `_` stay visible everywhere. Of a `git` command only the quoted messages of the
+// plain commit (PLAIN_COMMIT) are hidden; every other form (`-F -`, a `"$(cat <<'E' … )"` message, any other option) keeps the refusal, on purpose. A body read inside a substitution is hidden only as ASSIGNED_CAT.
+const DATA_FILE = /\.(?:[cm]?[jt]sx?|py|md|txt|sql|css|html|jsonl?|csv|patch|diff|log)$/i; // (no extensionless name, no .sh: nothing a shell runs)
+const PACKAGE_JSON = /(?:^|[/\\])package\.json$/i; // (npm runs its scripts in a shell)
+const SPAWNS = /child_process|execSync|execFile|spawn|subprocess|popen|\bos\.exec|\bpty\b|\bsystem\b/i;
+// ... or reaches one through a computed name: attribute or module lookup, evaluated text, `require` / `import` of anything but one plain literal. A name built from pieces in other ways (an alias of require, Reflect.get) is the accepted risk
+// (#373), not covered. Every branch is linear: no nested quantifier, and a literal's scan ends at its next quote.
+const COMPUTED = /getattr|__import__|importlib|\beval\s*\(|(?<![\w$.])exec\s*\(|\bnew\s+Function\b|\bFunction\s*\(|\b(?:require|import)\s*\((?!\s*(?:'[^'\\\n]*'|"[^"\\\n]*"|`[^`\\$\n]*`)\s*\))|process\.binding|\bprocess\s*\[|\bglobalThis\s*\[|\bexec(?:l|le|lp|lpe|v|ve|vp|vpe)\b|__dict__|\bvars\s*\(|\bglobals\s*\(|\blocals\s*\(|__builtins__|sys\s*\.\s*modules|constructor|getBuiltinModule|mainModule|\bdlopen\b|\b_load\b|_linkedBinding|startfile/;
+const reachesSpawn = (text) => SPAWNS.test(text) || COMPUTED.test(text);
+// Those two name ways out and can always miss one, so program text the guard can read is safe only when EVERY import is on a short list. JavaScript: a static import or a `require` of one plain literal; a file that is only written
+// (node runs no file on the line) may also import its neighbours and the test libraries.
+const JS_MODULE = /^(?:node:)?(?:fs|path|url|util|assert|os|crypto)$/;
+const JS_WRITTEN_MODULE = /^(?:(?:\.\.?|@)\/[\w./@-]*|vitest|react|@testing-library\/[\w/-]+|node:test)$/;
+const JS_REQUIRE = /require\s*\(\s*(['"`])([^'"`\\\n$]*)\1\s*\)/y;
+const JS_IMPORT = /import(?![\w$])([\w$\s{},*]{0,600})(['"])([^'"\\\n]*)\2/y; // (the bound keeps a run of `import` words linear)
+const JS_EXPORT_LIST = /export\s*(?:type\b\s*)?[{*/]/y; // (`export … from` imports: a list or star export is not read at all)
+const matchAt = (re, text, index) => { re.lastIndex = index; return re.exec(text); };
+const jsImportsOk = (text, written) => {
+  if (/\\u|\beval\b|\bFunction\b/.test(text)) return false; // (`require` is `require`; `eval` / `Function` kept as a value run any text)
+  for (const { 0: word, index } of text.matchAll(/\b(?:import|require|export)\b/g)) {
+    if (word === 'export') { if (matchAt(JS_EXPORT_LIST, text, index)) return false; continue; }
+    const m = matchAt(word === 'require' ? JS_REQUIRE : JS_IMPORT, text, index);
+    if (!m || (word === 'import' && m[1].trim() !== '' && !/(?<![\w$])from\s*$/.test(m[1]))) return false;
+    const module = m[word === 'require' ? 2 : 3];
+    if (!JS_MODULE.test(module) && !(word === 'require' && module.endsWith('.json')) && !(written && JS_WRITTEN_MODULE.test(module))) return false;
+  }
+  return true;
+};
+// Python: `import a, b as c` / `from a import b` of the listed modules, and nothing that reaches past them (a coding comment re-reads the file; exec / eval as a value; a module another one carries; frames; dunder names)
+const PY_MODULE = /^(?:json|re|sys|io|pathlib|collections|textwrap|datetime|math|itertools|glob|difflib|hashlib)$/;
+const PY_PAST = /^[ \t\f]*#.*?coding[:=]|\\\n|\b(?:exec|eval)\b|\.\s*(?:_?os|builtins|modules)\b|\bf_(?:globals|builtins|locals)\b|_getframe/m;
+const pyImportsOk = (text) => !PY_PAST.test(text)
+  && !(text.match(/\w+/g) ?? []).some((w) => w.startsWith('__') && w.endsWith('__') && !/^__(?:name|file|main|init|doc)__$/.test(w))
+  && text.split(/[;\n]/).every((statement) => {
+    if (!/\bimport\b/.test(statement)) return true;
+    const line = statement.split('#')[0].trim();
+    const head = /^(?:from\s+(\w+)\s+)?import\s+/.exec(line);
+    return head !== null && (head[1] === undefined || PY_MODULE.test(head[1])) && line.slice(head[0].length).split(',').every((piece) => {
+      const name = /^(\w+)(?:\s+as\s+\w+)?$/.exec(piece.trim())?.[1];
+      return name !== undefined && (head[1] === undefined ? PY_MODULE.test(name) : !/^(?:_|(?:os|sys|builtins|modules)$)/.test(name));
+    });
+  });
+const programTextOk = (text, python, written) => {
+  const t = text.normalize('NFKC'); // (Python reads a full-width letter in a name as the plain one)
+  return !reachesSpawn(t) && (python ? pyImportsOk(t) : jsImportsOk(t, written));
+};
+// An expansion that assigns (`${X=w}`, `:=`, `::=`, with flags or a subscript) can set an exported name: a brace expansion that holds a `=`, a flag, a nested one, or is very long, is doubt
+const ASSIGNING_EXPANSION = /\$\{[($]|\$\{(?:[^}={\n]{0,200}[={]|[^}={\n]{200})/;
+// The word after a pipe
+const PIPED_TO = /\s*([^\s;&|<>()]*)/y;
+const PROGRAM_SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
+// The plain commit, matched against a command's whole text: `git [-C PATH] commit`, the listed flags and quoted messages (at least one), nothing else. PATH is bare, or one whole quoted literal that may also hold a space. A message is single-quoted, or double-quoted with no `$`, backtick or backslash. Linear: each word begins with a blank and `-`, a quote ends at its next quote.
+const COMMIT_FLAG = /(?:-[qasn]+|--(?:quiet|all|signoff|no-verify|amend|no-edit|allow-empty))/.source;
+const COMMIT_MESSAGE = /(?:-[qasn]*m|--message)[ \t]+(?:'[^']*'|"[^"$`\\]*")/.source;
+const PLAIN_COMMIT = new RegExp(`^(?:(?:then|do|else)\\s+)?git(?:[ \\t]+-C[ \\t]+(?:~?[\\w./-]+|'[\\w./ -]+'|\"[\\w./ -]+\"))?[ \\t]+commit(?:[ \\t]+${COMMIT_FLAG})*[ \\t]+${COMMIT_MESSAGE}(?:[ \\t]+(?:${COMMIT_FLAG}|${COMMIT_MESSAGE}))*$`);
+// The one command that may read a hidden body inside a substitution, tested on its text with the body cut out: nothing but an assignment whose whole value it is
+const ASSIGNED_CAT = /^([A-Za-z_]\w*)="\$\(cat <<[ \t]*'([A-Za-z_]\w*)'\n\n?\2\n[ \t]*\)"$/;
+// Names whose value makes a program run or load something, or steers the shell itself (with PROGRAM_ENV and EDITOR_ENV)
+const LOADER_ENV = /^(?:BASH_ENV|ENV|ZDOTDIR|SHELL|SHELLOPTS|BASHOPTS|IFS|PATH|path|FPATH|fpath|CDPATH|cdpath|MODULE_PATH|module_path|HOME|XDG_\w*|PROMPT_COMMAND|PS4|NULLCMD|READNULLCMD|TMPPREFIX|BROWSER|LESSOPEN|LESSCLOSE|PERL5\w*|RUBY\w*|JAVA_TOOL_OPTIONS|RIPGREP_\w*|(?:npm_|NPM_|PYTHON|NODE_|GIT_|GH_|LD_|DYLD_)\w*|\w*(?:PAGER|EDITOR|VISUAL))$/;
+// a name the line may set without changing what a later program runs: not exported to begin with, and none of the names above
+const quietName = (word, ctx) => {
+  const name = word.replace(/\+$/, '');
+  return /^[A-Za-z_]\w*$/.test(name) && !Object.hasOwn(ctx.env ?? {}, name) && !PROGRAM_ENV.test(name) && !EDITOR_ENV.test(name) && !LOADER_ENV.test(name);
+};
+const GIT_PLAIN = new Set(['add', 'commit', 'status', 'rm', 'checkout', 'switch', 'restore', 'stash', 'rev-parse']); // (no `mv`: it renames this line's data into a script or package.json)
+const PLAIN_TOOLS = new Set(['mkdir', 'rm', 'touch', 'sleep', 'true', 'false', ':', 'tr', 'uniq', 'date', 'jq', 'basename', 'dirname', 'for', 'ps', 'lsof', 'nl', 'seq', 'comm', 'column', 'pwd', 'break', 'continue', 'exit']);
+const JS_TOOLS = new Set(['vitest', 'tsc', 'eslint']);
+const NPX_TOOL = /^\s*(?:(?:do|then|else)\s+)?npx\s+(?:--no-install\s+)?(?:vitest|tsc|eslint)(?=\s|$)/;
+// A listed command in a form that writes a file it is given, or (printf -v) sets a variable
+const writesOperand = (name, args) => {
+  // (`uniq IN OUT` writes OUT: at most one operand, `-` and an option's value included; a glob, brace or expansion can be two)
+  if (name === 'uniq') return args.some((w) => /[*?[{$`]/.test(w)) || args.includes('--') || args.filter((w) => w === '-' || !w.startsWith('-')).length > 1;
+  if (name === 'file') return args.some((w) => /^-[A-Za-z0-9]*C|^--comp/.test(w)); // (-C compiles a magic file)
+  if (name === 'lsof') return args.some((w) => /^-(?![ie])[A-Za-z]*D/.test(w)); // (-D writes a device cache file)
+  return name === 'printf' && /^(?:-v|[$`{])/.test(args[0] ?? '');
+};
+// The same for a JS tool. tsc writes unless told not to, so it has a positive list (and `@file` reads more options).
+const TSC_FLAG = /^(?:-p|--(?:noEmit|project|pretty|skipLibCheck|strict))$/;
+const jsToolWrites = (tool, args) => {
+  if (args.some((w) => /[$`{]/.test(w))) return true;
+  if (tool === 'tsc') return !args.includes('--noEmit') || args.includes('false') || args.some((w) => w.startsWith('@') || (w.startsWith('-') && !TSC_FLAG.test(w)));
+  const output = tool === 'eslint' ? /^-[A-Za-z]*o|^--(?:[Oo]utput|cache-?(?:[Ff]ile|[Ll]ocation))/ : /^--?(?:output|coverage|json|attachments)/i;
+  return args.some((w) => output.test(w));
+};
+// A git subcommand in a form that opens an editor or a prompt, or writes a named file: long options by any prefix, short letters read up to the first that takes a value
+const GIT_OPENS = ['template', 'edit', 'patch', 'interactive', 'reedit-message', 'output'];
+const GIT_OPENING_LETTERS = { add: ['epi', ''], commit: ['etpc', 'mFCSu'], checkout: ['p', 'bB'], restore: ['p', 's'], stash: ['p', 'm'], switch: ['p', 'cC'] }; // [refused, takes a value]
+const gitOpensOrWrites = ({ argv }) => {
+  const sub = gitSub(argv);
+  const long = GIT_PLAIN.has(sub) ? GIT_OPENS : ['output'];
+  const [refused, valued] = Object.hasOwn(GIT_OPENING_LETTERS, sub ?? '') ? GIT_OPENING_LETTERS[sub] : ['', ''];
+  return argv.slice(argv.indexOf(sub) + 1).some((w) => {
+    if (w.startsWith('--')) {
+      const name = w.slice(2).split('=')[0];
+      return name !== '' && long.some((o) => o.startsWith(name));
+    }
+    if (!w.startsWith('-')) return false;
+    for (let i = 1; i < w.length && !valued.includes(w[i]); i++) if (refused.includes(w[i])) return true;
+    return false;
+  });
+};
+const programArg = (c) => { // 2: the inline program is argv[2]; 0: the program comes on stdin; -1: a program file; null: none of these
+  const name = bareName(c.argv[0]);
+  const a = c.argv.slice(1);
+  if (name === 'node') { if (['-e', '-p', '--eval', '--print'].includes(a[0]) && a[1] !== undefined) return 2; }
+  else if (/^python3?$/.test(name)) { if (a[0] === '-c' && a[1] !== undefined) return 2; }
+  else return null;
+  if (a.length === 0 || a[0] === '-') return 0;
+  return /^[^-$`][^$`]*\.(?:[cm]?js|py)$/.test(a[0]) ? -1 : null;
+};
+const pipelineCall = (c, ctx) => c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx);
+const runsProgram = (c, ctx) => (pipelineCall(c, ctx) ? c.argv.includes('--') : /^(?:node|npm|npx|python3?|vitest|tsc|eslint)$/.test(bareName(c.argv[0] ?? '')));
+// A positive list: an unknown program, a shell, eval, source, `.`, trap, xargs, env, sudo, cp, mv, ln, chmod, tee or a run-time command word is not on it. Wider than evaluatesNoText (any depth; node, git, npm), which masks unquoted words too.
+const noShellText = (c, ctx, commits) => {
+  const prefixed = Object.keys(c.env ?? {});
+  if (c.argv.length === 0) return (c.redirects ?? []).length === 0 && prefixed.every((k) => quietName(k, ctx)); // (a bare `< file` runs zsh's READNULLCMD)
+  if (prefixed.length) return false; // (`EDITOR='sh f' git commit`, `BASH_ENV=f npm test`: a prefix can name a program, whatever its name)
+  if (toolEnvTouched(c, ctx, GIT_TOOL_ENV) || toolEnvTouched(c, ctx, NODE_TOOL_ENV)) return false;
+  if (JS_TOOLS.has(c.argv[0]) && NPX_TOOL.test(c.raw)) return !jsToolWrites(c.argv[0], c.argv.slice(1)); // (`npx vitest`: the parser marks it as run by a package runner)
+  if (c.wrapped || c.spawn || c.fanWords || c.viaRunner || (c.wrapperOuts ?? []).length) return false;
+  const name = bareName(c.argv[0]);
+  if (pipelineCall(c, ctx)) {
+    const words = c.argv.slice(2);
+    if (words.some((w) => w === '--test-cmd' || w.startsWith('--test-cmd='))) return false; // (a shell runs it)
+    const k = words.indexOf('--');
+    if (k < 0) return true;
+    const argv = words.slice(k + 1); // (`job start NAME -- CMD…` runs CMD: judged like a command of the line)
+    return words[0] === 'job' && words[1] === 'start' && argv.length > 0 && noShellText({ ...c, argv, raw: argv.map(shellQuote).join(' '), redirects: [] }, ctx);
+  }
+  if (baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && c.argv.includes('--')) return false; // (a copy the guard does not trust runs its words too)
+  if (baseOf(c.argv[0]) === 'pipeline.mjs' && c.argv.some((w) => w === '--' || w.startsWith('--test-cmd'))) return false; // (the CLI run by its own path runs them as well)
+  if (writesOperand(name, c.argv.slice(1))) return false;
+  if (name === 'for') { // (the loop assigns its names, an exported one included)
+    const k = c.argv.indexOf('in');
+    return c.argv.slice(1, k < 0 ? undefined : k).every((w) => quietName(w, ctx));
+  }
+  if (PLAIN_TOOLS.has(name) || LISTERS.has(name) || ['printf', '[', 'test'].includes(name)) return !['less', 'more', 'bat'].includes(name) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor|hostname-bin)(?:=|$)/.test(w));
+  if (programArg(c) !== null) return true;
+  if (name === 'npx' && JS_TOOLS.has(c.argv[1])) return !jsToolWrites(c.argv[1], c.argv.slice(2));
+  if (name === 'npm' && ((c.argv[1] === 'run' && c.argv.length === 3 && /^[\w:-]+$/.test(c.argv[2])) || (c.argv.length === 2 && ['test', 'ci'].includes(c.argv[1])))) return true;
+  if (name === 'node' && ['--check', '--test'].includes(c.argv[1]) && c.argv.slice(2).every((w) => !w.startsWith('-') || /^--test-(?:name-pattern|reporter)=/.test(w))) return true;
+  if (name === 'git' && !commits?.has(c) && gitOpensOrWrites(c)) return false; // (a plain commit's message words are not options; maskData reads one after all when it is not hidden)
+  if (name === 'git' && GIT_PLAIN.has(gitSub(c.argv))) return true;
+  const tool = baseOf(c.argv[0]);
+  if (tool === 'xxd' || tool === 'openssl' || /^python3?$/.test(tool)) return false; // (isReadOnly counts no `-` operand, so `xxd - OUT` and `python3 -m json.tool - OUT` pass it while writing OUT)
+  // (isReadOnly also passes a read-only `pwsh -c`, `sed` and `awk`: not on this list, since a shell, sed's `e` and awk's system() run text)
+  // (isReadOnly drops the folder: `./tools/cat` is the repository's own program, so only a bare or system bin spelling is trusted)
+  return bareName(c.argv[0]) === tool && !SHELL_NAMES.has(tool) && !PS_READ_ONLY.has(tool) && !PROGRAM_TOOLS.has(tool) && isReadOnly(c, ctx);
+};
+const dataTargets = (c) => writeTargetsOf(c).filter(fileTarget).every((t) => DATA_FILE.test(t.target) && !PACKAGE_JSON.test(t.target));
+// The commands of that list that zsh lets read their words as arithmetic (`[ $x -eq 1 ]`, `printf %d x`, `exit $x`), its integer parameters (a value assigned to one is evaluated) and the expansions that evaluate too: a subscript, an offset, a flag
+const ARITH_WORDS = new Set(['test', '[', 'printf', 'sleep', 'exit', 'break', 'continue']);
+const ZSH_INTEGER = /^(?:ARGC|BAUD|COLUMNS|DIRSTACKSIZE|EGID|ERRNO|EUID|FUNCNEST|GID|HISTCMD|HISTSIZE|KEYTIMEOUT|LINENO|LINES|LISTMAX|LOGCHECK|MAILCHECK|OPTIND|PERIOD|PPID|RANDOM|REPORTMEMORY|REPORTTIME|SAVEHIST|SECONDS|SHLVL|TMOUT|TRY_BLOCK_ERROR|TRY_BLOCK_INTERRUPT|TTYIDLE|UID|ZSH_SUBSHELL)\+?$/;
+const ARITH_EXPANSION = /[\w}@*#?!$-]\[|\$\{(?:[^}$:]*:(?![-=?+])|[#=~^+]*[($])/;
+const evaluatesArithmetic = (c) => ARITH_WORDS.has(baseOf(c.argv[0] ?? '')) || [...Object.keys(c.env ?? {}), ...(c.argv[0] === 'for' ? c.argv.slice(1) : [])].some((name) => ZSH_INTEGER.test(name));
+const RUNTIME_VALUE = /`|\$(?!\?)/; // (a substitution or a variable; `$?` is a number)
+// A zsh glob qualifier (`*(e:'…':)`, `*(+f)`) or `$~v` runs code from a word of a listed command: an unquoted `(` (not `$(`) or that flag in any command is doubt.
+const ZSH_WORD_CODE = /(?<![$\\])\(|\$\{?~/;
+// the text with its quoted spans blanked (keepDouble: only the single-quoted ones), or null when the quotes do not pair up
+const blankQuoted = (s, keepDouble = false) => {
+  const quotes = quoteSpans(s);
+  if (!quotes) return null;
+  let out = '';
+  let at = 0;
+  for (const [a, b, q] of quotes) {
+    if (keepDouble && q === '"') continue;
+    out += `${s.slice(at, a)} `;
+    at = b + 1;
+  }
+  return out + s.slice(at);
+};
+const zshRunsInWord = (s) => ZSH_WORD_CODE.test(blankQuoted(s) ?? '(');
+// Same length, one linear pass each: a `((…` run not after `$` keeps its first `(` (so a lone `_` before it stays lone) and the rest become `.`, which starts no gate word.
+const hideWords = (t) => t.replace(/(?<![$(])\((\(+)/g, (_, rest) => `(${'.'.repeat(rest.length)}`).replace(QUOTED_WORD, (w) => MASKED_WORD[w]).replace(/(\s-)(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)/g, '$1XX');
+// The inside of each whole-word literal quote (single-quoted, or double-quoted with no `$`, backtick or backslash) in one command's raw text, up to the first doubt. Not quoteSpans (every pair, no doubt rules) nor loopHeadersLiteral's scan
+// (it stops at the last bad header and allows an unquoted `(`; here that is doubt).
+function literalSpans(s) {
+  const out = [];
+  const start = (k) => k === 0 || ' \t\n;|&'.includes(s[k - 1]);
+  const end = (k) => k >= s.length || ' \t\n;|&<>'.includes(s[k]);
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "'" || ch === '"') {
+      const close = s.indexOf(ch, i + 1);
+      if (close < 0 || !start(i) || !end(close + 1)) return out;
+      const inner = s.slice(i + 1, close);
+      if (ch === '"' && /[\\`]|\$[({]/.test(inner)) return out;
+      if (ch === "'" || !inner.includes('$')) out.push([i + 1, close]);
+      i = close;
+    } else if ('\\`()'.includes(ch) || (ch === '$' && /[{'"]/.test(s[i + 1] ?? '')) || (ch === '#' && start(i))) return out;
+  }
+  return out;
+}
+// Every program text on the line is one the guard can read and passes programTextOk: an inline program is one literal word, a program on stdin is that command's own quoted here-document and nothing else, a source file is written by
+// `cat` from a here-document and nothing else, and each interpreter runs its own language. `bodies[i]` belongs to `readers[i]`.
+function programTextsOk(raw, cmds, ctx, readers, bodies) {
+  const argvs = new Map(cmds.map((c) => [c, pipelineCall(c, ctx) ? c.argv.slice(c.argv.indexOf('--') + 1 || c.argv.length) : c.argv])); // (`job start NAME -- CMD…` runs CMD)
+  const runsFile = (a) => a.length > 1 && !['-', '-c', '-e', '-p', '--eval', '--print', '--check'].includes(a[1]);
+  let written = true;
+  for (const a of argvs.values()) {
+    const name = bareName(a[0] ?? '');
+    if (name === 'node' && runsFile(a)) {
+      written = false;
+      if (a.slice(1).some((w) => /\.py$/i.test(w) || (/[*?[{]/.test(w) && !/\.[cm]?[jt]sx?$/.test(w)))) return false;
+    }
+    if (/^python3?$/.test(name) && runsFile(a) && a.slice(1).some((w) => /\.[cm]?[jt]sx?$/i.test(w))) return false;
+  }
+  return cmds.every((c) => {
+    const argv = argvs.get(c);
+    const redirects = c.redirects ?? [];
+    const own = bodies.filter((_, i) => readers[i] === c);
+    // (zsh reads a pipe and every input redirect of one command as one stream, so the body is the whole of it only with neither)
+    const onlyBodies = own.length > 0 && !/^\|/.test(c.sep ?? '') && redirects.every((r) => !['<', '<<<', '<&', '<>'].includes(r.op));
+    const python = /^python3?$/.test(bareName(argv[0] ?? ''));
+    const program = programArg({ argv });
+    if (program === 2 && !(literalSpans(c.raw).some(([x, y]) => c.raw.slice(x, y) === argv[2]) && programTextOk(argv[2], python, false))) return false;
+    if (program === 0 && !(argv === c.argv && onlyBodies && own.every(([a, b, quoted]) => quoted && programTextOk(raw.slice(a, b), python, false)))) return false;
+    const sources = writeTargetsOf(c).filter(fileTarget).filter((t) => PROGRAM_SOURCE.test(t.target));
+    if (!sources.length) return true;
+    return bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-') && onlyBodies
+      && own.every(([a, b, quoted]) => { const text = raw.slice(a, b); return (quoted || !/[$`\\]/.test(text)) && sources.every((t) => programTextOk(text, /\.py$/i.test(t.target), written)); });
+  });
+}
+// { text: the line with the words hidden, tiles: command -> [start, end] on the line }, or null when nothing is hidden
+function maskData(raw, cmds, ctx) {
+  if (hideWords(raw) === raw) return null; // (nothing to hide: most lines)
+  if (cmds.truncated || cmds.undecidable || cmds.dynamic || cmds.ctlBroken || !cmds.length || ctx.shell === 'powershell' || raw.includes('\r') || ctx.shadowed?.size) return null;
+  if (indirectExpansionOnLine(raw, cmds) || cmds.some((c) => zshRunsInWord(c.raw ?? '('))) return null; // (`${(e)v}` and friends)
+  const commits = new Set(cmds.filter((c) => (c.depth ?? 0) === 0 && PLAIN_COMMIT.test(c.raw ?? '')));
+  if (!cmds.every((c) => noShellText(c, ctx, commits) && dataTargets(c))) return null; // (every command's files: a pipe hands the data to the next one)
+  const programs = cmds.some((c) => runsProgram(c, ctx));
+  if (programs && reachesSpawn(raw)) return null; // (a program on the line could run any text of the line)
+  const spans = /<</.test(raw) ? cmds.heredocSpans : [];
+  if (!Array.isArray(spans)) return null;
+  // the line outside its here-document bodies
+  const outsideOf = (t) => spans.reduce((out, [a, b], i) => out + t.slice(i ? spans[i - 1][1] : 0, a), '') + t.slice(spans.at(-1)?.[1] ?? 0);
+  const outside = outsideOf(raw);
+  const expanding = blankQuoted(outside, true); // (single-quoted text and a quoted body do not expand)
+  if (expanding === null || [expanding, ...spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b))].some((t) => ASSIGNING_EXPANSION.test(t))) return null;
+  // Where a command or an expansion on the line reads words as arithmetic, a value made at run time could reach it (by a variable, a file, git), so nothing is hidden
+  const unquoted = spans.filter((s) => !s[2]).map(([a, b]) => raw.slice(a, b));
+  const arith = cmds.some(evaluatesArithmetic) || [expanding, ...unquoted].some((t) => ARITH_EXPANSION.test(t));
+  // (the bodies are matched to their readers by order, which holds for one body or for bodies all at the top level)
+  const here = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<' || r.op === '<<-').map(() => c));
+  if (here.length !== spans.length || (spans.length > 1 && here.some((c) => (c.depth ?? 0) !== 0))) return null;
+  if (!programTextsOk(raw, cmds, ctx, here, spans)) return null;
+  const code = blankQuoted(outside);
+  const onward = code === null || cmds.some((c) => /^\|/.test(c.sep ?? '') && writeTargetsOf(c).some(fileTarget))
+    || [...code.matchAll(/(?<![|>])\|&?(?!\|)/g)].some((m) => !LISTERS.has(bareName(matchAt(PIPED_TO, code, m.index + m[0].length)[1])));
+  // a command's output leaves the terminal: into its own file, or down a pipe to anything but a lister
+  const leaves = (c) => onward || writeTargetsOf(c).some(fileTarget);
+  const edits = [];
+  const readers = cmds.flatMap((c) => (c.redirects ?? []).filter((r) => r.op === '<<').map(() => c));
+  const okReader = (c) => (bareName(c.argv[0]) === 'cat' && c.argv.slice(1).every((w) => w === '-')) || programArg(c) === 0;
+  // With a program on the line, a body `cat` writes out is data only as that same `cat`'s own program source, sent down no pipe (zsh writes both): a .md or .txt file can be handed to a shell by a name the text check
+  // does not see, and a `cat` that names no file hands its body to whatever takes its output. A program's own output file is its business.
+  const sourceOnly = (c) => writeTargetsOf(c).filter(fileTarget).every((t) => PROGRAM_SOURCE.test(t.target));
+  const restSource = cmds.every((c) => runsProgram(c, ctx) || sourceOnly(c));
+  const bodySafe = (c) => !programs || bareName(c.argv[0]) !== 'cat' || (restSource && !onward && writeTargetsOf(c).some(fileTarget));
+  // Tile the depth-0 commands onto the line: each starts exactly where the one before ended, plus separators and heredoc bodies.
+  const bodies = new Map(spans.map(([a, b]) => [a, b]));
+  const tiles = new Map();
+  let at = 0;
+  const skip = () => {
+    for (;;) {
+      const end = bodies.get(at);
+      if (end !== undefined) { const nl = raw.indexOf('\n', end + (raw[end] === '\n' ? 1 : 0)); at = nl < 0 ? raw.length : nl; continue; }
+      const gap = /^(?:[\s;&|()]|(?:done|fi|else|\{|\}|!)(?=[\s;&|)]|$))/.exec(raw.slice(at, at + 8));
+      if (!gap) return;
+      at += gap[0].length;
+    }
+  };
+  for (const c of cmds) {
+    if ((c.depth ?? 0) !== 0) continue;
+    skip();
+    if (!c.raw || !raw.startsWith(c.raw, at)) break;
+    tiles.set(c, [at, at + c.raw.length]);
+    at += c.raw.length;
+  }
+  skip();
+  // The plain commits whose messages are data: on the line, their output staying on the terminal. Any other one is read for an editor option as before.
+  const plain = new Set([...commits].filter((c) => tiles.has(c) && !leaves(c)));
+  if ([...commits].some((c) => !plain.has(c) && gitOpensOrWrites(c))) return null;
+  const messages = [...plain].flatMap((c) => literalSpans(c.raw).map(([x, y]) => [tiles.get(c)[0] + x, tiles.get(c)[0] + y]));
+  // (a quoted message is never a value made at run time, so its `$` is blanked for that test)
+  let from = 0;
+  const unsaid = messages.map(([a, b]) => { const part = raw.slice(from, a) + ' '.repeat(b - a); from = b; return part; }).join('') + raw.slice(from);
+  const exposed = arith && [outsideOf(unsaid), ...unquoted].some((t) => RUNTIME_VALUE.test(t));
+  // One body read inside a substitution is data: the whole value of an assignment, on a line where nothing sends output away
+  const assigned = () => spans.length === 1 && at === raw.length && !cmds.some(leaves) && [...tiles.values()].some(([start, end]) => {
+    const [a, b] = spans[0];
+    const name = start <= a && b <= end ? ASSIGNED_CAT.exec(raw.slice(start, a) + raw.slice(b, end))?.[1] : undefined;
+    return name !== undefined && quietName(name, ctx) && !ZSH_INTEGER.test(name);
+  });
+  // (a body is hidden only when every body has its reader: a `<<` missing from the commands, one other reader, or one inside any other substitution, hides no body)
+  if (!exposed && readers.length === spans.length && readers.every((c) => ((c.depth ?? 0) === 0 || assigned()) && okReader(c) && bodySafe(c))) spans.forEach(([a, b, quoted]) => { if (quoted && !reachesSpawn(raw.slice(a, b))) edits.push([a, b]); });
+  if (at === raw.length && !exposed) for (const message of messages) edits.push(message);
+  // (quoted words only on a line tiled to its end: a comment or any text no command owns is doubt)
+  for (const [c, [a]] of at === raw.length && !exposed ? tiles : []) {
+    const program = programArg(c) === 2;
+    const name = bareName(c.argv[0]);
+    // (the words after a `--` are a command, not a message; echo's words are its output, which the line may hand on: not hidden. Nor are another command's once its output leaves the terminal: `jq -n`, `gh -q` and `rg -r` print their words)
+    const message = pipelineCall(c, ctx) ? !c.argv.includes('--') && !leaves(c) : ((LISTERS.has(name) && name !== 'echo') || name === 'jq' || name === 'gh') && !leaves(c);
+    if (!program && !message) continue;
+    // (a comment, a here-document or an expansion or escape outside single quotes: none of a message command's words is hidden, as maskQuotedLet reads it)
+    if (message && ((c.redirects ?? []).some((r) => r.op === '<<') || (blankQuoted(c.raw) ?? '#').includes('#'))) continue;
+    if (message && /[$`\\]/.test(noHome(blankQuoted(c.raw, true) ?? '$'))) continue;
+    for (const [x, y] of literalSpans(c.raw)) if (message || c.raw.slice(x, y) === c.argv[2]) edits.push([a + x, a + y]);
+  }
+  if (!edits.length) return null;
+  let text = '';
+  let k = 0;
+  for (const [a, b] of edits.sort((x, y) => x[0] - y[0])) {
+    if (a < k) continue;
+    text += raw.slice(k, a) + hideWords(raw.slice(a, b));
+    k = b;
+  }
+  return { text: text + raw.slice(k), tiles };
 }
 // #685 (guard false refusal): `ls -lt ~/.codex/sessions/…` was refused because ls's option cluster `-lt` reads as the numeric test operator. ONLY that one alternative of ARITH_CONTEXT is skipped (ARITH_CONTEXT_NO_TEST is the
 // same pattern without it: `((`, `$[`, let, integer declarations and a lone `_` still apply), and only on a line where no command can perform a test: the line holds no `$`, backtick, backslash, bracket, parenthesis, brace,
@@ -4055,14 +4391,15 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
 // The words of cp / rsync / install that name what is written: -t DIR, else the last word (`install -d`: all of them).
 // `sources` are the other words; copying SRC into a directory writes DIR/basename(SRC), which matters when that
 // lands on a protected path (cp -a /tmp/backup/.claude ~/).
-function destsOf(argv, name, expand, keepsNames) {
-  return operandReadings(argv, name, expand, keepsNames).flatMap((r) => r.written);
+// `envSuffix`: SIMPLE_BACKUP_SUFFIX as the command gets it (undefined: not set, null: set, value not known)
+function destsOf(argv, name, envSuffix, expand, keepsNames) {
+  return operandReadings(argv, name, envSuffix, expand, keepsNames).flatMap((r) => r.written);
 }
 // R2-B1 (#1726): GNU cp / mv / install / ln read a `t` inside a cluster (`cp -rt DIR`, `-rtDIR`) as the target directory; BSD / macOS has no -t. Where the two differ, BOTH readings are judged. (To rsync, -t is --times.)
 const CLUSTER_TARGET = new Set(['cp', 'mv', 'install', 'ln']);
 // the word a mover only receives into, which no check of what it moves reads: none when the two readings differ
 const onlyDest = (argv, name) => { const [r, other] = operandReadings(argv, name); return other ? undefined : r.written[0]; };
-function operandReadings(argv, name, expand, keepsNames) {
+function operandReadings(argv, name, envSuffix, expand, keepsNames) { // (envSuffix only changes `written`)
   // (#1838: splitOperands reads the words as each of targetReadings gives them)
   const readings = (given) => targetReadings(given, name).flatMap((words) => { const r = splitOperands(words, name, CLUSTER_TARGET.has(name), expand, keepsNames); return r.clustered ? [r, splitOperands(words, name, false, expand, keepsNames)] : [r]; });
   const moved = withoutLateValues(argv, name);
@@ -4074,13 +4411,39 @@ function operandReadings(argv, name, expand, keepsNames) {
     out.push(...readings(bare).filter((r) => !covers.some(([o, has]) => o.noTarget === r.noTarget && o.dests.length === r.dests.length && o.dests.every((d, i) => d === r.dests[i]) && r.sources.every((s) => has.has(s)))));
   }
   // R1-B1 (#1854): with a backup suffix the file replaced is first renamed to its own name + suffix, so that path is written too (a suffix only known at run time may be any: `*`, as landsOnTarget reads such a name; GNU ignores one with a `/`)
-  const sufs = LATE_VALUES[name] ? (name === 'install' ? ['S', 'B'] : ['S']).map((letter) => backupSuffix(argv, name, letter)).map((s) => (RUN_TIME.test(s) ? '*' : s)).filter((s) => s && !s.includes('/')) : [];
+  const given = LATE_VALUES[name] ? (name === 'install' ? ['S', 'B'] : ['S']).map((letter) => backupSuffix(argv, name, letter)).filter(Boolean) : [];
+  // #1869: a backup asked for with no ending in the words takes the environment's; and a word that may be an option at run time (`$O .sh`) may bring any
+  if (LATE_VALUES[name] && asksBackup(argv, name)) {
+    const end = argv.indexOf('--');
+    const worded = given.length;
+    if (argv.slice(1, end < 0 ? argv.length : end).some((a) => /^[-$`]/.test(a) && RUN_TIME.test(a))) given.push('*');
+    if (!worded && envSuffix !== undefined) given.push(envSuffix ?? '*'); // (R2-B1 of #1890: beside `*`, which alone names no one file: a bare `$DEST` is such a word too)
+  }
+  const sufs = given.map((s) => (RUN_TIME.test(s) ? '*' : s)).filter((s) => s && !s.includes('/'));
   if (!sufs.length) return out;
   return out.map((r) => {
     const names = r.sources.map((s) => posix.basename(trimSlashes(toPosix(s)))).filter((b) => b && b !== '.' && b !== '..'); // (a wildcard stays: the backup name is then a pattern)
     const olds = r.dests.flatMap((d) => [trimSlashes(d), ...names.map((b) => `${trimSlashes(d)}/${b}`)]).filter((old) => !['.', '..'].includes(posix.basename(old))); // (GNU never renames `.` or `..`: `.` + `*` would read as every dot name)
-    return { ...r, written: [...r.written, ...sufs.flatMap((suf) => olds.map((old) => `${old}${suf}`))] };
+    const closed = olds.map((old) => old.replace(/\$([A-Za-z_]\w*)$/, '$${$1}')); // (#1869: `$D` + `sh` must not read as `$Dsh`)
+    return { ...r, written: [...r.written, ...sufs.flatMap((suf) => closed.map((old) => `${old}${suf}`))] };
   });
+}
+// does a cp / mv / ln / install call ask for a backup: `-b`, alone or in a cluster, or `--backup[=CONTROL]` (or an abbreviation)
+function asksBackup(argv, name) {
+  const valued = `t${name === 'install' ? 'mogB' : ''}S`;
+  for (let i = 1; i < argv.length && argv[i] !== '--'; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const key = a.split('=', 1)[0];
+      if (key.length >= 3 && '--backup'.startsWith(key)) return true;
+    } else if (a[0] === '-') {
+      for (let j = 1; j < a.length; j++) {
+        if (a[j] === 'b') return true;
+        if (valued.includes(a[j])) break;
+      }
+    }
+  }
+  return false;
 }
 // the backup suffix a cp / mv / ln / install call gives: GNU's `-S X` / `-SX` / `-bSX` / `--suffix[=]X`, or BSD install's `-B X`; the last one wins
 function backupSuffix(argv, name, letter) {
@@ -4272,6 +4635,15 @@ const rsyncLongKind = (o) => {
   if (o === 'no') return 'flag';
   return value > 0 && flag === 0 ? 'value' : flag > 0 && value === 0 ? 'flag' : null;
 };
+// #1871: the long options whose value is a file rsync writes (a batch writes FILE.sh too). The reading of rsyncLongKind: an exact name wins (`--log-file-format` names no file), else an abbreviation of one name only.
+const RSYNC_FILE_LONG = ['log-file', 'write-batch', 'only-write-batch'];
+const rsyncFileOption = (o) => {
+  const known = [...RSYNC_VALUE_LONG, ...RSYNC_FLAG_LONG];
+  const names = known.includes(o) ? [o] : known.filter((x) => x.startsWith(o));
+  return names.length === 1 && RSYNC_FILE_LONG.includes(names[0]) ? names[0] : null;
+};
+// (#1871) every file the options of this rsync command write, as either shell reads its words. A preview (-n, --list-only) writes its log all the same.
+const rsyncWritten = (words, ctx, c) => unique([true, false].flatMap((split) => rsyncOperands(words, ctx, c, split).written));
 const RSYNC_VALUE_SHORT = new Set(['e', 'f', 'B', 'T', 'M', '@']);
 const SUBST_TEXT = /[`]|\$\(/;
 // #1755: a list expansion makes several words even inside quotes: `"$@"`, `"${A[@]}"`, `"${@:2}"`, `"${!P@}"`, zsh `"${(f)X}"`, `"$=X"`, `"$^X"` (`"$*"` and `"$P"` stay one word)
@@ -4322,6 +4694,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   let dry = false;
   let dryAt = Infinity; // (#1755: the index of the first word that is read as a dry-run flag)
   const optionValues = new Set(); // (#1755: the values of an option that is surely read as one)
+  const written = []; // (#1871: the files that options write, see rsyncFileOption)
   let shifted = false; // (an unknown or ambiguous long option may take a value, which shifts every later option and value: no later word is surely one)
   let filesFrom = false;
   let relative = false; // (#464: the last of -R / --relative and --no-relative / --no-R wins; one that holds a substitution is only known at run time, so it sets and never clears)
@@ -4372,6 +4745,9 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
       if (e[1] === '-') {
         const eq = e.indexOf('=');
         const o = eq < 0 ? e.slice(2) : e.slice(2, eq);
+        const file = rsyncFileOption(o);
+        const target = !file ? '' : eq < 0 ? items[i + 1]?.[0] : w.includes('=') ? w.slice(w.indexOf('=') + 1) : e.slice(eq + 1); // (as written, so a run-time name is judged as any written word is)
+        if (target) written.push(target, ...(file === 'log-file' ? [] : [`${target}.sh`]));
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
         if (o.length >= 4 && 'files-from'.startsWith(o)) { filesFrom = true; if (eq < 0) takeNext(); } // (its value is the next word)
         else if (o === 'dry-run' && eq < 0 && !sub && sure) preview();
@@ -4414,11 +4790,11 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
     const one = (literal?.has(w) || quoted?.has(w)) && !patterns?.has(w) && !ctx.partQuoted?.has(w) && !RSYNC_LIST_WORD.test(w);
     if (!one || unquotedBrace(w, /[{}]/) || (holdsRuntime(w) && !(oneWord(w) && (optionValues.has(n) || attached(w))))) break;
   }
-  const read = { pos, expanded, dry, surely, emptyValues, filesFrom, relative, maybe, own };
+  const read = { pos, expanded, dry, surely, emptyValues, filesFrom, relative, maybe, own, written };
   if (spared === undefined) return read;
   // #1794: without the glob word the option takes the next one (a `-n` too): a preview is sure only when both readings say so. That reading spares no glob, so it goes no deeper.
   const without = rsyncOperands(words.filter((_, k) => k !== spared + 1), ctx, c, split, false);
-  return { ...read, dry: dry && without.dry, surely: surely && without.surely };
+  return { ...read, dry: dry && without.dry, surely: surely && without.surely, written: [...written, ...without.written] };
 }
 
 // #1757: may this word take the next one as its value (a `--` included)? An unknown or ambiguous long option may, as far as can be told
@@ -7316,8 +7692,9 @@ function evaluateBashForFilesFrame(command, opts) {
   if (ctx.admin) return allow();
   const raw = typeof command === 'string' ? command : '';
   if (!raw.trim()) return allow();
-  ctx.dotGlob = DOT_GLOB.test(raw) || DOT_GLOB.test(String(ctx.env.BASHOPTS ?? '')); // (makeMatchers: may a wildcard match the .review folder)
-  ctx.dotOption = DOT_OPTION.test(raw) || DOT_OPTION.test(String(ctx.env.BASHOPTS ?? '')); // (#1736: without a qualifier elsewhere on the line, for landsOnTarget)
+  const dotText = withoutDotOff(raw); // (#1810)
+  ctx.dotGlob = DOT_GLOB.test(dotText) || DOT_GLOB.test(String(ctx.env.BASHOPTS ?? '')); // (makeMatchers: may a wildcard match the .review folder)
+  ctx.dotOption = DOT_OPTION.test(dotText) || DOT_OPTION.test(String(ctx.env.BASHOPTS ?? '')); // (#1736: without a qualifier elsewhere on the line, for landsOnTarget)
   ctx.cdpath = opts._cdpath === true || Boolean(ctx.env.CDPATH) || mentionsCdpath(raw); // (R19: CDPATH in the hook's environment, in a parent's text, or on this line: a plain `cd NAME` may lead anywhere)
   opts = { ...opts, _cdpath: ctx.cdpath }; // (a script, a -c text or a file this frame runs inherits it)
   // the words a `${X:=w}` on the line (or the line this text came from) may have assigned: a later $X may be any of them
@@ -7376,6 +7753,12 @@ function evaluateBashForFilesFrame(command, opts) {
     if (baseOf(c.argv[0] ?? '') !== 'rsync' || !ws.includes('')) return ws;
     const readings = [true, false].map((split) => rsyncOperands(ws, ctx, c, split).emptyValues);
     return ws.map((w, i) => w || (readings.every((values) => values.has(i - 1)) ? '' : '.'));
+  };
+  // #1869: the backup ending a command gets from its environment: its own prefix or `env` value, one set anywhere on the line, or the hook's own
+  let lineEnv = null;
+  const suffixEnv = (c) => {
+    const set = envSetting(c, 'SIMPLE_BACKUP_SUFFIX', (lineEnv ??= lineEnvOf(cmds)));
+    return set === undefined ? ctx.env.SIMPLE_BACKUP_SUFFIX : set;
   };
   // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands), nor cp's (cpRecurses, #1777). Two sets: they are keyed by word text, so a cp's mark must never change how an rsync is read
   ctx.partQuoted = new Set();
@@ -7475,10 +7858,11 @@ function evaluateBashForFilesFrame(command, opts) {
     readText: (q) => ctx.readText(q), // (an awk program file is read to see what it writes)
     tick: () => checkDeadline(ctx.budget),
     locateStart: () => dirs, // (#902: a wrapper's own file is judged in every directory the line may be in, as a redirect is)
+    hookSuffix: ctx.env.SIMPLE_BACKUP_SUFFIX, // (R1-B2 of #1890: the backup ending the command inherits, as suffixEnv above reads it)
   });
   ctx.frames.push(frame);
   {
-    const why = hookSurfaceBashReason(cmds, frame, ctx, { wordsOf, dirs });
+    const why = hookSurfaceBashReason(cmds, frame, ctx, { wordsOf, dirs, suffixEnv });
     if (why !== null) return deny((ctx.shell === 'powershell' ? psWriteRefusal(cmds, raw, ctx) : null) ?? `${why} (${HOOKS_MSG})`);
   }
   // BASH_ENV / ENV / ZDOTDIR / HOME values this line (and the scripts that run it) assign: shells started by the scripts it runs see them
@@ -8697,7 +9081,9 @@ function evaluateBashForFilesFrame(command, opts) {
   // R7-F3 (#266): in arithmetic zsh reads a bare name `_` (the last word of the previous command) and evaluates its text again, a subscript with a substitution included. `echo 'path[$(cmd)]'; echo $((_))`
   // plants nothing a rule can refuse, and the reader names no protected file, so it is never judged: on a line that names a protected file an arithmetic context anywhere denies the line. The gate reads the UNMASKED line (post-push review of #288): a path inside a prose value
   // (a quoted echo argument, a commit message) is masked out of protectedInRaw, but the planted text can sit anywhere.
-  const arith = protectedAnywhere ? arithView(raw, cmds, ctx) : '';
+  const data = protectedAnywhere ? maskData(raw, cmds, ctx) : null; // #359 PR B
+  const arith = protectedAnywhere ? arithView(data?.text ?? raw, cmds, ctx) : '';
+  const ownText = (c) => { const t = data?.tiles.get(c); return t ? data.text.slice(...t) : c.raw; };
   // R1-B1 (#1660): the second look (quotes stripped) is skipped when the parse is complete and EVERY command is a no-evaluator (the same test maskQuotedLet applies): `rg -w 'let' "$HOME/…"` gives the mask up on the `$`, but no command can run the word, so it is data. eval / bash -c / a quoted `let` command word are never no-evaluators, so they keep the look.
   // R2-B1: the `<<` / `<(` / `>(` test looks only OUTSIDE quoted spans (`rg -F -e 'let' -e '<<' DIR` searches for the literal text, quoteSpans); an unpaired quote (quoteSpans null) keeps the gate off, so it fails closed.
   // R3-B1: a raw line with no such marker at all never runs the scan (#1672: quoteSpans is escape-aware now, so `rg -F -e 'let' -e \" DIR` pairs up; the shortcut stays, it saves the scan and an ANSI-C `$'` null can never switch the gate off for a line with no marker).
@@ -8710,7 +9096,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const evaluating = fullyParsed ? cmds.filter((c) => !evaluatesNoText(c, ctx)) : [];
   // (#1689: a line that redefines a name can make a lister run its words (`functions[cat]='eval "$@"'`), so it keeps the whole-line look, as in isFlatLine)
   const secondLook = !protectedAnywhere || noEvaluators ? false : fullyParsed && cmds.redef !== true && !(cmds.fns?.size > 0) && evaluating.every((c) => typeof c.raw === 'string' && c.raw !== '')
-    ? evaluating.some((c) => ARITH_SECOND_LOOK.test(arithView(c.raw, cmds, ctx).replace(/['"\\]/g, '')))
+    ? evaluating.some((c) => ARITH_SECOND_LOOK.test(arithView(ownText(c), cmds, ctx).replace(/['"\\]/g, '')))
     : ARITH_SECOND_LOOK.test(arith.replace(/['"\\]/g, ''));
   if (protectedAnywhere && ((listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arith) || secondLook)) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
 
@@ -8780,6 +9166,7 @@ function evaluateBashForFilesFrame(command, opts) {
     if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln', 'rsync', 'ditto'].includes(name) || !dirsOf(c).unknown) return false;
     const from = rootParents();
     if (name === 'rsync') {
+      if (rsyncWritten(wordsOf(c), ctx, c).some((w) => m.pathHit(w, from, false))) return true; // (#1871: before the preview exit, a preview writes its log too)
       if (rsyncDryRun(c)) return false;
       const f = rsyncFlags(c.argv, ctx, c);
       // (an R in a short cluster is read as the harmless `a`; a brace or an appended word can bring a --no-R)
@@ -8800,19 +9187,32 @@ function evaluateBashForFilesFrame(command, opts) {
     const dest = name === 'mv' ? onlyDest(wordsOf(c), name) : undefined;
     const removed = ['rm', 'rmdir', 'mv'].includes(name) ? operandsOf(c).filter((w) => w !== dest) : [];
     // (#1839: ditto merges a folder's contents into DEST, so no source lands there by name and a DEST above a root counts too)
-    const written = name === 'rm' || name === 'rmdir' ? [] : name === 'ditto' ? dittoDests(c).map((d) => d.dest) : destsOf(wordsOf(c), name);
+    const written = name === 'rm' || name === 'rmdir' ? [] : name === 'ditto' ? dittoDests(c).map((d) => d.dest) : destsOf(wordsOf(c), name, suffixEnv(c));
     // (#1832: a recursive cp merges folders, so what lands and a contents copy count a folder above a root too)
-    if (name === 'cp' && cpRecurses(c) && (operandReadings(wordsOf(c), name).some((r) => r.written.slice(r.dests.length).some((w) => m.pathHit(w, from))) || mergesContents(c, name, (w) => m.pathHit(w, from)))) return true;
+    if (name === 'cp' && cpRecurses(c) && (operandReadings(wordsOf(c), name, suffixEnv(c)).some((r) => r.written.slice(r.dests.length).some((w) => m.pathHit(w, from))) || mergesContents(c, name, (w) => m.pathHit(w, from)))) return true;
     return removed.some((w) => m.pathHit(w, from)) || written.some((w) => m.pathHit(w, from, name === 'ditto'));
+  };
+  // #1859: the value of a separate reference option is only read. Passed over only behind valueless flags and such pairs: BSD reads no option after the first operand, and chmod's -r is a mode
+  const REF_FLAGS = { touch: [/^-[acfhm]+$/, /^-[acfhm]*r$/], truncate: [/^-[co]+$/, /^-[co]*r$/], chmod: [/^-[RfvcHLPh]+$/], chown: [/^-[RfvcHLPh]+$/], chgrp: [/^-[RfvcHLPh]+$/] };
+  const pastReferences = (c, name, args) => {
+    const [flag, short] = (!c.fanWords && Object.hasOwn(REF_FLAGS, name) && REF_FLAGS[name]) || [];
+    let k = 0;
+    while (flag && k < args.length) {
+      if ((short?.test(args[k]) || (args[k].length >= 5 && '--reference'.startsWith(args[k]))) && /^(?!~)[^$`{}()[\]*?<>^#|]+$/.test(args[k + 1] ?? '')) k += 2;
+      else if (flag.test(args[k])) k++;
+      else break;
+    }
+    return k;
   };
   // #1840: the other writers, read from the same folders: a creator by its operands, an editor only by a file that is there (a folder above a root counts for find and a recursive ch…).
   // Not read here: an output named by an option (`sort -o`, `curl -o`), an archive extractor, a redirect inside `sh -c`.
   const editsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !dirsOf(c).unknown) return false;
-    const words = operandsOf(c).filter((w) => !w.startsWith('-'));
+    const args = wordsOf(c).slice(1);
+    const past = pastReferences(c, name, args);
+    const words = (past ? args.slice(past) : operandsOf(c)).filter((w) => !w.startsWith('-'));
     if (['tee', 'touch', 'truncate'].includes(name)) return words.some((w) => m.pathHit(w, rootParents(), false));
     if (name === 'dd') return words.some((w) => w.startsWith('of=') && m.pathHit(w.slice(3), rootParents(), false));
-    const args = wordsOf(c).slice(1);
     // #1866: the files a find action or sed's `w` command writes are created, as tee creates them
     const outputs = name === 'find' ? args.filter((a, i) => /^-(?:fprint0?|fprintf|fls)$/.test(args[i - 1] ?? '')) : ['sed', 'gsed'].includes(name) ? sedWriteTargets(args) : [];
     if (outputs.some((w) => m.pathHit(w, rootParents(), false))) return true;
@@ -8837,7 +9237,7 @@ function evaluateBashForFilesFrame(command, opts) {
   const copiesContentsIntoHolder = (c, name) => {
     if (tooMany || opts._writesOnly === true || name === 'rsync' || !ctx.holders.length) return false; // (#951: with no link target there is no holder, and reading each path would still spend the expansion budget)
     const ds = holderDirs(c);
-    return operandReadings(wordsOf(c), name).some((r) => {
+    return operandReadings(wordsOf(c), name, suffixEnv(c)).some((r) => {
       if (r.written.slice(r.dests.length).some((l) => m.pathHit(l, ds, 'holder'))) return true;
       if (!r.dests.some((d) => m.pathHit(d, ds, 'holder', null, true))) return false; // (`into` here and below: these words are written into, see destHit)
       return r.noTarget || r.sources.some((src) => {
@@ -8924,13 +9324,19 @@ function evaluateBashForFilesFrame(command, opts) {
   // -c core.pager= runs a program on what is printed); git is named as git, with no prefix assignment or wrapper, and the line sets nothing its tools or its configuration lookup read; every word up to `--` /
   // `--end-of-options` is literal to the shell (a wildcard, variable, substitution or brace may become --no-dry-run; a literal `$HOME/` or `~/` is no such part). Of -n, --dry-run and --no-dry-run (short clusters and
   // git's abbreviations count; a shortened --no- is read as the last) the last one wins; the value of --pathspec-from-file is no option. A pager already exported is no concern: without -p these do not page.
+  // #1786: the files another command of a preview's line may keep its output in (never one that git or a shell reads)
+  const DATA_FILE = /^(?:~\/)?[\w ./@%+,=:-]+\.(?:txt|log|out|json|csv|md|diff|patch)$/;
   const gitDryRun = (c, args, sub) => {
     // (_depth: inside a script or a held command line, the line that receives the output is not seen here)
     // (ctx.shadowed: an earlier alias or PATH move; `$"…"` is translated as it runs; an escape in `$'…'` may be a NUL, where the shell ends the word and this reading does not)
     if (opts._depth || c.fanWords || c.wrapped || c.spawn || c.viaRunner || Object.keys(c.env ?? {}).length || ctx.shadowed.has(c) || cmds.redef === true || cmds.fns?.has('git') || /\$(?:"|'[^']*\\)/.test(c.raw.replace(/\\\n/g, ''))) return false;
     if (!/^(?:\/(?:usr\/|usr\/local\/|opt\/homebrew\/)?bin\/)?git(?:\.exe)?$/.test(c.argv[0])) return false;
-    // #1766 R1-F1: a preview prints runnable `rm '…'` lines: not sure unless every other command is a non-writer or read-only (`source` / `.` run what they read) and no stdout on the line goes to a file, as on main
-    if (!cmds.every((x) => !(x.redirects ?? []).some(stdoutToFile) && (x === c || !x.argv.length || isReadOnly(x, ctx) || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0])))))) return false;
+    // #1766 R1-F1: a preview prints runnable `rm '…'` lines: not sure unless every other command is a non-writer or read-only (`source` / `.` run what they read) and no stdout on the line goes to a file
+    // #1786: ... except an earlier command's, into a data file, on a line with no group, loop or function, whose redirect would take the preview too
+    const flat = !/[(){}`]|\$['"]|\b(?:exec|eval|coproc|function|do|then|case)\b/.test(raw.replace(/\\\n/g, ''));
+    const at = cmds.indexOf(c);
+    const keepsData = (x, i) => flat && i < at && !['', 'source', '.', 'exec'].includes(baseOf(x.argv[0] ?? '')) && x.redirects.filter(stdoutToFile).every((r) => ['>', '>>', '>|'].includes(r.op) && DATA_FILE.test(r.target));
+    if (!cmds.every((x, i) => (!(x.redirects ?? []).some(stdoutToFile) || keepsData(x, i)) && (x === c || !x.argv.length || isReadOnly(x, ctx) || (NOT_WRITERS.has(baseOf(x.argv[0])) && !['source', '.'].includes(baseOf(x.argv[0])))))) return false;
     if (lineTouches(GIT_MOVERS.filter((n) => n !== 'PATH'), cmds, ctx) || toolEnvTouched(c, { ...ctx, env: {} }, GIT_TOOL_ENV)) return false; // (the line's own settings only; a moved PATH is ctx.shadowed's)
     const oddHome = homeNamed(raw);
     const bare = (w) => (oddHome ? w : noHome(w));
@@ -8941,7 +9347,8 @@ function evaluateBashForFilesFrame(command, opts) {
     // #1734: `"staging/$F"`, wholly in double quotes wherever it stands, is one word and, behind a literal folder that does not start with `-`, no option. Only plain `$NAME` / `${NAME}` after the folder, and no other kind of
     // `$` or backtick in the whole command: quotes inside a `$(…)`, `${…:-…}` or backticks would mislead the reading of which words are quoted (#1734 R1-F1). (`(?!\w)`: a name is read in one way only, so a long one is scanned once)
     const inPlace = /`|\$(?![A-Za-z_]|\{[A-Za-z_]\w*\})/.test(c.raw) ? () => false : quotedInPlace(c, ctx, (l) => l === '');
-    const oneWord = (w) => /^(?!-)[\w.@%+,= -]+\/(?:[\w./@%+,= -]|\$(?:[A-Za-z_]\w*(?!\w)|\{[A-Za-z_]\w*\}))*$/.test(w) && inPlace(w);
+    // #1907: the folder may be absolute (nothing before the first `/`) and hold letters, marks and digits of any script, but no other Unicode
+    const oneWord = (w) => /^(?!-)[\p{L}\p{M}\p{N}_.@%+,= -]*\/(?:[\p{L}\p{M}\p{N}_./@%+,= -]|\$(?:[A-Za-z_]\w*(?!\w)|\{[A-Za-z_]\w*\}))*$/u.test(w) && inPlace(w);
     for (let k = 0; k < sub; k++) {
       if (args[k] === '-C' && literal(args[k + 1] ?? '')) k++;
       else if (!/^--(?:no-pager|(?:literal|glob|noglob|icase)-pathspecs)$/.test(args[k])) return false; // (R3-B2: these only change how git reads names)
@@ -8996,7 +9403,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1796: an earlier command of the line (any command of a loop c is in) may point a repository at another tree: `git config core.worktree`, `git --work-tree=DIR init`, or a line written to a git config
   const repoints = (d, i) => {
     const name = baseOf(d.argv[0] ?? '');
-    const written = [...writeTargetsOf(d, cmds[i + 1]).map((r) => r.target), ...(DEST_ONLY.has(name) || MOVERS.has(name) ? destsOf(wordsOf(d), name) : [])];
+    const written = [...writeTargetsOf(d, cmds[i + 1]).map((r) => r.target), ...(DEST_ONLY.has(name) || MOVERS.has(name) ? destsOf(wordsOf(d), name, suffixEnv(d)) : [])];
     if (written.some((t) => writesGitConfig(d, t))) return true;
     if (name !== 'git') return false;
     const args = wordsOf(d).slice(1);
@@ -9251,7 +9658,8 @@ function evaluateBashForFilesFrame(command, opts) {
       if (copiesContentsIntoHolder(c, name)) return true; // (#1607)
       if (name !== 'rsync' && landsInHolder(c, name)) return true; // (#1695)
       if (hitsFromAbove(c, name)) return true; // (#1792)
-      if (destsOf(wordsOf(c), name, (w) => expandRefs(w, ctx), name === 'rsync' && rsyncKeepsNames(c)).some(destHit)) return true;
+      if (name === 'rsync' && rsyncWritten(wordsOf(c), ctx, c).some(destHit)) return true; // (#1871: --log-file, --write-batch, --only-write-batch)
+      if (destsOf(wordsOf(c), name, suffixEnv(c), (w) => expandRefs(w, ctx), name === 'rsync' && rsyncKeepsNames(c)).some(destHit)) return true;
       if (makesHardLinks(c) && wordsOf(c).some(tokenHitAll)) return true; // (R1-F2: and its sources)
       if (name === 'rsync' && rsyncFillsHolder(c)) return true; // (#1696)
       if (name === 'rsync') { const f = rsyncFlags(shellFilled(c, c.argv), ctx, c); if ((f.del || f.rm || f.unknown) && (wordsOf(c).some(tokenHitAll) || rsyncEmptiesHolder(c, f))) return true; } // (R4 item 6: --remove-source-files, or an option only known at run time, deletes its sources; R5-F2: with a deletion flag any word can be the destination -- an option value after the operands, `--timeout 30`, is the last word)
@@ -9261,7 +9669,7 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     // (mkdir of a repo's .review folder itself only makes an empty folder, which holds nothing: see REVIEW_FILE_SRC)
     if (name === 'mkdir') return names(c, 'pipeline');
-    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name).some(destHit)) || (UNPACKERS.has(name) && baseDirsOf(c.argv).some(destHit)) || unpacksIntoProtected(c, name) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name) || editsFromAbove(c, name);
+    return names(c) || (MOVERS.has(name) && destsOf(wordsOf(c), name, suffixEnv(c)).some(destHit)) || (UNPACKERS.has(name) && baseDirsOf(c.argv).some(destHit)) || unpacksIntoProtected(c, name) || movesHolder(c, name) || ((name === 'mv' || name === 'ln') && landsInHolder(c, name)) || (name === 'ditto' && dittoFillsHolder(c)) || (name === 'git' && gitMovesHolder(c)) || hitsFromAbove(c, name) || editsFromAbove(c, name);
   };
   const mentioning = cmds.filter(mentions);
   // Why: below ~/.claude (projects/, skills/other) nothing is protected by name, yet a destination built at run time (`cp x "$V"`, `tee $(echo ../settings.json)`) can climb back to a protected file:

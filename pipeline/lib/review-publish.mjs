@@ -289,7 +289,7 @@ export function assertPublishedHistory({ gh, pr, state, published = readPublishe
 }
 
 /**
- * Does the PR's triage comment hold the same item decisions as `state` (review-context.mjs#decisionsDiff)? A PR with no triage comment holds none to differ from (true); a comment that cannot be read does not
+ * Does the PR's triage comment hold the same item decisions, and the same Fable passes owed, as `state` (review-context.mjs#decisionsDiff)? A PR with no triage comment holds none to differ from (true); a comment that cannot be read does not
  * confirm anything (false). Read only; GhError is the caller's. Why: assertPublishedHistory passes a copy whose round identities and grants match whatever decisions it holds.
  */
 export function decisionsArePublished({ gh, pr, state, published = readPublished(gh, pr) }) {

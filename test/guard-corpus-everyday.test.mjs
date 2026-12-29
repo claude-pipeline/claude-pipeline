@@ -81,6 +81,11 @@ const BOTH = [
   "grep -nE \"foo|for x, y\" notes.md",
   "grep -n '|select 1' notes.md",
   "sqlite3 db.sqlite \"with a as (select 1, 2) select 1\"",
+  // (#359 PR B) `((` / `let` in quoted data on a line that reads a protected file is no shell arithmetic
+  "cat ~/.claude/settings.json; python3 -c \"print((1))\"",
+  "cat ~/.claude/settings.json; git commit -q -m \"fix: let the reader retry\"",
+  "echo $?; cat ~/.claude/settings.json; node -e 'console.log((a||b).c)'",
+  "cat ~/.claude/settings.json; cat > /tmp/f.mjs <<'E'\nlet a = ((1))\nE\nnode /tmp/f.mjs",
 ];
 // relative to the cwd (no cd first): allowed from the project directory; from the home directory they are denied on purpose (a relative write there reaches the protected folders)
 const FROM_PROJECT = [
