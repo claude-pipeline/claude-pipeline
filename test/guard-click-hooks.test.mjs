@@ -844,6 +844,7 @@ test('#359: a loop header inside a provably literal quoted argument stands down;
     'sqlite3 db.sqlite "with a as (select 1, 2) select 1"',
     "node -e 'const s = \"x\"; for (const k of [1]) {}'",
     'grep "|for 1" f; echo done',
+    'grep "|for 1 in \\x" f', // (#1937: a backslash before an ordinary character is literal inside double quotes; before `$` it stays doubt, see below)
   ];
   const denied = [
     // (a positional alias with the header quoted but the line reaching: the `$1` / `$argv` / `$@` / `$*` of a later command)
@@ -861,7 +862,7 @@ test('#359: a loop header inside a provably literal quoted argument stands down;
     "grep {a,'|for 1'} f",
     'grep "|for 1 in $X" f',
     'grep "|for 1 in `x`" f',
-    'grep "|for 1 in \\x" f',
+    'grep "|for 1 in \\$x" f',
     // (a header after a heredoc, a comment start or a backslash)
     'cat <<EOF\nx\nEOF\ngrep "|for 1" f',
     'grep x f # a \' b\ngrep "|for 1" f',
