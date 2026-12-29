@@ -731,3 +731,4 @@ full record.
 - 2026-12-29 · #1967 · Guard: searching for or printing the installer's file is no longer refused (#1961 #1962 #1957) · risk high · rounds 5 · arbiter 5 · awaiting-owner-merge · Codex 7d: 556 runs (218 high)
 - 2026-12-29 · #1980 · Guard: two harmless backup copies are no longer refused (#1965 #1969) · risk high · rounds 2 · arbiter 2 · closed · Codex 7d: 556 runs (218 high)
 - 2026-12-29 · #1982 · Set-aside findings on the guard files are filed and closed at once in this repo · risk high · rounds 1 · arbiter 0 · blocked · Codex 7d: 563 runs (221 high)
+- 2026-12-29 · #1963 · Approving an extra round no longer pushes aside another copy's unpublished review work (#1459) · risk high · rounds 7 · arbiter 6 (fix-verify 1, opus 2) · blocked · Codex 7d: 564 runs (221 high)
