@@ -63,7 +63,7 @@ export function followupMarker(pr, item) {
 // Everything in the issue came from a model that has read untrusted PR text: defuse hidden comments and @mentions
 // (the marker is ours and goes in first, after the defusing).
 export function issueBody(item, pr) {
-  const where = item.file ? (item.line > 0 ? `${item.file}:${item.line}` : item.file) : null;
+  const where = item.file ? (item.line > 0 ? `${shownText(item.file)}:${item.line}` : shownText(item.file)) : null;
   const deferral = item.roundCapDeferral;
   const decidedBy = item.final?.by === 'owner' || isOwnerDeferral(item) ? 'Owner' : deferral ? 'Claude (round limit)' : item.arbiter && item.final?.by === 'arbiter' ? 'Arbiter' : 'Judge';
   const lines = [

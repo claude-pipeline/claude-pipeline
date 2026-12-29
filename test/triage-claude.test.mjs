@@ -490,6 +490,13 @@ test('F7: the follow-up issue of an owner deferral says a fix was ACCEPTED and d
 });
 
 // Failure caught: a follow-up filed from an Opus pass's finding says "the Fable review" raised it (the owner reads the wrong reviewer).
+test('issueBody: a restored copy shows no fingerprint in the Location line (#1459)', () => {
+  // Catches: the stored fingerprint printed in a public issue, because file and line are joined before the stand-in is recognised.
+  const body = issueBody({ id: 'R1-S1', file: '(left out #abcdefghabcdefgh)', line: 12, final: { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' } }, 7);
+  assert.match(body, /Location: `\(left out\):12`/);
+  assert.doesNotMatch(body, /left out #/);
+});
+
 test('issueBody: a follow-up an Opus pass raised says "Opus review", an older Fable one "Fable review"', () => {
   const item = (reviewer) => ({ id: 'R2-F1', source: 'fable', file: 'src/a.js', line: 3, detail: 'd', arbiter: { reasoning: 'r', ...(reviewer ? { reviewer } : {}) }, final: { decision: 'FOLLOW-UP', by: 'arbiter', reason: 'why', ...(reviewer ? { reviewer } : {}) } });
   assert.match(issueBody(item('opus'), 7), /Raised by the Opus review/);

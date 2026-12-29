@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { cli, scenario, ghEntries, PR } from './helpers/gate-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { addCostEntry, costLines, costReport, costShapeProblem, emptyCost } from '../pipeline/lib/run-cost.mjs';
-import { askSummary, costFrom, openItems, processReviewSummary } from '../pipeline/lib/round-ask.mjs';
+import { askSummary, costFrom, longReviewOf, openItems, processReviewSummary } from '../pipeline/lib/round-ask.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { decodeRecord, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { roundWorld } from './helpers/round-world.mjs';
@@ -187,4 +187,14 @@ test('round-request: the booked cost is the record\'s legacy cost plus the cost-
   assertExit(r2, 0, r2.stderr + r2.stdout);
   assert.equal(r2.json.cost, null);
   assert.match(r2.json.warnings.join('\n'), /booked cost is unavailable/);
+});
+
+test('round dialog: a restored copy shows no fingerprint in the titles and files it asks the owner about (#1459)', () => {
+  // Catches: the owner reading the stored fingerprint in the round question.
+  const hidden = '(left out #abcdefghabcdefgh)';
+  const item = { id: 'R1-B1', bucket: 'BLOCKING', category: 'security', title: hidden, file: hidden, final: { decision: 'ACCEPT', by: 'judge', needsHuman: false, reason: hidden } };
+  const state = { rounds: [1, 2, 3, 4, 5, 6].map((n) => ({ n, items: n === 6 ? [item] : [] })) };
+  const [open] = openItems(state, { newAccepted: ['R1-B1'], unimplemented: [], openBlocking: [], pending: [], needsHuman: [] }, { baseProblem: 'unreadable' }, []);
+  assert.deepEqual([open.title, open.file], ['(left out)', '(left out)']);
+  assert.equal(longReviewOf(state, 7).rounds.at(-1).items[0].title, '(left out)');
 });
