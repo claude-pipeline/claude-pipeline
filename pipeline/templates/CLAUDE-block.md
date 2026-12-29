@@ -14,7 +14,7 @@
 - **Hard-stop PRs** (migrations, auth/RLS/permissions, secrets/env, pipeline files, major
   dependency upgrades, sensitive personal data, and the project extras in
   `.claude/pipeline.yml`) wait for the owner: with `owner_approval: chat` in that file they merge only
-  after the owner says "merge"; with `label` they end as `needs-human` and only the owner adds
-  `human-approved`.
+  after the owner says "merge"; with `label` only the owner adds `human-approved`, and the owner runs
+  the merge.
 - Synthetic test data only.
 <!-- claude-pipeline:end -->

@@ -67,7 +67,8 @@ Use implementer subagents for the file work; give each the exact template path +
 
 From `templates/pipeline.yml`: `owner_approval: chat` (the owner's choice: no approval labels; hard-stop and test-integrity items wait
 for the owner's "merge" in chat. The template's default is `label`, where the owner adds `human-approved` / `test-change-approved` in
-GitHub instead: use it only when the owner asks for labels); verify commands and `verify.expected_steps` (the step names of
+GitHub instead: use it only when the owner asks for labels. This is for a NEW file only: when setup runs again on a repo that has a
+`pipeline.yml`, keep its mode; no `owner_approval` key there means `label`); verify commands and `verify.expected_steps` (the step names of
 `STEPS` in order, so final-gate holds the report to YOUR list, not the one the report declares), and
 `verify.skippable_steps` only if a step may be skipped by a `skipIf` in `verify.mjs` (the owner's list: final-gate refuses any other skipped step);
 `merge.command` (must contain `{pr}` and
@@ -76,7 +77,7 @@ updates and pin the head); `ci.required_checks` (your CI job names; `Test integr
 them unless you set `ci.guard_checks: false`, only for a repo that does not run `pipeline-guards.yml`. The template
 lists those two by name: take them out of the list in the ONBOARDING PR. Their workflow runs from the base branch, which does not have it
 yet, so they never report on that PR, and `P merge --owner-go` refuses a listed check that is missing. Branch protection (step d) requires
-them anyway; if the plan cannot protect the branch, list them again in the next PR) and
+them anyway. List both again in the first PR after onboarding) and
 `ci.approvers` (GitHub logins whose approval labels count: REQUIRED when the repo is owned by an
 organization, otherwise every approval fails closed with `org-repo-needs-ci.approvers`; ask the owner for
 the logins); preview (environment name in GitHub
@@ -89,7 +90,8 @@ first); `hard_stops.report_only_rules` / `report_only_paths` downgrade non-datab
 owner approval needed; allowed: `R1-data-write` (app `.from().delete/upsert`), `R2-auth`, `R2-auth-removed`, `R3-secrets`, `R4-config`
 (CLAUDE.md / AGENTS.md, markdown under `.github`, local git hooks, a new plain package.json script), `R5-major-dep`, `R6-sensitive`,
 `P-pattern`; database rules, raw destructive SQL and `R4-pipeline` (the guard core) always block) — ask the owner which; review settings.
-Validate: `P config` (it prints `warnings`: read them, e.g. a missing guard context).
+Validate: `P config` (it prints `warnings`: read them, e.g. a missing guard context; in the onboarding PR only, the warning that
+`ci.required_checks` does not list the two guard checks is expected: leave them out).
 
 ### d. CI + branch protection
 
@@ -178,8 +180,9 @@ checker the repo has for CLAUDE.md.
   verify evidence, and the protection command.
 - **Merging the onboarding PR with `owner_approval: chat`:** no `needs-human` label. When its CI is green, run
   `P merge --pr N --dry-run --owner-go` from the setup worktree (it reads the PR's own `pipeline.yml`, so a base branch without one is
-  fine), tell the owner to review the PR and say "merge", and end the reply with the `ownerStep.closing` lines it prints. After their
-  "merge": `P merge --pr N --owner-go`.
+  fine). Only when it says `wouldMerge: true`, tell the owner to review the PR and say "merge", and end the reply with the
+  `ownerStep.closing` lines it prints (they are printed even when something blocks: fix what `blockers` names and run it again first).
+  After their "merge": `P merge --pr N --owner-go`.
 - **With `owner_approval: label`:** `P merge` refuses this PR (its hard-stops block, and the base branch has no guard workflow yet to
   record a label), so the owner merges it by hand in GitHub: label `needs-human`; `P comment --pr N --kind needs-human
   --reason "Onboarding PR: it adds pipeline files, a hard-stop by definition. Review it and merge it in GitHub."`
