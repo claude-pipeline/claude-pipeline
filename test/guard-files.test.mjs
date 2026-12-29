@@ -3226,12 +3226,15 @@ test('#1607 #1695 a copy or move that can replace the script in the folder of a 
     // (a wildcard with text after its `*` or `?` reaches the dot folder only through the merging copy's own reading)
     'cp -r staging/*etup(D) .', 'cp -r staging/?setup(D) .', 'cp -r staging/*etup(D) ~/claude-memory/', 'shopt -s dotglob; cp -r staging/*etup .', 'setopt globdots; cp -r staging/?set* .',
     'cd .setup && ln -sf ../staging/memory-sync.sh', 'cd .setup && ln -sf ../staging/*', 'cd .setup && ln -f "../staging/$F"',
+    // #1874: zsh still switches it on after `--` for `setopt`, and where `--` is the name `-o` takes; a quoted `"--"` stays refused
+    'set -4 -- x; cp -r staging/* .', 'set -- x; set -4; cp -r staging/* .', 'setopt -- -4; cp -r staging/* .', 'set -o -- -4; cp -r staging/* .', 'set +o -- -4; cp -r staging/* .', 'set -eo -- -4; cp -r staging/* .', 'set "--" -4; cp -r staging/* .',
   ]) assert.equal(bash(cmd, fake), 'deny', cmd);
   assert.equal(bash('cp -r staging/*etup .', { ...fake, env: { BASHOPTS: 'dotglob' } }), 'deny', 'BASHOPTS: cp -r staging/*etup .');
   for (const cmd of [
     'ln -s /tmp/notes.md .setup/', 'ln -s notes/*.md .setup/', 'ln -sf notes/* archive/', 'ln -s "$f" ~/bin/',
     'cp notes/*.md(N) .setup/', 'cp -r notes/*(N) .',
     'setopt nullglob; cp -r staging/* .', 'git log -4 && cp -r staging/* .', 'set -e; git log -4; cp -r staging/* .', // #1812: no dot option
+    'set -- -4; cp -r staging/* .', 'set -x -- -4; cp -r staging/* .', // #1874: after `--`, -4 is a positional argument
     'cp -r notes/*etup . && echo "(Done)"', // a D in parentheses elsewhere on the line is not this word's qualifier
     'ln -s /tmp/notes.md', 'cd .setup && ln -s /tmp/notes.md', 'cd /tmp/out && ln -sf /tmp/staging/memory-sync.sh', 'ln -s "$F"',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
@@ -3682,8 +3685,21 @@ test('#1694 #1724 a sure git mv / git rm preview of the folder of a link target 
     // R3-B2: the switches that only change how git reads names
     'git --literal-pathspecs rm --dry-run -r -- .setup', 'git --glob-pathspecs rm -n -r .setup', 'git --noglob-pathspecs rm -n -r .setup', 'git --icase-pathspecs rm -n -r .setup', 'git --no-pager --literal-pathspecs -C . rm -n -r .setup',
     'git rm -n -r .setup | head', 'git rm -n -r .setup | grep x', 'git rm -n -r .setup && echo ok', 'git rm -n -r .setup; git status', 'git rm -n -r .setup 2>&1 | head', 'git rm -n -r .setup > /dev/null',
+    // #1734: a word wholly in double quotes that starts with a literal folder, with plain `$NAME` / `${NAME}` after it, is one word and no option
+    'git mv -n "staging/$F" .setup/', 'git mv --dry-run "staging/${F}" .setup/', 'git rm -n -r .setup "docs/$F"', 'git rm -n -r .setup "My Notes/$A-${B}.md"',
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   for (const cmd of [
+    // #1734: without -n it is the move itself, and the last of -n / --no-dry-run still decides
+    'git mv "staging/$F" .setup/', 'git mv -n --no-dry-run "staging/$F" .setup/',
+    // ... may be several words, or an option: unquoted or partly quoted, no literal folder first, a list, an operator or a substitution
+    'git mv -n staging/$F .setup/', 'git mv -n "staging/"$F .setup/', 'git mv -n staging/"$F" .setup/', 'git mv -n ""$X .setup/', 'git rm -n -r .setup "$F"', 'git rm -n -r .setup "-x/$F"', 'git rm -n -r .setup "$D/x"', 'git rm -n -r .setup "docs$F"',
+    'git rm -n -r .setup "docs/$@"', 'git rm -n -r .setup "docs/$*"', 'git rm -n -r .setup "docs/${a[@]}"', 'git rm -n -r .setup "docs/${a[*]}"', 'git rm -n -r .setup "docs/$a[@]"', 'git rm -n -r .setup "docs/${F:-x}"', 'git rm -n -r .setup "docs/${!F}"', 'git rm -n -r .setup "docs/$=F"',
+    'git rm -n -r .setup "docs/$(cat f)"', 'git rm -n -r .setup "docs/`cat f`"',
+    // ... the same text must be quoted in every place it stands, and no substitution in another word may make it look quoted
+    'git rm -n -r .setup "docs/$F" docs/$F', 'git rm -n -r .setup docs/$F -- "$( " "docs/$F" " )"',
+    'git rm -n -r .setup docs/$F -- "`echo " "docs/$F" " `"', 'git rm -n -r --ignore-unmatch .setup docs/$F -- "`: " "docs/$F" " `x"',
+    // ... not a value of --pathspec-from-file, nor of -C
+    'git rm -n -r --pathspec-from-file "docs/$F" .setup', 'git rm -n -r --pathspec-from-file="docs/$F" .setup', 'git -C "docs/$F" rm -n -r .setup',
     // the last of the three decides
     'git rm -n --no-dry-run -r .setup', 'git rm --dry-run --no-d -r .setup', 'git mv -n --no-dry-run .setup x', 'git rm -n --no -r .setup',
     // not an option: a path after `--`, the list file
