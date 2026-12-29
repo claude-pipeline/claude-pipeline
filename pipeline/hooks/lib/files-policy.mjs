@@ -7979,7 +7979,8 @@ function evaluateBashForFilesFrame(command, opts) {
   if (findDbRefsWrite(cmds, raw)) return deny('pipeline db-refs changes which databases count as live; only the owner may run it, from their own terminal (`pipeline db-refs show` is allowed)');
   {
     // (B10: a quoted command string is parsed again with the same env and deadline; its own bashState, `{ bound: true }`: a prose word that binds BASH must not force the whole-evaluation rerun above)
-    const reparse = (text) => simpleCommands(text, { env: opts.env ?? process.env, drives: ctx.platform === 'win32', bashState: { bound: true }, expired: () => opts._budget.now() > opts._budget.deadline });
+    // (#1923: the deadline is read again after the parse, a GuardLimit that denies: some readers of a `truncated` result fall back to a text test that can pass)
+    const reparse = (text) => { const out = simpleCommands(text, { env: opts.env ?? process.env, drives: ctx.platform === 'win32', bashState: { bound: true }, expired: () => budgetExpired(opts._budget) }); checkDeadline(opts._budget); return out; };
     const io = { depth: opts._depth ?? 0, cwd: opts.cwd, env: opts.env ?? process.env, home: opts.home || os.homedir(), readBytes: ctx.readBytes, platform: ctx.platform, remote: opts._remote === true };
     const dbCli = findLiveDbCli(cmds, scanRaw, readDbRefs(opts.home || os.homedir()), wordsOf, reparse, io); // #262: an agent-run supabase CLI or psql-family line, or a Management API call, that can reach a non-local database
     if (dbCli) return deny(dbCli);

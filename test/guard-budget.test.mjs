@@ -229,6 +229,36 @@ test('budget (hook origin): the CPU limit counts from the evaluation start, not 
   assert.equal(wallLeftMs(budget), 2000, 'the wall cap is 10 s from process start');
 });
 
+test('budget: the second parse of a quoted command string is under the same time limit (#1923)', () => {
+  // Failure caught: its `expired` callback compared the clock with a `deadline` the budget does not have, so it never gave up and a hook past HOOK_TIMEOUT_S, which is allowed, could come of it.
+  const line = 'kubectl exec db -- sh -c "supabase db push"';
+  assert.match(files(line, filesFs({}), { now: () => 0, cpu: () => 0 }).reason, /^live database: /); // (in time: the second parse is read and judged)
+  // the clock passes the limit at its first read from inside the second parse, and stays there
+  let late = false;
+  const now = () => {
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = Infinity;
+    late ||= /\bat reparse\b/.test(new Error().stack);
+    Error.stackTraceLimit = limit;
+    return late ? EVAL_WALL_CAP_MS + 1 : 0;
+  };
+  const r = files(line, filesFs({}), { now, cpu: () => 0 });
+  assert.equal(r.decision, 'deny');
+  assert.match(r.reason, /the check took too long/);
+  // Failure caught: the second parse is given no `expired` callback, or one that never expires, so it runs on past the limit and only the check after it can stop the call.
+  // The clock is late only for reads the parser itself makes (a `${...}` word makes it poll) and in time for that trailing check: the parse must give up.
+  const polled = `kubectl exec db -- sh -c 'supabase db push \${x:-a}'`;
+  assert.match(files(polled, filesFs({}), { now: () => 0, cpu: () => 0 }).reason, /^live database: (?!.*could not read whole)/);
+  const inParser = () => {
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = Infinity;
+    const stack = new Error().stack;
+    Error.stackTraceLimit = limit;
+    return /\bat simpleCommands\b/.test(stack) && /\bat reparse\b/.test(stack) ? EVAL_WALL_CAP_MS + 1 : 0;
+  };
+  assert.match(files(polled, filesFs({}), { now: inParser, cpu: () => 0 }).reason, /could not read whole/);
+});
+
 test('guard-git: a bare push does not start its second lookup once the wall cap is gone, and the first one is bounded by what is left (a hook past HOOK_TIMEOUT_S is allowed)', () => {
   // Failure caught: the branch (5 s) and push-destination (3 s) lookups ran back to back after the last deadline check; at 9 s that could end past the host timeout.
   const clock = { t: 9000 };

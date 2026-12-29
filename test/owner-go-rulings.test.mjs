@@ -4,11 +4,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { approvalGap, holdBlock, ownerGoDir, presentedRequests, rulingsBlockDigest } from '../pipeline/hooks/lib/owner-go.mjs';
+import { approvalGap, holdBlock, ownerGoDir, presentedRequests, rulingsBlockDigest, shortRulingsLine } from '../pipeline/hooks/lib/owner-go.mjs';
 import { OWNER_ENTRY, mergeRequest, ownerSays, runHook } from './helpers/owner-go.mjs';
+import { mergeParts, world as clickWorld } from './helpers/click-world.mjs';
+import { asksDir, readAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
+import { withAsk } from '../pipeline/commands/merge.mjs';
 import { LOCK_DIR, PR, bump, cli, ghEntries, scenario, ymlFor } from './helpers/gate-env.mjs';
 import { createFakeCodex, createFakeGh } from './helpers/fakegh-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
@@ -746,4 +750,103 @@ test('state version SUPPORTED + 1: loadState, the published reader, both history
   assert.deepEqual([d.code, d.json.wouldMerge], [1, false], d.stdout);
   assert.match(d.json.blockers.map((b) => b.detail).join(' '), new RegExp(`review-complete: the local review state is unreadable.*format version ${SUPPORTED_STATE_VERSION + 1}`));
   assert.deepEqual(s.mergeCalls(), []);
+});
+
+// ---- #1936: a merge question too long for Claude Code's dialog names the list in one line; the list itself is in the reply above it -----------------------------------------------------
+
+// 20 dismissed findings: a Rulings block far over what one question can show.
+const manyRulings = (first = {}) => rulingState({ hash: 'h'.repeat(40), items: Array.from({ length: 20 }, (_, i) => arbiterItem({ id: `R1-B${i + 1}`, title: `Unchecked input number ${i + 1} in the roster import screen`, ...(i === 0 ? first : {}) })) });
+const askedClosing = (state) => [rulingsBlock(state), HEADLINE, READY].join('\n');
+// The ask `merge --ask` issues for that state (the real withAsk), and a world whose transcript answers it.
+function shortWorld(t, state) {
+  const home = mkdtempSync(join(tmpdir(), 'owner-go-short-'));
+  const ownerStep = { kind: 'say-merge', line: HEADLINE, rulings: rulingsBlock(state), rulingCount: 20, closing: askedClosing(state) };
+  const out = withAsk({ exitCode: 0, output: { ownerStep, blockers: [] } }, { root: tmpdir(), config: { owner_approval: 'chat' }, pr: 58, slug: REPO, ctx: { home, env: { AI_AGENT: 'claude-code_2-1-323_agent' }, managedPaths: [] } }).output;
+  assert.ok(out.ask, out.askSkipped);
+  const { question } = out.ask.questions[0];
+  assert.ok(question.length <= 1900, `the question is ${question.length} characters`);
+  assert.equal(out.askShortened, true);
+  const w = clickWorld(t, { parts: mergeParts(), answer: 'Merge', issuedAsk: { home, ...out.ask } });
+  const { hookLayersSha256 } = readAsk(w.askId, { home }).ask;
+  w.answer = () => w.click({ hookCheck: () => ({ ok: true, hookLayersSha256 }) });
+  w.live = (s) => w.gap({ items: ITEMS, ...liveOf(s) });
+  return { w, question, closing: ownerStep.closing };
+}
+
+test('a shortened merge question: a click approves the list it was built from, and the same click is refused (approvalGap none) once one ruling row changed', async (t) => {
+  // failure caught: the owner's click on a question that no longer prints the rows approving whatever the rulings are at merge time (a dismissal added or rewritten after the click), or approving nothing at all
+  const state = manyRulings();
+  const { w, question, closing } = shortWorld(t, state);
+  assert.ok(!question.includes('R1-B1 ·'), 'the rows are not in the question');
+  w.reply(`Here is the request.\n\n${closing}`);
+  const r = await w.answer();
+  assert.equal(r.recorded?.kind, undefined, JSON.stringify(r));
+  assert.equal(r.kind, 'merge', JSON.stringify(r));
+  assert.equal(w.live(state), 'ok');
+  assert.equal(w.live(manyRulings({ title: 'A different finding' })), 'none', 'one changed row');
+  assert.equal(w.live(rulingState({ hash: 'h'.repeat(40), items: [] })), 'none', 'a record with a list never approves a PR without rulings');
+});
+
+test('the one-line form binds no rulings on the typed path: a typed "merge" after a reply that ends with it approves no PR with rulings', (t) => {
+  // failure caught: the owner typing "merge" under a reply that only NAMED the list (no rows on screen) approving the dismissals anyway
+  const short = shortRulingsLine(BLOCK);
+  const live = { rulings: rulingsBlockDigest(BLOCK), rulingRows: ['a', 'b'], rulingsHead: '0123456789ab' };
+  assert.equal(only(reply(short)).rulingsList, undefined);
+  ownerSays(t, 'merge', reply(short));
+  assert.equal(approvalGap({ repo: REPO, pr: 58, head: HEAD, items: ITEMS, areas: [], hold: undefined, ...live }), 'none');
+  // the click path reads it, only as exactly one line: stacked on a block or on another one it binds nothing
+  const clicked = (...lines) => presentedRequests(reply(...lines), { shortRulings: true }).requests[0];
+  assert.deepEqual([clicked(short).rulingsHead, clicked(short).rulingsCount, clicked(short).rulingsList, clicked(short).rulings], ['0123456789ab', 2, rulingsBlockDigest(BLOCK).slice(0, 12), undefined]);
+  for (const stacked of [[H, ROW1, short], [short, short], [short, H, ROW1]]) {
+    const q = clicked(...stacked);
+    assert.deepEqual([q.rulings, q.rulingsList], [undefined, undefined], stacked.join(' | '));
+  }
+});
+
+test('a shortened question is approved only when the list was in the reply above the dialog: without it the click is refused rulings-not-shown and consumes nothing, also when only a progress note was recorded there', async (t) => {
+  // failure caught: a click approving dismissals the owner was never shown (the short question and a progress note name no finding); or a refusal that burns the ask (the owner could then only type)
+  const state = manyRulings();
+  const { w, closing } = shortWorld(t, state);
+  const spent = () => existsSync(join(asksDir(w.home), `${w.askId}.spent`));
+  const refused = async (why) => {
+    assert.deepEqual(await w.answer(), { refused: 'rulings-not-shown' }, why);
+    assert.equal(spent(), false, why);
+    assert.equal(w.records().length, 0, why);
+  };
+  await refused('the dialog\'s turn cannot be traced to a prompt');
+  w.reply('Please answer the dialog.');
+  await refused('no list in the reply');
+  w.reply(closing.replace('roster import screen', 'another screen'));
+  await refused('another list');
+  w.reply(closing);
+  assert.equal((await w.answer()).kind, 'merge');
+  assert.equal(w.live(state), 'ok');
+  const note = shortWorld(t, state);
+  note.w.reply('', { note: true });
+  assert.deepEqual(await note.w.answer(), { refused: 'rulings-not-shown' });
+  assert.equal(note.w.records().length, 0);
+});
+
+test('a shortened question takes the list from the closing block the reply ENDS with: the live list earlier in a reply that ends with another request is refused', async (t) => {
+  // failure caught: the reply shows the live list, then corrects itself with another closing block, and the click still approves the earlier one (not what the owner was last shown); or the reply's last line
+  // sets a condition on the merge, which the parser drops, and the click approves unconditionally
+  const state = manyRulings();
+  const { w, closing } = shortWorld(t, state);
+  const endings = {
+    'another list': closing.replace('roster import screen', 'another screen'),
+    'no rulings': [HEADLINE, READY].join('\n'),
+    'another head': closing.replace(HEADLINE, HEADLINE.replace(/head [0-9a-f]+/i, `Head ${'b'.repeat(12)}`)),
+    'an added areas line': closing.replace(HEADLINE, `Areas auth\n${HEADLINE}`),
+    'a line after the request': `${closing}\nOne more thing.`,
+    'a condition on the ready line': closing.replace(READY, READY.replace(/—.*$/, '— only after the dismissed findings above are fixed')),
+  };
+  for (const [why, ending] of Object.entries(endings)) {
+    assert.notEqual(ending, closing, why);
+    w.reply(`${closing}\n\nCorrection, the request is:\n\n${ending}`);
+    assert.deepEqual(await w.answer(), { refused: 'rulings-not-shown' }, why);
+    assert.equal(w.records().length, 0, why);
+  }
+  w.reply(`${endings['another list']}\n\nCorrection, the request is:\n\n${closing}`);
+  assert.equal((await w.answer()).kind, 'merge');
+  assert.equal(w.live(state), 'ok');
 });

@@ -93,6 +93,13 @@ export function world(t, { parts = mergeParts(), answer = null, fixture = 'genui
     now: () => answeredAt + 1000,
     input: { hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion', session_id: use.sessionId, transcript_path: file, cwd: '/work/app', tool_use_id: block.id, tool_input: hookToolInput(runRecordOf(build), OWN_INPUT.includes(fixture) ? fixture : 'genuine-click', dialog, chosen, issued.questions[0]), tool_response: {} },
   };
+  // (#1936) Puts the assistant's reply between the prompt and the dialog: the text the owner reads right above it. `note`: Claude Code recorded only a progress note there (#983).
+  w.reply = (body, { note = false } = {}) => {
+    const block = note ? { type: 'thinking', thinking: 'showing the dialog' } : { type: 'text', text: body };
+    const said = { type: 'assistant', uuid: 'aaaaaaaa-0000-4000-8000-000000001936', parentUuid: prompt.uuid, isSidechain: false, sessionId: use.sessionId, entrypoint: 'cli', timestamp: prompt.timestamp, ...(note ? { staysIfReplyIsCut: true } : {}), message: { role: 'assistant', content: [block] } };
+    use.parentUuid = said.uuid;
+    writeFileSync(file, text(write ? [prompt, said, use, result] : [prompt, said, use]));
+  };
   w.click = (over = {}, input = {}) => recordClick({ ...w.input, ...input }, { home, now: w.now, sleep: noSleep, hookCheck: OK, ...over });
   w.records = () => { try { return readFileSync(join(ownerGoDir(home), `${w.session}.jsonl`), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
   w.gap = (over = {}) => approvalGap({ repo: REPO, pr: 58, head: HEAD, items: ITEMS, areas: [], home, now: w.now, ...over });

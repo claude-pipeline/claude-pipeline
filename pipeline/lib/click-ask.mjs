@@ -6,6 +6,14 @@ import { approveStepFor, checkDialogHooks } from '../hooks/lib/dialog-hooks.mjs'
 import { CLICK_BUILDS, issueAsk } from '../hooks/lib/owner-go-click.mjs';
 import { runningVersion } from './claude-code-version.mjs';
 
+// #1936: `text` cut at a word to at most `max` characters, ending "..." (unchanged when it fits): what the asks cut to stay short.
+export function cutAtWord(text, max) {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 3);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > 0 ? cut.slice(0, space) : cut).replace(/[\s,;:]+$/, '')}...`;
+}
+
 // May a click stand in for the owner's typed words in this repository, on this machine, right now? -> { ok: true, hookLayersSha256 } | { ok: false, reason }.
 // Checked in this order: owner_approval chat (label mode has no typed words to replace), pipeline.yml `owner_go.click` (a repository may only switch clicks OFF), the dialog hooks (B5: a hook
 // that could answer the dialog for the owner must be one the owner approved, `pipeline owner-go approve-dialog-hooks`). The running Claude Code build (AI_AGENT) must be one the recorder accepts (#713:
