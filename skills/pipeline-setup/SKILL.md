@@ -77,7 +77,7 @@ updates and pin the head); `ci.required_checks` (your CI job names; `Test integr
 them unless you set `ci.guard_checks: false`, only for a repo that does not run `pipeline-guards.yml`. The template
 lists those two by name: take them out of the list in the ONBOARDING PR. Their workflow runs from the base branch, which does not have it
 yet, so they never report on that PR, and `P merge --owner-go` refuses a listed check that is missing. Branch protection (step d) requires
-them anyway. List both again in the first PR after onboarding) and
+them anyway. List both again in the first PR after onboarding; with `ci.guard_checks: false` leave both out for good) and
 `ci.approvers` (GitHub logins whose approval labels count: REQUIRED when the repo is owned by an
 organization, otherwise every approval fails closed with `org-repo-needs-ci.approvers`; ask the owner for
 the logins); preview (environment name in GitHub
