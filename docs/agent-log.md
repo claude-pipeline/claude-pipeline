@@ -730,3 +730,4 @@ full record.
 - 2026-12-29 · #1966 · One-click approvals keep working on Claude Code 2.1.357 · risk high · rounds 3 · arbiter 3 (opus 1) · awaiting-owner-merge · Codex 7d: 551 runs (217 high)
 - 2026-12-29 · #1967 · Guard: searching for or printing the installer's file is no longer refused (#1961 #1962 #1957) · risk high · rounds 5 · arbiter 5 · awaiting-owner-merge · Codex 7d: 556 runs (218 high)
 - 2026-12-29 · #1980 · Guard: two harmless backup copies are no longer refused (#1965 #1969) · risk high · rounds 2 · arbiter 2 · closed · Codex 7d: 556 runs (218 high)
+- 2026-12-29 · #1982 · Set-aside findings on the guard files are filed and closed at once in this repo · risk high · rounds 1 · arbiter 0 · blocked · Codex 7d: 563 runs (221 high)
