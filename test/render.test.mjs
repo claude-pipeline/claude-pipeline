@@ -291,6 +291,22 @@ test('summaryComment: follow-up links fall back to the issues recorded on the it
   assert.ok(!fromStrings.includes('issues/9'), 'explicit followups win over item records');
 });
 
+// #1938. Failure caught: the owner is told to close (or relabel) the shared collection issue, taking every other finding listed there with it.
+test('a follow-up collected in a comment is never said to be closed or relabelled', () => {
+  const link = 'https://github.com/o/r/issues/373#issuecomment-99';
+  const again = (decision) => item({ id: 'R3-S1', final: final(decision, 'judge', 'still true'), followupIssue: link, reraisedDeferral: { id: 'R2-S1', issue: link } });
+  const accepted = triageComment(stateWith([[again('ACCEPT')]]));
+  assert.ok(accepted.includes(`it is accepted again and is being fixed in this PR: it is listed with other findings in ${link}, so leave that issue open`), accepted);
+  assert.doesNotMatch(accepted, /close follow-up issue/);
+  const set = triageComment(stateWith([[again('FOLLOW-UP')]]));
+  assert.ok(set.includes(`it is already listed in ${link}, no new issue`), set);
+
+  const only = section(summaryComment(stateWith([[item({ id: 'R1-S1', title: 'Odd spelling', final: final('FOLLOW-UP'), followupIssue: link })]]), { outcome: 'merged', built: 'x' }), '### Follow-up issues');
+  assert.ok(only.includes(`[Odd spelling](${link})`), only);
+  assert.doesNotMatch(only, /relabelling/);
+  assert.match(only, /collected in a shared issue: do not relabel or close that issue/);
+});
+
 test('summaryComment: a ruling that is still waiting for a human is not listed as rejected or implemented', () => {
   const s = stateWith([[item({ id: 'R1-B1', category: 'security', final: final('REJECT', 'arbiter', 'would dismiss a blocking security/data item', true), judge: judge('REJECT'), arbiter: { ruling: 'REJECT', confidence: 'high', reasoning: 'nope', transcript: 't' } })]]);
   const body = summaryComment(s, { outcome: 'needs-human', built: 'x' });

@@ -355,6 +355,9 @@ test('Rulings: a deferral is listed (it is not critical), as its own group after
   assert.match(rows[1], /^R2-S1 · FOLLOW-UP · SUGGESTION · maintainability · by claude \(round limit\) · content [0-9a-f]{12} · "Rename helper" · why: deferred past the round limit; accepted by judge; fix ffffffffffff removed, NOT in this merge; issue not filed yet$/);
   const filed = deferred({ followupIssue: 'https://github.com/acme/widgets/issues/31' });
   assert.match(rulingsInventory(withItems(filed)).rows[0], /; issue #31$/);
+  // #1938: a finding collected in a comment is filed; the row must not tell the owner it is not
+  const collected = deferred({ followupIssue: 'https://github.com/acme/widgets/issues/373#issuecomment-99' });
+  assert.match(rulingsInventory(withItems(collected)).rows[0], /; comment on issue #373$/);
   assert.doesNotMatch(rows[1], /minor, file it/, 'the agent\'s reason is not in the row');
   assert.match(rulingsBlock(state), /^Rulings [0-9a-f]{12}\nR1-B1 /);
 });

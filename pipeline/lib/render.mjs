@@ -82,10 +82,16 @@ function claudeRulingLines(rounds, omitFindings) {
 
 // A finding raised again after its fix was deferred past the round limit (codex-review linked it to the follow-up issue already filed): say so, no second issue.
 // When the judge accepted it again its fix is made in THIS PR, so the issue is not the place it is tracked any more: say the issue is to be closed when the PR merges.
+// A link to a comment (followups.collect) points into an issue other findings share: never say to close or relabel that one.
+const COMMENT_LINK = /\/issues\/\d+#issuecomment-\d+$/;
 function reraisedLines(rounds) {
   return rounds.flatMap((r) => (r.items ?? []).filter((item) => isObject(item.reraisedDeferral)).map((item) => {
     const d = item.reraisedDeferral;
     const head = `- ${line(item.id)}: the same finding as ${line(d.id)}, whose fix was deferred past the round limit; `;
+    if (COMMENT_LINK.test(String(d.issue))) {
+      const link = line(d.issue, 300);
+      return item.final?.decision === 'ACCEPT' ? `${head}it is accepted again and is being fixed in this PR: it is listed with other findings in ${link}, so leave that issue open` : `${head}it is already listed in ${link}, no new issue`;
+    }
     if (item.final?.decision === 'ACCEPT') return `${head}it is accepted again and is being fixed in this PR: close follow-up issue ${line(d.issue, 120)} when this PR merges`;
     return `${head}follow-up issue ${line(d.issue, 120)} is already filed, no new issue`;
   }));
@@ -247,15 +253,21 @@ function followupLine(f, fallbackItem) {
 }
 
 function followupsSection(entries, followups, scale = 1) {
-  let lines = followups.map((f) => followupLine(f));
-  if (lines.length === 0) {
+  let listed = followups.map((f) => [f]);
+  if (listed.length === 0) {
     // Fall back to the issues recorded on the items themselves.
-    lines = unique(entries.filter(({ item }) => item.final?.decision === 'FOLLOW-UP' && item.followupIssue)).map(({ item }) =>
-      followupLine(isObject(item.followupIssue) ? item.followupIssue : { url: item.followupIssue }, item),
+    listed = unique(entries.filter(({ item }) => item.final?.decision === 'FOLLOW-UP' && item.followupIssue)).map(({ item }) =>
+      [isObject(item.followupIssue) ? item.followupIssue : { url: item.followupIssue }, item],
     );
   }
-  if (lines.length === 0) return '_None_';
-  return [...fitList(lines, { cut: false, budget: scaled(LIST_BUDGET, scale) }), '', 'Promote one by relabelling `agent-suggestion` → `agent-build`.'].join('\n');
+  if (listed.length === 0) return '_None_';
+  const lines = listed.map(([f, item]) => followupLine(f, item));
+  const collected = listed.map(([f]) => COMMENT_LINK.test(String(typeof f === 'string' ? f : f.url)));
+  const hints = [
+    ...(collected.every(Boolean) ? [] : ['Promote one by relabelling `agent-suggestion` → `agent-build`.']),
+    ...(collected.some(Boolean) ? ['A link to a comment is a finding collected in a shared issue: do not relabel or close that issue; file a new one for the finding when it really happens.'] : []),
+  ];
+  return [...fitList(lines, { cut: false, budget: scaled(LIST_BUDGET, scale) }), '', ...hints].join('\n');
 }
 
 // The summary comment must fit GitHub's 65,536 characters beside the status block and the encoded run record, and the generated lists grow with every review round (#1185).

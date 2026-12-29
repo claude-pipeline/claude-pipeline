@@ -1305,27 +1305,31 @@ export const asciiLine = (s, max) => {
   const text = String(s ?? '').replace(/\s+/g, ' ').trim().replace(/[^\x20-\x7e]/g, '?');
   return text.length > max ? `${text.slice(0, max - 3)}...` : text;
 };
-// The issue number of a filed follow-up (a URL ending /issues/N), or null.
-const issueNumber = (issue) => /\/issues\/(\d{1,9})$/.exec(typeof issue === 'string' ? issue : issue?.url ?? '')?.[1] ?? null;
+// Where a filed follow-up is, as a row says it: "issue #N" (a URL ending /issues/N), "comment on issue #N" (listed in a collection comment,
+// followups.collect), or null.
+const issueRef = (issue) => {
+  const m = /\/issues\/(\d{1,9})(#issuecomment-\d+)?$/.exec(typeof issue === 'string' ? issue : issue?.url ?? '');
+  return m ? `${m[2] ? 'comment on ' : ''}issue #${m[1]}` : null;
+};
 // The "why" of a row. A deferral Claude's CLI wrote says what happened in the CLI's own words (never the agent's reason, which stays in the state and the triage
 // comment): who accepted the fix, that it is out of this merge, and the issue. Anything else, and a deferral the owner re-ruled, shows the final's reason.
 // Is the why cell the final's own reason (free text), as opposed to words the CLI wrote from fields a redacted copy keeps?
 const whyIsReason = (item) => !(isOwnerDeferral(item) || isPostMaxFinal(item) || (isRoundCapDeferral(item) && isDeferralFinal(item)));
 function rowWhy(item) {
   if (isOwnerDeferral(item)) {
-    const issue = issueNumber(item.followupIssue);
-    return `owner deferral of ${deferredBy(item)} ACCEPT; NOT fixed in this merge; ${issue ? `issue #${issue}` : 'issue not filed yet'}`;
+    const issue = issueRef(item.followupIssue);
+    return `owner deferral of ${deferredBy(item)} ACCEPT; NOT fixed in this merge; ${issue ?? 'issue not filed yet'}`;
   }
   if (isPostMaxFinal(item)) {
     const pmx = item.final.postMax;
-    const issue = issueNumber(item.followupIssue);
-    if (pmx.rule === CAP_LOW_RULE) return `accepted by ${pmx.by === 'judge' ? 'judge' : 'arbiter'} in round ${asciiLine(pmx.ordinal, 6)} at limit ${asciiLine(pmx.max, 6)}; deferred unapplied, NOT fixed in this merge; ${issue ? `issue #${issue}` : 'issue not filed yet'}`;
-    return `accepted by ${pmx.by === 'judge' ? 'judge' : 'arbiter'} in round ${asciiLine(pmx.ordinal, 6)} past limit ${asciiLine(pmx.max, 6)}; NOT fixed in this merge; ${issue ? `issue #${issue}` : 'issue not filed yet'}`;
+    const issue = issueRef(item.followupIssue);
+    if (pmx.rule === CAP_LOW_RULE) return `accepted by ${pmx.by === 'judge' ? 'judge' : 'arbiter'} in round ${asciiLine(pmx.ordinal, 6)} at limit ${asciiLine(pmx.max, 6)}; deferred unapplied, NOT fixed in this merge; ${issue ?? 'issue not filed yet'}`;
+    return `accepted by ${pmx.by === 'judge' ? 'judge' : 'arbiter'} in round ${asciiLine(pmx.ordinal, 6)} past limit ${asciiLine(pmx.max, 6)}; NOT fixed in this merge; ${issue ?? 'issue not filed yet'}`;
   }
   if (!(isRoundCapDeferral(item) && isDeferralFinal(item))) return item.final.reason;
   const accepted = item.final.claude.overruled?.by;
-  const issue = issueNumber(item.followupIssue);
-  return `deferred past the round limit; accepted by ${accepted === 'arbiter' ? 'arbiter' : 'judge'}; fix ${String(item.roundCapDeferral.fixHead ?? '').slice(0, 12)} removed, NOT in this merge; ${issue ? `issue #${issue}` : 'issue not filed yet'}`;
+  const issue = issueRef(item.followupIssue);
+  return `deferred past the round limit; accepted by ${accepted === 'arbiter' ? 'arbiter' : 'judge'}; fix ${String(item.roundCapDeferral.fixHead ?? '').slice(0, 12)} removed, NOT in this merge; ${issue ?? 'issue not filed yet'}`;
 }
 // Who made the ACCEPT the owner deferred (a fixed word, never the final's free text).
 const deferredBy = (item) => (DEFERRABLE_ACCEPT_BY.includes(item.final?.ownerDeferral?.accepted) ? item.final.ownerDeferral.accepted : 'unknown');
