@@ -733,6 +733,7 @@ test('h: commands on the read-only list that write a named file are writers', ()
   // the control, asked of the tracker (the files policy refuses every such `mid; bash` line, so no verdict can show it): a one-word call writes nothing, the quoted variable may
   const unmodelled = (l) => [...writesOf(simpleCommands(l)).unmodelled];
   assert.deepEqual(unmodelled('xxd -l 64 ok.sh'), []);
+  assert.deepEqual(unmodelled('xxd -l 64 ok.sh~'), []); // #1888: a backup name is one word
   assert.deepEqual(unmodelled('xxd -l 64 "$F"'), [0]);
   // ... while the usual options are fine
   for (const c of ['grep -o x f.sh', 'ls -lo', 'git diff --stat', 'git log --oneline', 'sort -u ok.sh', 'uniq -c ok.sh', 'head -n 3 ok.sh', 'stat -f %z ok.sh']) allowBoth((_, _m, mid) => `${c}; ${mid}; bash n.sh`);
