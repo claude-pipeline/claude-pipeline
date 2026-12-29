@@ -11,7 +11,7 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { publishSteps } from '../pipeline/commands/round.mjs';
 import { decodeFromComment, requiredStateVersion } from '../pipeline/lib/state.mjs';
 import { reviewContentHash, sameAsPublished } from '../pipeline/lib/review-publish.mjs';
-import { canonicalJson, decisionsDiff, redactItem, redactRound, sha256, stateExtends } from '../pipeline/lib/review-context.mjs';
+import { canonicalJson, decisionsDiff, redactItem, redactRound, sha256, stateExtends, viewOfPublishedRound } from '../pipeline/lib/review-context.mjs';
 import { SCOPE_CONTRADICTED_REASON, needsHumanCause, ownerRulingRefusal } from '../pipeline/lib/triage.mjs';
 import { triageComment } from '../pipeline/lib/render.mjs';
 import { PLANTED, PLANTED_ESCAPED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
@@ -446,6 +446,70 @@ test('publish: a rerun after a stand-in follow-up issue reuses it by its marker 
   assertExit(again, 0, again.stdout + again.stderr);
   assert.equal(issueBodies(w).length, 1, 'no second issue');
   assert.equal(w.item('R1-S2').followupIssue, w.issueUrl(31));
+});
+
+// ---- #1460: a refused file path at round level must not block publishing ----------------------------------------------------------------
+
+const BAD_PATH = `src/${PLANTED}.js`;
+const roundPaths = (file) => ({
+  fableRequired: true, fableReasons: ['high risk', `sensitive path: ${file}`], sensitivePaths: [file], conflicted: [file], conflictedCount: 1,
+  records: [{ path: file, types: ['CONFLICT (contents)'], messages: [`merge conflict in ${file}`], stages: { 1: { mode: '100644', oid: 'a'.repeat(40) } }, heads: [{ path: file, absent: true }] }],
+  blocks: [{ path: file, block: 1, droppedTheirs: 2 }],
+});
+const triage = (w) => w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+const published = (w) => decodeFromComment(w.fake.comments()[0].body);
+
+test('publish: a refused file path at round level is left out by the second fallback, and the full copy is still the published review (#1460)', (t) => {
+  // Catches: both copies refused, so nothing is published; or the full local copy read as another review (rewritten every time, quarantined by state show).
+  const w = scannedWorld(t, { cleanTitles: true });
+  w.edit((s) => { Object.assign(s.rounds[0], roundPaths(BAD_PATH)); });
+  const r = triage(w);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.findingsOmitted, true);
+  const copy = published(w);
+  assert.ok(!w.fake.comments()[0].body.includes(PLANTED) && !JSON.stringify(copy).includes(PLANTED));
+  const [round] = copy.rounds;
+  assert.equal(round.pathsOmitted, true);
+  assert.deepEqual(round.fableReasons, ['high risk', 'sensitive path: (left out)']);
+  assert.deepEqual(round.blocks, [{ path: '(left out)', block: 1, droppedTheirs: 2 }]);
+  assert.deepEqual([round.conflicted, round.records[0].stages[1].oid, round.records[0].heads], [['(left out)'], 'a'.repeat(40), [{ path: '(left out)', absent: true }]]);
+  assert.deepEqual(redactRound(round, { omitPaths: true }), round, 'idempotent');
+  assert.equal(canonicalJson(viewOfPublishedRound(copy, round)(w.state().rounds[0])), canonicalJson(round), 'the comparison state uses');
+  assert.equal(triage(w).json.action, 'unchanged');
+  const shown = w.cli(['state', 'show', '--pr', '7']);
+  assert.equal(shown.json.source, 'local', shown.stdout + shown.stderr);
+  assert.deepEqual(w.state().rounds[0].sensitivePaths, [BAD_PATH], 'the full copy is kept');
+  w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-S1').final.decision = 'REJECT'; });
+  assert.equal(triage(w).json.action, 'updated');
+  assert.equal(published(w).rounds[0].items.find((i) => i.id === 'R1-S1').final.decision, 'REJECT');
+});
+
+test('publish: the first fallback keeps the round paths and carries no marker (#1460)', (t) => {
+  // Catches: paths dropped from a published review whose refused text was only the findings.
+  const w = scannedWorld(t);
+  w.edit((s) => { Object.assign(s.rounds[0], roundPaths('src/clean.js')); });
+  assertExit(triage(w), 0);
+  const [round] = published(w).rounds;
+  assert.equal(round.pathsOmitted, undefined);
+  assert.deepEqual([round.sensitivePaths, round.blocks[0].path], [['src/clean.js'], 'src/clean.js']);
+});
+
+test('publish: a restored copy whose paths are now refused settles on what it wrote instead of rewriting it every time (#1460)', (t) => {
+  // Catches: the restored copy keeps its old hash claim, so the PR and this copy never hash alike again (the final gate cannot pass).
+  const w = scannedWorld(t);
+  assertExit(pub(w), 0);
+  const copy = published(w);
+  w.edit((s) => {
+    for (const k of Object.keys(s)) delete s[k];
+    Object.assign(s, structuredClone(copy));
+    s.rounds[0].sensitivePaths = [BAD_PATH];
+    s.redactedHash = sha256(canonicalJson(s.rounds));
+  });
+  const gh = JSON.parse(readFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, 'utf8'));
+  writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify({ ...gh, comments: [] }));
+  assert.equal(triage(w).json.action, 'created');
+  assert.equal(triage(w).json.action, 'unchanged');
+  assert.equal(reviewContentHash(w.state()), reviewContentHash(published(w)));
 });
 
 // ---- §4: the two side-by-side pairs serialise ------------------------------------------------------------------------------------------

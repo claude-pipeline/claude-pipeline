@@ -259,6 +259,8 @@ export function canonicalJson(value) {
 // What stands in for reviewer- or model-written free text in a REDACTED copy of the review state: the copy the triage comment embeds when the repository's outbound scan refused the full state.
 // Every string under one of these keys, anywhere inside an item (its judge / arbiter / final (and final.claude.overruled) / secondReview / test / settle records), is free text. Kept: ids, rounds, buckets,
 // categories, decisions, confidences, fingerprints, booleans, numbers, heads, hashes, models, the transcript path, the owner's own words (ownerQuote, grant quotes) and issue links.
+// Left alone on purpose (a refusal there still fails closed): modelProof.transcript (the review-complete marker publishes it and the gates read it) and substitute.resetText (clock words matched by a pattern,
+// never a path). The ROUND's own file paths are kept too, unless the scan refuses the copy that keeps them (redactRound's `omitPaths`, #1460).
 // `evidence` is not in the list: under final / secondReview it is a code (test, quota, model, budget, governor) the rules read, so it stays; it is free text only inside the item's `test` record.
 const FREE_TEXT_KEYS = new Set(['title', 'detail', 'file', 'codexReasoning', 'reason', 'reasoning', 'plan', 'advice', 'cmd']);
 // A final (or the final it overruled) whose REASON is what the rules read, not its text, keeps that meaning before the reason is replaced: a cached test ACCEPT of the legacy form (reason 'test confirmed: ...',
@@ -286,7 +288,8 @@ export const redactItem = (item) => redactDeep(item);
 // `stamp` (default): each ruling item also carries `rulingText`, the digest of the text its Rulings row is built from, computed BEFORE the text is replaced (a restored copy then recomputes the
 // rulings digest of the full state, #1458; an item already redacted keeps its stamp, any other stamp is recomputed or dropped). `stamp: false` is the projection the comparisons use: no stamp at all, so a copy
 // published without stamps and one with them compare as the same decisions.
-export function redactRound(round, { stamp = true } = {}) {
+// `omitPaths` (#1460, the second fallback): the round-level file paths are replaced too (withoutPaths below).
+export function redactRound(round, { stamp = true, omitPaths = false } = {}) {
   const item = (i) => {
     const { [RULING_TEXT_KEY]: _old, ...rest } = i;
     const text = stamp ? rulingTextStamp(i) : undefined;
@@ -295,7 +298,30 @@ export function redactRound(round, { stamp = true } = {}) {
   const out = { ...round, ...(Array.isArray(round.items) ? { items: round.items.map(item) } : {}) };
   const f = round.arbiter?.failure;
   if (f !== null && typeof f === 'object') out.arbiter = { ...round.arbiter, failure: { ...f, ...(typeof f.cause === 'string' && f.cause !== '' ? { cause: STAND_IN } : {}), ...(typeof f.advice === 'string' && f.advice !== '' ? { advice: STAND_IN } : {}) } };
-  return out;
+  return omitPaths ? withoutPaths(out) : out;
+}
+
+// The round's file paths as STAND_IN: sensitivePaths, the 'sensitive path: ...' Fable reason (its prefix stays: arbiter.mjs#reviewSection reads it), conflicted, blocks[].path and, in records, every
+// `path` and `messages` line. Lengths, counts, block numbers, modes, object ids, types and shas stay. A round where something was replaced says so (`pathsOmitted`), which tells the comparisons to
+// project the other side the same way; an older installation ignores the key. Idempotent. ensureReviewBase uses `conflicted` for an attribute check only and accepts only the recorded tree id.
+function withoutPaths(round) {
+  let replaced = false;
+  const hide = (v, to = STAND_IN) => {
+    if (typeof v !== 'string' || v === '' || v === to) return v;
+    replaced = true;
+    return to;
+  };
+  const each = (v, f) => (Array.isArray(v) ? v.map((x) => f(x)) : v);
+  const deep = (v) => {
+    if (Array.isArray(v)) return v.map(deep);
+    if (v === null || typeof v !== 'object') return v;
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === 'path' ? hide(x) : k === 'messages' ? each(x, (m) => hide(m)) : deep(x)]));
+  };
+  const out = { ...round };
+  for (const k of ['sensitivePaths', 'conflicted']) if (out[k] !== undefined) out[k] = each(out[k], (v) => hide(v));
+  if (out.fableReasons !== undefined) out.fableReasons = each(out.fableReasons, (r) => (String(r).startsWith('sensitive path:') ? hide(r, `sensitive path: ${STAND_IN}`) : r));
+  for (const k of ['blocks', 'records']) if (out[k] !== undefined) out[k] = deep(out[k]);
+  return replaced ? { ...out, pathsOmitted: true } : out;
 }
 
 // How a LOCAL round is compared with PUBLISHED round `p`: a REDACTED published state (`redacted: true`) is sticky, but only the rounds that were redacted lack their text (a restored copy publishes a later round in full),
@@ -304,7 +330,8 @@ export function redactRound(round, { stamp = true } = {}) {
 export const viewOfPublishedRound = (published, p) => {
   if (published?.redacted !== true) return (r) => r;
   const stamp = (p.items ?? []).some((i) => i?.[RULING_TEXT_KEY] !== undefined);
-  return canonicalJson(redactRound(p, { stamp })) === canonicalJson(p) ? (r) => redactRound(r, { stamp }) : (r) => r;
+  const view = (r) => redactRound(r, { stamp, omitPaths: p.pathsOmitted === true }); // #1460: paths are projected away only for a round published without them
+  return canonicalJson(view(p)) === canonicalJson(p) ? view : (r) => r;
 };
 
 // The part of a round that records what was DECIDED: one definition, used to tell a local state that merely continues the

@@ -35,9 +35,14 @@ export const reviewContentHash = (state) => {
 
 // The same review as what the PR holds: equal hashes AND, when either side is a redacted copy (its hash is a self-declared `fullHash`), equal redacted projections of the rounds: the claim of a hand-edited state.json
 // cannot make other rounds look equal (hash equality means round equality again).
-const projectionHash = (s) => roundsHash({ rounds: (s?.rounds ?? []).map((r) => redactRound(r, { stamp: false })) }); // no stamps: the row digests only feed the rulings digest, which is compared on its own
+// No stamps: the row digests only feed the rulings digest, which is compared on its own. Round-level paths are projected away (#1460) only for a round either side holds without them.
+const sameProjection = (a, b) => {
+  const omitted = new Set([a, b].flatMap((s) => (s?.rounds ?? []).filter((r) => r.pathsOmitted === true).map((r) => r.n)));
+  const hash = (s) => roundsHash({ rounds: (s?.rounds ?? []).map((r) => redactRound(r, { stamp: false, omitPaths: omitted.has(r.n) })) });
+  return hash(a) === hash(b);
+};
 export const sameAsPublished = (published, state) => published?.state != null && published.hash === reviewContentHash(state)
-  && ((published.state.redacted !== true && state?.redacted !== true) || projectionHash(state) === projectionHash(published.state));
+  && ((published.state.redacted !== true && state?.redacted !== true) || sameProjection(state, published.state));
 
 // Every property name of a (decoded) JSON value: the names a reader of the marker recovers, which the scan of the values alone does not see.
 const namesOf = (v, out = []) => {
@@ -143,6 +148,7 @@ export const lossText = ({ lostRounds, lostGrants }) => [
  * reviewer- or model-written free text in the rows or in the embedded state (`redactRound`), `redacted: true`, `fullHash` = the hash of the full state, so every comparison against the PR still sees the full state's hash. The decision
  * is made BEFORE the last read of the PR's comments, so a state another machine publishes meanwhile is seen by the stale-publication check. Still refused after that (the owner's own words), or any other scan failure (config unreadable,
  * scanner missing, timeout), throws OutboundScanBlocked as before, with nothing posted. -> {..., findingsOmitted: true} when it published the redacted copy.
+ * When the scan refuses that copy too, a second one also leaves out the rounds' own file paths (#1460; `pathsOmitted` on each such round) before giving up.
  * `replaceGrants`: round numbers whose PUBLISHED owner grant may be replaced by this copy's (`state past-round-grant` re-approving a grant whose owner record is
  * gone, after it verified the new one and found the old one unverifiable); every other changed or dropped grant is still history-loss.
  */
@@ -165,16 +171,26 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
     const scanned = (s, body) => [{ kind: 'body', text: body }, { kind: 'state', text: JSON.stringify(s) }, ...fieldsOfJson(s, 'state').map((f) => ({ kind: 'state', text: f.text })), ...namesOf(s).map((text) => ({ kind: 'state', text }))];
     const full = { state: bare, body: triageComment(bare), omitted: false };
     if (typeof gh.scanOutbound !== 'function') return full;
-    try {
-      gh.scanOutbound(() => scanned(full.state, full.body));
-      return full;
-    } catch (err) {
-      const kinds = err instanceof OutboundScanBlocked && typeof err.extra?.exited === 'number' ? String(err.extra.kinds).split(', ') : [];
-      if (!kinds.includes('body') && !kinds.includes('state')) throw err;
-    }
-    const rounds = (bare.rounds ?? []).map((r) => redactRound(r));
-    const redacted = { ...bare, redacted: true, fullHash: roundsHash(bare), redactedHash: roundsHash({ rounds }), rounds };
-    const out = { state: redacted, body: triageComment(redacted, { omitFindings: true }), omitted: true };
+    // True when the scan itself refuses the comment or the state; every other scan failure throws.
+    const refused = (c) => {
+      try {
+        gh.scanOutbound(() => scanned(c.state, c.body));
+        return false;
+      } catch (err) {
+        const kinds = err instanceof OutboundScanBlocked && typeof err.extra?.exited === 'number' ? String(err.extra.kinds).split(', ') : [];
+        if (!kinds.includes('body') && !kinds.includes('state')) throw err;
+        return true;
+      }
+    };
+    if (!refused(full)) return full;
+    const without = (omitPaths) => {
+      const rounds = (bare.rounds ?? []).map((r) => redactRound(r, { omitPaths }));
+      const redacted = { ...bare, redacted: true, fullHash: roundsHash(bare), redactedHash: roundsHash({ rounds }), rounds };
+      return { state: redacted, body: triageComment(redacted, { omitFindings: true }), omitted: true };
+    };
+    const first = without(false);
+    if (!refused(first)) return first;
+    const out = without(true); // #1460: a refused file path at round level
     gh.scanOutbound(() => scanned(out.state, out.body)); // still refused (the owner's own words): fails as before, nothing posted
     return out;
   };
@@ -223,6 +239,8 @@ function adoptWrittenClaim(root, state, written) {
   const apply = (target) => { for (const k of keys) { if (written[k] === undefined) delete target[k]; else target[k] = written[k]; } };
   const local = loadState(root, { cleanup: false });
   if (local?.redacted === true && roundsHash(local) === roundsHash(written)) { apply(local); saveState(root, local); }
+  // #1460: the second fallback's rounds are not this copy's (paths left out) but its fullHash is: without the old claim this copy hashes by its own rounds, which is that.
+  else if (local?.redacted === true && roundsHash(local) === written.fullHash) { for (const k of keys) delete local[k]; saveState(root, local); }
   apply(state);
 }
 
