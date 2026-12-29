@@ -9161,16 +9161,19 @@ function evaluateBashForFilesFrame(command, opts) {
   const rootParents = () => (aboveRoots ??= foldersAbove(ctx.roots).filter((d) => !ctx.hit(d)));
   // #1826 #1829: what a source lands as below DEST: '' = DEST itself (a contents copy, or a path that cannot be told), none for a basename that may be any name.
   // With -R it keeps its own path (after a `/./`); that reading stands alone only when -R is surely in force, else both are judged.
-  const rsyncLands = (src, { relative, filesFrom }, sure) => {
+  // #1878: a source on another machine lands under every name the far side may read in it, as for a contents copy (`asWritten`: no variable changed the word, see writtenReadings).
+  const rsyncLands = (src, asWritten, keepsNames, { relative, filesFrom }, sure) => {
     if (filesFrom) return [''];
-    const s = remoteSource(toPosix(src));
-    const b = posix.basename(s);
-    const plain = s.endsWith('/') || b === '.' || b === '..' ? [''] : GLOB_CHARS.test(b) || RUN_TIME.test(b) ? [] : [b];
-    if (!relative) return plain;
-    const cut = s.indexOf('/./');
-    const p = cut < 0 ? s.replace(/^(?:[A-Za-z]:)?\/*(?:\.\/+)*/, '') : s.slice(cut + 3);
-    const kept = /(?:^|\/)\.\.(?:\/|$)/.test(p) || GLOB_CHARS.test(p) || RUN_TIME.test(p) ? '' : p;
-    return sure ? [kept] : [kept, ...plain];
+    const names = unique([remoteSource(toPosix(src)), ...(asWritten ? writtenReadings(src, keepsNames) : remoteReadings(src)).map(toPosix)]);
+    return names.flatMap((s) => {
+      const b = posix.basename(s);
+      const plain = s.endsWith('/') || b === '.' || b === '..' ? [''] : GLOB_CHARS.test(b) || RUN_TIME.test(b) ? [] : [b];
+      if (!relative) return plain;
+      const cut = s.indexOf('/./');
+      const p = cut < 0 ? s.replace(/^(?:[A-Za-z]:)?\/*(?:\.\/+)*/, '') : s.slice(cut + 3);
+      const kept = /(?:^|\/)\.\.(?:\/|$)/.test(p) || GLOB_CHARS.test(p) || RUN_TIME.test(p) ? '' : p;
+      return sure ? [kept] : [kept, ...plain];
+    });
   };
   const hitsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !['rm', 'rmdir', 'mv', 'cp', 'install', 'ln', 'rsync', 'ditto'].includes(name) || !dirsOf(c).unknown) return false;
@@ -9181,12 +9184,13 @@ function evaluateBashForFilesFrame(command, opts) {
       const f = rsyncFlags(c.argv, ctx, c);
       // (an R in a short cluster is read as the harmless `a`; a brace or an appended word can bring a --no-R)
       const sure = !c.fanWords && !mayHoldBraces(c.raw) && wordsOf(c).every((w) => !w.startsWith('-') || w === '--relative' || PLAIN_RSYNC.test(w.replace(/^-[^-]+$/, (o) => o.replaceAll('R', 'a'))));
+      const keepsNames = rsyncKeepsNames(c);
       return [true, false].some((split) => {
         const r = rsyncOperands(wordsOf(c), ctx, c, split);
         const { pos, expanded, maybe } = r;
         if (f.rm || f.unknown) return pos.some((w) => m.pathHit(w, from));
         for (let i = pos.length - 1; i >= 1; i--) {
-          const lands = expanded.slice(0, i).flatMap((s) => rsyncLands(s, r, sure)).map((p) => (p ? `${trimSlashes(pos[i])}/${trimSlashes(p)}` : pos[i]));
+          const lands = expanded.slice(0, i).flatMap((s, k) => rsyncLands(s, s === pos[k], keepsNames, r, sure)).map((p) => (p ? `${trimSlashes(pos[i])}/${trimSlashes(p)}` : pos[i]));
           // (#1832: where a source lands, a folder above a root counts; #1823: for the destination word only when --delete clears it)
           if (lands.some((w) => m.pathHit(w, from)) || m.pathHit(pos[i], from, f.del)) return true;
           if (!maybe.has(i)) break;
@@ -9216,19 +9220,46 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // #1840: the other writers, read from the same folders: a creator by its operands, an editor only by a file that is there (a folder above a root counts for find and a recursive ch…).
   // Not read here: an output named by an option (`sort -o`, `curl -o`), an archive extractor, a redirect inside `sh -c`.
+  // #1878: the options of these writers that take a value, as the next word (first) or attached (second): a run-time word there is no option
+  const SED_VALUES = [/^(?:-[Enarsuz]*[ef]|--(?:expression|file))$/, /^(?:-[Enarsuz]*[ef]|--(?:expression|file)=)/];
+  const PERL_VALUES = [/^-[acnpsSwW]*[eEIMmr]$/, /^-[acnpsSwW]*[eEIMmr]/];
+  const CH_VALUES = [/^--(?:reference|from)$/, /^--(?:reference|from)=/];
+  const FIND_VALUES = [/^-(?:i?(?:name|path|wholename|regex|lname)|[ac]?newer(?:[aBcm][aBcmt])?|[acmB](?:min|time)|size|user|group|uid|gid|perm|x?type|(?:max|min)depth|inum|links|samefile|used|fstype|context|regextype|printf|fprint0?|fprintf|fls|D)$/];
+  const EDIT_VALUES = { sed: SED_VALUES, gsed: SED_VALUES, perl: PERL_VALUES, ruby: PERL_VALUES, chmod: CH_VALUES, chown: CH_VALUES, chgrp: CH_VALUES, chflags: CH_VALUES, find: FIND_VALUES };
+  // #1878: where a word only known at run time may be an option (`$F`, `-$F`). A literal `$p`, the value of a known option and a word after `--` (find reads on) are none
+  const openOptions = (c, name, args) => {
+    const [value, attached] = Object.hasOwn(EDIT_VALUES, name) ? EDIT_VALUES[name] : [];
+    const at = new Set();
+    for (let k = 0; value && k < args.length; k++) {
+      const a = args[k];
+      if (a === '--' && name !== 'find') break;
+      if (value.test(a)) k += a === '-fprintf' ? 2 : 1;
+      else if (/^[-$`]/.test(a) && RUN_TIME.test(a) && !c.litWords?.has(a) && !attached?.test(a)) at.add(k);
+    }
+    return at;
+  };
   const editsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !dirsOf(c).unknown) return false;
-    const args = wordsOf(c).slice(1);
+    const written = wordsOf(c).slice(1);
+    if (editsAs(c, name, written, operandsOf(c), new Set())) return true;
+    // #1878: and with the line's variables filled in, whole and split on blanks as in rsyncOperands: an option a variable holds is one, and one still only known at run time counts as the dangerous one
+    const fill = (w) => (RUNTIME_PART.test(w) && !c.litWords?.has(w) ? expandRefs(w, ctx) : w);
+    const whole = written.map(fill);
+    const split = written.flatMap((w) => { const e = fill(w); return e === w ? [w] : e.split(/[ \t\n]+/).filter(Boolean); });
+    return [whole, split].some((args) => editsAs(c, name, args, args, openOptions(c, name, args)));
+  };
+  const editsAs = (c, name, args, operands, open) => {
     const past = pastReferences(c, name, args);
-    const words = (past ? args.slice(past) : operandsOf(c)).filter((w) => !w.startsWith('-'));
+    const words = (past ? args.slice(past) : operands).filter((w) => !w.startsWith('-'));
     if (['tee', 'touch', 'truncate'].includes(name)) return words.some((w) => m.pathHit(w, rootParents(), false));
     if (name === 'dd') return words.some((w) => w.startsWith('of=') && m.pathHit(w.slice(3), rootParents(), false));
     // #1866: the files a find action or sed's `w` command writes are created, as tee creates them
-    const outputs = name === 'find' ? args.filter((a, i) => /^-(?:fprint0?|fprintf|fls)$/.test(args[i - 1] ?? '')) : ['sed', 'gsed'].includes(name) ? sedWriteTargets(args) : [];
+    // (#1878: a find word nobody can tell may be -fprint, so the word after it is created, or -delete)
+    const outputs = name === 'find' ? args.filter((a, i) => /^-(?:fprint0?|fprintf|fls)$/.test(args[i - 1] ?? '') || open.has(i - 1)) : ['sed', 'gsed'].includes(name) ? sedWriteTargets(args) : [];
     if (outputs.some((w) => m.pathHit(w, rootParents(), false))) return true;
-    const find = name === 'find' && args.some((a) => /^-(?:delete|exec|execdir|ok|okdir)$/.test(a)); // (#1860: the other actions leave the start folders only read)
-    if (!(find || ['chmod', 'chown', 'chgrp', 'chflags', 'shred', 'unlink'].includes(name) || (['sed', 'gsed'].includes(name) && args.some(inPlaceFlag))
-      || (['perl', 'ruby'].includes(name) && args.some((a) => /^-[acFlnpsSwW0-9]*i/.test(a))))) return false;
+    const find = name === 'find' && (open.size > 0 || args.some((a) => /^-(?:delete|exec|execdir|ok|okdir)$/.test(a))); // (#1860: the other actions leave the start folders only read)
+    if (!(find || ['chmod', 'chown', 'chgrp', 'chflags', 'shred', 'unlink'].includes(name) || (['sed', 'gsed'].includes(name) && (open.size > 0 || args.some(inPlaceFlag)))
+      || (['perl', 'ruby'].includes(name) && (open.size > 0 || args.some((a) => /^-[acFlnpsSwW0-9]*i/.test(a)))))) return false;
     let targets = words;
     if (find) { // (only its start folders, after a leading -H / -L / -P, -O<level> and `-D VALUE`)
       let k = 0;
@@ -9237,7 +9268,7 @@ function evaluateBashForFilesFrame(command, opts) {
       const end = rest.findIndex((a) => /^[-(!]/.test(a));
       targets = end < 0 ? rest : rest.slice(0, end);
     }
-    const above = find || (name.startsWith('ch') && args.some((a) => /^-[A-Za-z]*R|^--rec/.test(a)));
+    const above = find || (name.startsWith('ch') && (open.size > 0 || args.some((a) => /^-[A-Za-z]*R|^--rec/.test(a))));
     return targets.some((w) => m.pathHit(w, rootParents(), above, (full) => ctx.api.existsSync(full)));
   };
   // #1607: a CONTENTS copy (`cp -a SRC/. DEST/`) into the folder that holds a link target, or a folder that holds that one, writes whatever the source holds over the protected script. destsOf skips a source whose basename is `.` or `..`,

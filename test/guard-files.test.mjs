@@ -4422,6 +4422,26 @@ test('#1840 under an unknown command folder the other writers are read from the 
     'find /tmp/a -fprint /tmp/out.txt', 'sed -n \'w /tmp/out.txt\' /tmp/x', 'find -O3 build -name x', 'find -D tree build -delete', 'sed -n p settings.json', 'sed s/w/x/ settings.json',
     'find pipeline -fprint /tmp/out.txt', // (#1860: the start folder of an output-only find is only read)
   ])), []);
+  // #1878: failure caught = there `rsync -a "h:notes skills" .` writes ./skills: the far side reads two names in one remote path, and only the whole text was compared
+  assert.deepEqual(wrongRows(protectedFake(), inUnknownDir([
+    'rsync -a "h:notes skills" .', 'rsync -a "h:{notes,skills}" .', 'rsync -a "h:notes pipeline" .', 'rsync -a "h:{notes,pipeline}" .',
+  ]), inUnknownDir(['rsync -a "h:notes docs" .', 'rsync -as "h:notes skills" .', 'rsync -a h:docs .', 'rsync -a "h:$F" out'])), []);
+  // #1878: failure caught = there `F=-i; sed $F …`, `D=-delete; find pipeline $D` or `sed -$F …` edits the installed files: the options were read as written, so one a variable holds (or one nobody gives) was none
+  const held = (file, found, moded) => [['F=-i', `sed $F s/a/b/ ${file}`, `sed -$F s/a/b/ ${file}`], ['D=-delete', `find ${found} $D`, `find ${found} -$D`],
+    ['R=-R', `chmod $R a+w ${moded}`, `chmod -$R a+w ${moded}`], ['P=-fprint', `find /tmp/a $P ${file}`, `find /tmp/a -$P ${file}`]]
+    .flatMap(([set, cmd, dashed]) => [`${set}; env -C "$X" ${cmd}`, `env -C "$X" ${cmd}`, `env -C "$X" ${dashed}`]);
+  assert.deepEqual(wrongRows(protectedFake(), [
+    ...held('settings.json', 'pipeline', 'skills'),
+    'D=\'pipeline -delete\'; env -C "$X" find $D', 'W=\'w settings.json\'; env -C "$X" sed -n "$W" /tmp/x',
+  ], [
+    // (unprotected targets; one never given stays refused there by the home-folder check, as before)
+    'F=-i; env -C "$X" sed $F s/a/b/ hooks/useThing.ts', 'D=-delete; env -C "$X" find build $D', 'R=-R; env -C "$X" chmod $R a+w docs', 'P=-fprint; env -C "$X" find /tmp/a $P /tmp/out.txt',
+    'env -C "$X" sed -$F s/a/b/ hooks/useThing.ts', 'env -C "$X" find build -$D',
+    'F=-n; env -C "$X" sed $F p settings.json', 'env -C "$X" chmod a+w skills',
+    // (a run-time value of a known option is no option, and a quoted `$p` is sed's own text)
+    'N=x; env -C "$X" find pipeline -name "$N"', 'env -C "$X" find pipeline -name "-$N"', 'S=p; env -C "$X" sed -n -e "$S" settings.json', 'env -C "$X" sed -n -e "-$S" settings.json',
+    'env -C "$X" sed -n -e"$S" settings.json', 'env -C "$X" sed -n \'$p\' settings.json', 'env -C "$X" sed -n -- "-$S" settings.json',
+  ]), []);
 });
 
 // #1795: failure caught = `env -C sub env -C C:/Users/u/.claude rm -rf pipeline` passes on Windows: the parser read the drive path as a folder it cannot know
