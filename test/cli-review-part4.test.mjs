@@ -14,6 +14,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
+import { addOrigin } from './helpers/origin.mjs';
 import { createFakeGh, fakeGhPath, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { contentHash } from '../pipeline/lib/git.mjs';
 import { loadConfig } from '../pipeline/lib/config.mjs';
@@ -439,6 +440,55 @@ for (const [kind, main, resolve] of [
     assert.equal(w.state().rounds.length, 1, 'no round recorded');
   });
 }
+// A free round whose proof reads the base branch, on a repo with a real bare `origin` (main is pushed there, so admission fetches it). -> { w, bare, from, to }
+const freeRoundWithOrigin = (t, kind) => {
+  const testOnly = kind.startsWith('test-only');
+  const w = worldIgnoringReview(t, { yml: MAX1, ...(testOnly ? { baseFiles: { 'src/x.test.js': testLines(1, 'base') }, featFiles: { 'src/x.test.js': testLines(1, 'pr') } } : {}) });
+  const bare = addOrigin(t, w.repo);
+  assertExit(w.codex(1, findingsOf()), 0);
+  if (kind === 'test-only synthetic') mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
+  if (kind === 'test-only conflict') mergeMainInto(w, { 'src/x.test.js': testLines(1, 'main') }, { resolve: { 'src/x.test.js': testLines(1, 'both') } });
+  if (kind === 'resolution') conflictKeepingOurs(w);
+  if (kind === 'catch-up') typedMerge(w);
+  if (testOnly) { w.repo.write('src/y.test.js', testLines(2, 'a')); w.repo.commit('add tests'); }
+  w.repo.git(['push', '-q', 'origin', 'main']);
+  const to = w.repo.git(['rev-parse', 'HEAD']).trim();
+  const plan = w.cli(['codex-review', '--pr', '7', '--round', '2', '--base', w.head, '--head', to, '--plan']);
+  const flag = testOnly ? 'testOnly' : kind === 'resolution' ? 'resolutionOnly' : 'catchUp';
+  assert.equal(plan.json.plan[flag], true, `precondition: the round is free (${flag})`);
+  return { w, bare, from: w.head, to, flag };
+};
+// Failure caught (#1912): another checkout rewound main on the remote while the reviewer ran; the save-time proof read this clone's own origin/main, which nothing had refreshed, so the round was still saved as free.
+for (const [kind, error] of [['test-only synthetic', 'test-only-changed'], ['test-only conflict', 'test-only-changed'], ['resolution', 'resolution-changed'], ['catch-up', 'catch-up-changed']]) {
+  test(`codex-review: the default branch rewound on the remote while a free round runs (${kind}) is refused under the lock (${error}), nothing recorded`, (t) => {
+    const { w, bare, from, to } = freeRoundWithOrigin(t, kind);
+    const r = w.codex(2, findingsOf(), { from, to, env: { FAKE_CODEX_DURING: `git -C "${bare}" update-ref refs/heads/main ${w.base}` } });
+    assertExit(r, 2, r.stdout + r.stderr);
+    assert.equal(r.json.error, error);
+    assert.equal(w.state().rounds.length, 1, 'no round recorded');
+  });
+}
+// Failure caught (#1912): the remote stopped answering while the reviewer ran, and the round was saved as free on a cached origin/main that could be out of date.
+test('codex-review: an unreachable remote at save time leaves a free round unproven: refused, nothing recorded', (t) => {
+  const { w, from, to } = freeRoundWithOrigin(t, 'test-only synthetic');
+  const r = w.codex(2, findingsOf(), { from, to, env: { FAKE_CODEX_DURING: `git -C "${w.repo.dir}" remote set-url origin "${join(w.scratch, 'gone.git')}"` } });
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'test-only-changed');
+  assert.match(r.json.message, /origin\/main could not be re-read from the remote.*run the round again/);
+  assert.equal(w.state().rounds.length, 1, 'no round recorded');
+});
+// Failure caught: the save-time fetch refusing a free round only because main moved FORWARD while the reviewer ran, which is common.
+test('codex-review: the default branch moving forward on the remote while a free round runs keeps it free', (t) => {
+  for (const kind of ['test-only synthetic', 'resolution']) {
+    const { w, bare, from, to, flag } = freeRoundWithOrigin(t, kind);
+    const later = w.repo.git(['commit-tree', 'main^{tree}', '-p', 'main', '-m', 'main moves on later']).trim();
+    w.repo.git(['push', '-q', 'origin', `${later}:refs/heads/later`]);
+    const r = w.codex(2, findingsOf(), { from, to, env: { FAKE_CODEX_DURING: `git -C "${bare}" update-ref refs/heads/main ${later}` } });
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.equal(w.state().rounds[1][flag], true, kind);
+  }
+});
+
 // Failure caught (PR #1911 R1-B2): another checkout published its round 2 between the save's history read and its decisions read; an empty round 2 adds nothing to the decision comparison, so our free round 2 was saved beside it.
 test('codex-review: a round 2 published between the reads of the free test-only save check is refused (stale-history), nothing recorded', (t) => {
   const w = worldIgnoringReview(t, { yml: MAX1 });
