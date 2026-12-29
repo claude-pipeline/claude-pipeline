@@ -17,6 +17,7 @@ export const LABELS = Object.freeze([
   { name: 'pipeline-rollback', color: 'b60205', description: 'Production was rolled back; merges paused' },
   { name: 'agent-suggestion', color: '0e8a16', description: 'Follow-up idea from the review loop' },
   { name: 'agent-build', color: '1d76db', description: 'Ask the pipeline to build this' },
+  { name: 'agent-collected', color: 'cccccc', description: 'Set-aside finding, closed on purpose; reopen it if it really happens' },
   { name: 'human-approved', color: '0e8a16', description: 'Owner approved this head (hard-stop)' },
   { name: 'test-change-approved', color: '0e8a16', description: 'Owner approved a test change' },
   { name: 'in-progress', color: 'fef2c0', description: 'Being built: picks skip it (a merge closes it; the sweep clears a closed-unmerged PR within ~6 h)' },

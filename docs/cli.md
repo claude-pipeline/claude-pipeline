@@ -397,13 +397,15 @@ open an agent-suggestion issue for each FOLLOW-UP item of a round.
 ```
 pipeline followups create --round R [--repo DIR]
   -> {ok, round, created:[{id, number, url}], reused:[{id, number, url}], duplicates:[{id, canonical, others:[url]}],
-      skipped:[ids already filed], held:[ids waiting for a human]}
+      skipped:[ids already filed], held:[ids waiting for a human][, reopened:[{id, number, url}]][, warnings]}
   one issue per fingerprint across the whole review; a FOLLOW-UP that needs a human is held, not filed.
   Each issue body starts with <!-- claude-pipeline:followup pr=N fp=FINGERPRINT -->; before creating, an issue of ours
   (any state) with that marker is REUSED (several: lowest number is canonical, the rest are listed, never closed)
   (the scan reads 100 per page under its own 180 s limit and, when the PR creation time is readable, only issues updated since 1 h before it)
   When the repository's outbound scan refuses an issue's title or body (they quote the finding), that issue is filed once with a stand-in instead: the title "[agent-suggestion] PR #N follow-up ID", and a body that keeps the first-line marker and the PR link but points to `pipeline state show --round R` (the local review state) for the finding text; its entry in created gains findingsOmitted:true and warnings names it (a refusal that remains fails outbound-scan-blocked)
   A finding raised again in a later round after its fix was deferred past the round limit is linked by codex-review to the issue already filed for it (item.followupIssue, item.reraisedDeferral), the triage comment lists it under "Raised again after a deferral", and no second issue is filed (when it is accepted again its fix is made in the PR, and the line says to close the issue when the PR merges)
+  followups.collect (config globs, default [] = off; read only from the TRUSTED default-branch config pinned as round.trustedConfigSha): the issue filed for a finding on a matching file also gets the label agent-collected and is closed at once as not planned (its created entry gains collected:true; a failed close leaves it open, with a warning)
+  It stays open for an owner ruling or deferral, an accepted fix left out, a reason saying "Real case:", and a finding with no file or a redacted one. While followups.collect is set for that round, an owner ruling or deferral, an accepted fix left out or a reason saying "Real case:" (not a missing or redacted file) also reopens the linked issue of this repository when it is closed and still labelled agent-collected, and removes the label (reopened)
 ```
 
 Exit: 0 · 2 usage / no state · 3 GitHub (`gh`) unavailable.

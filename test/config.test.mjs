@@ -294,6 +294,26 @@ test('review.regression_only_paths: a `!` entry is refused; a glob with a wildca
   assert.equal(set(['src/a.js'], { risk: { high_risk_paths: ['src/*'] } }).ok, true, 'a literal path is matched');
 });
 
+// #1938. Failure caught: a mistyped setting (or a `!` line read as an exclusion this list does not have) is accepted and closes the wrong set-aside issues, or none, while the owner believes it works.
+test('followups.collect: default off; an array of globs; a `!` exclusion, an unusable glob, a non-string and an unknown key are refused', () => {
+  assert.deepEqual(validateConfig(minimal()).config.followups, { collect: [] });
+  const ok = validateConfig({ ...minimal(), ...parseYaml('followups:\n  collect: ["pipeline/hooks/**", "test/guard-*"]\n') });
+  assert.equal(ok.ok, true, ok.errors.join('; '));
+  assert.deepEqual(ok.config.followups.collect, ['pipeline/hooks/**', 'test/guard-*']);
+  for (const [followups, key] of [
+    [null, 'followups must be a mapping'],
+    [{ colect: [] }, 'unknown key: followups.colect'],
+    [{ collect: 'src/**' }, 'followups.collect must be an array of non-empty glob strings'],
+    [{ collect: [''] }, 'followups.collect must be an array of non-empty glob strings'],
+    [{ collect: [{ paths: ['src/**'] }] }, 'followups.collect must be an array of non-empty glob strings'],
+    [{ collect: ['src/**', '/!src/auth/**'] }, 'followups.collect[1] ("/!src/auth/**") is a `!` exclusion'],
+    [{ collect: ['a/' + '**/'.repeat(40) + 'b'] }, 'followups.collect[0]'],
+  ]) {
+    const r = validateConfig({ ...minimal(), followups });
+    assert.ok(has(r, key), `${JSON.stringify(followups)}: ${r.errors.join('; ')}`);
+  }
+});
+
 // #640. Failure caught: an entry the sensitive list names verbatim but a later `!` entry cancels was accepted, so the bar was dead text (no file ever matched) while the owner believed it applied.
 test('#640 review.regression_only_paths: an entry a later `!` exclusion fully cancels is refused; a partial exclusion, an exclusion in the other list or one before the entry is not', () => {
   const set = (regression_only_paths, extra) => validateConfig({ ...minimal(), ...extra, review: { regression_only_paths, ...(extra.review ?? {}) } });

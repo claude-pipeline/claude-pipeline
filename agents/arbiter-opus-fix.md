@@ -40,6 +40,7 @@ test results, and a short code excerpt. You may Read the repository for more con
 - Rule on the substance: is the issue real, does it matter for this PR, and is the fix in scope?
 - `ACCEPT` = fix it in this PR; `FOLLOW-UP` = real but out of scope (becomes an issue);
   `REJECT` = not a real problem or not worth doing.
+- When a `FOLLOW-UP` rests on a command that was really refused, or really got past (not one you constructed), write `Real case:` and that command in its `reasoning`.
 - Weigh test evidence above either reviewer's argument.
 - `confidence: "low"` whenever the answer depends on facts you cannot check (production data,
   product intent, runtime behaviour you cannot see). Low confidence sends the item to a human —
