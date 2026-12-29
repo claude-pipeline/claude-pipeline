@@ -177,6 +177,21 @@ test('codex-review: a small test-only round is not free while an earlier round s
   assert.equal(r.json.error, 'round-cap', 'round 1 still owes its Fable pass: not free');
 });
 
+// Failure caught (#1657): round 1's Fable pass was proven here but not published, so the copy on the PR still owed it (another checkout could add ACCEPTs to round 1), yet the test-only round was saved as free.
+test('codex-review: a small test-only round is not free while the published copy of an earlier round still owes its Fable pass', (t) => {
+  const w = worldIgnoringReview(t, { yml: `${SENSITIVE_YML}  max_rounds: 1\n` });
+  assertExit(w.codex(1, findingsOf()), 0);
+  const published = w.state();
+  assertExit(w.cli(['arbiter', 'needed', '--round', '1']), 0);
+  assertExit(arbiterRun(w, { text: fenced(FABLE_CLEAN) }), 0);
+  assert.deepEqual(w.cli(['state', 'outcome']).json.fablePending, [], 'precondition: proven in this checkout');
+  w.setGh([...GH, commentsEntry([triageNote(published)])]);
+  w.repo.write('src/x.test.js', testLines(2, 'a'));
+  const r = w.codex(2, findingsOf(), { from: w.head, to: w.repo.commit('add tests') });
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'round-cap', 'the pass is not published: not free');
+});
+
 test('codex-review: a test-only round of 41 lines, or one that also touches a non-test file, stays counted (round-cap at the cap)', (t) => {
   const big = worldIgnoringReview(t, { yml: MAX1 });
   assertExit(big.codex(1, findingsOf()), 0);
@@ -404,6 +419,42 @@ test('codex-review: a base-merge mark made while the free test-only reviewer run
   assertExit(t2, 2, t2.stdout + t2.stderr);
   assert.equal(t2.json.error, 'test-only-changed');
   assert.equal(testOnly.state().rounds.length, 1, 'no round recorded');
+});
+// Failure caught (#1707): origin's default branch was rewound while the reviewer ran, so the commits the free test-only round left out of its range were no longer on it, yet the round was saved as free on the admission's old proof.
+for (const [kind, main, resolve] of [
+  ['synthetic', { 'src/from-main.js': 'export const other = 1;\n' }, {}],
+  ['conflict', { 'src/x.test.js': testLines(1, 'main') }, { 'src/x.test.js': testLines(1, 'both') }],
+]) {
+  test(`codex-review: the default branch rewound while the free test-only reviewer runs (${kind} range) is refused under the lock (test-only-changed), nothing recorded`, (t) => {
+    const w = worldIgnoringReview(t, { yml: MAX1, baseFiles: { 'src/x.test.js': testLines(1, 'base') }, featFiles: { 'src/x.test.js': testLines(1, 'pr') } });
+    assertExit(w.codex(1, findingsOf()), 0);
+    mergeMainInto(w, main, { resolve });
+    w.repo.write('src/y.test.js', testLines(2, 'a'));
+    const head2 = w.repo.commit('add tests');
+    const plan = w.cli(['codex-review', '--pr', '7', '--round', '2', '--base', w.head, '--head', head2, '--plan']);
+    assert.deepEqual([plan.json.plan.reviewKind, plan.json.plan.testOnly], [kind, true], 'precondition: the round is the free test-only one');
+    const r = w.codex(2, findingsOf(), { from: w.head, to: head2, env: { FAKE_CODEX_DURING: `git -C "${w.repo.dir}" update-ref refs/heads/main ${w.base}` } });
+    assertExit(r, 2, r.stdout + r.stderr);
+    assert.equal(r.json.error, 'test-only-changed');
+    assert.equal(w.state().rounds.length, 1, 'no round recorded');
+  });
+}
+// Failure caught (PR #1911 R1-B2): another checkout published its round 2 between the save's history read and its decisions read; an empty round 2 adds nothing to the decision comparison, so our free round 2 was saved beside it.
+test('codex-review: a round 2 published between the reads of the free test-only save check is refused (stale-history), nothing recorded', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf()), 0);
+  const ours = w.state();
+  const theirs = { ...ours, rounds: [...ours.rounds, { ...ours.rounds[0], n: 2, fableRequired: true }] };
+  const reads = () => w.fake.lines().filter((l) => /issues\/7\/comments --paginate/.test(l)).length;
+  const before = reads();
+  // (the run reads the comment twice at admission, once before the lock and once for the history under it: their round 2 appears after those four)
+  w.setGh([...GH, { match: commentsEntry([]).match, stdoutJsonSeq: [...Array(before + 4).fill([triageNote(ours)]), [triageNote(theirs)]] }]);
+  w.repo.write('src/x.test.js', testLines(2, 'a'));
+  const r = w.codex(2, findingsOf(), { from: w.head, to: w.repo.commit('add tests') });
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'stale-history');
+  assert.equal(reads() - before, 6, 'the decisions read and the last history read saw their round 2');
+  assert.equal(w.state().rounds.length, 1, 'no round recorded');
 });
 test('codex-review: a base-merge mark made while the resolution-only reviewer runs is refused under the lock (resolution-changed), nothing recorded', (t) => {
   const resolution = worldIgnoringReview(t, { yml: MAX1 });
@@ -1058,10 +1109,12 @@ test('triage round-request: the exact line, and the refusals', (t) => {
   const wrongPr = w.cli(['triage', 'round-request', '--pr', '9']);
   assertExit(wrongPr, 1, wrongPr.stdout);
   assert.match(wrongPr.json.reason, /review state is for PR #7, not #9/);
+  w.repo.write('src/c.js', 'export const c = 1;\n'); // (#1750: a head with nothing new to review is answered empty-range, not asked)
+  const h2 = w.repo.commit('more work');
   const ok = w.cli(['triage', 'round-request', '--pr', '7']);
   assertExit(ok, 0, ok.stderr + ok.stdout);
-  assert.equal(ok.json.line, `🔁 Extra review round needed #7: round 3 · head ${h1.slice(0, 12)} · repo ${w.slug}`);
-  ownerGrantsRound(w, t, { k: 3, head: h1 });
+  assert.equal(ok.json.line, `🔁 Extra review round needed #7: round 3 · head ${h2.slice(0, 12)} · repo ${w.slug}`);
+  ownerGrantsRound(w, t, { k: 3, head: h2 });
   const granted = w.cli(['triage', 'round-request', '--pr', '7']);
   assertExit(granted, 1, granted.stdout);
   assert.match(granted.json.reason, /already granted for this head: run codex-review --round 3/);
