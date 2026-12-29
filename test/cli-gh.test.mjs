@@ -272,7 +272,8 @@ const sweepWith = (nodes, { fresh = {}, after = {}, viewer = 'sweeper', addFails
 };
 const CLOSED = prNode(50, 'CLOSED', '2026-12-01T10:00:00Z');
 const OLD = '2026-11-20T09:00:00Z';
-const mentionedByOpenPr = (node) => ({ ...node, mentions: { pageInfo: { hasPreviousPage: false }, nodes: [{ source: { __typename: 'PullRequest', state: 'OPEN' } }] } });
+const openPrIn = (nameWithOwner) => ({ __typename: 'PullRequest', state: 'OPEN', repository: { nameWithOwner } });
+const mentionedByOpenPr = (node, nameWithOwner = 'acme/widgets') => ({ ...node, mentions: { pageInfo: { hasPreviousPage: false }, nodes: [{ source: openPrIn(nameWithOwner) }] } });
 
 test('issues sweep: releases an issue whose only PR closed unmerged AFTER the label was added (a collaborator\'s PR, a differently capitalised label)', () => {
   // failure caught: a closed-unmerged PR leaves in-progress on the issue forever, so every pick skips it (or a repo whose label is spelled In-Progress is never swept)
@@ -302,6 +303,8 @@ test('issues sweep: keeps an issue another OPEN PR also closes, one re-claimed a
   assert.deepEqual(replaced.r.json.released, []);
   assert.match(replaced.r.json.kept[0].why, /open pull request mentions it/);
   assert.deepEqual(replaced.edits, []);
+  // an outsider's open PR in their OWN repository must not hold the claim for as long as they leave it open (R2-B2)
+  assert.deepEqual(sweepWith([mentionedByOpenPr(issueNode(16, [CLOSED], OLD), 'mallory/elsewhere')]).r.json.released, [16]);
 });
 
 test('issues sweep: an outside author\'s closed PR never releases a claim (R1-B2/F1); an unreadable closing reference keeps it (R1-B3)', () => {
@@ -378,6 +381,8 @@ test('issues sweep: an open PR showing in the read AFTER the removal puts the la
   assert.deepEqual(mention.r.json.released, []);
   assert.deepEqual(mention.r.json.kept, [{ issue: 72, why: 're-added: an open PR appeared during removal' }]);
   assert.deepEqual(mention.posts.map((c) => c.route), ['repos/acme/widgets/issues/72/comments']);
+  const outside = sweepWith([issueNode(73, [CLOSED], OLD)], { after: { 73: mentionedByOpenPr(issueNode(73, [CLOSED], OLD), 'mallory/elsewhere') } });
+  assert.deepEqual(outside.r.json.released, [73], 'another repository\'s PR puts nothing back (R2-B2)');
 });
 
 test('issues sweep: a post-removal read that is incomplete or throws puts the label back instead of releasing (#1270)', () => {
@@ -524,7 +529,7 @@ const startNode = (number, { comments = [startComment()], mentions = [], truncat
   comments: { nodes: comments },
   mentions: { pageInfo: { hasPreviousPage: truncated }, nodes: mentions.map((source) => ({ source })) },
 });
-const OPEN_MENTION = { __typename: 'PullRequest', state: 'OPEN' };
+const OPEN_MENTION = { __typename: 'PullRequest', state: 'OPEN', repository: { nameWithOwner: 'acme/widgets' } };
 
 test('issues sweep: a start claim no PR followed is released after 24 h; a hand claim of any age is not (#1230)', () => {
   // failure caught: a build given up before its PR leaves the issue out of every pick for good; or the sweep strips a hand claim, or a claim a build still holds
@@ -551,12 +556,16 @@ test('issues sweep: a start claim no PR followed is released after 24 h; a hand 
     assert.equal(claimVerdict(startNode(6, { prs: [pr, prNode(61, 'OPEN')] }), 'acme/widgets', at(10_000)).release, false, `${what}: an open PR closes it`);
   }
   const { r, edits } = sweepWith([
-    startNode(120, { mentions: [{ __typename: 'PullRequest', state: 'CLOSED' }, { __typename: 'Issue' }] }),
+    startNode(120, { mentions: [{ __typename: 'PullRequest', state: 'CLOSED', repository: { nameWithOwner: 'acme/widgets' } }, { __typename: 'Issue' }] }),
     startNode(121, { mentions: [OPEN_MENTION] }),
     startNode(122, { truncated: true }),
     startNode(123, { mentions: [null] }),
     { ...startNode(124), mentions: null },
   ]);
+  // only this repository's open PR holds; one whose repository cannot be read is not taken for another's (R2-B2)
+  assert.deepEqual(claimVerdict(startNode(7, { mentions: [openPrIn('mallory/elsewhere')] }), 'acme/widgets', at(25)), { release: true, start: true });
+  assert.equal(claimVerdict(startNode(8, { mentions: [openPrIn('Acme/Widgets')] }), 'acme/widgets', at(25)).release, false);
+  assert.equal(claimVerdict(startNode(9, { mentions: [{ __typename: 'PullRequest', state: 'OPEN', repository: null }] }), 'acme/widgets', at(25)).release, false);
   assertExit(r, 0);
   assert.deepEqual(r.json.released, [120], '121: a PR without a closing reference is open (#1231); 122-124: the mentions cannot be read whole');
   assert.deepEqual(r.json.kept.map((k) => k.issue), [121, 122, 123, 124]);

@@ -19,9 +19,9 @@ export const meta = {
     '  adds the in-progress label to each issue GitHub lists as closed by the PR (closing references in the PR\'s own repository only);',
     '  a GitHub error is a warning, never an exit 3; a number the PR body says it closes that GitHub does not list is a warning too',
     'pipeline issues sweep [--repo DIR]   -> {ok, released:[issue numbers], kept:[{issue, why}], warnings}',
-    '  removes in-progress from an OPEN issue only when no open PR closes or mentions it, at least one closed unmerged PR closes it, and the label was last added',
+    '  removes in-progress from an OPEN issue only when no open PR closes it and no open PR of this repository mentions it, at least one closed unmerged PR closes it, and the label was last added',
     '  BEFORE that PR closed (a hand claim with no PR, or a hand claim whose label was removed and added again after the close, stays; only a PR by the owner, a member or a collaborator counts).',
-    '  It also removes a start claim (claim --issue) older than 24 h when no open or merged PR closes the issue and no open PR mentions it; a GitHub error is a warning, never an exit 3',
+    '  It also removes a start claim (claim --issue) older than 24 h when no open or merged PR closes the issue and no open PR of this repository mentions it; a GitHub error is a warning, never an exit 3',
   ].join('\n'),
 };
 

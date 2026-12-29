@@ -4,16 +4,16 @@
 // a mark: a merge closes the issue, and a PR parked still open keeps it. A PR closed UNMERGED strands it, so `sweepClaims` (`P issues sweep`,
 // also run from the queue-sweep LaunchAgent at most every 6 h per repo, #1229) removes a mark whose only PRs closed unmerged after the label
 // was last added by the author of such a closed PR, and only for closed PRs of THIS repository written by its OWNER, MEMBER or COLLABORATOR.
-// An open PR that mentions the issue keeps the mark too: a replacement PR may have no closing reference (#1231).
+// An open PR of this repository that mentions the issue keeps the mark too: a replacement PR may have no closing reference (#1231).
 // After a removal the issue is read once more; the removal stands only when that read is complete (every closing PR readable, none open) and shows no
-// open PR that mentions the issue, else the label is put back (#1270). A put-back is itself a label event under the sweep's account, so it posts ONE comment that starts with RESTORE_MARKER;
+// open PR of this repository that mentions the issue, else the label is put back (#1270). A put-back is itself a label event under the sweep's account, so it posts ONE comment that starts with RESTORE_MARKER;
 // a later sweep drops a label event that such a comment (same login, within RESTORE_WINDOW_MS after it) marks as a restore and judges the issue by
 // the claim made before it (#1271). The marker is posted only for a put-back caused by an open PR when NONE of the open closing PRs is the sweep's own
 // (this repository, a trusted association, the sweep's login; a PR that only mentions the issue is not a closing PR), and only when the post-removal read shows the label off (else the put-back counts as a claim);
 // the residual is a same-login hand claim inside the one round trip between that read and the add while only other people's replacement PRs are open,
 // like the one before the removal. A mark added by hand before any PR
 // exists is never touched. A start claim (its label event is followed by its own START_MARKER comment) is also released after 24 h when no open or
-// merged PR closes the issue, closed ones in its history or not, and a complete read shows no open PR that mentions it (#1231).
+// merged PR closes the issue, closed ones in its history or not, and a complete read shows no open PR of this repository that mentions it (#1231).
 // A hand re-claim after a close needs a NEW label event: GitHub records none when the label is already on the issue,
 // so remove and add it again (or run `P issues sweep` first, then claim).
 // Best effort by design: a GitHub error (a missing label, a rate limit, an unreadable PR) is a warning, never a failed step.
@@ -145,7 +145,7 @@ const PAGE = 50;
 const MAX_PAGES = 4; // 200 open claimed issues per run; more is a warning, the rest waits for a later run
 const REFS = 20;
 
-const ISSUE_FIELDS = `closedByPullRequestsReferences(first:${REFS},includeClosedPrs:true){totalCount nodes{number state merged closedAt authorAssociation repository{nameWithOwner} author{login}}}${LABEL_EVENTS}mentions:timelineItems(last:${EVENTS},itemTypes:[CROSS_REFERENCED_EVENT]){pageInfo{hasPreviousPage}nodes{... on CrossReferencedEvent{source{__typename ... on PullRequest{state}}}}}labels(first:${LABELS}){totalCount nodes{name}}comments(last:${COMMENTS}){nodes{createdAt author{login} body}}`;
+const ISSUE_FIELDS = `closedByPullRequestsReferences(first:${REFS},includeClosedPrs:true){totalCount nodes{number state merged closedAt authorAssociation repository{nameWithOwner} author{login}}}${LABEL_EVENTS}mentions:timelineItems(last:${EVENTS},itemTypes:[CROSS_REFERENCED_EVENT]){pageInfo{hasPreviousPage}nodes{... on CrossReferencedEvent{source{__typename ... on PullRequest{state repository{nameWithOwner}}}}}}labels(first:${LABELS}){totalCount nodes{name}}comments(last:${COMMENTS}){nodes{createdAt author{login} body}}`;
 const SWEEP_QUERY = `query ClaimSweep($owner:String!,$name:String!,$label:String!,$first:Int!,$after:String){repository(owner:$owner,name:$name){issues(first:$first,after:$after,states:OPEN,labels:[$label]){pageInfo{hasNextPage endCursor}nodes{number ${ISSUE_FIELDS}}}}}`;
 // The single-issue read right before a removal.
 const ISSUE_QUERY = `query ClaimIssue($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){number state ${ISSUE_FIELDS}}}}`;
@@ -156,13 +156,15 @@ const PR_STATES = new Set(['OPEN', 'CLOSED', 'MERGED']);
 
 const ms = (t) => { const v = Date.parse(t); return Number.isFinite(v) ? v : null; };
 
-// true: an open PR mentions the issue (any repository, base or keyword); false: a complete read shows none; null: it cannot be told.
-function openMention(node) {
+// true: an open PR of the repository `slug` mentions the issue (any base or keyword); false: a complete read shows none; null: it cannot be told.
+// A PR of another repository never holds: anyone can open one and leave it open.
+function openMention(node, slug) {
   const m = node?.mentions;
   if (!m || !Array.isArray(m.nodes)) return null;
   const sources = m.nodes.map((e) => e?.source);
-  if (sources.some((s) => s?.__typename === 'PullRequest' && s.state === 'OPEN')) return true;
-  const readable = (s) => s?.__typename === 'Issue' || (s?.__typename === 'PullRequest' && PR_STATES.has(s.state));
+  const repoOf = (s) => (typeof s?.repository?.nameWithOwner === 'string' ? s.repository.nameWithOwner.toLowerCase() : null);
+  if (sources.some((s) => s?.__typename === 'PullRequest' && s.state === 'OPEN' && repoOf(s) === slug.toLowerCase())) return true;
+  const readable = (s) => s?.__typename === 'Issue' || (s?.__typename === 'PullRequest' && PR_STATES.has(s.state) && repoOf(s) !== null);
   return m.pageInfo?.hasPreviousPage === false && sources.every(readable) ? false : null;
 }
 
@@ -186,8 +188,8 @@ export function claimVerdict(node, slug, { now = Date.now() } = {}) {
     .map((e) => ({ at: ms(e.createdAt), actor: e?.actor?.login ? String(e.actor.login).toLowerCase() : null }))
     .filter((e) => !isRestore(e));
   const newest = events.length === 0 || events.some((e) => e.at === null) ? null : events.reduce((a, b) => (b.at > a.at ? b : a));
-  // An abandoned start claim: the newest claim carries the start marker, is over 24 h old, and no open PR mentions the issue (a complete read).
-  const abandoned = () => newest !== null && followedBy(START_MARKER)(newest) && now - newest.at > START_HOLD_MS && openMention(node) === false;
+  // An abandoned start claim: the newest claim carries the start marker, is over 24 h old, and no open PR of this repository mentions the issue (a complete read).
+  const abandoned = () => newest !== null && followedBy(START_MARKER)(newest) && now - newest.at > START_HOLD_MS && openMention(node, slug) === false;
   const startRelease = { release: true, start: true };
   if (prs.length === 0) return abandoned() ? startRelease : { release: false, why: 'no pull request closes it (a hand claim)' };
   if (prs.some((p) => p === null || typeof p !== 'object' || !PR_STATES.has(p.state))) return { release: false, why: 'a closing pull request cannot be read' };
@@ -209,21 +211,21 @@ export function claimVerdict(node, slug, { now = Date.now() } = {}) {
   const authored = counted.some((p) => newest.actor !== null && p.author?.login && String(p.author.login).toLowerCase() === newest.actor && ms(p.closedAt) > newest.at);
   if (!authored) return keep('the label was added by someone other than the author of a pull request that closed after it');
   // A replacement PR with no closing reference (non-default base, unread keyword) still holds the claim.
-  if (openMention(node) === true) return { release: false, why: 'an open pull request mentions it' };
+  if (openMention(node, slug) === true) return { release: false, why: 'an open pull request mentions it' };
   return { release: true };
 }
 
 const RESTORE_OPEN = 're-added: an open PR appeared during removal';
 const RESTORE_UNREAD = 're-added: the closing pull requests could not be fully read after removal';
-// null = the removal stands; else the why of the put-back. Only a complete read with no open closing PR and no open PR that mentions the issue lets
+// null = the removal stands; else the why of the put-back. Only a complete read with no open closing PR and no open mention (openMention) lets
 // it stand; for a released start claim (`start`) the mentions must be readable whole too.
-function restoreReason(issue, start) {
+function restoreReason(issue, start, slug) {
   const refs = issue?.closedByPullRequestsReferences;
   const nodes = refs?.nodes;
   if (!refs || !Array.isArray(nodes)) return RESTORE_UNREAD;
   if (nodes.some((p) => p?.state === 'OPEN')) return RESTORE_OPEN;
   if ((refs.totalCount ?? nodes.length) > nodes.length || nodes.some((p) => p === null || typeof p !== 'object' || !PR_STATES.has(p.state))) return RESTORE_UNREAD;
-  const mention = openMention(issue);
+  const mention = openMention(issue, slug);
   if (mention === true) return RESTORE_OPEN;
   return start && mention === null ? RESTORE_UNREAD : null;
 }
@@ -310,7 +312,7 @@ export function sweepClaims(gh, { now = Date.now() } = {}) {
       let noMarker = null; // null = post the marker; '' = none needed and nothing to warn about; else the warning cause
       try {
         const after = gh.graphql(ISSUE_QUERY, { owner, name, number: n })?.repository?.issue;
-        why = restoreReason(after, again.start);
+        why = restoreReason(after, again.start, slug);
         if (why === RESTORE_UNREAD) noMarker = 'the closing pull requests could not be fully read after the removal';
         else if (why === RESTORE_OPEN && !labelIsOff(after)) noMarker = 'the read after the removal did not show the label off';
         else if (why === RESTORE_OPEN) {
