@@ -532,7 +532,7 @@ test('with the versioned layout the unattended install still sweeps a dead lease
   // floor-proof.mjs#installFinished tells a version an install made by this name.
   const dir = realpathSync(join(w.home, 'pipeline'));
   const { sourceSha } = JSON.parse(readFileSync(join(dir, 'INSTALLED.json'), 'utf8'));
-  assert.match(basename(dir), new RegExp(`^${(sourceSha ?? 'local').slice(0, 12)}-\\d{8}T\\d{6}Z$`));
+  assert.match(basename(dir), new RegExp(`^${(sourceSha ?? 'local').slice(0, 12)}-\\d{8}T\\d{6}Z(-1)?$`)); // -1: two installs within one second, which that check refuses (the floor waits for the next apply)
 });
 
 // Failure caught (#1570): the sweep is housekeeping on this layout; letting its error out would stop every unattended update over one bad lock folder.
