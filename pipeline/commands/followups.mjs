@@ -242,8 +242,8 @@ export const run = guarded(async (argv, ctx) => {
         }
       }
 
-      // An item that needs an open issue may link to one this command closed (an earlier run or round). The label marks those: one
-      // closed by hand later no longer has it (a reopening takes it off) and is left alone.
+      // An item that needs an open issue may link to one this command closed (an earlier run or round). Only a closed issue that
+      // still carries the label counts; reopening it here takes the label off, so a later close by hand is left alone.
       const reopened = [];
       if (globs.length > 0) {
         const leftOpen = new Set(created.filter((c) => !c.collected).map((c) => c.url));
