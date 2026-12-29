@@ -3327,6 +3327,24 @@ test('#1743 a wildcard that itself matches a symlinked folder or file is judged 
   ];
   assert.deepEqual(through.filter((cmd) => bash(cmd, sub) !== 'deny'), []);
   for (const cmd of ['unzip -o /tmp/u.zip -x -t -d /tmp/stage', 'unzip -o -- /tmp/u.zip -d /tmp/stage', 'unzip -l -- /tmp/u.zip', 'tar xCf /tmp/stage /tmp/u.tar', 'tar xsCf ,a,b, /tmp/stage /tmp/u.tar']) assert.equal(bash(cmd, inHolder), 'allow', cmd);
+  // cp #1896: failure caught = each value word of an old-style bundle with `C` was also judged alone, so a relative second `C` was read from the folder the command starts in, though tar applies it below the first
+  assert.equal(bash('tar xfCC /tmp/a.tar /tmp/stage .', inHolder), 'allow', 'both directory changes end in /tmp/stage');
+  assert.equal(bash(`tar xfCC /tmp/u.tar ${M} .setup`, inHolder), 'deny', 'the second directory change ends in the holder');
+  // cp #1845 (owner decision 2026-12-29: stays refused): failure caught = a hidden folder skipped by the wildcard walk, though a shell whose startup files switch dot matching on expands into it and reaches the linked script
+  const hid = { '/home/u/hid': ['team', '.cache'], '/home/u/hid/team': ['.cache', 'a.tmp'], '/home/u/hid/team/.cache': ['current'], '/home/u/hid/.cache': ['current'] };
+  const tucked = { readDir: (d) => hid[d] ?? dirs[d] ?? null, readlink: (p) => (/^\/home\/u\/hid\/(?:team\/)?\.cache\/current$/.test(p) ? `${M}/.setup` : fake.readlink(p)), typedLine: true };
+  for (const cmd of ['rm /home/u/hid/**/current/*.sh', 'rm /home/u/hid/*/current/*.sh']) assert.equal(bash(cmd, tucked), 'deny', cmd);
+  // cp #1785: failure caught = a wildcard refused only for a size cap was said to name a protected file, so nobody knew to narrow it
+  const spread = { '/tmp/many': Array.from({ length: 100 }, (_, i) => `d${i}`) };
+  const wideOpts = { ...LINUX, cwd: '/repo', ...big, readDir: (d) => spread[d] ?? (/^\/tmp\/many\/d\d+$/.test(d) ? Array.from({ length: 50 }, (_, i) => `f${i}`) : big.readDir(d)) };
+  const reason = (cmd) => { const r = evaluateBashForFiles(cmd, wideOpts); assert.equal(r.decision, 'deny', cmd); return r.reason; };
+  const SIZE = /refused for a size limit, not because it names a protected file/;
+  for (const cmd of [
+    'rm /tmp/big/lin*/x', 'cp x /tmp/big/lin*/x', 'mv /tmp/big/lin*/x /tmp/y', 'echo hi > /tmp/big/lin*/x', "bash -c 'rm /tmp/big/lin*/x'",
+    'rm /tmp/many/*/*', // no folder over the cap, the matches in total are
+  ]) assert.match(reason(cmd), SIZE, cmd);
+  // ... a word that reaches a protected file says so, also after a word (read, or removed) that only ran into a cap
+  for (const cmd of ['rm /home/u/lin*/.setup/*.sh', 'ls /tmp/big/lin*/x; rm /home/u/lin*/.setup/*.sh', 'rm /tmp/big/lin*/x /home/u/lin*/.setup/memory-sync.sh']) assert.doesNotMatch(reason(cmd), SIZE, cmd);
 });
 
 // #1598: failure caught = the link walk checked its entry cap but never the evaluation deadline, so on a slow disk (up to 512 link checks, each a stat) it ran past the ~15 s hook timeout and Claude Code
