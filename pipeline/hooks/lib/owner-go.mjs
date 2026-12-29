@@ -5,7 +5,8 @@
 // down each owner prompt that STARTS with "merge", bound to what the reply right before it asked for:
 //   `Head <sha12> · items <digest> · repo <owner/name>` lines + `🔀 Ready to merge #N — say "merge"` (skills/ship, Owner-merge approval). The block may also carry an
 //   `Areas …` line (protected areas), a `Hold … by … at …` line with the lift wording on the 🔀 line (the needs-human hold the "merge" lifts) and, for one PR, a `Rulings <digest12>` header with
-//   its rows (the dismissals Claude or the arbiter made on BLOCKING / security items). The order, top to bottom: Rulings, Areas, Hold, Head, 🔀. See presentedRequests.
+//   its rows (the dismissals Claude or the arbiter made on BLOCKING / security items). The order, top to bottom: Rulings, Areas, Hold, Head, 🔀. See presentedRequests. (#1936) A merge DIALOG too long for
+//   Claude Code carries one `Rulings … · list <digest12>` line in place of the block, read only on the click path.
 // `P merge` then needs a record for exactly that repository, PR, head and owner-item set; the guard needs one (for that repository and
 // PR, in that session) before a direct `gh pr merge` / the repo's merge command in an owner_approval: chat repo. Phase 3b: the repository
 // is part of the request, so a "merge" said for #N of one repository never approves #N of another (a fork, a mirror, a vendored copy
@@ -112,7 +113,7 @@ export function parseApproval(prompt) {
 // other than its Head's `hold` field, a malformed rest) makes the WHOLE reply bind nothing (one exception, #585: an earlier line that is an identical copy of a Hold line the block consumed, see below), and so does a Head line with `hold X` and no Hold line right above it; a hold field repeated
 // or after `repo` is no Head line at all. The record keeps the hold id and sha256 of the block (holdDigest). And a request with a hold binds only when the 🔀 line says it lifts the hold
 // (readyLine, LIFT_PHRASE) AND every request bound carries one (singular: the one PR; plural: all listed): the phrase with no hold in the bound requests, or a hold with no phrase, binds nothing.
-// Returns { prs: [N…] (every PR on the 🔀 line; [] when the reply does not end with it), requests: [{ pr, head, items, repo, areas?, rulings?, rulingRowCandidates?, rulingsHead?, hold?, holdBlock? }] } (repo: the
+// Returns { prs: [N…] (every PR on the 🔀 line; [] when the reply does not end with it), requests: [{ pr, head, items, repo, areas?, rulings?, rulingRowCandidates?, rulingsHead?, rulingsList?, rulingsCount?, hold?, holdBlock? }] } (repo: the
 // lower-cased owner/name, or null when the line names none: such a request approves nothing; areas: the block's digest, absent = no areas shown; hold: the event id,
 // holdBlock: the Hold block's digest, both absent = no hold).
 const READY_LINE = /🔀\s*Ready to merge\s+([^\n]*)/;
@@ -175,7 +176,28 @@ export const rulingsBlockDigest = (text) => {
   const lines = String(text ?? '').split(/\r?\n/).map((l) => l.trim().replace(/\s+/g, ' ')).filter((l) => l !== '');
   return lines.length === 0 ? 'none' : createHash('sha256').update(lines.join('\n')).digest('hex');
 };
-export function presentedRequests(text) {
+// #1936: the ONE line a merge question carries instead of the block when the block does not fit the dialog: the header digits, the row count and the first 12 of the block's digest. The rows are then in the
+// reply above the dialog (the click recorder looks, textShowsRulings). Read only with `shortRulings` (the click path): a typed "merge" after a reply that ends with it binds no rulings.
+const RULINGS_SHORT = /^\s*Rulings\s+([0-9a-f]{12})\s+·\s+([1-9]\d{0,3}) rulings?, listed in full in the reply above\s+·\s+list\s+([0-9a-f]{12})\s*$/;
+// The short line for a full block, or null when `block` is not a header with rows.
+export const shortRulingsLine = (block) => {
+  const [header, ...rows] = String(block ?? '').split(/\r?\n/).filter((l) => l.trim() !== '');
+  const head = RULINGS_HEADER.exec(header ?? '')?.[1];
+  if (head === undefined || rows.length === 0 || !rows.every((l) => RULINGS_ROW.test(l))) return null;
+  return `Rulings ${head} · ${rows.length} ${rows.length === 1 ? 'ruling' : 'rulings'}, listed in full in the reply above · list ${rulingsBlockDigest(block).slice(0, 12)}`;
+};
+// Does `text` hold, somewhere, the whole block a short line stands for (`request`: what presentedRequests read from that line): the header with those digits and, directly under it, rows whose digest starts with the list's?
+export const textShowsRulings = (text, { rulingsHead, rulingsList }) => {
+  const lines = String(text ?? '').split(/\r?\n/).filter((l) => l.trim() !== '');
+  const isRow = (l) => l !== undefined && !l.includes('\r') && RULINGS_ROW.test(l);
+  return lines.some((l, k) => {
+    if (l.includes('\r') || RULINGS_HEADER.exec(l)?.[1] !== rulingsHead) return false;
+    let end = k + 1;
+    while (isRow(lines[end])) end++;
+    return rulingsBlockDigest(lines.slice(k, end).join('\n')).startsWith(rulingsList);
+  });
+};
+export function presentedRequests(text, { shortRulings = false } = {}) {
   const none = (prs) => ({ prs, requests: [] });
   // A whitespace-only line carries no content, so it is transparent: "directly above" means the next NON-BLANK line above (owner-reported miss, EW #1659: a blank line between the
   // Head line and the 🔀 line made the owner's "merge" record nothing). Prose still ends the block, and every rule below is unchanged.
@@ -199,22 +221,31 @@ export function presentedRequests(text) {
   let rulings = null;
   let rowCandidates = null; // cp #1556: per shown row, the row digests it can stand for (rowDigestCandidates); null unless every shown row parses
   let rulingsHead = null; // cp #1556 R1-B3: the header digits shown above those rows
+  let short = null; // #1936: what the one-line form names (never beside `rulings`)
   {
     const lineOk = (l) => l !== undefined && !l.includes('\r');
+    const isShort = (l) => shortRulings && lineOk(l) && RULINGS_SHORT.test(l);
     let k = i;
     while (k >= 0 && lineOk(lines[k]) && RULINGS_ROW.test(lines[k])) k--;
     if (k < i && k >= 0 && lineOk(lines[k]) && RULINGS_HEADER.test(lines[k])) {
       const above = lines[k - 1];
-      const stacked = lineOk(above) && (RULINGS_ROW.test(above) || RULINGS_HEADER.test(above)); // a duplicate header, or rows apart from this block
+      const stacked = isShort(above) || (lineOk(above) && (RULINGS_ROW.test(above) || RULINGS_HEADER.test(above))); // a duplicate header, or rows apart from this block
       if (!stacked) {
         rulings = rulingsBlockDigest(lines.slice(k, i + 1).join('\n'));
         const candidates = lines.slice(k + 1, i + 1).map((l) => rowDigestCandidates(l.trim().replace(/\s+/g, ' ')));
         if (candidates.every((c) => c !== null)) { rowCandidates = candidates; rulingsHead = RULINGS_HEADER.exec(lines[k])[1]; }
         i = k - 1;
       }
+    } else if (isShort(lines[i])) {
+      const above = lines[i - 1];
+      if (!(lineOk(above) && (RULINGS_ROW.test(above) || RULINGS_HEADER.test(above) || RULINGS_SHORT.test(above)))) { // stacked on a block or another short line: no rulings
+        const [, head, count, list] = RULINGS_SHORT.exec(lines[i]);
+        short = { rulingsHead: head, rulingsList: list, rulingsCount: Number(count) };
+        i -= 1;
+      }
     }
   }
-  if (rulings !== null && prs.length !== 1) return none(prs); // a rulings block belongs to ONE PR: with several on the 🔀 line the whole reply binds nothing
+  if ((rulings !== null || short !== null) && prs.length !== 1) return none(prs); // a rulings block belongs to ONE PR: with several on the 🔀 line the whole reply binds nothing
   if (i >= 0 && AREAS_START.test(lines[i])) return none(prs); // an Areas line of any other shape against the block: malformed
   // a canonical-prefix Hold line outside the block (prose between it and its Head, an earlier block's) voids the reply (review note 6), unless it is an identical copy of a Hold line the block consumed (#585, below)
   const earlierHolds = lines.slice(0, i + 1).filter((l) => HOLD_START.test(l));
@@ -240,7 +271,7 @@ export function presentedRequests(text) {
     if (pr === null || !prs.includes(pr)) continue;
     if (holdText !== null) holdsOf.push({ pr, text: holdText });
     const areas = above ? createHash('sha256').update(`Areas ${above[2].trim().split(/\s+/).join(' ')}`).digest('hex') : null;
-    bound.set(pr, bound.has(pr) ? null : { pr, head: h[2].toLowerCase(), items: h[3].toLowerCase(), repo: h[5] ? h[5].toLowerCase() : null, ...(areas ? { areas } : {}), ...(rulings !== null ? { rulings } : {}), ...(rowCandidates !== null ? { rulingRowCandidates: rowCandidates, rulingsHead } : {}), ...(hasHold ? { hold: hasHold.id, holdBlock: holdDigest(hasHold) } : {}) });
+    bound.set(pr, bound.has(pr) ? null : { pr, head: h[2].toLowerCase(), items: h[3].toLowerCase(), repo: h[5] ? h[5].toLowerCase() : null, ...(areas ? { areas } : {}), ...(rulings !== null ? { rulings } : {}), ...(rowCandidates !== null ? { rulingRowCandidates: rowCandidates, rulingsHead } : {}), ...(short ?? {}), ...(hasHold ? { hold: hasHold.id, holdBlock: holdDigest(hasHold) } : {}) });
   }
   // An Areas line that no Head line below it takes (a second one in a row, one against the 🔀 line) is a malformed block; so is a Hold line no Head line right below takes.
   const takesHead = (j) => block[j + 1]?.h || (block[j + 1]?.o && block[j + 2]?.h);
@@ -844,11 +875,12 @@ export function realDirChain(home, rel) {
 }
 
 // The binding a "merge" answer makes, as one pure function of the answer and the text it answers (#261: the typed recorder runs it on the owner's prompt and the reply's last request; the
-// click recorder, owner-go-click.mjs, on the chosen answer and the dialog's question, which carries the same closing lines). Returns { prs, requests } or null (the answer is no approval).
-export function approvalBinding(answer, shownText) {
+// click recorder, owner-go-click.mjs, on the chosen answer and the dialog's question, which carries the same closing lines, or (#1936) the one-line form of its Rulings block: `opts` of
+// presentedRequests). Returns { prs, requests } or null (the answer is no approval).
+export function approvalBinding(answer, shownText, opts) {
   const a = parseApproval(answer);
   if (!a) return null;
-  const shown = presentedRequests(shownText);
+  const shown = presentedRequests(shownText, opts);
   const wanted = (pr) => a.prs.length === 0 || a.prs.includes(pr);
   const shaOk = (head) => a.shas.length === 0 || a.shas.some((s) => head.startsWith(s) || s.startsWith(head));
   const requests = shown.requests.filter((r) => wanted(r.pr) && shaOk(r.head));
@@ -1290,6 +1322,9 @@ function ownedBy(list, { grant = false, home } = {}) {
 // shown text alone by rowDigestCandidates) has exactly the live row count and each live row digest is among that row's candidates. A record without `rulingRowCandidates` (R3-B1: also one minted under the earlier field name `rulingRows`, whose empty-why and withheld-reason rows shared one candidate and which is never recomputed), an absent live value, or any changed
 // row fails closed; the `rulings` rule above is unchanged. `rulingsHead` (R1-B3): the first 12 of the live rulingsRowDigest (the digits triage.mjs#rulingsBlock shows, equal in both kinds of checkout); the row
 // path also needs the record's shown header digits to equal it, so right rows under a header with other digits (a block whose digest never matched) approve nothing. Absent on either side fails closed.
+// `rulingsList` (#1936): the record of a SHORTENED merge question holds no block digest and no rows, only what its one line named. The first 12 of the live block digest, the header digits and the row count
+// must all be the live ones (anything absent or of another type refuses), and such a record never approves a PR without rulings. Clicked on a full checkout and used from a restored redacted copy (another
+// block digest, and no rows to compare) it is refused, on purpose: the owner says "merge" again.
 const approvalsFor = ({ repo, pr, head, items, areas, hold, rulings, rulingRows, rulingsHead, ...opts }) => {
   const key = repoKey(repo);
   if (key === null || !/^[0-9a-f]{40}$/.test(String(head)) || typeof items !== 'string') return [];
@@ -1297,9 +1332,17 @@ const approvalsFor = ({ repo, pr, head, items, areas, hold, rulings, rulingRows,
   const wantRulings = rulings === null ? null : (rulings ?? 'none'); // null = this route does not bind the rulings block; absent / undefined = 'none' (fails closed against a live digest)
   const wantHold = hold === null ? null : { id: hold ? hold.id : 'none', digest: holdDigest(hold) }; // (undefined = no hold)
   const moves = movesOf(opts);
+  const rulingsMatch = (q) => {
+    if (wantRulings === null) return true;
+    if (q.rulingsList !== undefined) {
+      return wantRulings !== 'none' && q.rulings === undefined && q.rulingsList === wantRulings.slice(0, 12)
+        && typeof rulingsHead === 'string' && q.rulingsHead === rulingsHead && Array.isArray(rulingRows) && q.rulingsCount === rulingRows.length;
+    }
+    return (typeof q.rulings === 'string' ? q.rulings : 'none') === wantRulings || (typeof rulingsHead === 'string' && q.rulingsHead === rulingsHead && rowsCover(q.rulingRowCandidates, rulingRows));
+  };
   return readApprovals(opts).filter((r) => r.requests.some((q) => sameRepo({ recorded: q.repo, recordedAt: r.ts, current: key, moves }) && q.pr === pr && q.head.length >= HEAD_CHARS && head.startsWith(q.head) && q.items === items
     && (wantAreas === null || (typeof q.areas === 'string' ? q.areas : 'none') === wantAreas)
-    && (wantRulings === null || (typeof q.rulings === 'string' ? q.rulings : 'none') === wantRulings || (typeof rulingsHead === 'string' && q.rulingsHead === rulingsHead && rowsCover(q.rulingRowCandidates, rulingRows)))
+    && rulingsMatch(q)
     && (wantHold === null || ((typeof q.hold === 'string' ? q.hold : 'none') === wantHold.id && (typeof q.holdBlock === 'string' ? q.holdBlock : 'none') === wantHold.digest))));
 };
 export function approvalGap(q) {
