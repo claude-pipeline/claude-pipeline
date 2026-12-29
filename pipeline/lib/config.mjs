@@ -151,6 +151,9 @@ export const DEFAULTS = deepFreeze({
     trip_wire_not_falling: 2,
   },
   agent_log: 'docs/agent-log.md',
+  // collect: up to 10 { paths, issue }. `followups create` lists a set-aside finding on a matching file (first entry wins) in one comment per round on
+  // that issue instead of filing an issue of its own. Read from the TRUSTED default-branch config only, so a PR cannot reroute its own findings. Empty = off.
+  followups: { collect: [] },
 });
 
 // The two required statuses pipeline-guards.yml posts (templates/scripts/pipeline/ci-guards-run.mjs CONTEXTS).
@@ -234,6 +237,8 @@ const KEYS = {
   review_codex_budget: ['soft', 'hard'],
   review_substitute: ['mode', 'min_wait_minutes', 'max_packet_mb'],
   threat_model: ['name', 'paths', 'text'],
+  followups: ['collect'],
+  followups_collect: ['paths', 'issue'],
   smoke: ['path', 'status', 'contains', 'location_contains'],
 };
 
@@ -750,6 +755,30 @@ function checkRegressionOnly(globs, review, risk, errors) {
   });
 }
 
+// followups.collect: at most MAX_COLLECT_ENTRIES mappings { paths, issue }.
+export const MAX_COLLECT_ENTRIES = 10;
+function checkCollect(list, errors) {
+  if (!Array.isArray(list)) return errors.push('followups.collect must be an array');
+  if (list.length > MAX_COLLECT_ENTRIES) errors.push(`followups.collect has ${list.length} entries; at most ${MAX_COLLECT_ENTRIES}`);
+  list.forEach((item, i) => {
+    const at = `followups.collect[${i}]`;
+    if (!isObj(item)) return errors.push(`${at} must be a mapping with paths and issue`);
+    unknownKeys(item, KEYS.followups_collect, `${at}.`, errors);
+    if (!Array.isArray(item.paths) || item.paths.length === 0 || !item.paths.every(isStr)) errors.push(`${at}.paths must be a non-empty array of glob strings`);
+    else {
+      item.paths.forEach((g, j) => {
+        if (normalizeGlob(g).startsWith('!')) return errors.push(`${at}.paths[${j}] (${JSON.stringify(g)}) is a \`!\` exclusion, which this list does not support: list only the paths that are collected`);
+        try {
+          globToRegExp(g);
+        } catch (err) {
+          errors.push(`${at}.paths[${j}] (${JSON.stringify(g)}) is not a usable glob (${err.message})`);
+        }
+      });
+    }
+    if (!Number.isSafeInteger(item.issue) || item.issue < 1) errors.push(`${at}.issue must be a positive integer (the number of the issue that collects these findings)`);
+  });
+}
+
 function checkSmokeChecks(checks, errors) {
   if (!Array.isArray(checks)) return errors.push('smoke_checks must be an array');
   checks.forEach((item, i) => {
@@ -892,6 +921,9 @@ export function validateConfig(obj) {
       checkPosInt(sub.max_packet_mb, 'review.substitute.max_packet_mb', errors);
     }
   }
+
+  const followups = section(config, 'followups', errors);
+  if (followups) checkCollect(followups.collect, errors);
 
   const risk = section(config, 'risk', errors);
   if (risk) {

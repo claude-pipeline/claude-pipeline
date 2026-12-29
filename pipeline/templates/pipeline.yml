@@ -193,4 +193,9 @@ review:
   # trip_wire_not_falling: 2     # 1..5: past-limit rounds whose new-ACCEPT count did not fall (and was above zero) that trip the same prompt. The smaller value of the two configs applies.
                                 # The trip-wire is ON by default in chat mode (review round-request); set trip_wire_extra_rounds: 10 and trip_wire_not_falling: 5 for the laxest setting.
 
+# followups:                     # default off. `followups create` lists a set-aside finding on a matching file in ONE comment per round on the named issue, instead of an issue of its own.
+#   collect:                     # up to 10 {paths, issue}; the first match wins; `!` entries are refused. Still its own issue: an owner deferral or ruling, no file or no match, a reviewer's `Real case:`
+#     - { paths: ["pipeline/hooks/**", "test/guard-*"], issue: 373 }
+#                                # Read from the default branch's config, never the PR's own. Set it only after the installed pipeline and the vendored CI runner know the key (`pipeline vendor --check`).
+
 agent_log: docs/agent-log.md   # one line per run; kept on the orphan branch `pipeline-agent-log` (`pipeline agent-log publish`), never committed to a PR branch

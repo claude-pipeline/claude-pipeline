@@ -294,6 +294,38 @@ test('review.regression_only_paths: a `!` entry is refused; a glob with a wildca
   assert.equal(set(['src/a.js'], { risk: { high_risk_paths: ['src/*'] } }).ok, true, 'a literal path is matched');
 });
 
+// #1938. Failure caught: a mistyped entry is accepted and collects nothing (or the wrong files) while the owner believes the findings are being collected.
+test('followups.collect: default off; entries of { paths, issue } are accepted; anything else is refused naming the key', () => {
+  assert.deepEqual(validateConfig(minimal()).config.followups, { collect: [] });
+  assert.deepEqual(DEFAULTS.followups, { collect: [] });
+  const ok = validateConfig({ ...minimal(), ...parseYaml('followups:\n  collect:\n    - { paths: ["pipeline/hooks/**", "test/guard-*"], issue: 373 }\n') });
+  assert.equal(ok.ok, true, ok.errors.join('; '));
+  assert.deepEqual(ok.config.followups.collect, [{ paths: ['pipeline/hooks/**', 'test/guard-*'], issue: 373 }]);
+  const entry = { paths: ['src/**'], issue: 5 };
+  const one = (over) => ({ collect: [{ ...entry, ...over }] });
+  for (const [followups, key] of [
+    [null, 'followups must be a mapping'],
+    [{ colect: [] }, 'unknown key: followups.colect'],
+    [{ collect: entry }, 'followups.collect must be an array'],
+    [{ collect: ['src/**'] }, 'followups.collect[0] must be a mapping'],
+    [one({ label: 'x' }), 'unknown key: followups.collect[0].label'],
+    [one({ paths: [] }), 'followups.collect[0].paths'],
+    [one({ paths: 'src/**' }), 'followups.collect[0].paths'],
+    [one({ paths: [''] }), 'followups.collect[0].paths'],
+    [one({ paths: ['src/**', '!src/auth/**'] }), 'followups.collect[0].paths[1] ("!src/auth/**") is a `!` exclusion'],
+    [one({ paths: ['/!src/**'] }), 'is a `!` exclusion'],
+    [one({ paths: ['a/' + '**/'.repeat(40) + 'b'] }), 'followups.collect[0].paths[0]'],
+    [one({ issue: undefined }), 'followups.collect[0].issue must be a positive integer'],
+    [one({ issue: 0 }), 'followups.collect[0].issue'],
+    [one({ issue: 1.5 }), 'followups.collect[0].issue'],
+    [one({ issue: '373' }), 'followups.collect[0].issue'],
+    [{ collect: Array.from({ length: 11 }, () => entry) }, 'at most 10'],
+  ]) {
+    const r = validateConfig({ ...minimal(), followups });
+    assert.ok(has(r, key), `${JSON.stringify(followups)}: ${r.errors.join('; ')}`);
+  }
+});
+
 // #640. Failure caught: an entry the sensitive list names verbatim but a later `!` entry cancels was accepted, so the bar was dead text (no file ever matched) while the owner believed it applied.
 test('#640 review.regression_only_paths: an entry a later `!` exclusion fully cancels is refused; a partial exclusion, an exclusion in the other list or one before the entry is not', () => {
   const set = (regression_only_paths, extra) => validateConfig({ ...minimal(), ...extra, review: { regression_only_paths, ...(extra.review ?? {}) } });
