@@ -3680,10 +3680,14 @@ const GH_PRINTERS = { pr: ['view', 'checks', 'list', 'diff', 'status'], run: ['v
 const GH_ENV = /^(?:GH_|GITHUB_|PAGER$|MANPAGER$|BROWSER$|XDG_|HOME$|LESS)/i;
 const GH_ENV_TEXT = /(?:^|[\s;&|(`])(?:GH_|GITHUB_|XDG_)[A-Z0-9_]*\s*[+]?=|(?:^|[\s;&|(`])(?:PAGER|MANPAGER|BROWSER|HOME|LESS)\s*[+]?=|\b(?:GH_|GITHUB_|XDG_)[A-Z0-9_]*\b|\$\{?[A-Za-z_]\w*\}?\s*=/;
 const GH_CONFIGURES = /\bgh\s+(?:-\S+\s+)*(?:config|alias|extension|ext)\b/i;
-function ghEnvTouched(cmd, ctx) {
+// the part that reads no text: the names the line, a line that runs it or a sourced file gave a value
+function ghEnvNamed(cmd, ctx) {
   if (ctx.unknownAll) return true;
   const names = [...Object.keys(cmd.env ?? {}), ...Object.keys(ctx.vars ?? {}), ...(ctx.unknownVars ?? []), ...(ctx.pickUnknown ?? []), ...(ctx.srcChanged ?? []), ...(ctx.srcTouched ?? []), ...(ctx.assigned?.keys?.() ?? [])];
-  if (names.some((n) => GH_ENV.test(n))) return true;
+  return names.some((n) => GH_ENV.test(n));
+}
+function ghEnvTouched(cmd, ctx) {
+  if (ghEnvNamed(cmd, ctx)) return true;
   const line = ctx.ghLine ?? '';
   return GH_ENV_TEXT.test(line) || GH_CONFIGURES.test(line);
 }
@@ -5952,11 +5956,21 @@ function isListedReader(c, ctx) {
     return args[i] === 'grep' && !toolEnvTouched(c, ctx, GIT_TOOL_ENV) && listedOperands(args.slice(i + 1), GIT_GREP_OPTIONS) !== null;
   }
   if (name === 'sed' || name === 'gsed') {
-    const options = args.filter((w) => w.startsWith('-') && w !== '-');
-    const script = args.find((w) => !w.startsWith('-'));
-    return options.every((w) => /^-[nEr]+$/.test(w)) && options.some((w) => w.includes('n')) && script !== undefined && SED_PRINT_ONLY.test(script);
+    // (#1971) The script is the first operand, or every `-e` word (`-e`, `-ne`); with `-e` the operands are files. An operand before the first `-e` is refused: BSD sed reads no option after it and runs it as the script.
+    const options = [], scripts = [], operands = [];
+    for (let i = 0; i < args.length; i++) {
+      const w = args[i];
+      if (w === '-' || !w.startsWith('-')) { operands.push(w); continue; }
+      options.push(w);
+      if (!/^-[nEr]*e$/.test(w)) continue;
+      if (!scripts.length && operands.length) return false;
+      scripts.push(args[++i]);
+    }
+    if (!scripts.length) scripts.push(operands.find((w) => w !== '-'));
+    return options.every((w) => /^-(?:[nEr]+|[nEr]*e)$/.test(w)) && options.some((w) => w.includes('n')) && scripts.every((s) => s !== undefined && SED_PRINT_ONLY.test(s));
   }
-  if (name === 'gh') return Object.hasOwn(GH_NAMED_READS, args[0] ?? '') && GH_NAMED_READS[args[0]].includes(args[1]) && !ghEnvTouched(c, ctx) && listedOperands(args.slice(2), GH_READ_OPTIONS) !== null;
+  // (#1972: not ghEnvTouched's text test: lineOnlyReads takes only a line of listed readers with no env, which sets and configures nothing, so `GH_TOKEN` searched for is a word)
+  if (name === 'gh') return Object.hasOwn(GH_NAMED_READS, args[0] ?? '') && GH_NAMED_READS[args[0]].includes(args[1]) && !ghEnvNamed(c, ctx) && listedOperands(args.slice(2), GH_READ_OPTIONS) !== null;
   const operands = Object.hasOwn(PLAIN_READERS, name ?? '') ? listedOperands(args, PLAIN_READERS[name]) : null;
   return operands !== null && (name !== 'uniq' || !operands.length); // (uniq's second operand is its output file)
 }
