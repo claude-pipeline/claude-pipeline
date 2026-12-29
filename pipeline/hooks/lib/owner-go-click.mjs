@@ -14,7 +14,7 @@
 // capture accepts those two keys by SHAPE only and never reads their values; it no longer refuses a PreToolUse `updatedInput.answers` that a person then confirms, which hookCheck (dialog hooks approved) and the HUMAN_DECISION stamp cover. Hooks that could still answer the dialog are the dialog-hook check's business (B5, hookCheck below, T2): this file takes it as an injected function.
 // What binds is the question TEXT: it is the typed path's closing block, so the answer goes through the SAME parsers the typed prompt does (approvalBinding, roundBinding, rulingBinding in
 // owner-go.mjs), and the ask file supplies only what a typed prompt cannot: one-time use, supersession, expiry, the dialog hash and the issue-time hook fingerprint.
-// (#1936) Claude Code cannot show a question over about 2,000 characters, so no ask is issued over ASK_TEXT_MAX (live-db excepted). A merge question too long with its Rulings block names the list in ONE
+// (#1936) Claude Code cannot show a question over about 2,000 characters, so no ask is issued over ASK_TEXT_MAX. A merge question too long with its Rulings block names the list in ONE
 // line instead; the block is then in the closing lines of the reply above the dialog, which admitClick checks, and the record binds the list's digest, header digits and count.
 // Write order (#472). On 2.1.322 the answer's entry is in the transcript within 100-200 ms of the PostToolUse hook starting, so recordClick finds it by polling and records at once. On 2.1.323 it is written
 // only AFTER the PostToolUse hooks return, so every click fails `not-in-transcript` there. recordClick then keeps the click PENDING: it runs every check that needs no transcript and writes
@@ -76,7 +76,7 @@ export function canonicalDialog(q) {
 export const dialogSha256 = (q) => { const c = canonicalDialog(q); return c === null ? null : sha256(JSON.stringify(c)); };
 
 // #1936: the longest question, option label or description an ask may carry. Claude Code 2.1.332 shows only the first 2000 characters of a question and 2.1.357 rejects any question, label or description over
-// about 2000, so the owner got no button. live-db is exempt: its question must hold the SQL.
+// about 2000, so the owner got no button.
 export const ASK_TEXT_MAX = 1900;
 const questionText = (title, askId, block) => `${title} (${askId})\n\n${block}`;
 // The length of the question issueAsk would write for these parts (every ask id has the same length).
@@ -554,10 +554,8 @@ export function issueAsk({ kind, repo, prs, header, title, block, options, actio
     const dialog = canonicalDialog({ question: questionText(title, askId, block), header: header ?? 'Merge', multiSelect, options });
     if (dialog === null) return { error: 'invalid-dialog' };
     // #1936: the last line of defence (the commands fit their questions first). Readers check no length: an ask issued before the limit still verifies.
-    if (kind !== 'live-db') {
-      const longest = Math.max(dialog.question.length, ...dialog.options.flatMap((o) => [o.label.length, o.description.length]));
-      if (longest > ASK_TEXT_MAX) return { error: `question-too-long: ${longest} characters, over the ${ASK_TEXT_MAX} a question, label or description may have` };
-    }
+    const longest = Math.max(dialog.question.length, ...dialog.options.flatMap((o) => [o.label.length, o.description.length]));
+    if (longest > ASK_TEXT_MAX) return { error: `question-too-long: ${longest} characters, over the ${ASK_TEXT_MAX} a question, label or description may have` };
     const ask = { v: variant === undefined ? 1 : 2, askId, kind, ...(variant === undefined ? {} : { variant }), ...(head === undefined ? {} : { head }), ...(prHead === undefined ? {} : { prHead }), ...(headClean === undefined ? {} : { headClean }), repo: key, prs: [...prs], dialog, dialogSha256: dialogSha256(dialog), actions, issuedAt: new Date(now()).toISOString(), hookLayersSha256 };
     // every approving answer must bind exactly this repository and these PRs, or the ask is useless (a typo in the block, a closing line of another PR)
     for (const label of labels) {

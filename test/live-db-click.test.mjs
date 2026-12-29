@@ -13,9 +13,9 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { ymlFor } from './helpers/gate-env.mjs';
 import { seedRegistry } from './helpers/db-refs-owner.mjs';
 import { run as runLiveDb } from '../pipeline/commands/live-db.mjs';
-import { buildBlock, canonicalDataSql, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
+import { buildBlock, canonicalDataSql, liveDbGoOutcome, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
 import { claimLiveDbGo, evaluateSupabaseMcp } from '../pipeline/hooks/lib/live-db-guard.mjs';
-import { asksDir, clickProvenance, liveDbAsk, issueAsk, matchesInstalledDialog, readAsk, recordClick } from '../pipeline/hooks/lib/owner-go-click.mjs';
+import { asksDir, canonicalDialog, clickProvenance, dialogSha256, liveDbAsk, issueAsk, matchesInstalledDialog, readAsk, recordClick } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { readRecords } from '../pipeline/hooks/lib/owner-go.mjs';
 import { clickHookLine } from '../pipeline/hooks/lib/owner-go-click-hook.mjs';
 
@@ -37,9 +37,16 @@ const text = (es) => `${es.map((e) => JSON.stringify(e)).join('\n')}\n`;
 // `rebase`: shift every fixture timestamp so the answer lands seconds before the real clock (for a test that spawns the real hook, which reads Date.now()).
 // `reply`: the entries printed before the dialog, or a function (block, dir) -> items (default: the block `present` printed, pasted last). An item is a text (an assistant entry), `{ blocks }` (an assistant entry with
 // these content blocks), `{ result }` (a tool_result user entry) or `{ prompt }` (another owner prompt); `own: false` keeps it out of the dialog's own chain, `uuid` / `parent` set its place in the chain.
-// `promptOver`: fields written over the fixture's prompt entry (its provenance).
+// `promptOver`: fields written over the fixture's prompt entry (its provenance). `old`: an ask written before live-db questions had a length limit (readers check none), for a block no ask is issued for now.
 const dir0 = (repo) => repo.dir;
-async function world(t, { op = 'migration', answer = null, flush = false, modelAnswers = false, reply = null, flag = false, rebase = false, promptOver = null, dataText = 'update t set a = 1 where id = 7', sql: SQL = DEFAULT_SQL } = {}) {
+function writeOldAsk({ kind, repo, prs, header, title, block, options, actions }, home, issuedAt) {
+  const askId = 'ask-0123456789ab';
+  const dialog = canonicalDialog({ question: `${title} (${askId})\n\n${block}`, header, options });
+  mkdirSync(asksDir(home), { recursive: true });
+  writeFileSync(join(asksDir(home), `${askId}.json`), JSON.stringify({ v: 1, askId, kind, repo, prs, dialog, dialogSha256: dialogSha256(dialog), actions, issuedAt: new Date(issuedAt).toISOString(), hookLayersSha256: null }));
+  return { askId, questions: [dialog] };
+}
+async function world(t, { op = 'migration', answer = null, flush = false, modelAnswers = false, reply = null, flag = false, rebase = false, promptOver = null, old = false, dataText = 'update t set a = 1 where id = 7', sql: SQL = DEFAULT_SQL } = {}) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'cp-live-db-click-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(join(home, '.claude'), { recursive: true });
@@ -60,7 +67,7 @@ async function world(t, { op = 'migration', answer = null, flush = false, modelA
     for (const e of [prompt, use, result]) e.timestamp = new Date(Date.parse(e.timestamp) + shift).toISOString();
   }
   const issuedAt = Date.parse(use.timestamp) - 10000;
-  const issued = issueAsk({ ...parts, home, now: () => issuedAt });
+  const issued = old ? writeOldAsk(parts, home, issuedAt) : issueAsk({ ...parts, home, now: () => issuedAt });
   assert.ok(issued.askId, JSON.stringify(issued));
   const dialog = issued.questions[0];
   const chosen = answer ?? Object.keys(parts.actions).find((l) => parts.actions[l] !== null);
@@ -266,7 +273,7 @@ test('live-db present --ask: prints the block as before plus ask = title + blank
   assert.equal(data.output.ask?.questions[0].question.split('\n\n')[0], `Run data SQL ${sha256Of(w.dataSql).slice(0, 12)} on ${LABEL} (${REF})? (${data.output.ask.askId})`, JSON.stringify(data.output));
 });
 
-test('live-db present --ask: a migration whose ask file would be over the 64 KB readers accept gets no ask (askSkipped names the size), so the owner types the go (R6-F2)', async (t) => {
+test('live-db present --ask: a migration too long for a question gets no ask (askSkipped names the length), so the owner types the go', async (t) => {
   const w = await world(t);
   mkdirSync(join(w.repo.dir, '.claude'), { recursive: true });
   writeFileSync(join(w.repo.dir, '.claude', 'pipeline.yml'), `${ymlFor()}owner_approval: chat\n`);
@@ -280,7 +287,7 @@ test('live-db present --ask: a migration whose ask file would be over the 64 KB 
   assert.equal(r.output.ok, true, JSON.stringify(r.output));
   assert.ok(r.output.block.includes(bigName), 'the block is still printed for the typed go');
   assert.equal(r.output.ask, null);
-  assert.match(r.output.askSkipped, /too-large: \d+ bytes/);
+  assert.match(r.output.askSkipped, /question-too-long: \d+ characters/);
   assert.equal(readdirSync(asksDir(w.home)).length, before, 'no ask file written');
 });
 
@@ -407,7 +414,7 @@ test('#983: a dialog whose message holds only a progress note is accepted when t
 
 test('#989: a progress-note click on a block over the guard\'s row limit is refused at the click, naming the recovery; a block within the limit stays silent', async (t) => {
   // Failure caught (#989): the click hook saying nothing (then "the click is recorded") for a 45-line block the guard will refuse at the write, so the agent finds out only when the write is denied.
-  const dataText = Array.from({ length: 45 }, (_, i) => `update t set a = ${i} where id = 7;`).join('\n');
+  const dataText = [...Array.from({ length: 45 }, (_, i) => `-- ${i}`), 'update t set a = 1 where id = 7'].join('\n');
   const long = await world(t, { op: 'data', flush: true, reply: [progress], dataText });
   const line = await clickHookLine(long.input, { home: long.home, now: () => long.t, sleep: noSleep, pollMs: 0, check: OK });
   assert.match(line ?? '', /will not be accepted.*progress note.*40 screen rows.*end the reply with its block as text/);
@@ -527,7 +534,7 @@ test('R4-B2: a click on commit A still pending when apply runs from commit B is 
 
 test('R1-F1: a block longer than the fallback bound is not claimed on a progress note; the same block shown as reply text still is', async (t) => {
   // Failure caught: a long block (up to the line cap) approved on a dialog that may clip a tall question, so the owner never read all of the SQL.
-  const dataText = Array.from({ length: 45 }, (_, i) => `update t set a = ${i} where id = 7;`).join('\n');
+  const dataText = [...Array.from({ length: 45 }, (_, i) => `-- ${i}`), 'update t set a = 1 where id = 7'].join('\n');
   const long = await world(t, { op: 'data', flush: true, reply: [progress], dataText });
   assert.ok(long.block.split('\n').length > 40);
   assert.ok((await long.hook()).recorded);
@@ -539,7 +546,7 @@ test('R1-F1: a block longer than the fallback bound is not claimed on a progress
   assert.equal(shown.claim().status, 'claimed');
   // R2-B1: few newlines but one very wide line (about 43 rows in an 80-column terminal) is just as tall
   const wide = `update t set a = 1 where id = 7 and b in (${'1,'.repeat(1700)}1)`;
-  const tall = await world(t, { op: 'data', flush: true, reply: [progress], dataText: wide });
+  const tall = await world(t, { op: 'data', flush: true, reply: [progress], dataText: wide, old: true });
   assert.ok(tall.block.split('\n').length < 40);
   assert.ok((await tall.hook()).recorded);
   const tc = tall.claim();
@@ -553,7 +560,7 @@ test('R1-F1: a block longer than the fallback bound is not claimed on a progress
     ['indented words', Array.from({ length: 13 }, () => `${' '.repeat(70)}${'a'.repeat(41)} ${'b'.repeat(41)}`).join('\n')],
     // R5-B1: any whitespace or control character but a plain space and newline keeps the fallback closed (a no-break space can no longer reach here: #1499, canonicalDataSql refuses it, asserted below; the tab covers the guard's own check)
     ['a tab in a short block', 'update t set a = 1,\tb = 2 where id = 7']]) {
-    const x = await world(t, { op: 'data', flush: true, reply: [progress], dataText: sql });
+    const x = await world(t, { op: 'data', flush: true, reply: [progress], dataText: sql, old: true });
     assert.ok((await x.hook()).recorded, what);
     const xc = x.claim();
     assert.equal(xc.status, 'unverified', what);
@@ -655,9 +662,27 @@ test('B1b: reply A, then another visible turn shows block B only in a tool resul
   assert.match(c.reason, /another turn showed a live-database block between the reply and the dialog/);
 });
 
-test('a live-db ask longer than the other asks may be is still issued and verifies: its question must hold the SQL', async (t) => {
-  // failure caught (#1936): the question limit refusing a migration's ask, so the owner's click could no longer apply it
-  const w = await world(t, { sql: `${DEFAULT_SQL}${'-- a synthetic comment line that only makes the block long\n'.repeat(40)}` });
-  assert.ok(w.dialog.question.length > 1900, `${w.dialog.question.length}`);
-  assert.equal(readAsk(w.askId, { home: w.home }).ok, true);
+test('live-db present --ask: a question over 1900 characters is not asked and the typed go records it; one that fits is asked', async (t) => {
+  // failure caught (#1936): an ask carrying a long SQL, which Claude Code 2.1.357 refuses to show, so the owner got no button and no word to type the go instead
+  const w = await world(t, { op: 'data' });
+  mkdirSync(join(w.repo.dir, '.claude'), { recursive: true });
+  writeFileSync(join(w.repo.dir, '.claude', 'pipeline.yml'), `${ymlFor()}owner_approval: chat\n`);
+  const ctx = { home: w.home, cwd: w.repo.dir, env: { AI_AGENT: 'claude-code_2-1-357_agent' }, managedPaths: [] };
+  const present = (sql) => {
+    writeFileSync(join(w.repo.dir, 'fix.sql'), `${sql}\n`);
+    return runLiveDb(['present', '--op', 'data', '--project', REF, '--sql-file', 'fix.sql', '--summary', 'fix', '--ask'], ctx);
+  };
+  const fits = await present(w.dataSql);
+  assert.ok(fits.output.ask?.askId, JSON.stringify(fits.output));
+  const before = readdirSync(asksDir(w.home)).length;
+  const long = Array.from({ length: 30 }, (_, i) => `update t set note = 'synthetic row ${i} ${'x'.repeat(40)}' where id = ${i};`).join('\n');
+  const r = await present(long);
+  assert.equal(r.output.ask, null, JSON.stringify(r.output.ask?.questions[0].question.length));
+  assert.match(r.output.askSkipped, /question-too-long/);
+  assert.equal(readdirSync(asksDir(w.home)).length, before, 'no ask file written');
+  const [prompt, use] = fixture();
+  const go = `go data ${r.output.sqlSha256.slice(0, 12)}`;
+  writeFileSync(w.file, text([prompt, { ...structuredClone(use), uuid: 'u-reply', parentUuid: prompt.uuid, message: { role: 'assistant', content: [{ type: 'text', text: r.output.block }] } }, { ...structuredClone(prompt), uuid: 'u-go', parentUuid: 'u-reply', promptId: 'pid-go', message: { role: 'user', content: go } }]));
+  const typed = liveDbGoOutcome({ hook_event_name: 'UserPromptSubmit', session_id: w.session, transcript_path: w.file, cwd: w.repo.dir, prompt: go, prompt_id: 'pid-go' }, { home: w.home });
+  assert.ok(typed.record, JSON.stringify(typed));
 });
