@@ -35,16 +35,16 @@ export const reviewContentHash = (state) => {
 
 // The same review as what the PR holds: equal hashes AND, when either side is a redacted copy (its hash is a self-declared `fullHash`), equal redacted projections of the rounds: the claim of a hand-edited state.json
 // cannot make other rounds look equal (hash equality means round equality again).
-// No stamps: the row digests only feed the rulings digest, which is compared on its own. Round-level paths are projected away (#1460) only for a round either side really holds without them:
-// the marker on a round that still names a path (a hand-edited copy) counts for nothing.
+// No stamps: the row digests only feed the rulings digest, which is compared on its own. Round-level paths are projected away (#1460) only for a round the PR really holds without them (the marker on a round
+// that still names a path counts for nothing), and only for a copy whose OWN rounds hash to what the PR stands for: that hash covers its paths. A copy that merely claims the hash must hold the very paths the PR shows.
 const holdsNoPaths = (r) => r.pathsOmitted === true && canonicalJson(redactRound(r, { stamp: false, omitPaths: true })) === canonicalJson(redactRound(r, { stamp: false }));
-const sameProjection = (a, b) => {
-  const omitted = new Set([a, b].flatMap((s) => (s?.rounds ?? []).filter(holdsNoPaths).map((r) => r.n)));
+const sameProjection = (published, state) => {
+  const omitted = new Set(roundsHash(state) === published.hash ? (published.state.rounds ?? []).filter(holdsNoPaths).map((r) => r.n) : []);
   const hash = (s) => roundsHash({ rounds: (s?.rounds ?? []).map((r) => redactRound(r, { stamp: false, omitPaths: omitted.has(r.n) })) });
-  return hash(a) === hash(b);
+  return hash(state) === hash(published.state);
 };
 export const sameAsPublished = (published, state) => published?.state != null && published.hash === reviewContentHash(state)
-  && ((published.state.redacted !== true && state?.redacted !== true) || sameProjection(state, published.state));
+  && ((published.state.redacted !== true && state?.redacted !== true) || sameProjection(published, state));
 
 // Every property name of a (decoded) JSON value: the names a reader of the marker recovers, which the scan of the values alone does not see.
 const namesOf = (v, out = []) => {
@@ -263,7 +263,7 @@ function checkPublication({ published, root, pr, state, replaceGrants }) {
     // A restored REDACTED copy whose own rounds the PR holds exactly, under the hash ITS OWN write produces (the writer strips inherited claims and derives its own from these rounds, so that is roundsHash(state)):
     // its republish landed but died before adoptWrittenClaim and the baseline (#1469). Another claim on the same redacted rounds is another checkout's publication and falls through, like any other rounds, to the baseline rule.
     // (sameProjection, not equal rounds: the second fallback wrote them without their paths, #1460.)
-    if (state?.redacted === true && sameProjection(published.state, state) && published.hash === roundsHash(state)) {
+    if (state?.redacted === true && published.hash === roundsHash(state) && sameProjection(published, state)) {
       adoptWrittenClaim(root, state, published.state);
       if (sameAsPublished(published, state)) return;
     }

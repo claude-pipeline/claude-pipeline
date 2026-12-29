@@ -10,7 +10,7 @@ import {
   chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tryAcquire, release } from '../pipeline/lib/locks.mjs';
 import { acquireAdmission, openOrRenewLease, releaseAdmission } from '../pipeline/lib/review-lease.mjs';
@@ -529,6 +529,10 @@ test('with the versioned layout the unattended install still sweeps a dead lease
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.equal(existsSync(join(w.home, 'pipeline', 'newer-1570.txt')), true);
   assert.deepEqual(readdirSync(w.leases).filter((n) => n.endsWith('.json')).sort(), live);
+  // floor-proof.mjs#installFinished tells a version an install made by this name.
+  const dir = realpathSync(join(w.home, 'pipeline'));
+  const { sourceSha } = JSON.parse(readFileSync(join(dir, 'INSTALLED.json'), 'utf8'));
+  assert.match(basename(dir), new RegExp(`^${(sourceSha ?? 'local').slice(0, 12)}-\\d{8}T\\d{6}Z$`));
 });
 
 // Failure caught (#1570): the sweep is housekeeping on this layout; letting its error out would stop every unattended update over one bad lock folder.

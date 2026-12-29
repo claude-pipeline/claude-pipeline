@@ -479,6 +479,14 @@ test('publish: a refused file path at round level is left out by the second fall
   const shown = w.cli(['state', 'show', '--pr', '7']);
   assert.equal(shown.json.source, 'local', shown.stdout + shown.stderr);
   assert.deepEqual(w.state().rounds[0].sensitivePaths, [BAD_PATH], 'the full copy is kept');
+  // Catches: a restored copy that names a path the PR does not show, under the published hash claim, passing as the published review (with or without the marker).
+  const pr = { state: copy, hash: reviewContentHash(copy) };
+  const claims = (change) => { const s = structuredClone(copy); change(s.rounds[0]); s.redactedHash = sha256(canonicalJson(s.rounds)); return s; };
+  assert.equal(sameAsPublished(pr, claims(() => {})), true, 'a restored copy as it came');
+  for (const change of [(x) => { x.sensitivePaths = ['src/other.js']; }, (x) => { x.sensitivePaths = ['src/other.js']; delete x.pathsOmitted; }]) {
+    assert.equal(reviewContentHash(claims(change)), pr.hash);
+    assert.equal(sameAsPublished(pr, claims(change)), false);
+  }
   w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-S1').final.decision = 'REJECT'; });
   assert.equal(triage(w).json.action, 'updated');
   assert.equal(published(w).rounds[0].items.find((i) => i.id === 'R1-S1').final.decision, 'REJECT');

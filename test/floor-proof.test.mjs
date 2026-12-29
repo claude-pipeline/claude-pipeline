@@ -119,9 +119,10 @@ test('mayRaiseFloor: a version folder of this home may raise the floor, only whi
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, '{}\n');
   const versions = path.join(claude, 'pipeline-versions');
-  const finished = (dir, manifest = { complete: true, files: {} }) => { fs.writeFileSync(path.join(installedCopy(dir), MANIFEST), JSON.stringify(manifest)); return dir; };
-  const retained = finished(path.join(versions, 'aaa-1'));
-  const current = finished(path.join(versions, 'bbb-2'));
+  const finished = (dir, manifest = { sourceSha: 'a'.repeat(40), complete: true, files: {} }) => { fs.writeFileSync(path.join(installedCopy(dir), MANIFEST), JSON.stringify(manifest)); return dir; };
+  const NAME = 'aaaaaaaaaaaa-20261229T010203Z'; // what the installer calls a version: <sha12>-<timestamp>
+  const retained = finished(path.join(versions, NAME));
+  const current = finished(path.join(versions, 'local-20261229T010203Z'), { sourceSha: null, complete: true, files: {} });
   const link = path.join(claude, 'pipeline');
   const linkType = process.platform === 'win32' ? 'junction' : 'dir';
   const relink = (at, to) => { fs.rmSync(at, { recursive: true, force: true }); fs.symlinkSync(to, at, linkType); };
@@ -133,9 +134,10 @@ test('mayRaiseFloor: a version folder of this home may raise the floor, only whi
   const scratch = path.join(versions, 'scratch');
   fs.mkdirSync(scratch);
   assert.equal(may(scratch), false, 'a copy unpacked beside the versions, never installed');
-  assert.equal(may(finished(scratch, { complete: false, files: {} })), false, 'an install that never finished');
+  assert.equal(may(finished(scratch)), false, 'a copy of a version, its finished manifest included, under a name no install gives');
+  assert.equal(may(finished(path.join(versions, 'aaaaaaaaaaaa-20261229T020304Z'), { sourceSha: 'a'.repeat(40), complete: false, files: {} })), false, 'an install that never finished');
   assert.equal(may(finished(path.join(retained, 'nested'))), false, 'not a direct child of pipeline-versions/');
-  assert.equal(may(finished(path.join(tmp(t), '.claude', 'pipeline-versions', 'aaa-1'))), false, 'a version folder of another home');
+  assert.equal(may(finished(path.join(tmp(t), '.claude', 'pipeline-versions', NAME))), false, 'a version folder of another home');
   assert.equal(may(installedCopy(path.join(tmp(t), 'pipeline'))), false, 'an installed copy elsewhere');
 
   relink(link, installedCopy(path.join(tmp(t), 'foreign')));
@@ -147,8 +149,8 @@ test('mayRaiseFloor: a version folder of this home may raise the floor, only whi
   const moved = path.join(tmp(t), 'versions');
   fs.renameSync(versions, moved);
   relink(versions, moved);
-  relink(link, path.join(versions, 'bbb-2'));
-  assert.equal(may(path.join(versions, 'aaa-1')), false, 'pipeline-versions/ is itself a link');
+  relink(link, path.join(versions, 'local-20261229T010203Z'));
+  assert.equal(may(path.join(versions, NAME)), false, 'pipeline-versions/ is itself a link');
 });
 
 test('an installed copy ignores the floor-folder override and every test seam: its floor enforcement is proven here with an injected home', async (t) => {
