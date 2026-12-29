@@ -347,12 +347,14 @@ test('annotations (the owner pressed n for notes, or an option preview was copie
   for (const build of CLICK_BUILDS) {
     const notes = world(t, { build, mutate: ({ result, dialog }) => { result.toolUseResult.annotations = { [dialog.question]: { notes: 'but only after lunch' } }; } });
     assert.deepEqual(await notes.click(), { refused: 'annotations' }, build);
+    const recording = loadFixture('preview-annotations', build)[2];
+    const refused = recording.message.content[0].is_error === true; // from 2.1.357 the build itself rejects a preview: the recording is that error, with no answer
     const preview = world(t, { fixture: 'preview-annotations', build });
-    assert.deepEqual(await preview.click(), { refused: 'annotations' }, `${build}: the dialog itself is canonical here; the annotations are what refuses`);
+    assert.deepEqual(await preview.click(), { refused: refused ? 'tool-result-shape' : 'annotations' }, `${build}: the dialog itself is canonical here; the ${refused ? 'error result' : 'annotations'} is what refuses`);
+    assert.deepEqual([preview.records().length, preview.gap()], [0, 'none'], `${build}: no approval from the preview recording`);
     const withPreview = world(t, { build, tamper: (d) => { d.options[1].preview = 'Rulings ...'; return d; } });
     assert.equal((await withPreview.click()).refused, 'dialog-not-canonical', build);
-    const loaded = loadFixture('preview-annotations', build)[2].toolUseResult.annotations;
-    assert.ok(Object.values(loaded).some((a) => 'preview' in a), `${build}: the spike copied the chosen option preview into annotations`);
+    if (!refused) assert.ok(Object.values(recording.toolUseResult.annotations).some((a) => 'preview' in a), `${build}: the spike copied the chosen option preview into annotations`);
   }
 });
 
