@@ -4680,8 +4680,10 @@ const rsyncWritten = (words, ctx, c) => unique([true, false].flatMap((split) => 
 const rsyncBackups = (words, ctx, c) => unique([true, false].flatMap((split) => rsyncOperands(words, ctx, c, split).backups.names));
 // (#1887) with -b / --backup / --backup-dir rsync renames a file it replaces to DEST + suffix (DEST/basename(SRC) when DEST is a folder), or moves it below DIR under its relative path; a relative DIR is below the
 // destination folder, which is DEST or the folder a file DEST is in. The suffix defaults to `~`, to none with a DIR; rsync refuses one with a `/` and reads no SIMPLE_BACKUP_SUFFIX. `dirs`: the DIR readings.
+// (#1946) with -R surely in force the relative path is the source's own (after a `/./`), never its basename: that reading is dropped only for a RSYNC_PLAIN_PATH source (literal, local, no `..`); in doubt both stand
 const RSYNC_FOLDER = /(?:^|\/)\.{1,2}\/*$|\/$|^~$/; // (a word that can only be a folder, or a source copied as its contents)
-function rsyncBackupNames({ pos, expanded, maybe, relative }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
+const RSYNC_PLAIN_PATH = /^(?![~=])(?!.*(?:^|\/)\.\.(?:\/|$))[\w./=@,+%-]*$/;
+function rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
   const sufs = unique([suffix, ...(anySuffix ? ['*'] : [])].map((s) => (RUN_TIME.test(s) ? '*' : s))).filter((s) => !s.includes('/') && (s !== '' || dir !== undefined));
   const names = [];
   const dirs = [];
@@ -4689,7 +4691,7 @@ function rsyncBackupNames({ pos, expanded, maybe, relative }, { dir, suffix = di
     const d = trimSlashes(pos[at]);
     const sources = expanded.slice(0, at).map((s) => remoteSource(toPosix(s)));
     const folder = RSYNC_FOLDER.test(pos[at]) || sources.some((src) => RSYNC_FOLDER.test(src)); // (not by the number of sources: a run-time word among them may be no operand at all)
-    const below = sources.flatMap((s) => [posix.basename(trimSlashes(s)), ...(relative ? [s.slice(s.indexOf('/./') < 0 ? 0 : s.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '')] : [])]).filter((b) => b && b !== '.' && b !== '..');
+    const below = sources.flatMap((s, k) => [...(relativeSurely && RSYNC_PLAIN_PATH.test(expanded[k]) ? [] : [posix.basename(trimSlashes(s))]), ...(relative ? [s.slice(s.indexOf('/./') < 0 ? 0 : s.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '')] : [])]).filter((b) => b && b !== '.' && b !== '..');
     let olds;
     if (dir === undefined) olds = [...(folder ? [] : [d]), ...below.map((b) => `${d}/${b}`)];
     else {
@@ -4860,7 +4862,9 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   const readTo = unread < 0 ? Infinity : unread;
   const surely = dryAt < readTo;
   const preview = !dryOff && Math.min(dryAt, listedAt) < readTo;
-  const backups = (backup.asked || backup.both || (backup.mayAsk && backup.suffix !== undefined)) && !preview ?rsyncBackupNames({ pos, expanded, maybe, relative }, backup) : { names: [], dirs: [] };
+  // (#1946) -R is surely in force: nothing on the command can add or take away an option (--files-from names its own paths below the source)
+  const relativeSurely = relative && !shifted && !filesFrom && loose === Infinity && !c.fanWords && !mayHoldBraces(c.raw) && !words.some((w) => RUNTIME_PART.test(w)) && !ctx.shadowed?.has(c) && ctx.shell !== 'powershell';
+  const backups = (backup.asked || backup.both || (backup.mayAsk && backup.suffix !== undefined)) && !preview ?rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, backup) : { names: [], dirs: [] };
   // #1744: an empty word that is surely an option's value. An allow-list: every word before it is plain, or surely one literal or quoted word, so no shell can change which option takes it.
   // (#1799: an unquoted brace may still be expanded (`-{e}`), and xargs / parallel can fill a word with anything, `-e` included)
   const emptyValues = new Set();
