@@ -210,25 +210,27 @@ function localAheadOfPublished(local, published, baseline) {
 // The PR's state with the grant metadata (ownerGrant, admission) of the identity-equal rounds taken from \`local\`: what the PR held before another checkout published
 // only a grant. Its hash against this copy's baseline tells a grant-only advance of the PR (adopt the grants, keep the local work) from one that moved decisions.
 // Also used the other way round: the baseline's rounds with the PR's grants are what the PR holds after such an advance.
+// A round where neither side holds a grant keeps its own admission: that is not grant metadata there.
 function publishedAtLocalGrants(published, local) {
   const mine = new Map((local.rounds ?? []).map((r) => [r.n, r]));
   return {
     ...published,
     rounds: (published.rounds ?? []).map((p) => {
       const r = mine.get(p.n);
-      if (r === undefined || r.toHead !== p.toHead || r.contentHashAtToHead !== p.contentHashAtToHead) return p;
+      if (r === undefined || r.toHead !== p.toHead || r.contentHashAtToHead !== p.contentHashAtToHead || (r.ownerGrant === undefined && p.ownerGrant === undefined)) return p;
       const { ownerGrant: _g, admission: _a, ...bare } = p;
       return { ...bare, ...(r.ownerGrant === undefined ? {} : { ownerGrant: r.ownerGrant }), ...(r.admission === undefined ? {} : { admission: r.admission }) };
     }),
   };
 }
 
-// True when this copy equals what the PR holds (`found`: readPublished) apart from owner grant metadata (ownerGrant, admission) and trailing local-only rounds: every published
-// round is here with the same content (items, the round-level arbiter / modelProof, everything the content hash covers) once the grant metadata is taken from the PR's round, and
-// every extra local round comes after the newest published one. Over a REDACTED round that compares stand-ins only, so the held rounds must also pass holdsRounds (a text changed
-// under the redaction fails there). Only then has this copy "seen everything the PR holds", so its publication baseline may follow the PR (a stale copy that lacks a published
-// item decision, text or round-level proof must keep its old baseline, or its next publication would erase it).
-function equalsPublishedApartFromGrants(local, found) {
+// True when this copy equals what the PR holds (`found`: readPublished) apart from owner grant metadata (ownerGrant, and admission where either side holds a grant) and trailing
+// local-only rounds: every published round is here with the same content (items, the round-level arbiter / modelProof, everything the content hash covers) once the grant metadata
+// is taken from the PR's round, and every extra local round comes after the newest published one. Over a REDACTED round that compares stand-ins only, so the held rounds must also
+// pass holdsRounds (a text changed under the redaction fails there), and where the PR claims hidden text they must hash as its full hash, unless a grant was just adopted
+// (`adoptedGrant`). Only then has this copy "seen everything the PR holds", so its publication baseline may follow the PR (a stale copy that lacks a published item decision,
+// text or round-level proof must keep its old baseline, or its next publication would erase it).
+function equalsPublishedApartFromGrants(local, found, adoptedGrant = false) {
   const published = found.state;
   const theirs = new Map((published.rounds ?? []).map((p) => [p.n, p]));
   const newest = Math.max(0, ...theirs.keys());
@@ -239,10 +241,13 @@ function equalsPublishedApartFromGrants(local, found) {
       if (r.n < newest) return false; // a gap in the PR's history, not a trailing round
       continue;
     }
-    const { ownerGrant: _g, admission: _a, ...bare } = viewOfPublishedRound(published, p)(r);
-    kept.push({ ...bare, ...(p.ownerGrant === undefined ? {} : { ownerGrant: p.ownerGrant }), ...(p.admission === undefined ? {} : { admission: p.admission }) });
+    const view = viewOfPublishedRound(published, p)(r);
+    const { ownerGrant: _g, admission: _a, ...bare } = view;
+    kept.push(r.ownerGrant === undefined && p.ownerGrant === undefined ? view : { ...bare, ...(p.ownerGrant === undefined ? {} : { ownerGrant: p.ownerGrant }), ...(p.admission === undefined ? {} : { admission: p.admission }) });
   }
-  return kept.length === theirs.size && canonicalJson(kept) === canonicalJson(published.rounds ?? []) && holdsRounds(found, ownHeldRounds(local, published));
+  if (kept.length !== theirs.size || canonicalJson(kept) !== canonicalJson(published.rounds ?? [])) return false;
+  const held = ownHeldRounds(local, published);
+  return holdsRounds(found, held) && (adoptedGrant || found.hash === roundsHash(published) || found.hash === roundsHash({ rounds: held }));
 }
 
 // The baseline rounds of such a copy: its own rounds the PR holds (same n), with the PR's grants on them.
@@ -407,7 +412,7 @@ async function showLocked(values, n, pr, root, ctx) {
       // Both are recorded even with no grant to adopt (else publication refuses the kept work as stale, also for a copy an earlier crash left holding the grant), and BEFORE
       // the adopted state is saved: after a crash in between, the retry finds the PR at its baseline and adopts again. A baseline already at the PR's hash keeps its rounds.
       if (grantsOnly && readBaseline(root, pr) !== found.hash) writeBaseline(root, pr, found.hash, proven ? advanced.rounds : undefined);
-      if (readBaseline(root, pr) !== found.hash && equalsPublishedApartFromGrants(adopted.state, found)) writeBaseline(root, pr, found.hash, ownHeldRounds(adopted.state, found.state));
+      if (readBaseline(root, pr) !== found.hash && equalsPublishedApartFromGrants(adopted.state, found, adopted.restored.length > 0)) writeBaseline(root, pr, found.hash, ownHeldRounds(adopted.state, found.state));
       if (adopted.restored.length > 0) {
         state = adopted.state;
         saveState(root, state);

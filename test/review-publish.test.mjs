@@ -702,6 +702,23 @@ test('state show: over a REDACTED publication, a grant-only advance keeps anothe
     assert.deepEqual(w.pub(), theirs, 'the PR still holds B\'s publication');
   });
 
+  await t.test('restored copy with a hash-only baseline and a trailing round, a reason changed under the redaction, no grant: publishing is refused (R3-B2)', (t2) => {
+    // Catches: matching stand-ins alone moving the baseline, so the restored copy's publication replaces the PR's commitment to the other checkout's new reason.
+    const w = world(t2);
+    scanOn(w);
+    publish(w, w.B, s0);
+    assert.equal(show(w).source, 'published');
+    writeFileSync(join(w.A, '.review', 'published-baseline.json'), JSON.stringify({ pr: 7, hash: w.baseline(w.A).hash })); // as written before baselines recorded rounds
+    saveState(w.A, mk([it('R2-B1')], { n: 2, base: w.state(w.A) }));
+    publish(w, w.B, change(s0, 'R1-B1', reworded));
+    const theirs = w.pub().fullHash;
+    show(w);
+    const r = w.comment(w.A);
+    assertExit(r, 1, r.stdout + r.stderr);
+    assert.equal(r.json.error, 'stale-publication');
+    assert.equal(w.pub().fullHash, theirs, 'the PR still commits to B\'s reason');
+  });
+
   await t.test('a comment recreated redacted under the same full hash, then a grant: kept (R1-B3)', (t2) => {
     // Catches: a baseline left describing the rounds of the deleted comment.
     const w = world(t2);

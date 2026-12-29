@@ -446,6 +446,20 @@ test('state show: a copy a crash left with the adopted grant, a trailing round a
   assert.ok(w.published().rounds.some((r) => r.n === 7), 'the trailing round is published');
 });
 
+test('state show: a copy with an older baseline and another admission on a round without a grant keeps its baseline, so it cannot publish it (R3-B1)', (t) => {
+  // Catches: the comparison taking the PR's admission for this copy's, so publication replaces 'normal' with 'auto-extra' and a round that needs the owner's approval passes without it.
+  const admitted = (admission) => SPEC.map((r) => (r.n === 2 ? { ...r, admission } : r));
+  const w = world(t, { spec: admitted('normal'), localSpec: admitted('auto-extra') });
+  const before = build(w.slug, admitted('normal').slice(0, 5));
+  writeBaseline(w.repo.dir, 7, reviewContentHash(before), before.rounds); // from before round 6 was published
+  const show = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(show, 0, show.stderr + show.stdout);
+  const pub = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(pub, 1, pub.stderr + pub.stdout);
+  assert.equal(pub.json.error, 'stale-publication');
+  assert.equal(w.published().rounds.find((r) => r.n === 2).admission, 'normal');
+});
+
 test('state show: a local-only grant that verifies is KEPT (no grantsDropped), and the retried past-round-grant publishes it without a new claim', (t) => {
   const w = world(t);
   const rec = w.approve(3);
