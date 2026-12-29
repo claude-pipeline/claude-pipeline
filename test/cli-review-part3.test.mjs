@@ -1030,6 +1030,71 @@ test('followups.collect: when the comment cannot be posted the issue is filed wi
   assert.equal(posts(w).length, filed, 'neither of the two filed an issue');
 });
 
+const OWNER_DEFERRAL = { decision: 'FOLLOW-UP', by: 'owner', needsHuman: false, reason: 'later', ownerQuote: 'follow up', ownerDeferral: { accepted: 'judge', ruledAt: 'x' } };
+
+// Failure caught: an owner-deferred fix took over an earlier comment's link and never got the issue of its own.
+test('followups.collect: a comment link is not taken over by a finding that needs an issue of its own', (t) => {
+  const w = collectWorld(t, [idea('Odd spelling', 'src/a.js'), idea('Raised again', 'src/a.js')]);
+  assertExit(w.create(), 0);
+  const url = w.comments()[0].html_url;
+  const own = 'https://github.com/acme/widgets/issues/50';
+  // The same fingerprint without a link of its own, then with the comment link already on it (as a cached ruling carries it).
+  for (const link of [undefined, url]) {
+    editState(w, (s) => {
+      const [first, again] = s.rounds[0].items;
+      again.fingerprint = first.fingerprint;
+      again.final = OWNER_DEFERRAL;
+      if (link) again.followupIssue = link; else delete again.followupIssue;
+    });
+    const r = w.create();
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.deepEqual(r.json.created.map((c) => c.id), ['R1-W2'], String(link));
+    assert.deepEqual([w.item('R1-W1').followupIssue, w.item('R1-W2').followupIssue], [url, own], String(link));
+  }
+});
+
+// Failure caught: a state restored from the redacted triage comment holds "(left out)" for the file and the reasons, so a catch-all path collected a real case.
+test('followups.collect: a finding whose file was redacted gets an issue of its own', (t) => {
+  const w = collectWorld(t, [idea('Odd spelling', 'src/a.js')], { yml: COLLECT_YML.replace('"src/a.js"', '"**"') });
+  editState(w, (s) => { s.rounds[0].items[0].file = '(left out)'; });
+  const r = w.create();
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([r.json.created.map((c) => c.id), r.json.collected, commentPosts(w).length], [['R1-W1'], [], 0]);
+});
+
+// Failures caught: two machines each link their own comment; a comment recorded as filed with no link to it; an issue filed for a finding that may already be listed.
+test('followups.collect: the comments are read again after a post, and an unknown outcome is not filed twice', (t) => {
+  const w = collectWorld(t, [idea('Odd spelling', 'src/a.js')]);
+  const run = (fail, env) => {
+    w.resetComments(fail);
+    editState(w, (s) => { delete s.rounds[0].items[0].followupIssue; });
+    return w.create(env);
+  };
+  const ok = (name, fail) => {
+    const r = run(fail);
+    assertExit(r, 0, `${name}: ${r.stderr}${r.stdout}`);
+    const urls = w.comments().map((c) => c.html_url);
+    assert.deepEqual([r.json.collected, r.json.created, r.json.warnings], [[{ id: 'R1-W1', issue: 373, url: urls[0] }], [], undefined], name);
+    assert.equal(w.item('R1-W1').followupIssue, urls[0], name);
+    return { r, urls };
+  };
+  const two = ok('another machine posted first', { rival: true });
+  assert.deepEqual(two.r.json.duplicates, [{ id: 'R1-W1', canonical: two.urls[0], others: [two.urls[1]] }]);
+  ok('the read after the post fails', { relist: 'gh: Server Error (HTTP 502)' });
+  ok('the read after the post is rate limited', { relist: 'gh: You have exceeded a secondary rate limit (HTTP 403)' });
+  ok('the answer has no URL and the comment is listed', { noUrl: true });
+  assert.equal(posts(w).length, 0);
+
+  const limited = run({ write: true, relist: 'gh: You have exceeded a secondary rate limit (HTTP 403)' }, { PIPELINE_GH_RETRY_MS: '0' });
+  assertExit(limited, 3, limited.stderr + limited.stdout);
+  assert.deepEqual([posts(w).length, w.item('R1-W1').followupIssue ?? null], [0, null], 'nothing is filed while the outcome is unknown');
+
+  const unseen = run({ noUrl: true, hideReads: 1 });
+  assertExit(unseen, 0, unseen.stderr + unseen.stdout);
+  assert.deepEqual([unseen.json.collected, unseen.json.created.map((c) => c.id)], [[], ['R1-W1']]);
+  assert.match(unseen.json.warnings.join(), /no comment URL/);
+});
+
 // Failure caught: a PR could reroute its own findings away from the issue list by editing the config it is reviewed with.
 test('followups.collect set only in the PR\'s own copy of the config is off', (t) => {
   const w = collectWorld(t, [idea('Odd spelling', 'src/a.js')], { yml: pipelineYml() });
