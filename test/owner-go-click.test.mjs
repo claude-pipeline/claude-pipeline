@@ -17,7 +17,7 @@ import {
   ASKS_REL, CLICK_BUILDS, HUMAN_DECISION, MIN_ANSWER_MS, asksDir, canonicalDialog, clickEvidence, clickProvenance, dialogSha256, issueAsk, mergeAsk, mergeManyAsk, readAsk, recordClick, roundAsk, rulingAsk, rulingPickRow, rulingWhyRow, RULING_WARNINGS, RULING_WHY,
 } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { mergeRequest, roundRequest, rulingRequest, rulingRequestWithRow } from './helpers/owner-go.mjs';
-import { HEAD, ITEMS, OK, OLDEST, REPO, forgeAsk, loadFixture, mergeParts, noSleep, world } from './helpers/click-world.mjs';
+import { HEAD, ITEMS, OK, OLDEST, REPO, forgeAsk, hookToolInput, loadFixture, mergeParts, noSleep, world } from './helpers/click-world.mjs';
 
 const HEAD2 = 'fedcba9876543210fedcba9876543210fedcba98';
 const GHEAD = 'abcdef0123456789abcdef0123456789abcdef01';
@@ -161,6 +161,35 @@ test('every build in CLICK_BUILDS: a genuine click and a multiselect click are r
     assert.equal(m.recorded.prompt, 'merge #58 #59');
     assert.equal(many.gap({ pr: 59 }), 'ok', build);
   }
+});
+
+// The hook input is read only when the answer is not in the transcript yet (the 2.1.323 write order), so these worlds are written without the result: a key or an `answers` shape the recorder does
+// not know in a build's run record then turns this red (the harness changed).
+test('#594: every build from 2.1.323 keeps a click pending from the hook input its run record shows; an unknown key or answers shape is refused', async (t) => {
+  for (const build of CLICK_BUILDS.filter((b) => buildAtLeast(b, '2.1.323'))) {
+    // each with the hook input its own case recorded: a change to the multiselect or default-mode input alone would refuse those clicks live
+    const worlds = [{}, { fixture: 'multiselect-click', parts: manyParts(), answer: 'Merge #58, Merge #59' }, ...(buildAtLeast(build, '2.1.332') ? [{ fixture: 'genuine-click-default-mode' }] : [])];
+    for (const over of worlds) {
+      const r = await world(t, { ...over, build, write: false }).click();
+      assert.ok(r.pending, `${build} ${over.fixture ?? 'genuine-click'}: ${JSON.stringify(r)}`);
+    }
+  }
+  const click = async (keys) => {
+    const w = world(t, { write: false });
+    const run = { cases: { 'genuine-click': { inputs: [{ event: 'PostToolUse', input: { tool_input: keys } }] } } };
+    return w.click({}, { tool_input: hookToolInput(run, 'genuine-click', w.dialog, 'Merge') });
+  };
+  const option = { label: 'string', description: 'string' };
+  const question = { question: 'string', header: 'string', options: [option], multiSelect: 'boolean' };
+  const known = { questions: [question], answers: { '<question>': 'string' }, annotations: {} };
+  assert.ok((await click(known)).pending);
+  assert.deepEqual(await click({ ...known, surprise: 'string' }), { refused: 'tool-use-shape: keys surprise' });
+  assert.deepEqual(await click({ ...known, answers: { '<question>': ['string'] } }), { refused: 'tool-use-shape: answers' });
+  // the helper puts the issued dialog in place of `questions`, so a build that changed their shape (the recorder would refuse it live) must fail here, not be repaired
+  const { options, ...noOptions } = question;
+  const changed = [question, [], [noOptions], [{ ...noOptions, choices: options }], [{ ...question, surprise: 'string' }], [{ ...question, multiSelect: 'string' }],
+    [{ ...question, options: [{ label: 'string' }] }], [{ ...question, options: [option, { ...option, preview: 'string' }] }]];
+  for (const questions of changed) await assert.rejects(click({ ...known, questions }), /genuine-click: run\.json records another questions shape/, JSON.stringify(questions));
 });
 
 test('a genuine 2.1.323 click (the recording, answered after 29 s) is recorded and proven', async (t) => {
