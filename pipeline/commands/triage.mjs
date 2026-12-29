@@ -8,6 +8,7 @@
 // second review's verdict already on the item). `second-review` runs the blind Codex check that verdict comes from (see secondReview below).
 // `round-request` also shows what one more round would cost and recommends, from triage.mjs#deferEligibility, whether the accepted fixes could instead be taken out and filed as
 // follow-ups; `defer-fixes` does that (see deferFixes below). `cap-defer` (the first step of `round publish`) does the same at the LAST allowed round for accepts nobody built yet (see capDefer below).
+import { shownText } from '../lib/ruling-rows.mjs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { EXIT, UnavailableError, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
@@ -1057,7 +1058,7 @@ function summaryRow(i, titleMax = null) {
 }
 const TITLE_MAX = 120; // what oneLine keeps of a stored field
 const TITLE_MIN = 20; // a title cut shorter than this says nothing
-const oneLine = (x) => String(x ?? '').replace(/\s+/g, ' ').trim().slice(0, TITLE_MAX);
+const oneLine = (x) => String(shownText(x) ?? '').replace(/\s+/g, ' ').trim().slice(0, TITLE_MAX);
 // #1936: the ruling dialog `build(itemRows)` makes, with full rows when that fits under ASK_TEXT_MAX; else with the longest titles that do; undefined when even the shortest do not (no ask then: a question
 // that named no item would let a click rule on findings nobody was shown, since the click binds the last line alone). The forced, recommendation and last lines are always whole.
 function fitRulingAsk(build, items) {

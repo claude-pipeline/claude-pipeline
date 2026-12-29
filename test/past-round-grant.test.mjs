@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { assertExit } from './helpers/assert-exit.mjs';
+import { PLANTED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 import { roundWorld } from './helpers/round-world.mjs';
 import { cleanupAtExit, ownerApprovesPast, ownerGrants, pastRoundRequest, roundRequest } from './helpers/owner-go.mjs';
 import { addRound, decodeFromComment, emptyState, lowerCapTo, saveState } from '../pipeline/lib/state.mjs';
@@ -490,4 +491,60 @@ test('lowerCapTo: a present but malformed capLoweredFrom is kept as it is, so th
   const fresh = lowerCapTo({ ...base, maxRounds: 3 }, 2);
   assert.equal(fresh.capLoweredFrom, 3);
   assert.equal(verifyOwnerGrants(fresh, ctx).ok, true);
+});
+
+test('past-round-grant: a reason changed under the redaction by another checkout is refused BEFORE the claim, and the PR keeps it (#1459)', (t) => {
+  // Catches: the stand-ins comparing equal, so the baseline follows the PR and the approval's publication replaces the other checkout's reason with this copy's old one.
+  const item = { id: 'R1-B1', round: 1, bucket: 'BLOCKING', category: 'bug', title: `x ${PLANTED}`, file: 'src/a.js', line: 1, detail: 'd', fingerprint: 'f'.repeat(40), final: { decision: 'ACCEPT', by: 'judge', needsHuman: false, reason: 'r' } };
+  const spec = (reason) => SPEC.map((r) => (r.n === 1 ? { ...r, items: [{ ...item, final: { ...item.final, reason } }] } : r));
+  const w = world(t, { spec: spec('r'), publish: false });
+  writeScanConfig(w.fake.scanHome, { [w.slug]: { command: makeScanner(join(w.repo.dir, '.review', 'scan'), 'scan').command } });
+  const publish = () => {
+    const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.equal(r.json.findingsOmitted, true, 'published redacted');
+  };
+  publish();
+  const files = ['state.json', 'published-baseline.json'].map((f) => join(w.repo.dir, '.review', f));
+  const mine = files.map((f) => readFileSync(f, 'utf8'));
+  // the other checkout holds the same text, changes a reason and publishes; then this copy's files are back
+  saveState(w.repo.dir, build(w.slug, spec('reworded')));
+  publish();
+  files.forEach((f, i) => writeFileSync(f, mine[i]));
+  const rec = w.approve(3);
+  const r = unchanged(w, [rec], () => w.grant(3));
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'stale-publication');
+});
+
+test('state show: a copy that equals the PR under an older baseline (a crash before the baseline write), plus a trailing round, gets its baseline and publishes (#1459)', (t) => {
+  // Catches: the baseline written only while a grant is being adopted, so after the crash publication answers stale-publication for ever.
+  const grant = { grantId: 'a'.repeat(16), k: 3, quote: 'approve round', ownerTs: '2026-11-01T00:00:00.000Z', past: true };
+  const w = world(t);
+  const before = build(w.slug);
+  const theirs = { ...before, rounds: withProof(before.rounds).map((r) => (r.n === 3 ? { ...r, ownerGrant: grant, admission: 'owner' } : r)) };
+  w.fake.addComment({ body: triageComment(theirs) });
+  saveState(w.repo.dir, { ...theirs, rounds: [...theirs.rounds, build(w.slug, [...SPEC, { n: 7 }]).rounds.at(-1)] });
+  writeBaseline(w.repo.dir, 7, reviewContentHash(before), before); // from before the proof and the grant were published
+  const show = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(show, 0, show.stderr + show.stdout);
+  assert.deepEqual([show.json.source, show.json.grantsRestored], ['local', undefined]);
+  const pub = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(pub, 0, pub.stderr + pub.stdout);
+  assert.ok(w.published().rounds.some((r) => r.n === 7), 'the trailing round is published');
+});
+
+test('state show: under an older baseline, another admission on a round without a grant is not "equal": the copy is told it cannot publish, and cannot (#1459)', (t) => {
+  // Catches: publication replacing 'normal' with 'auto-extra', so a round that needs the owner's approval passes without it.
+  const admitted = (admission) => SPEC.map((r) => (r.n === 2 ? { ...r, admission } : r));
+  const w = world(t, { spec: admitted('normal'), localSpec: admitted('auto-extra') });
+  const before = build(w.slug, admitted('normal').slice(0, 5));
+  writeBaseline(w.repo.dir, 7, reviewContentHash(before), before); // from before round 6 was published
+  const show = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(show, 0, show.stderr + show.stdout);
+  assert.match((show.json.warnings ?? []).join('\n'), /cannot publish/);
+  const pub = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(pub, 1, pub.stderr + pub.stdout);
+  assert.equal(pub.json.error, 'stale-publication');
+  assert.equal(w.published().rounds.find((r) => r.n === 2).admission, 'normal');
 });

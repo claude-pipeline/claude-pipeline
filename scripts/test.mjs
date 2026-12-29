@@ -39,6 +39,7 @@
 // scripts/test.mjs (test/test-runner.test.mjs does) cannot delete or overwrite the outer run's timing files.
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MAX_SHARDS, parseShard, shardFiles, weigh } from './lib/shard.mjs';
@@ -143,6 +144,8 @@ const env = testRunEnv({
   ...process.env,
   PIPELINE_MACHINE_ID: process.env.PIPELINE_MACHINE_ID || 'test-machine-id',
   PIPELINE_CODEX_USAGE_FILE: join(usageDir, 'codex-usage.jsonl'),
+  // #1459: a redacted review copy fingerprints its hidden text with a secret key kept in the account's state folder. The run's own scratch key, the same for every test file and the commands it spawns: the real one is never read or created.
+  PIPELINE_TEXT_KEY_FILE: join(usageDir, 'text-key'),
   // #472: the owner-go readers settle pending clicks (writes under the account's owner-go folder). A test must never settle the owner's real ones, so every test file runs with the switch off;
   // a test of settling asks for it with `settle: true`. Already recorded clicks still count: the switch only stops pending clicks becoming records through the readers.
   PIPELINE_CLICK_SETTLE: 'off',
@@ -151,6 +154,8 @@ const env = testRunEnv({
   // #1615: the guard hooks log every deny to the account's real guard log (pipeline-state/guard-log.jsonl) unless this is '0'; tests that run a hook entry point would fill it with test noise. Off unless the caller chose (the few tests of the log itself set their own).
   PIPELINE_GUARD_LOG: process.env.PIPELINE_GUARD_LOG ?? '0',
 }, { tempRoot: runRoot });
+// Created before the tests start: the files run side by side, so none of them depends on winning the first use.
+writeFileSync(env.PIPELINE_TEXT_KEY_FILE, `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
 const gitWarning = gitVersionWarning(spawnSync('git', ['--version'], { encoding: 'utf8', env }).stdout);
 if (gitWarning) console.error(gitWarning);
 const timesOut = process.env.CP_TEST_TIMES;

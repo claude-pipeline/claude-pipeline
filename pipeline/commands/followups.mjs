@@ -1,6 +1,7 @@
 // Turns the review's FOLLOW-UP decisions into GitHub issues (label `agent-suggestion`) so a good idea that is out of
 // scope for this PR is not lost. Each issue is recorded in the state as soon as it exists, so a failure half-way (or a
 // re-run) never files the same suggestion twice.
+import { isStandIn, shownText } from '../lib/ruling-rows.mjs';
 import { EXIT, OutboundScanBlocked, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { defuseMarkdown } from '../lib/codex.mjs';
 import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
@@ -11,7 +12,7 @@ import { GhError } from '../lib/proc.mjs';
 import { saveState, updateItems } from '../lib/state.mjs';
 import { isCapLowFinal, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isRoundCapDeferral } from '../lib/triage.mjs';
 import { createHash } from 'node:crypto';
-import { STAND_IN, allItems, findRound, oneLine, requireState, withStateLock } from '../lib/review-context.mjs';
+import { allItems, findRound, oneLine, requireState, withStateLock } from '../lib/review-context.mjs';
 
 export const meta = {
   summary: 'open an agent-suggestion issue for each FOLLOW-UP item of a round',
@@ -84,17 +85,17 @@ export function followupMarker(pr, item) {
 // Everything in the issue came from a model that has read untrusted PR text: defuse hidden comments and @mentions
 // (the marker is ours and goes in first, after the defusing).
 export function issueBody(item, pr, collected = false) {
-  const where = item.file ? (item.line > 0 ? `${item.file}:${item.line}` : item.file) : null;
+  const where = item.file ? (item.line > 0 ? `${shownText(item.file)}:${item.line}` : shownText(item.file)) : null;
   const deferral = item.roundCapDeferral;
   const decidedBy = item.final?.by === 'owner' || isOwnerDeferral(item) ? 'Owner' : deferral ? 'Claude (round limit)' : item.arbiter && item.final?.by === 'arbiter' ? 'Arbiter' : 'Judge';
   const lines = [
-    String(item.detail ?? '').trim(),
+    String(shownText(item.detail) ?? '').trim(),
     '',
     item.source === 'fable'
-      ? `**Raised by the ${item.arbiter?.reviewer === 'opus' ? 'Opus' : 'Fable'} review:** ${String(item.arbiter?.reasoning ?? '').trim()}`
-      : `**Codex reasoning:** ${String(item.codexReasoning ?? '').trim()}`,
+      ? `**Raised by the ${item.arbiter?.reviewer === 'opus' ? 'Opus' : 'Fable'} review:** ${String(shownText(item.arbiter?.reasoning) ?? '').trim()}`
+      : `**Codex reasoning:** ${String(shownText(item.codexReasoning) ?? '').trim()}`,
     '',
-    `**${decidedBy} (why this is a follow-up, not part of the PR):** ${String(item.final?.reason ?? item.judge?.reason ?? '').trim()}`,
+    `**${decidedBy} (why this is a follow-up, not part of the PR):** ${String(shownText(item.final?.reason ?? item.judge?.reason) ?? '').trim()}`,
     '',
   ];
   // An ACCEPT the owner deferred (also a cached copy of it): a fix was accepted, and it is left out of this PR by the owner's typed ruling.
@@ -159,7 +160,7 @@ export const run = guarded(async (argv, ctx) => {
     const globs = collectGlobs(round, root);
     // An issue one item needs open is not closed for another that shares its fingerprint.
     const openFingerprints = new Set(ready.filter(needsOpenIssue).map((i) => i.fingerprint).filter(Boolean));
-    const isCollected = (item) => Boolean(item.file) && item.file !== STAND_IN && !needsOpenIssue(item) && !openFingerprints.has(item.fingerprint)
+    const isCollected = (item) => Boolean(item.file) && !isStandIn(item.file) && !needsOpenIssue(item) && !openFingerprints.has(item.fingerprint)
       && matchAny(item.file, globs, { nocase: true });
 
     return guardGh(() => {
@@ -202,7 +203,7 @@ export const run = guarded(async (argv, ctx) => {
           omitted = false;
           const have = findFiled(item);
           if (have.length === 0) {
-            const fields = { title: clip(`${TITLE_PREFIX}${oneLine(item.title)}`, TITLE_MAX), body: issueBody(item, state.pr, collect) };
+            const fields = { title: clip(`${TITLE_PREFIX}${oneLine(shownText(item.title))}`, TITLE_MAX), body: issueBody(item, state.pr, collect) };
             try {
               issue = gh.issueCreate({ ...fields, labels });
             } catch (err) {

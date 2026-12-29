@@ -1199,6 +1199,13 @@ test('triage ruling-request --ask: items too long for one question keep every id
   assert.equal('itemRows' in few.r.output, false);
 });
 
+test('triage ruling-request --ask: a restored copy\'s hidden text reads `(left out)`, never its fingerprint (#1459)', async () => {
+  // failure caught: the owner is asked to rule on a finding titled `(left out #abcdefghijklmnop)`
+  const { q } = await rulingAskFor(['(left out #abcdefghijklmnop)']);
+  assert.match(q, /\nR1-B1 · BLOCKING · security · \(left out\) · /);
+  assert.ok(!q.includes('#abcdefghijklmnop'), q);
+});
+
 test('triage round-request --ask: the longest --why still fits the question', async () => {
   // failure caught: the round dialog refused as too long, so an extra round could only be typed
   const home = newHome();

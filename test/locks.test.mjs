@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs, { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, utimesSync, existsSync, chmodSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   tryAcquire,
   acquire,
@@ -16,6 +16,7 @@ import {
   LockTimeoutError,
   LockLostError,
   machineId,
+  textKey,
   _tuning,
 } from '../pipeline/lib/locks.mjs';
 
@@ -941,4 +942,42 @@ test('17e. machineId(): env override, persisted random id created once, unwritab
   const blocker = path.join(tmpDir(), 'file');
   writeFileSync(blocker, 'x');
   assert.equal(machineId({ env: {}, stateDir: path.join(blocker, 'sub') }), null);
+});
+
+// Prints a digest of the key it got (never the key). Every write is slow: the file it opens stays empty for a while, as a paused writer's would.
+const SLOW_KEY_CHILD = `
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+const write = fs.writeFileSync.bind(fs);
+fs.writeFileSync = (file, data, options) => {
+  write(file, '', options);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  write(file, data);
+};
+const { textKey } = await import(${JSON.stringify(pathToFileURL(fileURLToPath(new URL('../pipeline/lib/locks.mjs', import.meta.url))).href)});
+const key = textKey();
+process.stdout.write(key === null ? 'no key' : createHash('sha256').update(key).digest('hex'));
+`;
+
+test('textKey: processes started together on a missing key file all get the same key, and one process never changes its answer', async () => {
+  // Catches: a reader seeing the half-written file and publishing plain stand-ins for the rest of its life.
+  const dir = tmpDir();
+  const env = { ...process.env, PIPELINE_TEXT_KEY_FILE: path.join(dir, 'text-key') };
+  const got = await Promise.all(Array.from({ length: 6 }, () => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', SLOW_KEY_CHILD], { env, stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.on('error', reject);
+    child.on('close', () => resolve(out));
+  })));
+  assert.match(got[0], /^[0-9a-f]{64}$/);
+  assert.equal(new Set(got).size, 1, got.join(' '));
+  assert.deepEqual(readdirSync(dir), ['text-key'], 'no temporary file is left');
+
+  // Catches: a key that turns usable in the middle of a comparison, so the same text gets two fingerprints and an unchanged copy is quarantined.
+  const later = path.join(dir, 'later');
+  writeFileSync(later, 'not a key');
+  assert.equal(textKey({ env: { PIPELINE_TEXT_KEY_FILE: later } }), null);
+  writeFileSync(later, 'a'.repeat(64));
+  assert.equal(textKey({ env: { PIPELINE_TEXT_KEY_FILE: later } }), null);
 });

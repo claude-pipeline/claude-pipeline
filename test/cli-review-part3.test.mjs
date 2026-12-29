@@ -980,6 +980,7 @@ test('followups.collect: an owner ruling or deferral, an accepted fix left out, 
     ['kept judge reason', (i) => { i.judge.reason = 'real case: git status'; i.final.reason = 'later'; }],
     ['no file', (i) => { delete i.file; }],
     ['redacted file', (i) => { i.file = '(left out)'; }],
+    ['redacted file with a fingerprint', (i) => { i.file = '(left out #abcdefghijklmnop)'; }],
     ['closed (control)', (i) => { i.final.reason = 'an unreal case: nobody typed it'; }],
   ];
   const w = collectWorld(t, cases.map(() => null), { yml: collectYml('**') });

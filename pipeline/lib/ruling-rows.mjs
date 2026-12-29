@@ -1,17 +1,30 @@
-// The per-row digest of one Rulings row (#1458 rulingsRowDigest, cp #1556), and the way a READER of the shown row rebuilds it. Light on purpose (node:crypto only): the owner-go hook loads it, and
+// The per-row digest of one Rulings row (#1458 rulingsRowDigest, cp #1556), and the way a READER of the shown row rebuilds it. Light on purpose (node built-ins and locks.mjs, which needs only those): the owner-go hook loads it, and
 // lib/triage.mjs builds its own row digests with the same helpers, so the two cannot drift.
 //
 // A row is `id · decision · bucket · category · by X · <content cell> · "title" · why: W` (cells joined by U+00B7, which asciiLine never lets into a cell). Its digest hashes the five head cells and a
 // text digest of the rest: `removedText` (the content, title and, when the why is the final's own reason, why cells) and, when the why is words the CLI wrote, those words. A full state computes
 // `removedText` from the cells; a restored REDACTED copy carries it as a stamp, shown in the row as `text <stamp>` in place of the `content <digest>` cell, so a reader of the shown row has what
 // the live digest hashes either way: a click recorded on a full checkout matches a restored copy and the other way round.
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
+import { textKey } from './locks.mjs'; // the key is read only when a text is fingerprinted
 
 export const ROW_SEP = ' · ';
 export const STAMPED = 'stamped:'; // tags the candidates of a SHORTENED row (cp #1556 R1-B1): a live row lists the tagged digest too only where the PR itself holds the item without text
 export const STAMPED_EMPTY = 'stamped-empty:'; // the tag of a stamped row whose own-reason why cell is EMPTY (cp #1556 R2-B1): a withheld reason shown as empty, or the reverse, is a different candidate
-export const STAND_IN = '(left out)'; // what review-context.mjs#redactRound puts where a reviewer's free text was (lib/triage.mjs re-exports it)
+export const STAND_IN = '(left out)'; // what review-context.mjs#redactRound puts where a reviewer's free text was, as a reader sees it (lib/triage.mjs re-exports it)
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
+// A redacted copy stores the stand-in WITH a fingerprint of the text it hides (#1459), so two placeholders say whether they hide the same text, wherever a writer moves them. Letters only (the digits of the
+// hex are written g-p): a run of digits could read as a phone or ID number to the outbound scan, and a refused placeholder would make the comment unpublishable. The plain form (copies published before) stays valid.
+const FINGERPRINTED = /^\(left out #[a-p]{16}\)$/;
+export const isStandIn = (v) => v === STAND_IN || (typeof v === 'string' && FINGERPRINTED.test(v));
+// KEYED (HMAC with locks.mjs#textKey): the comment is public, and a plain hash of a short text (a path, a name) could be confirmed by hashing guesses. No key: the plain form, never an unkeyed hash.
+// `fallbackKey` is for a comparison only (review-context.mjs): what it gives is never stored or published.
+export const standInFor = (text, fallbackKey = null) => {
+  if (isStandIn(text)) return text;
+  const key = textKey() ?? fallbackKey;
+  return key === null ? STAND_IN : `(left out #${createHmac('sha256', key).update(text).digest('hex').slice(0, 16).replace(/[0-9]/g, (d) => 'ghijklmnop'[d])})`;
+};
+export const shownText = (v) => (isStandIn(v) ? STAND_IN : v); // for DISPLAY: the fingerprint is never shown
 
 // The digest of the text a redacted copy removes from a row: its content cell, title cell and why cell (null when the why is CLI-written, not the final's own reason).
 export const removedTextDigest = (contentCell, titleCell, whyCell) => sha256(JSON.stringify([contentCell, titleCell, whyCell]));

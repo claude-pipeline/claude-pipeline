@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,8 +11,8 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { publishSteps } from '../pipeline/commands/round.mjs';
 import { decodeFromComment, requiredStateVersion } from '../pipeline/lib/state.mjs';
 import { reviewContentHash, sameAsPublished } from '../pipeline/lib/review-publish.mjs';
-import { canonicalJson, decisionsDiff, redactItem, redactRound, sha256, stateExtends, viewOfPublishedRound } from '../pipeline/lib/review-context.mjs';
-import { SCOPE_CONTRADICTED_REASON, needsHumanCause, ownerRulingRefusal } from '../pipeline/lib/triage.mjs';
+import { canonicalJson, comparableRounds, decisionsDiff, redactItem, redactRound, sha256, stateExtends } from '../pipeline/lib/review-context.mjs';
+import { SCOPE_CONTRADICTED_REASON, applyClaudeRuling, applyOwnerRuling, needsHumanCause, ownerRulingRefusal, rulingsInventory, shownText, standInFor } from '../pipeline/lib/triage.mjs';
 import { triageComment } from '../pipeline/lib/render.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
 import { reviewCompletionCheck } from '../pipeline/lib/finalgate.mjs';
@@ -248,7 +248,7 @@ test('publish: a hand-edited state that claims a redacted copy\'s hashes does no
   const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
   assertExit(r, 0, r.stdout + r.stderr);
   assert.equal(r.json.action, 'updated', 'three self-declared fields do not make other rounds equal');
-  assert.equal(decoded.version, 16, 'a redacted marker needs a reader that knows it');
+  assert.equal(decoded.version, 19, 'a redacted marker needs a reader that knows it');
 });
 
 test('redaction: the codes the rules read survive (final.evidence test, the legacy test-confirmed reason, secondReview.evidence, the scope reason); free text does not (#1424)', () => {
@@ -260,7 +260,7 @@ test('redaction: the codes the rules read survive (final.evidence test, the lega
     assert.ok(!JSON.stringify(copy).includes(PLANTED));
     assert.notEqual(ownerRulingRefusal(copy, 'R1-B1', 1, 'FOLLOW-UP'), null, 'a restored copy still refuses the owner deferral of a test-confirmed ACCEPT');
   }
-  assert.equal(cached.test.evidence, '(left out)');
+  assert.equal(shownText(cached.test.evidence), '(left out)');
   const scope = redactItem(item({ by: 'arbiter', decision: 'FOLLOW-UP', needsHuman: true, reason: SCOPE_CONTRADICTED_REASON }));
   assert.equal(scope.final.scopeContradicted, true);
   const model = redactItem(item({ by: 'arbiter', reason: 'r' }, { secondReview: { by: 'substitute-opus', evidence: 'model', codexModelRefused: 'gpt-x', reason: `why ${PLANTED}` } }));
@@ -458,11 +458,16 @@ test('review-complete: a rerun on a restored redacted copy reuses the full check
   await passes('full copy over a restored copy\'s marker');
 });
 
+// The same value as a pipeline from before fingerprints published it.
+const plain = (v) => JSON.parse(JSON.stringify(v).replace(/\(left out #[a-p]{16}\)/g, '(left out)'));
+
 test('compare: the stand-in view applies only to published rounds that are themselves redacted (a round published in full keeps its text) (#1424)', () => {
   const round = (n, reason) => ({ n, toHead: String(n).repeat(40), contentHashAtToHead: String(n).repeat(64), items: [{ id: `R${n}-S1`, title: 't', final: { decision: 'ACCEPT', by: 'arbiter', needsHuman: false, reason } }] });
   const published = { redacted: true, rounds: [redactRound(round(1, 'old text')), round(2, 'newer text')] };
-  assert.equal(stateExtends({ rounds: [round(1, 'any text'), round(2, 'newer text')] }, published), true, 'the redacted round compares without text, the full one with it');
-  assert.equal(stateExtends({ rounds: [round(1, 'any text'), round(2, 'an older reason')] }, published), false, 'a stale reason of a full round is a real conflict');
+  assert.equal(stateExtends({ rounds: [round(1, 'old text'), round(2, 'newer text')] }, published), true, 'the hidden text is the same');
+  assert.equal(stateExtends({ rounds: [round(1, 'any text'), round(2, 'newer text')] }, published), false, 'another hidden text is a real conflict (#1459)');
+  assert.equal(stateExtends({ rounds: [round(1, 'any text'), round(2, 'newer text')] }, plain(published)), true, 'a plain stand-in (published before fingerprints) says nothing about the text');
+  for (const p of [published, plain(published)]) assert.equal(stateExtends({ rounds: [round(1, 'old text'), round(2, 'an older reason')] }, p), false, 'a stale reason of a full round is a real conflict');
 });
 
 test('compare: a redacted copy published before the ruling stamp existed still compares as the same decisions against a full local round (#1458)', () => {
@@ -476,11 +481,19 @@ test('compare: a redacted copy published before the ruling stamp existed still c
   assert.equal(stateExtends({ rounds: [round] }, current), true);
 });
 
+test('compare: a published redacted round that gained one field in full still compares its hidden text as hidden (#1464)', () => {
+  // Catches: one full-text field turning the whole round into a full-text comparison, so the unchanged reasons are compared with stand-ins.
+  const round = { n: 1, toHead: '1'.repeat(40), contentHashAtToHead: '1'.repeat(64), items: [{ id: 'R1-S1', title: 't', final: { decision: 'ACCEPT', by: 'arbiter', needsHuman: false, reason: 'why' } }] };
+  const gained = { arbiter: { failure: { cause: '', advice: 'written in full' } } };
+  const published = { redacted: true, rounds: [{ ...redactRound(round), ...gained }] };
+  assert.equal(stateExtends({ rounds: [{ ...round, ...gained }] }, published), true);
+});
+
 test('redaction: a legacy malfunction reason (no cause yet) keeps its cause, also on an overruled final (#1424)', () => {
   const final = { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, reason: 'invalid judge output' };
   assert.equal(needsHumanCause({ final }), 'invalid-judge');
   const copy = redactItem({ id: 'R1-S1', final });
-  assert.equal(copy.final.reason, '(left out)');
+  assert.equal(shownText(copy.final.reason), '(left out)');
   assert.equal(needsHumanCause(copy), 'invalid-judge');
   const ruled = redactItem({ id: 'R1-S2', final: { decision: 'ACCEPT', by: 'claude', needsHuman: false, reason: 'ok', claude: { overruled: { ...final } } } });
   assert.equal(ruled.final.claude.overruled.cause, 'invalid-judge', 'the overruled final keeps it too');
@@ -522,12 +535,13 @@ test('publish: a refused file path at round level is left out by the second fall
   const copy = published(w);
   assert.ok(!w.fake.comments()[0].body.includes(PLANTED) && !JSON.stringify(copy).includes(PLANTED));
   const [round] = copy.rounds;
+  const seen = plain(round);
   assert.equal(round.pathsOmitted, true);
-  assert.deepEqual(round.fableReasons, ['high risk', 'sensitive path: (left out)', 'default branch range: base config: sensitive path: (left out)']);
-  assert.deepEqual(round.blocks, [{ path: '(left out)', block: 1, droppedTheirs: 2 }]);
-  assert.deepEqual([round.conflicted, round.records[0].stages[1].oid, round.records[0].heads], [['(left out)'], 'a'.repeat(40), [{ path: '(left out)', absent: true }]]);
+  assert.deepEqual(seen.fableReasons, ['high risk', 'sensitive path: (left out)', 'default branch range: base config: sensitive path: (left out)']);
+  assert.deepEqual(seen.blocks, [{ path: '(left out)', block: 1, droppedTheirs: 2 }]);
+  assert.deepEqual([seen.conflicted, seen.records[0].stages[1].oid, seen.records[0].heads], [['(left out)'], 'a'.repeat(40), [{ path: '(left out)', absent: true }]]);
   assert.deepEqual(redactRound(round, { omitPaths: true }), round, 'idempotent');
-  assert.equal(canonicalJson(viewOfPublishedRound(copy, round)(w.state().rounds[0])), canonicalJson(round), 'the comparison state uses');
+  assert.equal(...comparableRounds(w.state().rounds[0], round).map(canonicalJson), 'the comparison state uses');
   assert.equal(triage(w).json.action, 'unchanged');
   const shown = w.cli(['state', 'show', '--pr', '7']);
   assert.equal(shown.json.source, 'local', shown.stdout + shown.stderr);
@@ -620,4 +634,338 @@ test('lock check: cost --from-transcript ∥ arbiter apply, and cost implementer
     }
   }
   assert.ok(readdirSync(join(root, 'review-leases')).length >= 1, 'leases were really on');
+});
+
+// ---- two checkouts over one redacted publication (#1459, #1924, #1464) ------------------------------------------------------------------
+// One repository directory plays both checkouts: a "checkout" is its two review files, swapped in and out.
+const reviewFiles = (w) => ['state.json', 'published-baseline.json'].map((name) => join(w.repo.dir, '.review', name));
+const snapshot = (w) => reviewFiles(w).map((f) => readFileSync(f, 'utf8'));
+const use = (w, files) => reviewFiles(w).forEach((f, i) => writeFileSync(f, files[i]));
+const show = (w, ...more) => { const r = w.cli(['state', 'show', '--pr', '7', ...more]); assertExit(r, 0, r.stdout + r.stderr); return r.json; };
+const publishes = (w) => { const r = triage(w); assertExit(r, 0, r.stdout + r.stderr); return r.json; };
+const refusedStale = (w) => { const r = triage(w); assertExit(r, 1, r.stdout + r.stderr); assert.equal(r.json.error, 'stale-publication'); };
+// Checkout A (holds the text) publishes redacted; -> A's review files.
+function redactedPublication(t) {
+  const w = scannedWorld(t);
+  assert.equal(publishes(w).findingsOmitted, true);
+  return { w, a: snapshot(w) };
+}
+// A fresh checkout restored from the PR (no local state); -> its review files.
+const restoredCopy = (w) => { for (const f of reviewFiles(w)) rmSync(f); assert.equal(show(w).source, 'published'); return snapshot(w); };
+const mark = (w) => w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-S1').implemented = true; });
+const reword = (w, reason) => w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-S1').final.reason = reason; });
+const GRANT = { grantId: 'a'.repeat(16), k: 2, quote: 'extra round', ownerTs: '2026-11-01T00:00:00.000Z' };
+const marked = (w) => published(w).rounds[0].items.find((i) => i.id === 'R1-S1').implemented === true;
+const first = (state) => state.rounds[0].items.find((i) => i.id === 'R1-S1');
+// Puts `state` in the triage comment; legacyPublication: what the PR holds as a pipeline from before fingerprints wrote it (-> that state).
+const post = (w, state) => {
+  const gh = JSON.parse(readFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, 'utf8'));
+  gh.comments[0].body = triageComment(state, { omitFindings: true });
+  writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify(gh));
+};
+const legacyPublication = (w) => {
+  const old = plain(published(w));
+  old.redactedHash = sha256(canonicalJson(old.rounds));
+  post(w, old);
+  return old;
+};
+
+for (const [who, other] of [['that holds the text', () => {}], ['restored from the PR', restoredCopy]]) {
+  test(`publish: an unpublished mark survives another checkout ${who} publishing only an owner grant (#1459)`, (t) => {
+    // Catches: the grant-only advance read as a changed decision (stand-ins hashed against full text), so state show quarantines the unpublished work.
+    const { w, a } = redactedPublication(t);
+    other(w);
+    w.edit((s) => { s.rounds[0].ownerGrant = GRANT; s.rounds[0].admission = 'owner'; });
+    publishes(w);
+    use(w, a);
+    mark(w);
+    const shown = show(w);
+    assert.deepEqual([shown.source, shown.grantsRestored, shown.quarantinedTo], ['local-ahead', [1], undefined]);
+    publishes(w);
+    assert.equal(marked(w), true);
+    assert.equal(published(w).rounds[0].ownerGrant.grantId, GRANT.grantId);
+  });
+}
+
+test('publish: a restored copy with a pending mark publishes after another copy republished the same rounds under another hash claim', (t) => {
+  // Catches: the same hidden text read as another review because the hash claim differs, so the restored copy can never publish its work.
+  const { w } = redactedPublication(t);
+  const c = restoredCopy(w);
+  const gh = JSON.parse(readFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, 'utf8'));
+  gh.comments = []; // the comment is deleted, and another restored copy writes it again: the same rounds, claiming their own hash
+  writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify(gh));
+  publishes(w);
+  use(w, c);
+  mark(w);
+  publishes(w);
+  assert.equal(marked(w), true);
+});
+
+test('publish: a restored copy does not publish over a changed hidden reason; state show restores it and the redone mark publishes', (t) => {
+  // Catches: placeholders that look alike whatever they hide, so the pending mark replaces another checkout's reason (or the copy is never restored).
+  const { w, a } = redactedPublication(t);
+  const c = restoredCopy(w);
+  use(w, a);
+  reword(w, 'reworded');
+  publishes(w);
+  const now = w.fake.comments()[0].body;
+  use(w, c);
+  mark(w);
+  refusedStale(w);
+  assert.equal(w.fake.comments()[0].body, now, 'the PR is untouched');
+  assert.equal(show(w).source, 'quarantined');
+  mark(w);
+  publishes(w);
+  assert.equal(marked(w), true);
+});
+
+for (const [when, trailing] of [['nothing pending', () => {}], ['a trailing round', (w) => w.edit((s) => { s.rounds.push({ ...s.rounds[0], n: 2, toHead: 'b'.repeat(40), contentHashAtToHead: 'c'.repeat(64), items: [] }); })]]) {
+  test(`state show: a full copy with ${when} is not left silently unable to publish after another copy changed a reason under the redaction (#1924)`, (t) => {
+    // Catches: source local with no warning, then stale-publication for ever.
+    const { w, a } = redactedPublication(t);
+    reword(w, 'reworded');
+    publishes(w);
+    use(w, a);
+    trailing(w);
+    assert.equal(show(w).source, 'quarantined');
+    mark(w);
+    publishes(w);
+    assert.equal(marked(w), true);
+  });
+}
+
+test('state show: a full copy that differs only in a hidden text no decision compares is told it cannot publish, and the named remedy works (#1924)', (t) => {
+  // Catches: the dead end left silent, or a remedy that does not lead to a copy that can publish.
+  const { w, a } = redactedPublication(t);
+  w.edit((s) => { s.rounds[0].items[0].detail = 'another detail'; });
+  publishes(w);
+  use(w, a);
+  const shown = show(w);
+  assert.equal(shown.source, 'local');
+  assert.match(shown.warnings.join('\n'), /cannot publish.*git worktree add --detach <new folder> HEAD.*pipeline state show --pr 7 --repo <new folder>/s);
+  refusedStale(w);
+  const dir = join(w.scratch, 'clean');
+  w.repo.git(['worktree', 'add', '--detach', dir, 'HEAD']);
+  assert.equal(show(w, '--repo', dir).source, 'published');
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage', '--repo', dir]);
+  assertExit(r, 0, r.stdout + r.stderr);
+});
+
+test('publish: a review published with plain stand-ins stays local for the full and the restored copy, both publish, and a changed one is still refused', (t) => {
+  // Catches: copies published before fingerprints quarantined or locked out after the update, or two plain publications taken for the same review.
+  const { w, a } = redactedPublication(t);
+  const old = legacyPublication(w);
+  use(w, [a[0], JSON.stringify({ pr: 7, hash: old.fullHash })]);
+  const full = show(w);
+  assert.deepEqual([full.source, full.warnings], ['local', undefined]);
+  mark(w);
+  publishes(w);
+  post(w, old);
+  const c = restoredCopy(w);
+  assert.equal(show(w).source, 'local');
+  mark(w);
+  publishes(w);
+  use(w, c);
+  mark(w);
+  post(w, { ...old, fullHash: 'd'.repeat(64) }); // another plain publication: its text is unknown
+  refusedStale(w);
+});
+
+for (const [kind, baseline] of [['a baseline with a content key', (b) => b], ['a baseline without one', ({ key: _key, ...b }) => b]]) {
+  test(`state show: an admission another checkout corrected on a round without a grant is not published back, with ${kind} (#1459)`, (t) => {
+    // Catches: the baseline following the PR with nothing adopted, so this copy's next publication writes its old admission over the corrected one.
+    const w = scannedWorld(t, { cleanTitles: true });
+    w.edit((s) => { s.rounds[0].admission = 'auto-extra'; });
+    publishes(w);
+    const a = snapshot(w);
+    assert.ok(JSON.parse(a[1]).key);
+    restoredCopy(w);
+    w.edit((s) => { s.rounds[0].admission = 'normal'; });
+    publishes(w);
+    use(w, [a[0], JSON.stringify(baseline(JSON.parse(a[1])))]);
+    show(w);
+    refusedStale(w);
+    assert.equal(published(w).rounds[0].admission, 'normal');
+  });
+}
+
+test('state show: a copy holding plain stand-ins does not take a reason another copy changed for the one it saw (#1459)', (t) => {
+  // Catches: the old copy's baseline following the PR, so its next publication puts the plain stand-in over the new reason.
+  const { w, a } = redactedPublication(t);
+  const old = legacyPublication(w);
+  const c = restoredCopy(w);
+  use(w, [a[0], JSON.stringify({ pr: 7, hash: old.fullHash })]);
+  reword(w, 'reworded');
+  publishes(w);
+  const reworded = first(published(w)).final.reason;
+  use(w, c);
+  show(w);
+  mark(w);
+  triage(w); // refused, or publishes the copy state show restored
+  assert.equal(first(published(w)).final.reason, reworded);
+});
+
+const WAITS = { decision: 'REJECT', by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence' };
+const ruledAt = '2026-11-01T00:00:00.000Z';
+for (const [what, published0, rule, by] of [
+  ['owner deferral', null, (i) => applyOwnerRuling(i, { decision: 'FOLLOW-UP', reason: 'not now', ownerQuote: 'R1-S1: follow-up', ruledAt }), 'owner'],
+  ['Claude ruling', WAITS, (i) => applyClaudeRuling(i, { decision: 'ACCEPT', reason: 'real', ruledAt }), 'claude'],
+]) {
+  test(`publish: an interrupted ${what} over a publication with plain stand-ins stays local and publishes (#1459)`, (t) => {
+    // Catches: the replaced final keeps its fingerprint inside 'overruled' while the published one is plain, so state show quarantines the unpublished ruling.
+    const w = scannedWorld(t);
+    if (published0) w.edit((s) => { first(s).final = published0; });
+    publishes(w);
+    const a = snapshot(w);
+    const old = legacyPublication(w);
+    use(w, [a[0], JSON.stringify({ pr: 7, hash: old.fullHash })]);
+    w.edit((s) => { s.rounds[0].items = s.rounds[0].items.map((i) => (i.id === 'R1-S1' ? rule(i) : i)); });
+    assert.equal(show(w).source, 'local-ahead');
+    publishes(w);
+    assert.equal(first(published(w)).final.by, by);
+  });
+}
+
+test('state show: rounds held in another order than the PR\'s do not move the baseline (#1459)', (t) => {
+  // Catches: the next publication writing the reversed order, which changes the counted ordinal an owner grant was approved for.
+  const w = scannedWorld(t, { cleanTitles: true });
+  w.edit((s) => { s.rounds.push({ ...s.rounds[0], n: 2, toHead: 'b'.repeat(40), contentHashAtToHead: 'c'.repeat(64), items: [] }); });
+  publishes(w);
+  w.edit((s) => { s.rounds.reverse(); });
+  writeFileSync(reviewFiles(w)[1], JSON.stringify({ pr: 7, hash: 'd'.repeat(64) }));
+  show(w);
+  refusedStale(w);
+  assert.deepEqual(published(w).rounds.map((r) => r.n), [1, 2]);
+});
+
+test('state show: a local round between published ones does not move the baseline; one after them does (#1459)', (t) => {
+  // Catches: local [1,3,2] accepted, so the next publication moves round 2 from counted ordinal 2 to 3, the one an owner grant was approved for.
+  const w = scannedWorld(t, { cleanTitles: true });
+  const round = (s, n) => ({ ...s.rounds[0], n, toHead: String(n).repeat(40), contentHashAtToHead: String(n).repeat(64), items: [] });
+  w.edit((s) => { s.rounds.push(round(s, 2)); });
+  publishes(w);
+  const [state] = snapshot(w);
+  const staleBaseline = JSON.stringify({ pr: 7, hash: 'd'.repeat(64) });
+  w.edit((s) => { s.rounds.splice(1, 0, round(s, 3)); });
+  writeFileSync(reviewFiles(w)[1], staleBaseline);
+  show(w);
+  refusedStale(w);
+  assert.deepEqual(published(w).rounds.map((r) => r.n), [1, 2]);
+  use(w, [state, staleBaseline]);
+  w.edit((s) => { s.rounds.push(round(s, 3)); });
+  show(w);
+  publishes(w);
+  assert.deepEqual(published(w).rounds.map((r) => r.n), [1, 2, 3]);
+});
+
+test('state show: a local round that fills a gap in the published numbers is no trailing round: the baseline stays (#1459)', (t) => {
+  // Catches: local [1,3,2] over published [1,3] taken for "equal plus a trailing round", so the next publication writes round 2 into a history that never held it.
+  const w = scannedWorld(t, { cleanTitles: true });
+  const round = (s, n) => ({ ...s.rounds[0], n, toHead: String(n).repeat(40), contentHashAtToHead: String(n).repeat(64), items: [] });
+  w.edit((s) => { s.rounds.push(round(s, 3)); });
+  publishes(w);
+  w.edit((s) => { s.rounds.push(round(s, 2)); });
+  writeFileSync(reviewFiles(w)[1], JSON.stringify({ pr: 7, hash: 'd'.repeat(64) }));
+  show(w);
+  refusedStale(w);
+  assert.deepEqual(published(w).rounds.map((r) => r.n), [1, 3]);
+});
+
+// The environment of a machine with no usable fingerprint key: the named file is not a key.
+const noKey = (w) => { const file = join(w.scratch, 'not-a-key'); writeFileSync(file, 'not a key'); return { PIPELINE_TEXT_KEY_FILE: file }; };
+// A restored copy rules on R1-S1 and publishes it in full (its hidden title stays a fingerprint), then rewords and publishes again; -> the older checkout's review files.
+function readableReasonPublications(t) {
+  const { w } = redactedPublication(t);
+  restoredCopy(w);
+  reword(w, 'old');
+  publishes(w);
+  const stale = snapshot(w);
+  reword(w, 'new');
+  publishes(w);
+  assert.match(first(published(w)).title, /^\(left out #[a-p]{16}\)$/);
+  assert.equal(first(published(w)).final.reason, 'new');
+  return { w, stale };
+}
+
+test('publish: with no usable key, a checkout with no baseline does not publish over a changed readable reason (#1459)', (t) => {
+  // Catches: both reasons redacted to the same plain stand-in for the comparison, so the old reason reads as extending the new one and is written over it.
+  const { w, stale } = readableReasonPublications(t);
+  use(w, stale);
+  rmSync(reviewFiles(w)[1]);
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage'], noKey(w));
+  assert.equal(r.json.error, 'stale-publication', r.stdout + r.stderr);
+  assert.equal(first(published(w)).final.reason, 'new');
+});
+
+test('state show: with no usable key, a stale baseline does not move over a changed readable reason (#1459)', (t) => {
+  // Catches: `state show` advancing the stale baseline, after which the next publication writes the old reason over the new one.
+  const { w, stale } = readableReasonPublications(t);
+  use(w, stale);
+  const env = noKey(w);
+  assertExit(w.cli(['state', 'show', '--pr', '7'], env), 0);
+  w.cli(['comment', '--pr', '7', '--kind', 'triage'], env);
+  assert.equal(first(published(w)).final.reason, 'new');
+});
+
+test('compare: with no usable key, a hash claim over another readable text is not the published review (#1459)', (t) => {
+  // Catches: free text ignored by the comparison, so a hand-set `fullHash` claim with other text passes the final gate's equality.
+  const dir = mkdtempSync(join(tmpdir(), 'cp-nokey-'));
+  const before = process.env.PIPELINE_TEXT_KEY_FILE;
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (before === undefined) delete process.env.PIPELINE_TEXT_KEY_FILE;
+    else process.env.PIPELINE_TEXT_KEY_FILE = before;
+  });
+  writeFileSync(join(dir, 'bad'), 'not a key');
+  process.env.PIPELINE_TEXT_KEY_FILE = join(dir, 'bad');
+  const rounds = (reason) => [{ n: 1, toHead: '1'.repeat(40), contentHashAtToHead: '1'.repeat(64), items: [{ id: 'R1-S1', title: 't', final: { decision: 'ACCEPT', by: 'arbiter', needsHuman: false, reason } }] }];
+  const held = { redacted: true, rounds: rounds('one') };
+  const claim = { redacted: true, rounds: rounds('two'), fullHash: reviewContentHash(held), redactedHash: sha256(canonicalJson(rounds('two'))) };
+  assert.equal(reviewContentHash(claim), reviewContentHash(held), 'the claim itself is taken');
+  assert.equal(sameAsPublished({ state: held, hash: reviewContentHash(held) }, claim), false);
+});
+
+test('redaction: the fingerprint is keyed, so a reader cannot test a guess; with no usable key the stand-in is plain (#1459)', (t) => {
+  // Catches: a short withheld text (a path, a name) confirmed from the public comment by hashing guesses, or the unkeyed hash as a fallback.
+  const dir = mkdtempSync(join(tmpdir(), 'cp-key-'));
+  const before = process.env.PIPELINE_TEXT_KEY_FILE;
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (before === undefined) delete process.env.PIPELINE_TEXT_KEY_FILE;
+    else process.env.PIPELINE_TEXT_KEY_FILE = before;
+  });
+  const under = (...file) => { process.env.PIPELINE_TEXT_KEY_FILE = join(dir, ...file); return standInFor('src/pay.js'); };
+  const unkeyed = `(left out #${sha256('src/pay.js').slice(0, 16).replace(/[0-9]/g, (d) => 'ghijklmnop'[d])})`;
+  const [a, b] = [under('a'), under('b')];
+  assert.match(a, /^\(left out #[a-p]{16}\)$/);
+  assert.equal(new Set([a, b, unkeyed]).size, 3);
+  assert.equal(under('a'), a);
+  if (process.platform !== 'win32') assert.equal(statSync(join(dir, 'a')).mode & 0o777, 0o600);
+  writeFileSync(join(dir, 'bad'), 'not a key');
+  assert.deepEqual([under('bad'), under('bad', 'below-a-file')], ['(left out)', '(left out)']);
+  assert.equal(readFileSync(join(dir, 'bad'), 'utf8'), 'not a key', 'a malformed file is not overwritten');
+});
+
+test('publish: the fingerprint key reaches neither the PR, the state nor the output (#1459)', (t) => {
+  // Catches: the key published, which gives a reader the guess test back.
+  const w = scannedWorld(t);
+  const file = join(w.scratch, 'text-key');
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage'], { PIPELINE_TEXT_KEY_FILE: file });
+  assertExit(r, 0, r.stdout + r.stderr);
+  const key = readFileSync(file, 'utf8').trim();
+  assert.match(key, /^[0-9a-f]{64}$/);
+  const out = [w.fake.comments()[0].body, JSON.stringify(published(w)), w.stateText(), r.stdout, r.stderr].join('\n');
+  assert.ok(!out.includes(key));
+});
+
+test('redaction: fingerprints lift the state to version 19 only in a redacted copy, and a Rulings row never shows one', () => {
+  // Catches: an older install re-redacting fingerprints, or a restored copy's shown row no longer matching the one the owner clicked.
+  const round = { n: 1, toHead: '1'.repeat(40), contentHashAtToHead: '1'.repeat(64), items: [{ id: 'R1-B1', bucket: 'BLOCKING', category: 'security', title: 't', final: { decision: 'REJECT', by: 'arbiter', needsHuman: false, reason: 'why' } }] };
+  const redacted = redactRound(round);
+  assert.match(redacted.items[0].title, /^\(left out #[a-p]{16}\)$/);
+  assert.equal(requiredStateVersion({ redacted: true, rounds: [redacted] }), 19);
+  assert.equal(requiredStateVersion({ rounds: [redacted] }), 1);
+  assert.equal(requiredStateVersion({ redacted: true, rounds: [{ ...redacted, items: [{ ...redacted.items[0], title: '(left out)', final: { ...redacted.items[0].final, reason: '(left out)' } }] }] }), 16);
+  const [row] = rulingsInventory({ redacted: true, rounds: [redacted] }).rows;
+  assert.ok(row.endsWith('"(left out)" · why: (left out)'), row);
 });

@@ -347,20 +347,20 @@ test('withStateVersion raises the version and never lowers it', () => {
   assert.equal(base.version, 1, 'the argument is not changed');
 });
 
-test('SUPPORTED_STATE_VERSION 18 (18, an open same-on-base mark, is the newest): a newer state is refused by loadState and decodeFromComment; 1, 2 (Claude ruling), 3 (deferral), 4 (substitute) 5 (out-of-model final), 6 (post-max final), 7 (owner deferral), 8 (click dialog) and 9 (same-on-base) and 10 (cap-low deferral) and 11 (conflict round) and 12 (lowered cap) and 13 (Opus arbiter round) and 14 (catch-up round) and 15 (base-merge item) and 16 (redacted copy) and 17 (free test-only round) load', () => {
-  assert.equal(SUPPORTED_STATE_VERSION, 18);
+test('SUPPORTED_STATE_VERSION 19 (19, text fingerprints in a redacted copy, is the newest): a newer state is refused by loadState and decodeFromComment; 1, 2 (Claude ruling), 3 (deferral), 4 (substitute) 5 (out-of-model final), 6 (post-max final), 7 (owner deferral), 8 (click dialog) and 9 (same-on-base) and 10 (cap-low deferral) and 11 (conflict round) and 12 (lowered cap) and 13 (Opus arbiter round) and 14 (catch-up round) and 15 (base-merge item) and 16 (redacted copy) and 17 (free test-only round) load', () => {
+  assert.equal(SUPPORTED_STATE_VERSION, 19);
   const dir = mkdtempSync(join(tmpdir(), 'cp-state-version-'));
   try {
     const base = emptyState({ repo: 'a/b', pr: 7, branch: 'x' });
     assert.equal(base.version, 1, 'ordinary states stay at 1');
-    for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]) {
+    for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]) {
       saveState(dir, { ...base, version });
       assert.equal(loadState(dir).version, version);
       assert.equal(decodeFromComment(encodeForComment({ ...base, version })).version, version);
     }
-    saveState(dir, { ...base, version: 19 });
-    assert.throws(() => loadState(dir), /version 19.*supports.*18/);
-    assert.equal(decodeFromComment(encodeForComment({ ...base, version: 19 })), null);
+    saveState(dir, { ...base, version: 20 });
+    assert.throws(() => loadState(dir), /version 20.*supports.*19/);
+    assert.equal(decodeFromComment(encodeForComment({ ...base, version: 20 })), null);
     mkdirSync(join(dir, '.review'), { recursive: true });
     writeFileSync(join(dir, '.review', 'state.json'), JSON.stringify({ ...base, version: 99 }));
     assert.throws(() => loadState(dir), /newer/);
@@ -490,6 +490,13 @@ test('F7: the follow-up issue of an owner deferral says a fix was ACCEPTED and d
 });
 
 // Failure caught: a follow-up filed from an Opus pass's finding says "the Fable review" raised it (the owner reads the wrong reviewer).
+test('issueBody: a restored copy shows no fingerprint in the Location line (#1459)', () => {
+  // Catches: the stored fingerprint printed in a public issue, because file and line are joined before the stand-in is recognised.
+  const body = issueBody({ id: 'R1-S1', file: '(left out #abcdefghabcdefgh)', line: 12, final: { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' } }, 7);
+  assert.match(body, /Location: `\(left out\):12`/);
+  assert.doesNotMatch(body, /left out #/);
+});
+
 test('issueBody: a follow-up an Opus pass raised says "Opus review", an older Fable one "Fable review"', () => {
   const item = (reviewer) => ({ id: 'R2-F1', source: 'fable', file: 'src/a.js', line: 3, detail: 'd', arbiter: { reasoning: 'r', ...(reviewer ? { reviewer } : {}) }, final: { decision: 'FOLLOW-UP', by: 'arbiter', reason: 'why', ...(reviewer ? { reviewer } : {}) } });
   assert.match(issueBody(item('opus'), 7), /Raised by the Opus review/);
