@@ -449,6 +449,13 @@ test('review-complete: a rerun on a restored redacted copy reuses the full check
   writeFileSync(stateFile, restored);
   assert.equal(complete().posted, true);
   assert.equal(markers().length, 2, 'a marker over other rows is not reused');
+
+  // Catches: the full checkout reusing that restored copy's marker, whose rulingsDigest its own completion check then refuses on every rerun.
+  writeFileSync(stateFile, full);
+  const own = complete();
+  assert.equal(own.posted, true, 'the full copy never reuses a marker with another rulings digest');
+  assert.equal(own.review.rulingsDigest, first.review.rulingsDigest);
+  await passes('full copy over a restored copy\'s marker');
 });
 
 test('compare: the stand-in view applies only to published rounds that are themselves redacted (a round published in full keeps its text) (#1424)', () => {
