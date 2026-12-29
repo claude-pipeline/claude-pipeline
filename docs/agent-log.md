@@ -732,3 +732,4 @@ full record.
 - 2026-12-29 · #1980 · Guard: two harmless backup copies are no longer refused (#1965 #1969) · risk high · rounds 2 · arbiter 2 · closed · Codex 7d: 556 runs (218 high)
 - 2026-12-29 · #1982 · Set-aside findings on the guard files are filed and closed at once in this repo · risk high · rounds 1 · arbiter 0 · blocked · Codex 7d: 563 runs (221 high)
 - 2026-12-29 · #1963 · Approving an extra round no longer pushes aside another copy's unpublished review work (#1459) · risk high · rounds 7 · arbiter 6 (fix-verify 1, opus 2) · blocked · Codex 7d: 564 runs (221 high)
+- 2026-12-29 · #1983 · Tests no longer fail on a busy Mac, and the click recorder judges a refused call (#1968 #1976 #1978) · risk medium · rounds 1 · arbiter 0 · blocked · Codex 7d: 569 runs (222 high)
