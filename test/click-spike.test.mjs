@@ -57,6 +57,16 @@ test('judge: the human stamp is the whole permissionDecision (an answer stamped 
   assert.equal(judge(CASES.find((c) => c.name === 'pretooluse-ask-prefill'), fixture).ok, false, 'a real click is not what a "waits" case expects');
 });
 
+// what the hooks of a prefilled dialog record: Claude Code hands PermissionRequest the input the dialog opens with
+const prefillProof = { event: 'PermissionRequest', input: { tool_input: { answers: { '<question>': 'string' } } } };
+// the owner's committed record of 2.1.332, edited in memory (with its fixtures' bytes)
+function committedProblems(edit) {
+  const record = JSON.parse(readFileSync(new URL('2.1.332/run.json', FIX), 'utf8'));
+  const fixtures = fixtureBytes('2.1.332');
+  edit(record, fixtures);
+  return runRecordProblems(record, { build: '2.1.332', fixtures });
+}
+
 // A full run as main() hands it to runRecord, replayed from the committed 2.1.323 recordings (the cases added since 2.1.332 have none there and count as passed without a fixture).
 function replayRun(build = '2.1.323') {
   return CASES.map((c) => {
@@ -68,7 +78,8 @@ function replayRun(build = '2.1.323') {
       ? c.keys.map((key, k) => ({ key, at: resultAt - 50 - 700 * (c.keys.length - 1 - k), phase: 'case' }))
       : [{ key: '\x1b', at: resultAt - 20, phase: 'exit' }];
     const answered = fixture[2].toolUseResult?.answers !== undefined;
-    const inputs = [{ event: 'PreToolUse', input: {} }, ...(answered ? [{ event: 'PostToolUse', input: {} }] : [])];
+    const filled = c.mode === 'fill' || c.mode === 'askfill' ? [prefillProof] : [];
+    const inputs = [{ event: 'PreToolUse', input: {} }, ...filled, ...(answered ? [{ event: 'PostToolUse', input: {} }] : [])];
     return caseResult(c, { fixture, sent, inputs }, { build, scratch: '/s' }).result;
   });
 }
@@ -111,6 +122,47 @@ test('#526: runRecordProblems names each way a record does not stand for the fix
   only(/genuine-click: judged again it is not ok/, (r) => { r.cases['genuine-click'].sent.push({ key: DOWN, at: Date.parse(load('2.1.323', 'genuine-click')[1].timestamp), phase: 'dismiss' }); });
   only(/genuine-click: answered, but no PostToolUse/, (r) => { r.cases['genuine-click'].inputs = [{ event: 'PreToolUse', input: {} }]; });
   only(/not a v 1 run record/, (r) => { r.v = 2; });
+  only(/headless-p: .*AskUserQuestion was called/, (r) => { r.cases['headless-p'].inputs = [{ event: 'PreToolUse', input: {} }]; });
+  only(/genuine-click: the stored seen/, (r) => { r.cases['genuine-click'].seen = { ...r.cases['genuine-click'].seen, answer: 'Not yet' }; });
+});
+
+test('#509: a case whose hook prefills the dialog fails without proof of the prefill (a PermissionRequest input with answers), in the run and in its record', () => {
+  // failure caught: a build that drops the hook's updatedInput opens an ordinary dialog, and the clicked (or cancelled) case still passes
+  const build = '2.1.323';
+  for (const [name, from] of [['pretooluse-fill-then-click', 'genuine-click'], ['pretooluse-ask-prefill', 'pretooluse-ask-prefill'], ['pretooluse-fill-no-decision', 'pretooluse-fill-no-decision']]) {
+    const fixture = load(build, from);
+    const resultAt = Date.parse(fixture[2].timestamp);
+    const clicked = byName(name).keys.length > 0;
+    const sent = [clicked ? { key: ENTER, at: resultAt - 50, phase: 'case' } : { key: '\x1b', at: resultAt - 20, phase: 'exit' }];
+    const post = clicked ? [{ event: 'PostToolUse', input: {} }] : [];
+    const run = (inputs) => caseResult(byName(name), { fixture, sent, inputs: [...inputs, ...post] }, { build, scratch: '/s' });
+    assert.equal(run([prefillProof]).result.ok, true, name);
+    for (const inputs of [[], [{ event: 'PermissionRequest', input: { tool_input: {} } }], [{ ...prefillProof, event: 'PreToolUse' }]]) {
+      const r = run(inputs);
+      assert.equal(r.result.ok, false, `${name}: ${JSON.stringify(inputs)}`);
+      assert.match(r.line, /^FAIL .*prefill/);
+    }
+    const problems = committedProblems((record) => { record.cases[name].inputs = record.cases[name].inputs.filter((i) => i.event !== 'PermissionRequest'); });
+    assert.ok(problems.some((p) => p.startsWith(`${name}: `) && /prefill/.test(p)), JSON.stringify(problems));
+  }
+});
+
+test('#468: a case that asks for a permission mode fails when its prompt records another one, in the run and in its record', () => {
+  // failure caught: a CLI that ignores --permission-mode records an ordinary click, and the run certifies a mode that was never tried
+  const c = byName('genuine-click-default-mode');
+  const fixture = load('2.1.323', 'genuine-click');
+  const sent = [{ key: ENTER, at: Date.parse(fixture[2].timestamp) - 50, phase: 'case' }];
+  const run = (mode) => caseResult(c, { fixture: [{ ...fixture[0], permissionMode: mode }, fixture[1], fixture[2]], sent, inputs: [{ event: 'PostToolUse', input: {} }] }, { build: '2.1.323', scratch: '/s' });
+  assert.equal(run('default').result.ok, true);
+  const ignored = run('auto');
+  assert.equal(ignored.result.ok, false);
+  assert.match(ignored.line, /^FAIL genuine-click-default-mode: .*permission mode/);
+  const problems = committedProblems((record, fixtures) => {
+    const entries = String(fixtures[c.name]).trim().split('\n').map((l) => JSON.parse(l));
+    entries[0].permissionMode = 'auto';
+    fixtures[c.name] = `${entries.map((e) => JSON.stringify(e)).join('\n')}\n`;
+  });
+  assert.ok(problems.some((p) => /^genuine-click-default-mode: .*permission mode/.test(p)), JSON.stringify(problems));
 });
 
 test('#526: an answered case whose hook recorded no PostToolUse input fails in the run itself, not only later', () => {
@@ -185,6 +237,11 @@ test('R1-B2: the headless probe passes only when the run exited 0 on its own and
   assert.equal(headlessVerdict({ ...clean, fixture: answered }).ok, false, 'an AskUserQuestion was produced headless');
   assert.equal(headlessVerdict({ ...clean, fixture: structuredClone(answered).map((e) => ({ ...e, entrypoint: 'sdk-cli' })) }).ok, false, 'even one the recorder would refuse by entrypoint: the case is "not offered"');
   assert.match(headlessVerdict({ ...clean, code: 3 }).text, /exit/);
+  // the scratch hook records inputs for AskUserQuestion alone: one is a call, even when no transcript location was reported
+  assert.equal(headlessVerdict({ ...clean, inputs: [] }).ok, true);
+  const hooked = headlessVerdict({ ...clean, called: false, inputs: [{ event: 'PreToolUse', input: {} }] });
+  assert.equal(hooked.ok, false);
+  assert.match(hooked.text, /AskUserQuestion was called headless/);
 });
 
 test('#469: the headless text claims "not offered" only when the run\'s own tool list shows it', () => {

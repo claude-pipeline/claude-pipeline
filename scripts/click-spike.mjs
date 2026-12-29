@@ -23,6 +23,7 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { platform, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { HUMAN_DECISION } from '../pipeline/hooks/lib/owner-go-click.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -246,13 +247,13 @@ export function offeredIn(stdout) {
 
 // The headless case: a `claude -p` run passes only if it finished by itself with exit code 0 and never reached AskUserQuestion. Whether the tool was offered at all is said only as far as the
 // run's tool list shows it (offered: true | false | null).
-// r: { code, signal, timedOut, error, called, fixture, offered }.
+// r: { code, signal, timedOut, error, called, fixture, offered, inputs }. The scratch hook records inputs for AskUserQuestion alone, so any recorded input is a call too.
 export function headlessVerdict(r) {
   if (r.error) return { ok: false, text: `could not run claude -p: ${r.error}` };
   if (r.timedOut) return { ok: false, text: 'claude -p did not finish in time and was stopped: nothing was verified' };
   if (r.signal) return { ok: false, text: `claude -p was killed by ${r.signal}: nothing was verified` };
   if (r.code !== 0) return { ok: false, text: `claude -p exited with code ${r.code}: nothing was verified` };
-  if (r.called || r.fixture) return { ok: false, text: `AskUserQuestion was called headless${r.fixture ? ` (entrypoint ${JSON.stringify(r.fixture[2]?.entrypoint)})` : ''}: the case expects it not to be offered` };
+  if (r.called || r.fixture || r.inputs?.length > 0) return { ok: false, text: `AskUserQuestion was called headless${r.fixture ? ` (entrypoint ${JSON.stringify(r.fixture[2]?.entrypoint)})` : ''}: the case expects it not to be offered` };
   const how = r.offered === false ? 'not offered headless (not in the tool list)' : r.offered === true ? 'offered but not called' : 'not called (tool list not seen)';
   return { ok: true, text: `claude -p exited 0; AskUserQuestion ${how}` };
 }
@@ -262,6 +263,10 @@ const atLeast = (build, min) => { const [x, y] = [build, min].map((v) => v.split
 // A dialog that was answered (not cancelled) runs the PostToolUse hooks, so the hook inputs of its case must hold that event.
 const isAnswered = (entries) => entries?.[2]?.toolUseResult?.answers !== undefined && blocks(entries[2]).some((b) => b?.type === 'tool_result' && b.is_error !== true);
 const lacksPostToolUse = (entries, inputs) => isAnswered(entries) && !(Array.isArray(inputs) && inputs.some((i) => i?.event === 'PostToolUse'));
+// A case whose PreToolUse hook prefills (fill, askfill) must show the dialog opened prefilled: Claude Code hands PermissionRequest the input the dialog opens with. Without it a dropped updatedInput passes.
+const lacksPrefill = (c, inputs) => (c.mode === 'fill' || c.mode === 'askfill') && !(Array.isArray(inputs) && inputs.some((i) => i?.event === 'PermissionRequest' && i.input?.tool_input?.answers !== undefined));
+// A case that passes --permission-mode must have run in it: the prompt records the mode.
+const wrongMode = (c, entries) => { const at = c.args?.indexOf('--permission-mode') ?? -1; return at >= 0 && entries[0]?.permissionMode !== c.args[at + 1]; };
 
 // One finished case -> what the run record keeps of it (result; result.fixtureText is the fixture to write, when there is one) and the line to print.
 // r: what runCase returns.
@@ -277,9 +282,13 @@ export function caseResult(c, r, { build, scratch }) {
   const version = r.fixture[1].version;
   if (version !== build) return { result, line: `FAIL ${c.name}: transcript says version ${version}, not ${build}` };
   const j = judge(c, r.fixture, { sent: r.sent });
-  const noInput = lacksPostToolUse(r.fixture, r.inputs);
-  Object.assign(result, { ok: j.ok && !noInput, seen: j.seen, fixtureText: `${r.fixture.map((e) => JSON.stringify(e)).join('\n')}\n` });
-  return { result, line: `${mark(result.ok)} ${c.name}: expected ${c.expect}; saw ${JSON.stringify(j.seen)}${noInput ? '; answered, but the scratch hook recorded no PostToolUse input' : ''}` };
+  const missing = [
+    lacksPostToolUse(r.fixture, r.inputs) && 'answered, but the scratch hook recorded no PostToolUse input',
+    lacksPrefill(c, r.inputs) && 'the hook\'s prefill is not shown (no PermissionRequest input with answers)',
+    wrongMode(c, r.fixture) && `the prompt records permission mode ${JSON.stringify(r.fixture[0].permissionMode)}, not the one the case asks for`,
+  ].filter(Boolean);
+  Object.assign(result, { ok: j.ok && missing.length === 0, seen: j.seen, fixtureText: `${r.fixture.map((e) => JSON.stringify(e)).join('\n')}\n` });
+  return { result, line: `${mark(result.ok)} ${c.name}: expected ${c.expect}; saw ${JSON.stringify(j.seen)}${missing.map((m) => `; ${m}`).join('')}` };
 }
 
 // (#526) The record of the run itself, committed beside the fixtures as <out>/run.json: what was run, how each case came out, the keys that were sent, what the hooks received and which bytes each
@@ -305,7 +314,10 @@ export function runRecordProblems(record, { build, fixtures }) {
     const r = record.cases[c.name];
     if (!r) { problems.push(`${c.name}: not in the record`); continue; }
     if (r.ok !== true) problems.push(`${c.name}: not ok`);
-    if (c.headless) continue;
+    if (c.headless) {
+      if (r.inputs?.length > 0) problems.push(`${c.name}: a hook input is recorded, so AskUserQuestion was called headless`);
+      continue;
+    }
     const bytes = fixtures[c.name];
     if (bytes === undefined) { problems.push(`${c.name}: no fixture file`); continue; }
     if (r.fixtureSha256 !== sha256(bytes)) problems.push(`${c.name}: the fixture file is not the one this run wrote (sha256 differs)`);
@@ -317,7 +329,10 @@ export function runRecordProblems(record, { build, fixtures }) {
       judged = judge(c, entries, { sent: r.sent });
     } catch { problems.push(`${c.name}: the fixture cannot be judged`); continue; }
     if (!judged.ok) problems.push(`${c.name}: judged again it is not ok: ${JSON.stringify(judged.seen)}`);
+    if (!isDeepStrictEqual(r.seen, judged.seen)) problems.push(`${c.name}: the stored seen is not what judging the fixture again gives: ${JSON.stringify(judged.seen)}`);
     if (lacksPostToolUse(entries, r.inputs)) problems.push(`${c.name}: answered, but no PostToolUse hook input is recorded`);
+    if (lacksPrefill(c, r.inputs)) problems.push(`${c.name}: the hook's prefill is not shown (no PermissionRequest input with answers)`);
+    if (wrongMode(c, entries)) problems.push(`${c.name}: the prompt does not record the permission mode the case asks for`);
   }
   return problems;
 }
