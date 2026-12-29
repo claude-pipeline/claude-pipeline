@@ -1549,6 +1549,13 @@ test('a backup that rsync puts over a project plugin manifest is refused', () =>
   const beside = (src, opt = '') => `rsync -abR ${opt}--backup-dir=/repo/.claude-plugin ${src} /tmp/metadata/plugin.json /tmp/out/`;
   for (const cmd of [beside('./'), beside('/tmp/release/./.'), beside('~/'), beside('/tmp/release/', '--no-R ')]) assert.equal(bash(cmd, disk), 'deny', cmd);
   for (const cmd of [beside('/tmp/release/'), beside('/tmp/release/.')]) assert.equal(bash(cmd, disk), 'allow', cmd);
+  // (a nested folder beside other sources still puts its files under its own path below DIR)
+  const holding = (dir, src) => `rsync -abR --backup-dir=${dir} ${src} profiles/dev/settings.json /tmp/out/`;
+  for (const src of ['commands/', 'skills/', 'agents/team/']) assert.equal(bash(holding('/repo/.claude', src), disk), 'deny', src);
+  const linked = { ...disk, readlink: (p) => (p === '/repo/link' ? '/repo/.claude' : null) };
+  assert.equal(bash(holding('/repo/link', 'commands/'), linked), 'deny', 'a DIR that is a link');
+  // (a line with one source keeps its older reading, the source's own name at the top of DIR)
+  assert.equal(bash('rsync -abR --backup-dir=/home/u/.claude /tmp/stage/hooks/ /tmp/out/', disk), 'deny', 'one source');
   // #1969: the leading folders are counted on the path after `/./`, the part they are built from
   const released = Array.from({ length: 200 }, (_, i) => `/srv/build/releases/current/assets/./file${i + 1}`).join(' ');
   assert.equal(bash(`rsync -abR --backup-dir=/tmp/old ${released} /tmp/out/`, disk), 'allow', '200 files after /./');
