@@ -431,7 +431,7 @@ test('review-complete: a local item that keeps its file path but has another tit
   Object.assign(edited, { redacted: true, fullHash: reviewContentHash(w.st), redactedHash: sha256(canonicalJson(edited.rounds)) });
   saveState(w.repo.dir, edited);
   assert.notEqual(edited.rounds[0].items[0].file, '(left out)', 'the file path is kept');
-  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(edited), rowDigest: rulingsRowDigest(edited), stateHash: reviewContentHash(edited) } }))), /holds a different text or stamp than the PR for R1-B1/);
+  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(edited), rowDigest: rulingsRowDigest(edited), stateHash: reviewContentHash(edited) } }))), /differs from the one published on the PR/);
 });
 
 // Catches: a restored stamped copy whose stand-in title was rewritten (redactedHash recomputed, fullHash kept) passing with a re-issued marker that shows the rewritten rows; the genuine full-text checkout must still pass.
