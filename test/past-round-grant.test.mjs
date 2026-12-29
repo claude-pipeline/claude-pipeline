@@ -460,6 +460,23 @@ test('state show: a copy with an older baseline and another admission on a round
   assert.equal(w.published().rounds.find((r) => r.n === 2).admission, 'normal');
 });
 
+test('a round without a grant whose admission differs from the PR\'s is never published, also after another checkout\'s grant moved the PR (R4-B1)', (t) => {
+  // Catches: the grant-only advance moving the baseline, so this copy's 'auto-extra' replaces the PR's 'normal' (or the owner's approval is spent on a publication that is refused).
+  const admitted = (admission) => SPEC.map((r) => (r.n === 2 ? { ...r, admission } : r));
+  const w = world(t, { spec: admitted('normal'), localSpec: admitted('auto-extra') });
+  writeBaseline(w.repo.dir, 7, reviewContentHash(build(w.slug, admitted('normal')))); // the PR before the grant, hash only
+  const grant = { grantId: 'a'.repeat(16), k: 3, quote: 'approve round', ownerTs: '2026-11-01T00:00:00.000Z', past: true };
+  w.fake.addComment({ body: triageComment(build(w.slug, admitted('normal').map((r) => (r.n === 3 ? { ...r, ownerGrant: grant, admission: 'owner' } : r)))) });
+  const show = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(show, 0, show.stderr + show.stdout);
+  const pub = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(pub, 1, pub.stderr + pub.stdout);
+  assert.equal(pub.json.error, 'stale-publication');
+  assert.equal(w.published().rounds.find((r) => r.n === 2).admission, 'normal');
+  const rec = w.approve(5);
+  assert.equal(unchanged(w, [rec], () => w.grant(5)).json.error, 'stale-publication');
+});
+
 test('state show: a local-only grant that verifies is KEPT (no grantsDropped), and the retried past-round-grant publishes it without a new claim', (t) => {
   const w = world(t);
   const rec = w.approve(3);

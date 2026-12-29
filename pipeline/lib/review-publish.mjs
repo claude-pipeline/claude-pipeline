@@ -238,6 +238,15 @@ function adoptWrittenClaim(root, state, written) {
   apply(state);
 }
 
+// Admission is grant metadata only on a round a grant is held on. On a round both sides hold and neither holds one on, it must be equal (undefined is a value): a copy that differs there must not write.
+export const grantlessAdmissionsAgree = (state, published) => {
+  const theirs = new Map((published?.rounds ?? []).map((p) => [p.n, p]));
+  return (state.rounds ?? []).every((r) => {
+    const p = theirs.get(r.n);
+    return p === undefined || r.ownerGrant !== undefined || p.ownerGrant !== undefined || r.admission === p.admission;
+  });
+};
+
 // The history-loss and stale-publication checks of publishTriage (they throw Fail).
 function checkPublication({ published, root, pr, state, replaceGrants }) {
   if (published.state !== null && !sameAsPublished(published, state)) {
@@ -259,7 +268,7 @@ function checkPublication({ published, root, pr, state, replaceGrants }) {
       if (sameAsPublished(published, state)) return;
     }
     const baseline = readBaseline(root, pr);
-    const allowed = baseline !== null ? published.hash === baseline : stateExtends(state, published.state);
+    const allowed = grantlessAdmissionsAgree(state, published.state) && (baseline !== null ? published.hash === baseline : stateExtends(state, published.state));
     if (!allowed) {
       throw new Fail(EXIT.FAILED, {
         ok: false, error: 'stale-publication',
