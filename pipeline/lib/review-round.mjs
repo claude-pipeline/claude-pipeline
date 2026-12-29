@@ -503,6 +503,8 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   const { review, resolution, conflict, resolutionIneligible, baseMergeOwed } = classifyReview({
     state, wholePr, base, forkPoint, trusted: prBase === rated.defaultBranch && rated.untrusted === null, escalated, head, tryResolution: c.tryResolution, tryConflict: c.tryConflict,
   }, o);
+  // Asked again after the proofs: an origin configured since the first look may have been fetched and proven against, so the save must re-read it too.
+  c.hadOrigin ||= hasOriginRemote(o);
   c.resolutionIneligible = resolutionIneligible;
   const resolutionOnly = resolution !== null;
   // Large binary documents would overflow the buffer; they are named at the end of the patch and in the prompt instead.
