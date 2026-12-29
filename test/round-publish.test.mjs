@@ -858,6 +858,19 @@ test('state show: a local round between published ones does not move the baselin
   assert.deepEqual(published(w).rounds.map((r) => r.n), [1, 2, 3]);
 });
 
+test('state show: a local round that fills a gap in the published numbers is no trailing round: the baseline stays (#1459)', (t) => {
+  // Catches: local [1,3,2] over published [1,3] taken for "equal plus a trailing round", so the next publication writes round 2 into a history that never held it.
+  const w = scannedWorld(t, { cleanTitles: true });
+  const round = (s, n) => ({ ...s.rounds[0], n, toHead: String(n).repeat(40), contentHashAtToHead: String(n).repeat(64), items: [] });
+  w.edit((s) => { s.rounds.push(round(s, 3)); });
+  publishes(w);
+  w.edit((s) => { s.rounds.push(round(s, 2)); });
+  writeFileSync(reviewFiles(w)[1], JSON.stringify({ pr: 7, hash: 'd'.repeat(64) }));
+  show(w);
+  refusedStale(w);
+  assert.deepEqual(published(w).rounds.map((r) => r.n), [1, 3]);
+});
+
 // The environment of a machine with no usable fingerprint key: the named file is not a key.
 const noKey = (w) => { const file = join(w.scratch, 'not-a-key'); writeFileSync(file, 'not a key'); return { PIPELINE_TEXT_KEY_FILE: file }; };
 // A restored copy rules on R1-S1 and publishes it in full (its hidden title stays a fingerprint), then rewords and publishes again; -> the older checkout's review files.

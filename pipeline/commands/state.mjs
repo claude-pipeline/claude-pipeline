@@ -233,8 +233,8 @@ const holdsUnknownText = (v) => holdsStandIn(v, (s) => s === STAND_IN);
 function equalsPublishedApartFromGrants(local, published) {
   const theirs = published.rounds ?? [];
   const own = local.rounds ?? [];
-  const numbers = new Set(theirs.map((p) => p.n));
-  if (theirs.some((p, i) => own[i]?.n !== p.n) || own.slice(theirs.length).some((r) => numbers.has(r.n))) return false;
+  const newest = Math.max(0, ...theirs.map((p) => p.n));
+  if (theirs.some((p, i) => own[i]?.n !== p.n) || own.slice(theirs.length).some((r) => r.n <= newest)) return false; // (a local-only number below the newest is a gap in the PR's history, not a trailing round)
   const kept = [];
   const held = [];
   for (const [i, p] of theirs.entries()) {
