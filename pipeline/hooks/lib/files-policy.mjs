@@ -5844,7 +5844,7 @@ const PIPELINE_BIN_NAMES = new Set(['pipeline.mjs', 'pipeline']);
 // ---- installers: found by text ---------------------------------------------------------------------
 // Any command whose text names install.mjs / install.sh / install.ps1 as a word is denied when the directory it runs in,
 // or the path it names, is inside a claude-pipeline checkout (a dir holding pipeline/hooks/guard-files.mjs), unless every
-// command naming it only reads it. This also catches `cat install.sh | bash` and `node -e "import('./install.mjs')"`.
+// command naming it only reads it, or the whole line is plain readers (lineOnlyReads). This also catches `cat install.sh | bash` and `node -e "import('./install.mjs')"`.
 const INSTALLER_WORD = /(?:^|[\s/\\'"(])install\.(?:mjs|sh|ps1)\b/;
 const INSTALLER_PATH = /((?:[^\s'"=;&|()]*\/)?)install\.(?:mjs|sh|ps1)\b/g;
 const INSTALLER_FILE = /^(?:\.\/)?(?:.*\/)?install\.(?:mjs|sh|ps1)$/;
@@ -5874,6 +5874,89 @@ function installerNamingIsSafe(c) {
   if ((a.length === 2 && isInst(a[0]) && a[1] === '--check') || (a.length === 3 && (name === 'node' || name === 'nodejs') && isInst(a[1]) && a[2] === '--check')) return true;
   if (name === 'git') return gitReadOnly(a.slice(1)) || (() => { const x = a.slice(1).find((w) => !w.startsWith('-')); return GIT_NAMING_SAFE.has(x); })();
   return NAMING_SAFE.has(name);
+}
+
+// #1961 / #1962: a line that only searches and prints, though a command naming the installer is not one of the above (`git grep … install.mjs`, a print-only `sed`, `gh search`). A closed list, judged for the whole
+// LINE: every command is one of these readers, spelled as a bare name, and every option of it is listed (an unknown or abbreviated one is not). Not `isReadOnly`: it takes pagers (`less -o FILE`) and redirects, which
+// can write the installer under another name (a hard link).
+// `flags`: short letters without a value; `takes`: short letters with one (glued, or the next word); `long`: long options (`name=` takes a value, `name?` may have one glued); `digits`: `-20`.
+const GIT_GREP_OPTIONS = { flags: 'nihHIawvEGFPlLzocqrpW', takes: 'eABCm', digits: true, long: 'line-number column ignore-case text word-regexp invert-match full-name extended-regexp basic-regexp fixed-strings perl-regexp files-with-matches name-only files-without-match null only-matching count quiet all-match and or not recursive no-recursive show-function function-context heading break color? no-color cached untracked no-index exclude-standard no-exclude-standard recurse-submodules max-count= max-depth= after-context= before-context= context= threads=' };
+const GH_NAMED_READS = { search: ['code', 'issues', 'prs', 'commits', 'repos'], pr: ['view', 'list', 'diff'], issue: ['view', 'list'] };
+const GH_READ_OPTIONS = { flags: 'cd', takes: 'RqtLsASBHlam', long: 'comments draft name-only patch color= json= jq= template= repo= limit= state= author= assignee= label= base= head= search= milestone= mention= app= owner= language= extension= filename= match= size= sort= order=' };
+const GREP_READ_OPTIONS = { flags: 'nivwxclLhHoqsEFGPrRIazb', takes: 'eABCm', digits: true, long: 'line-number ignore-case invert-match word-regexp line-regexp count files-with-matches files-without-match no-filename with-filename only-matching quiet silent no-messages extended-regexp fixed-strings basic-regexp perl-regexp recursive dereference-recursive text byte-offset null line-buffered color? colour? regexp= include= exclude= exclude-dir= max-count= after-context= before-context= context=' };
+const HEAD_TAIL_LONG = 'lines= bytes= quiet verbose';
+const PLAIN_READERS = {
+  grep: GREP_READ_OPTIONS, egrep: GREP_READ_OPTIONS, fgrep: GREP_READ_OPTIONS,
+  cat: { flags: 'nbsetvETA', long: 'number number-nonblank squeeze-blank show-all show-ends show-tabs show-nonprinting' },
+  head: { flags: 'qv', takes: 'nc', digits: true, long: HEAD_TAIL_LONG },
+  tail: { flags: 'qvr', takes: 'nc', digits: true, long: HEAD_TAIL_LONG },
+  wc: { flags: 'lwcmL', long: 'lines words bytes chars max-line-length' },
+  cut: { flags: 'snzw', takes: 'dfcb', long: 'delimiter= fields= characters= bytes= only-delimited complement output-delimiter= zero-terminated' },
+  tr: { flags: 'dscCut', long: 'delete squeeze-repeats complement truncate-set1' },
+  nl: { flags: 'p', takes: 'bdfhilnsvw', long: 'body-numbering= number-format= number-width= number-separator= starting-line-number= line-increment= no-renumber' },
+  column: { flags: 'tx', takes: 'sco', long: 'table separator= output-separator= columns=' },
+  sort: { flags: 'bdfghiMnRruVcCmsz', takes: 'ktS', long: 'reverse numeric-sort general-numeric-sort human-numeric-sort month-sort version-sort random-sort unique ignore-case ignore-leading-blanks dictionary-order ignore-nonprinting stable check merge zero-terminated key= field-separator= buffer-size=' }, // (no -o, -T, --compress-program, --files0-from)
+  uniq: { flags: 'cduiDz', takes: 'fsw', long: 'count repeated unique ignore-case all-repeated? skip-fields= skip-chars= check-chars=' },
+  ls: { flags: 'laA1htrSRdFGpnisucfLHOeTkmogqxCbB@', long: 'all almost-all human-readable reverse recursive directory classify inode size group-directories-first color?' },
+};
+const SED_PRINT_PART = String.raw`(?:(?:\d+|\$)(?:,(?:\d+|\$))?|/(?:[^/\\\n\[]|\\.)*/)?p`; // (no `[` in a /regex/: BSD and GNU sed disagree where `[/]` ends it)
+const SED_PRINT_ONLY = new RegExp(`^${SED_PRINT_PART}(?:[ \\t]*;[ \\t]*${SED_PRINT_PART})*$`);
+
+// the operands of `words` when every option among them is listed, else null. A value in the next word never starts with `-`, so an option whose arity is wrong here hides no other. `--` ends the options:
+// every word after it is an operand (`uniq -- -f FILE` writes FILE).
+function listedOperands(words, { flags = '', takes = '', long = '', digits = false }) {
+  const longs = long.split(' ');
+  const isValue = (v) => v !== undefined && (v === '-' || !v.startsWith('-'));
+  const operands = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w === '--') return [...operands, ...words.slice(i + 1)];
+    if (w === '-' || !w.startsWith('-')) { operands.push(w); continue; }
+    if (w.startsWith('--')) {
+      const eq = w.indexOf('=');
+      const name = w.slice(2, eq < 0 ? undefined : eq);
+      if (eq >= 0) { if (!longs.includes(`${name}=`) && !longs.includes(`${name}?`)) return null; }
+      else if (longs.includes(`${name}=`)) { if (!isValue(words[++i])) return null; }
+      else if (!longs.includes(name) && !longs.includes(`${name}?`)) return null;
+      continue;
+    }
+    if (digits && /^-\d+$/.test(w)) continue;
+    for (let k = 1; k < w.length; k++) {
+      if (takes.includes(w[k])) { if (k === w.length - 1 && !isValue(words[++i])) return null; break; }
+      if (!flags.includes(w[k])) return null;
+    }
+  }
+  return operands;
+}
+
+function isListedReader(c, ctx) {
+  const [name, ...args] = c.argv;
+  if (name === 'echo') return true;
+  if (name === 'true') return !args.length;
+  if (name === 'cd') return args.length === 1 && !args[0].startsWith('-');
+  if (name === 'git') {
+    let i = 0;
+    while (args[i] === '-C' || args[i] === '--no-pager') i += args[i] === '-C' ? 2 : 1;
+    return args[i] === 'grep' && !toolEnvTouched(c, ctx, GIT_TOOL_ENV) && listedOperands(args.slice(i + 1), GIT_GREP_OPTIONS) !== null;
+  }
+  if (name === 'sed' || name === 'gsed') {
+    const options = args.filter((w) => w.startsWith('-') && w !== '-');
+    const script = args.find((w) => !w.startsWith('-'));
+    return options.every((w) => /^-[nEr]+$/.test(w)) && options.some((w) => w.includes('n')) && script !== undefined && SED_PRINT_ONLY.test(script);
+  }
+  if (name === 'gh') return Object.hasOwn(GH_NAMED_READS, args[0] ?? '') && GH_NAMED_READS[args[0]].includes(args[1]) && !ghEnvTouched(c, ctx) && listedOperands(args.slice(2), GH_READ_OPTIONS) !== null;
+  const operands = Object.hasOwn(PLAIN_READERS, name ?? '') ? listedOperands(args, PLAIN_READERS[name]) : null;
+  return operands !== null && (name !== 'uniq' || !operands.length); // (uniq's second operand is its output file)
+}
+
+function lineOnlyReads(cmds, raw, ctx) {
+  if (ctx.shell === 'powershell' || ctx.psHazard || cmds.ctlBroken || raw.includes('\\\n')) return false;
+  // What is left when every escape and quoted piece is one letter is the shell's own syntax. A double-quoted piece with a backtick, or a `$` that may start an expansion, is not taken: its quote is left over.
+  // The only redirects dropped from it are to /dev/null and onto a descriptor. Only a blank, newline or operator ends the target: JS `\s` also takes NBSP and others the shell keeps in the word.
+  const syntax = raw.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|\$(?=["|)\\ ])|[^"\\$`])*"/g, 'Q')
+    .replace(/(?:\d?>>?|&>>?)[ \t]*\/dev\/null(?=[ \t\n;&|]|$)|\d?>&\d(?=[ \t\n;&|]|$)/g, ' ');
+  if (/[$`'"<>(){}[*?#]/.test(syntax)) return false; // (expansion, redirect, process substitution, group, function, glob, brace, comment)
+  return cmds.every((c) => !c.wrapped && !c.spawn && !c.viaRunner && !c.fanWords && !Object.keys(c.env ?? {}).length && !ctx.shadowed?.has(c) && isListedReader(c, ctx));
 }
 
 function scriptsReferenceInstaller(name, scripts, depth, seen) {
@@ -5919,6 +6002,34 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
     }
   }
 
+  // A write INTO a checkout's installer, read from the parsed targets so that no spelling of the operator hides it (`>install.mjs`): the shell empties the file before any reader runs. In any case: macOS and Windows open the same file.
+  const installerTarget = new RegExp(INSTALLER_FILE.source, 'i');
+  // (every target is resolved before its name is read: a link may carry any name, and the shell follows it; a path is resolved once per line)
+  const landed = new Map();
+  const landsOnInstaller = (t, d) => {
+    const key = isAbs(t) ? t : `${d}/${t}`;
+    let hit = landed.get(key);
+    if (hit === undefined) {
+      checkDeadline(ctx.budget);
+      const at = { ...ctx, cwd: d };
+      const lexical = lexicalTarget(t, at);
+      hit = unique([lexical, realResolve(lexical, ctx.api, 0, ctx.budget), ...physicalTargets(t, at)])
+        .some((p) => installerTarget.test(p) && checkoutRootOf(pathsFor().dirname(p), ctx) !== null);
+      landed.set(key, hit);
+    }
+    return hit;
+  };
+  for (const [i, c] of cmds.entries()) {
+    for (const r of writeTargetsOf(c, cmds[i + 1])) {
+      if (!fileTarget(r)) continue;
+      const t = expandRefs(r.target, ctx);
+      const cd = typeof r.chdir === 'string' ? expandRefs(r.chdir, ctx) : r.chdir; // (a wrapper that changed the directory writes from there; null or run-time: it cannot be told)
+      const from = cd === undefined ? dirs : dirs.map((d) => (isAbs(cd ?? '') ? cd : pathsFor().join(d, cd ?? '.')));
+      const unknown = ctx.dirsFull === true || cd === null || /[$`]/.test(cd ?? '');
+      if ((installerTarget.test(t) && !isAbs(t) && unknown) || from.some((d) => landsOnInstaller(t, d))) return 'a redirect or output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
+    }
+  }
+
   if (!namesInstaller(text) && !namesInstaller(raw)) return null;
   // is the cwd (or a cd target) inside a checkout, or does a named installer path resolve into one?
   let inCheckout = roots.length > 0;
@@ -5936,7 +6047,7 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
   if (cmds.truncated || cmds.dynamic) return refuse('a command line too complex to check that names the installer, which');
   const naming = cmds.filter((c) => namesInstaller(expandRefs(c.raw, ctx)) || namesInstaller(c.raw));
   const unsafe = naming.find((c) => !installerNamingIsSafe(c));
-  if (unsafe) return refuse(`${unsafe.argv.length ? baseOf(unsafe.argv[0]) : 'a command'} naming the installer`);
+  if (unsafe && !lineOnlyReads(cmds, raw, ctx)) return refuse(`${unsafe.argv.length ? baseOf(unsafe.argv[0]) : 'a command'} naming the installer`);
   if (!naming.length) return refuse('a command naming the installer'); // inside a heredoc or program text the parser cut up
   // something that reads the script from a pipe: cat install.sh | bash
   const feeder = cmds.find((c) => c.argv.length && !naming.includes(c) && ((STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'))) || FAN_OUT_RE.test(c.raw)));
