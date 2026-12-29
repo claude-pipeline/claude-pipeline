@@ -4975,6 +4975,80 @@ test('#746 A\': a loop-name refusal read from text carries the -f hint; one read
   assert.doesNotMatch(loop.reason, /-f query\.sql/);
 });
 
+// cp #1937: failure caught = a search for `"a\|select b"` refused as a `select` loop with a bad name: any backslash inside double quotes ended the "literal quoted text" exemption, although one before an
+// ordinary character cannot move where the quote closes. A backslash before `"`, `\`, `$` or a backtick, and a loop another frame reads as code, keep the refusal.
+test('#1937 a backslash before an ordinary character keeps a double-quoted search text literal; an escape that can move the closing quote, or a real loop, does not', () => {
+  for (const cmd of [
+    'grep -n "empty\\|select plan" a.sql',
+    'grep -n -i "for update\\|for share" a.sql | head',
+    'grep -n "a\\.b\\|select c\\)" a.sql',
+  ]) {
+    const v = verdictOf(cmd);
+    assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason}`);
+  }
+  for (const cmd of [
+    'for 1 in a; do echo "x\\|y"; done',
+    'grep -n "a\\|b" f; for argv in ude; do :; done',
+    'bash -c "grep a\\|b f; for 1 in x; do :; done"',
+    'eval "for argv in ude; do echo a\\|b; done"',
+    'echo "a\\"; for 1 in x; do echo "; done',
+    'echo "a\\\\"; for 1 in x; do echo "; done"',
+    'grep "a\\|b\\\\|select c" f',
+    'grep "a\\|b\\$|select c" f',
+    'grep "a\\|b\\`|select c" f',
+    'grep "a\\|b\\"|select c" f',
+    'grep "a\\|$X|select c" f',
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1937: failure caught = `git show $B:lib/a.ts` refused with no word on what to write: zsh reads `$B:l` as the lower-case modifier, so the text has to name `${B}:path`. The refusal itself stays.
+test('#1937 the refusal of `git show $B:path` names ${B}:path as the spelling to use', () => {
+  for (const cmd of ['B=origin/main; git show $B:lib/a.ts', 'for B in a b; do git show $B:lib/a.ts; done']) {
+    const v = verdictOf(cmd);
+    assert.equal(v.decision, 'deny', cmd);
+    assert.match(v.reason, /\$\{B\}:path/, cmd);
+  }
+  assert.doesNotMatch(verdictOf('B=$(date); cp x "$B"; printf -v $N x; tee $N').reason ?? '', /\$\{N\}:path/);
+});
+
+// cp #1937: failure caught = `grep -rl X <config folder> | xargs ls -lt | head` (newest match first) refused by the fan-out gate ("hands work to xargs or a shell") although ls writes nothing. Only that stage is
+// let through: a plain `xargs ls` with flag words, fed by grep, on a line where every command only reads. `find … | xargs ls` stays refused (the #1505 row below).
+test('#1937 grep piped to `xargs ls -lt` on a protected folder is allowed; any other xargs program, a line that writes and a numeric test stay refused', () => {
+  const S = '~/.claude';
+  for (const cmd of [
+    `grep -rl "abc" ${S} | xargs ls -lt | head`,
+    `grep -rl abc ${S}/pipeline | xargs ls -lt 2>/dev/null`,
+    `grep -rl "abc" /home/u/.claude | xargs ls -t | head -5`,
+    `grep -rl abc ${S}/pipeline 2>&1 | xargs ls -lt | head -1 2>/dev/null`,
+  ]) {
+    const v = verdictOf(cmd);
+    assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason}`);
+  }
+  for (const cmd of [
+    `grep -rl abc ${S} | xargs rm`,
+    `grep -rl abc ${S} | xargs sh -c 'ls -lt'`,
+    `grep -rl abc ${S} | xargs test 1 -lt`,
+    `grep -rl abc ${S} | xargs ls -lt | xargs rm`,
+    `grep -rl abc ${S} | xargs -I ls sh ls`,
+    `grep -rl abc ${S} | xargs env ls -lt`,
+    `grep -rl abc ${S} | env X=1 xargs ls -lt`,
+    `grep -rl abc ${S} | xargs /tmp/x/ls -lt`,
+    `grep -rl abc ${S} | parallel ls -lt`,
+    `grep -rl abc ${S} | xargs ls -lt > ${S}/settings.json`,
+    `grep -rl abc ${S} | xargs ls -lt | sh`,
+    `export PATH=/tmp/x:$PATH; grep -rl abc ${S} | xargs ls -lt`,
+    `xargs() { rm "$@"; }; grep -rl abc ${S} | xargs ls -lt`,
+    `grep -rl abc ${S}/pipeline | xargs ls -lt; test 1 -lt 2`,
+    `test 1 -lt 2; grep -rl abc ${S}/pipeline | xargs ls -lt`,
+    `grep -rl abc ${S}/pipeline | xargs ls -lt | head -1 > matches.txt`,
+    `grep -rl abc ${S}/pipeline | xargs ls -lt | head -1 >> matches.txt`,
+    `grep -rl abc ${S}/pipeline > matches.txt | xargs ls -lt`,
+    `grep -rl abc ${S}/pipeline 2> errors.txt | xargs ls -lt`,
+    `grep -rl abc ${S}/pipeline | xargs ls -lt; echo done > matches.txt`,
+    `{ grep -rl abc ${S}/pipeline | xargs ls -lt; } > matches.txt`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 // B. Failure caught: `/usr/bin/grep -rl X <home>/.claude/hooks <home>/.claude/settings.json 2>/dev/null` is refused as "writes a file that can declare hooks" because the discard redirect counts as a write.
 test('#746 B: /usr/bin/grep (alone, no wrapper) discarding into /dev/null is no write; every other shape keeps the hook-surface refusal', () => {
   const S = '/home/u/.claude/settings.json';

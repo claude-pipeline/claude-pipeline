@@ -36,6 +36,7 @@ const MAX_ALIAS_LOOKUPS = 20_000; // (#111: distinct words x directories the lin
 const MAX_REVIEW_FILE_IDS = 2000; // (#111: files of the review folder and its rounds whose inodes are collected, so a hard link to a protected one is known; past it collection STOPS silently, so a hard link to a file beyond the cap is not seen: a documented residual, not a fail-closed. Which files fall past it depends on listing order. Depth: the protected names directly in .review, and a round folder's entries two levels down)
 const MAX_ALIAS_TEXT = MAX_SCRIPT_BYTES; // (#111: a longer text is not scanned for review-folder links word by word: with a review folder it is refused; cp #691: no shorter than the largest program the guard reads, it was 200,000)
 const MAX_LINE_CHARS = 200_000; // a longer command line is not parsed (the hook has a 15 s budget)
+const MAX_RSYNC_FOLDERS = 1000; // (#1946: the leading folders of all -R sources of one rsync command that a backup reading builds; their text grows with the square of a path's length)
 // What an unparsed or truncated line is judged by: any word that names a protected file, a switch or an installer.
 const SENSITIVE_WORDS = /\.claude|\.codex(?:\/*(?![\w.\-\/])|\W+sessions)|PIPELINE_ADMIN|disableAllHooks|CLAUDECODE|install\.|\bprotect\b|\.review\W+(?:state|round-|final-gate|substitute-attempts|prod-before|published-baseline|[\w.-]*smoke)/i;
 
@@ -2154,14 +2155,14 @@ function loopTextHeaders(text, cmds) {
 }
 // (#359, owner decision 2026-12-18, option (a) "literal quotes only") Is EVERY bad header the text pass found inside a provably literal quoted argument? One linear scan of `m` (the text the check read):
 // outside quotes a backslash, a backtick, `$(` `${` `$'` `$"`, a heredoc `<<`, a process substitution `<(` `>(` `=(` or a `#` that starts a word (a comment: the quotes after it are no quotes) is doubt, and
-// inside a double-quoted span a backslash, a backtick, `$(` or `${` is; the span holding the header is single-quoted (any content) or double-quoted with no `$`, backtick or backslash in it at all, and
+// inside a double-quoted span a backslash before `$`, a backtick, `"`, `\` or a newline, a backtick, `$(` or `${` is; the span holding the header is single-quoted (any content) or double-quoted with no `$`, backtick or such backslash in it at all (#1937: a backslash before any other character is two literal characters and cannot move the closing quote), and
 // closes before the end of the text; every quoted span up to it is a whole word (opens where a word starts, closes where one ends: `a'b'`, `'x''y'` (zsh RC_QUOTES) and `{a,'b'}` are doubt). Any doubt
 // before a header, or a header outside such a span, keeps the refusal. A header the shell reads as code in ANOTHER frame (`bash -c '…'`, `eval '…'`, a script the line writes and runs) is judged again there,
 // unquoted, and refused there.
 function loopHeadersLiteral({ m, heads, long }) {
   if (long || heads.length === 0) return false;
   const n = m.length;
-  const spans = []; // [open, close, whole word, double-quoted with a `$`, backtick or backslash]
+  const spans = []; // [open, close, whole word, double-quoted with a `$`, backtick or escaping backslash]
   let doubt = Infinity;
   const wordStart = (k) => k === 0 || ' \t\n;|&()'.includes(m[k - 1]);
   const wordEnd = (k) => k >= n || ' \t\n;|&()<>'.includes(m[k]);
@@ -2174,7 +2175,7 @@ function loopHeadersLiteral({ m, heads, long }) {
       for (let j = i + 1; j < n; j++) {
         if (m[j] === ch) { close = j; break; }
         if (ch === '"') {
-          if (m[j] === '\\' || m[j] === '`') { dirty = true; doubt = Math.min(doubt, j); }
+          if (m[j] === '`' || (m[j] === '\\' && (j + 1 >= n || '$`"\\\n'.includes(m[j + 1])))) { dirty = true; doubt = Math.min(doubt, j); }
           else if (m[j] === '$') { dirty = true; if (m[j + 1] === '(' || m[j + 1] === '{') doubt = Math.min(doubt, j); }
         }
       }
@@ -3474,6 +3475,7 @@ const NPM_CACHE_CHILDREN = ['_logs', '_cacache', '_npx', '_tuf', '_update-notifi
 // (#618: a quote opens a word too: `env -S 'xargs rm'`, `rg --pre 'xargs rm'`, `git -c core.pager='xargs rm'` hand the quoted text to a shell)
 const LOG_WRAPPERS = new Set(['script', 'time', 'screen']); // (#902 R4-8: the wrappers whose own file the hooks-mention rule counts as a write)
 const FAN_OUT_RE = /(?:^|[\s;&|(`'"])(?:xargs|parallel)(?=\s|$)/;
+const XARGS_LS = /^\s*xargs\s+ls(?:\s+-[A-Za-z0-9]+)*(?:\s+2>\s*\/dev\/null)?\s*$/; // (#1937: see listsGrepMatches)
 
 // #610 #617 #624: the ONLY quoted operands removed from a command's text before FAN_OUT_RE looks at it: values of options that are data, named exactly (a closed list), never a general "data head".
 // A value is removed only when it has no `$`, backtick, backslash or quote character, its quoted needle (`-e 'v'`, `--grep="v"` ...) occurs EXACTLY ONCE in the command text and stands between blanks;
@@ -4680,16 +4682,29 @@ const rsyncWritten = (words, ctx, c) => unique([true, false].flatMap((split) => 
 const rsyncBackups = (words, ctx, c) => unique([true, false].flatMap((split) => rsyncOperands(words, ctx, c, split).backups.names));
 // (#1887) with -b / --backup / --backup-dir rsync renames a file it replaces to DEST + suffix (DEST/basename(SRC) when DEST is a folder), or moves it below DIR under its relative path; a relative DIR is below the
 // destination folder, which is DEST or the folder a file DEST is in. The suffix defaults to `~`, to none with a DIR; rsync refuses one with a `/` and reads no SIMPLE_BACKUP_SUFFIX. `dirs`: the DIR readings.
+// (#1946) with -R surely in force the relative path is the source's own (after a `/./`), never its basename: that reading is dropped only for a RSYNC_PLAIN_PATH source (literal, local, no `..`) with no contents source beside it; in doubt both stand
 const RSYNC_FOLDER = /(?:^|\/)\.{1,2}\/*$|\/$|^~$/; // (a word that can only be a folder, or a source copied as its contents)
-function rsyncBackupNames({ pos, expanded, maybe, relative }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
+const RSYNC_PLAIN_PATH = /^(?![~=])(?!.*(?:^|\/)\.\.(?:\/|$))[\w./=@,+%-]*$/;
+function rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
   const sufs = unique([suffix, ...(anySuffix ? ['*'] : [])].map((s) => (RUN_TIME.test(s) ? '*' : s))).filter((s) => !s.includes('/') && (s !== '' || dir !== undefined));
   const names = [];
   const dirs = [];
+  if (relative) { // (#1946: counted over every source before any leading folder is built; a path past PATH_MAX is not split at all)
+    const folders = expanded.slice(0, -1).reduce((n, s) => n + (s.length > MAX_DIR_WORD ? Infinity : toPosix(s).split('/').length - 1), 0);
+    if (folders > MAX_RSYNC_FOLDERS) throw new GuardLimit(`an rsync -R backup has too many leading folders to check (more than ${MAX_RSYNC_FOLDERS} in all, or a source path over ${MAX_DIR_WORD} characters), so it cannot be verified. Run it in smaller pieces, with shorter paths.`);
+  }
   for (let at = pos.length - 1; at >= 1; at--) {
     const d = trimSlashes(pos[at]);
     const sources = expanded.slice(0, at).map((s) => remoteSource(toPosix(s)));
-    const folder = RSYNC_FOLDER.test(pos[at]) || sources.some((src) => RSYNC_FOLDER.test(src)); // (not by the number of sources: a run-time word among them may be no operand at all)
-    const below = sources.flatMap((s) => [posix.basename(trimSlashes(s)), ...(relative ? [s.slice(s.indexOf('/./') < 0 ? 0 : s.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '')] : [])]).filter((b) => b && b !== '.' && b !== '..');
+    const contents = sources.some((src) => RSYNC_FOLDER.test(src));
+    const folder = RSYNC_FOLDER.test(pos[at]) || contents; // (not by the number of sources: a run-time word among them may be no operand at all)
+    const below = sources.flatMap((s, k) => {
+      const names = relativeSurely && !contents && RSYNC_PLAIN_PATH.test(expanded[k]) ? [] : [posix.basename(trimSlashes(s))]; // (a contents source puts its own names at the top of DIR: every basename stands)
+      if (!relative) return names;
+      const rel = s.slice(s.indexOf('/./') < 0 ? 0 : s.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '');
+      // (rsync also backs up a file it replaces with an implied folder, under that folder's path: every leading folder of the -R path)
+      return [...names, rel, ...[...rel.matchAll(/\//g)].map((m) => rel.slice(0, m.index)).filter((p) => !/(?:^|\/)\.{0,2}$/.test(p))];
+    }).filter((b) => b && b !== '.' && b !== '..');
     let olds;
     if (dir === undefined) olds = [...(folder ? [] : [d]), ...below.map((b) => `${d}/${b}`)];
     else {
@@ -4860,7 +4875,9 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   const readTo = unread < 0 ? Infinity : unread;
   const surely = dryAt < readTo;
   const preview = !dryOff && Math.min(dryAt, listedAt) < readTo;
-  const backups = (backup.asked || backup.both || (backup.mayAsk && backup.suffix !== undefined)) && !preview ?rsyncBackupNames({ pos, expanded, maybe, relative }, backup) : { names: [], dirs: [] };
+  // (#1946) -R is surely in force: nothing on the command can add or take away an option (--files-from names its own paths below the source)
+  const relativeSurely = relative && !shifted && !filesFrom && loose === Infinity && !c.fanWords && !mayHoldBraces(c.raw) && !words.some((w) => RUNTIME_PART.test(w)) && !ctx.shadowed?.has(c) && ctx.shell !== 'powershell';
+  const backups = (backup.asked || backup.both || (backup.mayAsk && backup.suffix !== undefined)) && !preview ?rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, backup) : { names: [], dirs: [] };
   // #1744: an empty word that is surely an option's value. An allow-list: every word before it is plain, or surely one literal or quoted word, so no shell can change which option takes it.
   // (#1799: an unquoted brace may still be expanded (`-{e}`), and xargs / parallel can fill a word with anything, `-e` included)
   const emptyValues = new Set();
@@ -7159,6 +7176,11 @@ function lineVarWordAt(w, ctx, cmds, raw) {
 }
 // #746 D': the refusal of a name that is a loop name AND assigned plainly says how to rewrite it (ctx.loopPlain: those names of the line; the words a refusal is about are looked at for them)
 const loopHintIn = (ctx, words) => (ctx.loopPlain?.size && words.some((w) => [...String(w ?? '').matchAll(/\$\{?(\w+)/g)].some((m) => ctx.loopPlain.has(m[1]) && (ctx.unknownVars.has(m[1]) || ctx.pickUnknown.has(m[1])))) ? LOOP_NAME_HINT : '');
+// #1937: zsh reads `$B:lib/a.ts` as `$B` with the `:l` modifier, so the refusal of such a word names the braced spelling
+const modifierHintIn = (ctx, words) => {
+  const n = [...zshModifiedNames(words.map((w) => String(w ?? '')))].find((k) => ctx.unknownVars.has(k) && words.some((w) => String(w ?? '').includes(`$${k}:`)));
+  return n === undefined ? '' : `. zsh reads \`$${n}:\` and a letter as a modifier: where the text after the colon is meant literally (a Git \`rev:path\`), write \`\${${n}}:path\``;
+};
 function judgeCandidateScripts(sf, dirs, ctx, opts, scanRaw) {
   const joinPath = (d, r) => (isAbs(r) ? pathsFor().normalize(r) : pathsFor().join(d, r));
   const lines = execLinesOf(sf, (w) => expandRefs(w, ctx), ctx.assigned);
@@ -8355,7 +8377,7 @@ function evaluateBashForFilesFrame(command, opts) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
       const refs = (w) => [...String(w).matchAll(/\$\{?(\w+)/g)].some((x) => ctx.unknownVars.has(x[1]) || snaps[ci]?.unknownV.has(x[1]));
       if (writeTargetsOf(c, cmds[ci + 1]).some((r) => refs(r.target ?? '') || (typeof r.chdir === 'string' && refs(r.chdir))) || (c.argv.length && !['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0])) && !isReadOnly(c, ctx) && (c.argv.some(refs) || Object.values(c.env ?? {}).some(refs)))) {
-        return deny('the command writes through a variable whose value is only known at run time (a width or integer attribute, a loop word and another value on the line, or a binder such as `export $N=…` / `printf -v $N` / `${(P)N::=…}` whose name is only known at run time), so the file it reaches cannot be checked; write the path out' + loopHintIn(ctx, [...writeTargetsOf(c, cmds[ci + 1]).flatMap((r) => [r.target, r.chdir]), ...c.argv, ...Object.values(c.env ?? {})]));
+        return deny('the command writes through a variable whose value is only known at run time (a width or integer attribute, a loop word and another value on the line, or a binder such as `export $N=…` / `printf -v $N` / `${(P)N::=…}` whose name is only known at run time), so the file it reaches cannot be checked; write the path out' + loopHintIn(ctx, [...writeTargetsOf(c, cmds[ci + 1]).flatMap((r) => [r.target, r.chdir]), ...c.argv, ...Object.values(c.env ?? {})]) + modifierHintIn(ctx, [...c.argv, ...Object.values(c.env ?? {})]));
       }
     }
   }
@@ -9829,7 +9851,11 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   const runsText = (c) => !knownNonRunner(c) || runsInlineCode(c, ctx) || WRAPPER_CMDS.has(rawHead(c)) || runWords(c).some((w) => WRAPPER_CMDS.has(baseOf(w))) || rawHead(c) !== baseOf(c.argv[0] ?? '') || runWords(c).some((w) => SHELL_NAMES.has(baseOf(w))) || runWords(c).some((w) => INTERPRETERS.test(baseOf(w)) && !INLINE_RUNNERS.test(baseOf(w))) || (baseOf(c.argv[0] ?? '') === 'find' && c.argv.some((w) => /^-(?:exec|execdir|ok|okdir)$/.test(w)));
   const fansOut = (c) => FAN_OUT_RE.test(runsText(c) ? withoutDataOperands(c, trustedCall(c)) : (withoutLiteralText(c.raw, { dqData: true }) ?? c.raw));
-  if (cmds.some((c) => fansOut(c) || (SHELL_NAMES.has(baseOf(c.argv[0] ?? '')) && !isReadOnly(c, ctx)))) return deny('the command refers to a protected pipeline file and hands work to xargs or a shell, which could modify it');
+  // (#1937: one fan-out stage is let through, `grep … | xargs ls -lt` (the matches, newest first): a plain `xargs ls` with flag words (and `2>/dev/null`), the command before it a grep, on a line where every command only
+  // reads, none writes a file through a redirect, and no name is redefined. Any other program, xargs option, wrapper or path keeps the refusal; so does `find … | xargs ls`, which #1505 pins.)
+  const listsGrepMatches = (c, k) => XARGS_LS.test(c.raw) && c.argv[0] === 'ls' && baseOf(cmds[k - 1]?.argv[0] ?? '') === 'grep'
+    && cmds.redef !== true && !(cmds.fns?.size > 0) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.every((x, i) => isReadOnly(x, ctx) && !writeTargetsOf(x, cmds[i + 1]).some(fileTarget));
+  if (cmds.some((c, k) => (fansOut(c) && !listsGrepMatches(c, k)) || (SHELL_NAMES.has(baseOf(c.argv[0] ?? '')) && !isReadOnly(c, ctx)))) return deny('the command refers to a protected pipeline file and hands work to xargs or a shell, which could modify it');
 
   const pool = unaccounted ? cmds.filter((c) => c.argv.length) : mentioning;
   const harmless = assignmentOnlyHarmless(cmds, ctx, ctx.frames.indexOf(frame) === 0);
