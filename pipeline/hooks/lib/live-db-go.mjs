@@ -18,7 +18,7 @@
 //
 // A click's dialog question holds the block too. When the full block would not fit in a question (#1942: about 2,000 characters), the question carries its SHORT form instead: the same lines with the fence and its SQL
 // replaced by one line (`SQL is in the reply right above (<N> lines, <B> bytes): …`). `shortenBlock` builds it and `verifyQuestionBlock` reads it; verifyBlock (every reply, so every typed go) refuses it. It shows no
-// SQL, so a click on it also needs the reply right before the dialog to end with the full block whose short form it is (owner-go-click.mjs at the click, live-db-guard.mjs at the claim). There its SQL lines must be exactly the file's, spaces at a line's end included (`inexactSql`).
+// SQL, so a click on it also needs the reply right before the dialog to end with the full block whose short form it is (owner-go-click.mjs at the click, live-db-guard.mjs at the claim). There its SQL lines must be exactly the file's, spaces at a line's end and line endings included (`inexactSql`).
 //
 // The records live beside the merge records (owner-go/<session>.jsonl) as kind 'live-db-go'; the merge readers filter on kind, so nothing else sees them.
 import { createHash } from 'node:crypto';
@@ -404,7 +404,7 @@ function boundFacts(bind, { home, io }) {
 
 // Reads the block at the END of a reply and rebuilds it. { ok:true, fields } | { ok:false, reason }. `fields`: op, ref, label, name, sqlSha256, head, file, repo, dir, summary, sql.
 // `home` is where the registry lives. `io.git` is a test seam.
-// `inexactSql` (on ok): the compare ignores spaces at a line's end, so this says which fenced SQL line differs in them (null: none). Only a short question's click refuses it (#1942 R1-B1).
+// `inexactSql` (on ok): the compare ignores spaces at a line's end and CRLF, so this says which fenced SQL line of the reply as written differs in them (null: none). Only a short question's click refuses it (#1942 R1-B1, R2-B1).
 export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   const fail = (reason) => ({ ok: false, reason });
   const lines = String(replyText ?? '').replace(/\r\n/g, '\n').split('\n');
@@ -444,8 +444,9 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   for (let i = 0; i < built.length; i++) {
     if (right(got[i]) !== right(built[i])) return fail(`block line ${i + 1} is not what the pipeline builds ("${right(got[i]).slice(0, 80)}")`);
   }
-  const off = summaryLayout ? -1 : displayLines(sql).findIndex((l, i) => l !== shown[i]);
-  const inexactSql = off < 0 ? null : `line ${off + 1} of the SQL in the reply differs from the file in spaces at the line's end; paste the block again exactly as printed`;
+  const raw = String(replyText ?? '').split('\n'); // the same line indexes as `lines`, with each carriage return kept
+  const off = summaryLayout ? -1 : displayLines(sql).findIndex((l, i) => l !== raw[open + 1 + i]);
+  const inexactSql = off < 0 ? null : `line ${off + 1} of the SQL in the reply differs from the ${op === 'migration' ? 'file' : 'SQL to be applied'} in spaces or a line ending; paste the block again exactly as printed`;
   // `leading`: the lines before the block (a reply may open with prose); `blockLines`: the block's own line count. A caller that needs the text to BE the block (a dialog's question body) requires leading 0.
   return { ok: true, inexactSql, leading: start, blockLines: got.length, fields: { op, ref, label, name, sqlSha256, head, file, repo, dir, summary, sql } };
 }
