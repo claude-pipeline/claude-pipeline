@@ -117,17 +117,22 @@ export const floorBypass = (judged) => (judged?.applies && judged.ok && (judged.
 const real = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } };
 const inside = (child, parent) => child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
 
+// #1950: where the installed copy's link pointed when this process started. An update moves the link to a new version folder while a review may still run from the old one. Read ONCE, when this module
+// loads: every command that may raise the floor (arbiter, substitute, triage) imports it statically, so the read happens before any lease or lock wait.
+const installedLink = (home) => real(path.join(home, '.claude', 'pipeline'));
+const LINK_AT_LOAD = installedLink(accountHome());
+
 // May this apply raise the floor? Only without --projects-dir, only for a transcript under the account's own projects root (realpath compare;
-// the passwd home, never $HOME), and only from the installed copy at <home>/.claude/pipeline or a checkout whose floor folder is redirected by the
-// seam. -> { ok: true } | { ok: false, why }. A fixture transcript, a steered $HOME or a stray checkout can never push the real floor up.
-export function mayRaiseFloor({ transcript, projectsDirGiven, env, home = accountHome(), root = pipelineRoot() } = {}) {
+// the passwd home, never $HOME), and only from the installed copy (the folder <home>/.claude/pipeline is now, or was when this process started: never
+// another folder, whatever it holds) or a checkout whose floor folder is redirected by the seam. -> { ok: true } | { ok: false, why }. A fixture
+// transcript, a steered $HOME or a stray checkout can never push the real floor up.
+export function mayRaiseFloor({ transcript, projectsDirGiven, env, home = accountHome(), root = pipelineRoot(), atLoad = LINK_AT_LOAD } = {}) {
   if (projectsDirGiven) return { ok: false, why: '--projects-dir was given' };
   const installed = isInstalledCopy(root);
   const seamOpts = { root };
   if (installed) {
     const here = real(root);
-    const expected = real(path.join(home, '.claude', 'pipeline'));
-    if (here === null || expected === null || here !== expected) return { ok: false, why: 'this is not the installed copy at <home>/.claude/pipeline' };
+    if (here === null || (here !== installedLink(home) && here !== atLoad)) return { ok: false, why: 'this is not the installed copy at <home>/.claude/pipeline' };
   } else if (!seamValue(FLOOR_DIR_ENV, env, seamOpts)) {
     return { ok: false, why: 'a repo checkout raises only a floor redirected by PIPELINE_MODEL_FLOOR_DIR' };
   }
