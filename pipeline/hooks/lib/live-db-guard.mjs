@@ -13,7 +13,7 @@ import { commandName, implicitBindsOf, NAME_DISPATCHED, parallelProgram, REDEF_C
 import { matchCatalogQuery } from './live-db-catalog.mjs';
 import { activeBinding, identify } from './mcp-servers.mjs';
 import { isLoopHeaderOf, loopEpochName } from './git-policy.mjs';
-import { DATA_MAX_CHARS, LIVE_DB_MAX_AGE_MS, canonicalDataSql, liveDbRecords, migrationLayout, migrationVersionOf, numberedMigrationReason, parseGo, sha256Of, verifyBlock, withGitDeadline } from './live-db-go.mjs';
+import { DATA_MAX_CHARS, LIVE_DB_MAX_AGE_MS, canonicalDataSql, liveDbRecords, migrationLayout, migrationVersionOf, numberedMigrationReason, isShortBlock, parseGo, sha256Of, shortFormMatches, verifyBlock, withGitDeadline } from './live-db-go.mjs';
 import { AUTO_MIN_CLAIM_MS, autoApply, claimGoMarker, claimNext, history } from './live-db-auto.mjs';
 
 export { LIVE_DB_CONSUMED_REL } from './live-db-auto.mjs';
@@ -138,6 +138,8 @@ export function claimLiveDbGo({ home, sessionId, transcriptPath, transcript, op,
   const records = liveDbRecords({ home, session: sessionId, now })
     .filter((r) => r.op === op && r.projectRef === projectRef && r.sqlSha256 === sqlSha256 && (op !== 'migration' || r.name === name) && (links === null || links.some((l) => l.repo === r.repo && l.head === r.head && l.file === r.file)))
     .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts));
+  // (#1942) a pending click settled just now and refused because the reply did not show the SQL: say how to recover
+  if (records.length === 0 && settled.outcomes.some((o) => o.outcome === 'refused' && o.reason === 'sql-not-shown')) return { status: 'unverified', reason: 'the owner\'s click on the live-database dialog is not accepted: its question does not show the SQL and the reply right before it did not end with the full block, its SQL exactly as in the file (spaces at a line\'s end and line endings included); run live-db present again and paste its block as the last thing in the reply, right before showing the dialog' };
   if (records.length === 0 && waiting) return { status: 'unverified', reason: 'the owner\'s click on the live-database dialog is received but cannot be verified yet (Claude Code writes the answer to the transcript a moment later): try the call again in a moment, and if it is still refused ask the owner to type the go instead' };
   if (records.length === 0) return { status: 'none', reason: 'no go from the owner is recorded for this exact SQL, project and name in this session' };
   let first = null;
@@ -162,14 +164,16 @@ export function claimLiveDbGo({ home, sessionId, transcriptPath, transcript, op,
       if (r.transcript_path !== tp) { skip('unverified', 'the recorded click is from another transcript than this call\'s'); continue; }
       // R6-F1: as for the typed go, the owner must have been shown the whole block in the reply: the text right before the AskUserQuestion call ends with the block the dialog carries.
       let shown = replyBeforeToolUse(tp, r.ask.toolUseId);
+      const asked = readAsk(r.ask.askId, { home });
+      // (#1942 R1-B2) without the question it is unknown whether it showed the SQL, so no record is claimed on an unread one
+      if (!asked.ok) { skip('unverified', 'the click\'s dialog cannot be read, so the question the owner saw is unknown'); continue; }
+      const q = String(asked.ask?.dialog?.question ?? '');
+      const cut = q.indexOf('\n\n');
+      const body = cut >= 0 ? q.slice(cut + 2) : '';
       // #983: Claude Code sometimes records no text before the call, only a progress note (a `thinking` block). The owner then read the block in the dialog's own question (clickProvenance above proved the
       // transcript's question is the ask file's), so that question's block, rebuilt by the same verifyBlock, stands in for the reply. Only this case: any other refusal reason stays.
       if (shown.text === undefined && shown.progressNote === true) {
-        const asked = readAsk(r.ask.askId, { home });
-        const q = asked.ok ? String(asked.ask?.dialog?.question ?? '') : '';
-        const cut = q.indexOf('\n\n');
         if (cut >= 0) {
-          const body = q.slice(cut + 2);
           const dv = verifyBlock(body, { home, io });
           // R1-B2: the body must BE the block (nothing before it); R1-F1: and short enough that the dialog shows it whole (longer ones need the reply text or the typed go)
           // R5-B1: and only plain spaces and newlines as whitespace or control characters (tabs, NBSP, other Unicode spaces, zero-width marks wrap in terminal-specific ways the row estimate cannot bound)
@@ -178,8 +182,10 @@ export function claimLiveDbGo({ home, sessionId, transcriptPath, transcript, op,
       }
       const sv = shown.text === undefined ? null : verifyBlock(shown.text, { home, io });
       const sf = sv?.fields;
-      if (!sv?.ok || sf.op !== r.op || sf.ref !== r.projectRef || sf.sqlSha256 !== r.sqlSha256 || sf.head !== r.head || sf.file !== r.file || sf.repo !== r.repo || sf.name !== r.name) {
-        skip('unverified', `the owner's click is not claimed: the reply right before the dialog does not end with the block the dialog carries (${shown.reason ?? sv.reason ?? 'a different block'}); run live-db present again and paste its block as the last thing in the reply, right before showing the dialog`);
+      const short = isShortBlock(body);
+      // (#1942) a short question shows no SQL: the reply's block must be the one it stands for (its statements line and summary included), not only bind the same go
+      if (!sv?.ok || sf.op !== r.op || sf.ref !== r.projectRef || sf.sqlSha256 !== r.sqlSha256 || sf.head !== r.head || sf.file !== r.file || sf.repo !== r.repo || sf.name !== r.name || (short && (sv.inexactSql !== null || !shortFormMatches(body, sf)))) {
+        skip('unverified', `the owner's click is not claimed: the reply right before the dialog does not end with the block the dialog carries (${shown.reason ?? sv.reason ?? (short ? sv.inexactSql : null) ?? 'a different block'}); run live-db present again and paste its block as the last thing in the reply, right before showing the dialog`);
         continue;
       }
       at = Date.parse(r.ts);

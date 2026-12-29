@@ -16,6 +16,10 @@
 // The claim (live-db-guard.mjs) runs the same rebuild again on the reply slot right before the verified prompt entry. The recorder never reads git in the hook's cwd (an owner session
 // starts anywhere): only in the block's `dir`, after checking that it is an absolute real directory equal to its own top-level.
 //
+// A click's dialog question holds the block too. When the full block would not fit in a question (#1942: about 2,000 characters), the question carries its SHORT form instead: the same lines with the fence and its SQL
+// replaced by one line (`SQL is in the reply right above (<N> lines, <B> bytes): …`). `shortenBlock` builds it and `verifyQuestionBlock` reads it; verifyBlock (every reply, so every typed go) refuses it. It shows no
+// SQL, so a click on it also needs the reply right before the dialog to end with the full block whose short form it is (owner-go-click.mjs at the click, live-db-guard.mjs at the claim). There its SQL lines must be exactly the file's, spaces at a line's end and line endings included (`inexactSql`).
+//
 // The records live beside the merge records (owner-go/<session>.jsonl) as kind 'live-db-go'; the merge readers filter on kind, so nothing else sees them.
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
@@ -259,22 +263,46 @@ export function sqlNotShownLine({ sql, repo, head, file }) {
   return `${SQL_NOT_SHOWN}${displayLines(sql).length} lines, ${Buffer.byteLength(sql, 'utf8')} bytes; ${displayLines(sql).length > MIGRATION_MAX_LINES ? `over ${MIGRATION_MAX_LINES} lines` : 'holds characters that cannot be re-typed'}): https://github.com/${repo}/blob/${head}/${file.split('/').map(encodeURIComponent).join('/')}`;
 }
 
+// The lines a block and its short form share, around the statements line and what follows it (the fenced SQL, or the one line in its place).
+const framed = ({ op, ref, label, name = null, file = null, head = null, repo = null, dir = null, sha, summary }, statements, middle) => [
+  `${MARK} LIVE database change — ${label} (${ref})`,
+  op === 'migration' ? `Migration ${name} · ${file} @ ${head.slice(0, 12)}` : 'Data fix',
+  statements,
+  ...middle,
+  `Claude's summary: ${summary}`,
+  `Live-DB ${op} · project ${ref} · sql ${sha} · head ${head ?? '-'} · file ${file ?? '-'} · repo ${repo ?? '-'} · dir ${dir ?? '-'}`,
+  op === 'migration' ? `${MARK} Apply to LIVE ${label} — say "go migration ${name}"` : `${MARK} Apply to LIVE ${label} — say "go data ${sha.slice(0, 12)}"`,
+];
+
 // The single builder `present` and the recorder (and the claim) share. Returns the block as an array of lines. A migration over MIGRATION_MAX_LINES lines (or with a character a model cannot re-type) is built in the summary layout, which needs a repo
 // (the link); callers check `migrationLayout` and the repo first, so a missing one here is a programming error.
-export function buildBlock({ op, ref, label, name = null, file = null, head = null, repo = null, dir = null, sql, summary }) {
-  const sha = sha256Of(sql);
+export function buildBlock(fields) {
+  const { op, repo = null, head = null, file = null, sql } = fields;
   const long = op === 'migration' && migrationLayout(sql) === 'summary';
   if (long && repo === null) throw new Error('a migration over the display limit needs the repository (origin remote) for its link');
-  return [
-    `${MARK} LIVE database change — ${label} (${ref})`,
-    op === 'migration' ? `Migration ${name} · ${file} @ ${head.slice(0, 12)}` : 'Data fix',
-    statementsLine(sql, { counts: long }),
-    ...(long ? [sqlNotShownLine({ sql, repo, head, file })] : ['```sql', ...displayLines(sql), '```']),
-    `Claude's summary: ${summary}`,
-    `Live-DB ${op} · project ${ref} · sql ${sha} · head ${head ?? '-'} · file ${file ?? '-'} · repo ${repo ?? '-'} · dir ${dir ?? '-'}`,
-    op === 'migration' ? `${MARK} Apply to LIVE ${label} — say "go migration ${name}"` : `${MARK} Apply to LIVE ${label} — say "go data ${sha.slice(0, 12)}"`,
-  ];
+  return framed({ ...fields, sha: sha256Of(sql) }, statementsLine(sql, { counts: long }), long ? [sqlNotShownLine({ sql, repo, head, file })] : ['```sql', ...displayLines(sql), '```']);
 }
+
+// ---- the short form (a dialog question the full block does not fit in) ---------------------------------------------------------------------
+
+const SQL_IN_REPLY = 'SQL is in the reply right above (';
+const SQL_IN_REPLY_LINE = /^SQL is in the reply right above \(\d+ lines, \d+ bytes\): this question leaves it out$/;
+const sqlInReplyLine = (sql) => `${SQL_IN_REPLY}${displayLines(sql).length} lines, ${Buffer.byteLength(sql, 'utf8')} bytes): this question leaves it out`;
+export const isShortBlock = (block) => String(block).split('\n')[3]?.startsWith(SQL_IN_REPLY) === true;
+
+// The short form of a full-layout block's text, or null when the text is not one (a summary block has no SQL to leave out). The SQL is the fenced lines, plus the file's final newline when the bound hash says it has one.
+export function shortenBlock(block) {
+  const lines = String(block).split('\n');
+  const n = lines.length;
+  if (n < 9 || lines[3] !== '```sql' || lines[n - 4] !== '```') return null;
+  const shown = lines.slice(4, n - 4).join('\n');
+  const sha = BINDING.exec(lines[n - 2])?.[3];
+  const sql = [shown, `${shown}\n`].find((s) => sha256Of(s) === sha);
+  return sql === undefined ? null : [...lines.slice(0, 3), sqlInReplyLine(sql), ...lines.slice(n - 3)].join('\n');
+}
+
+// Is `body` the short form of the block verifyBlock accepted with these `fields`? Byte for byte.
+export const shortFormMatches = (body, fields) => shortenBlock(buildBlock(fields).join('\n')) === body;
 
 const BINDING = /^Live-DB (migration|data) · project ([a-z0-9]{20}) · sql ([0-9a-f]{64}) · head ([0-9a-f]{40}|-) · file (.+?) · repo ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+|-) · dir (.+)$/;
 const SUMMARY_LINE = /^Claude's summary: (\S.*)$/;
@@ -333,30 +361,19 @@ const NO_BLOCK_REASON = 'the reply does not end with a live-database block';
 // What the typed go's reader says when it found no block (#916): the reply it reads is Claude's reply to the owner's OWN message; a block shown in a turn a background notice started is skipped.
 const NO_BLOCK_GO_REASON = `${NO_BLOCK_REASON}: only a block in Claude's reply to the owner's own message is read, and a block shown in a turn started by a background notice, a task notification or a subagent hand-back does not count, so present it again at the end of this reply (the reply to the owner's go)`;
 
-// Reads the block at the END of a reply and rebuilds it. { ok:true, fields } | { ok:false, reason }. `fields`: op, ref, label, name, sqlSha256, head, file, repo, dir, summary, sql.
-// `home` is where the registry lives. `io.git` is a test seam.
-export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
-  const fail = (reason) => ({ ok: false, reason });
-  const lines = String(replyText ?? '').replace(/\r\n/g, '\n').split('\n');
-  while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
-  // two layouts: the full one (the SQL in a fence, at least 9 lines) and the summary one (a migration over MIGRATION_MAX_LINES lines or with a character a model cannot re-type: one "SQL not shown" line instead of the fence, 7 lines)
-  const summaryLayout = lines.length >= 7 && lines[lines.length - 4].startsWith(SQL_NOT_SHOWN);
-  if (lines.length < (summaryLayout ? 7 : 9)) return fail(NO_BLOCK_REASON);
-  const n = lines.length;
-  const bind = BINDING.exec(right(lines[n - 2]));
-  if (!bind) return fail('the line before the closing line is not a Live-DB binding line');
-  const sm = SUMMARY_LINE.exec(right(lines[n - 3]));
-  if (!sm) return fail('the line before the binding line is not "Claude\'s summary: …"');
-  const summary = sm[1];
-  if (summaryProblem(summary)) return fail(summaryProblem(summary));
-  let open = -1;
-  let shown = [];
-  if (!summaryLayout) {
-    if (right(lines[n - 4]) !== '```') return fail('the SQL fence is not closed right above the summary');
-    for (let i = n - 5; i >= 0; i--) if (lines[i].startsWith('```')) { open = i; break; }
-    if (open < 3 || right(lines[open]) !== '```sql') return fail('no ```sql fence opens the SQL');
-    shown = lines.slice(open + 1, n - 4);
-  }
+// The checks a block and its short form share. `saidBy` reads the two lines above the closing line: { bind, summary } | { reason }.
+function saidBy(lines) {
+  const bind = BINDING.exec(right(lines[lines.length - 2]));
+  if (!bind) return { reason: 'the line before the closing line is not a Live-DB binding line' };
+  const sm = SUMMARY_LINE.exec(right(lines[lines.length - 3]));
+  if (!sm) return { reason: 'the line before the binding line is not "Claude\'s summary: …"' };
+  return summaryProblem(sm[1]) ? { reason: summaryProblem(sm[1]) } : { bind, summary: sm[1] };
+}
+
+// What the binding line names, checked against the registry, the checkout and (a migration) git at the bound commit: -> { reason } | { op, ref, label, sqlSha256, head, file, repo, dir, name, sql }.
+// `name` and `sql` are a migration's (null for a data fix, whose SQL is only in a full block); `head` and `file` of a data fix are what the line says (`-`).
+function boundFacts(bind, { home, io }) {
+  const fail = (reason) => ({ reason });
   const [, op, ref, sha, headRaw, fileRaw, repoRaw, dirRaw] = bind;
 
   const state = readDbRefs(home);
@@ -364,10 +381,6 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   const label = liveLabel(ref, state);
   if (label === null) return fail(`project ${ref} is declared dev: no go is needed or recorded for it`);
 
-  let sql;
-  let name = null;
-  let head = null;
-  let file = null;
   let repo = null;
   let dir = null;
   if (dirRaw !== '-') {
@@ -376,26 +389,52 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
     repo = repoOf(dir, io);
   }
   if ((repoRaw === '-' ? null : repoRaw) !== repo) return fail('the repo in the binding line is not the checkout\'s origin');
-  if (op === 'migration') {
-    if (dir === null || headRaw === '-' || !MIGRATION_FILE.test(fileRaw)) return fail('a migration block needs a dir, a full head commit and a supabase/migrations/*.sql file');
-    if (migrationVersionOf(path.posix.basename(fileRaw)).kind === 'numbered') return fail(numberedMigrationReason(fileRaw));
-    head = headRaw;
-    file = fileRaw;
-    name = path.posix.basename(file, '.sql');
-    sql = blobAt(dir, head, file, io);
-    if (sql === null) return fail(`${file} does not exist at commit ${head.slice(0, 12)} in ${dir}`);
-    const problem = migrationSqlProblem(sql);
-    if (problem) return fail(problem);
-    if (sha256Of(sql) !== sha) return fail('the bound hash is not the hash of the file at that commit');
-    if (migrationLayout(sql) === 'summary' && repo === null) return fail('the file is over the display limit or holds characters that cannot be re-typed, and the checkout has no origin remote, so the owner could not open it from a link');
-  } else {
+  const facts = { op, ref, label, sqlSha256: sha, repo, dir, name: null, head: null, file: null, sql: null };
+  if (op !== 'migration') return headRaw !== '-' || fileRaw !== '-' ? fail('a data block names no head and no file') : facts;
+  if (dir === null || headRaw === '-' || !MIGRATION_FILE.test(fileRaw)) return fail('a migration block needs a dir, a full head commit and a supabase/migrations/*.sql file');
+  if (migrationVersionOf(path.posix.basename(fileRaw)).kind === 'numbered') return fail(numberedMigrationReason(fileRaw));
+  const sql = blobAt(dir, headRaw, fileRaw, io);
+  if (sql === null) return fail(`${fileRaw} does not exist at commit ${headRaw.slice(0, 12)} in ${dir}`);
+  const problem = migrationSqlProblem(sql);
+  if (problem) return fail(problem);
+  if (sha256Of(sql) !== sha) return fail('the bound hash is not the hash of the file at that commit');
+  if (migrationLayout(sql) === 'summary' && repo === null) return fail('the file is over the display limit or holds characters that cannot be re-typed, and the checkout has no origin remote, so the owner could not open it from a link');
+  return { ...facts, head: headRaw, file: fileRaw, name: path.posix.basename(fileRaw, '.sql'), sql };
+}
+
+// Reads the block at the END of a reply and rebuilds it. { ok:true, fields } | { ok:false, reason }. `fields`: op, ref, label, name, sqlSha256, head, file, repo, dir, summary, sql.
+// `home` is where the registry lives. `io.git` is a test seam.
+// `inexactSql` (on ok): the compare ignores spaces at a line's end and CRLF, so this says which fenced SQL line of the reply as written differs in them (null: none). Only a short question's click refuses it (#1942 R1-B1, R2-B1).
+export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
+  const fail = (reason) => ({ ok: false, reason });
+  const lines = String(replyText ?? '').replace(/\r\n/g, '\n').split('\n');
+  while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
+  // two layouts: the full one (the SQL in a fence, at least 9 lines) and the summary one (a migration over MIGRATION_MAX_LINES lines or with a character a model cannot re-type: one "SQL not shown" line instead of the fence, 7 lines)
+  const summaryLayout = lines.length >= 7 && lines[lines.length - 4].startsWith(SQL_NOT_SHOWN);
+  if (lines.length < (summaryLayout ? 7 : 9)) return fail(NO_BLOCK_REASON);
+  const n = lines.length;
+  const said = saidBy(lines);
+  if (said.reason) return fail(said.reason);
+  const { summary } = said;
+  let open = -1;
+  let shown = [];
+  if (!summaryLayout) {
+    if (right(lines[n - 4]) !== '```') return fail('the SQL fence is not closed right above the summary');
+    for (let i = n - 5; i >= 0; i--) if (lines[i].startsWith('```')) { open = i; break; }
+    if (open < 3 || right(lines[open]) !== '```sql') return fail('no ```sql fence opens the SQL');
+    shown = lines.slice(open + 1, n - 4);
+  }
+  const facts = boundFacts(said.bind, { home, io });
+  if (facts.reason) return fail(facts.reason);
+  const { op, ref, label, name, sqlSha256, head, file, repo, dir } = facts;
+  let { sql } = facts;
+  if (op !== 'migration') {
     if (summaryLayout) return fail('a data block shows its SQL in full');
-    if (headRaw !== '-' || fileRaw !== '-') return fail('a data block names no head and no file');
     sql = shown.join('\n');
     const canon = canonicalDataSql(sql);
     if (canon.problem) return fail(canon.problem);
     if (canon.sql !== sql) return fail('the fenced SQL is not in canonical form');
-    if (sha256Of(sql) !== sha) return fail('the fenced SQL does not hash to the bound sha');
+    if (sha256Of(sql) !== sqlSha256) return fail('the fenced SQL does not hash to the bound sha');
   }
 
   const built = buildBlock({ op, ref, label, name, file, head, repo, dir, sql, summary });
@@ -405,8 +444,34 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   for (let i = 0; i < built.length; i++) {
     if (right(got[i]) !== right(built[i])) return fail(`block line ${i + 1} is not what the pipeline builds ("${right(got[i]).slice(0, 80)}")`);
   }
+  const raw = String(replyText ?? '').split('\n'); // the same line indexes as `lines`, with each carriage return kept
+  const off = summaryLayout ? -1 : displayLines(sql).findIndex((l, i) => l !== raw[open + 1 + i]);
+  const inexactSql = off < 0 ? null : `line ${off + 1} of the SQL in the reply differs from the ${op === 'migration' ? 'file' : 'SQL to be applied'} in spaces or a line ending; paste the block again exactly as printed`;
   // `leading`: the lines before the block (a reply may open with prose); `blockLines`: the block's own line count. A caller that needs the text to BE the block (a dialog's question body) requires leading 0.
-  return { ok: true, leading: start, blockLines: got.length, fields: { op, ref, label, name, sqlSha256: sha, head, file, repo, dir, summary, sql } };
+  return { ok: true, inexactSql, leading: start, blockLines: got.length, fields: { op, ref, label, name, sqlSha256, head, file, repo, dir, summary, sql } };
+}
+
+// Reads a dialog QUESTION's body, which must BE the block or its short form, nothing before or after. -> { ok:true, fields } | { ok:false, reason }.
+// The short form of a migration is rebuilt whole from git at the bound commit. A data fix's SQL is not in it, so its statements and line-count lines and `fields.sql` (null) stay unproven here: a click on it also needs
+// the full block in the reply (shortFormMatches).
+export function verifyQuestionBlock(body, { home = accountHome(), io = {} } = {}) {
+  const fail = (reason) => ({ ok: false, reason });
+  if (!isShortBlock(body)) {
+    const v = verifyBlock(body, { home, io });
+    return v.ok && v.leading !== 0 ? fail('there is text before the block') : v;
+  }
+  const lines = body.split('\n');
+  if (lines.length !== 7) return fail('the short form of a block is exactly seven lines');
+  const said = saidBy(lines);
+  if (said.reason) return fail(said.reason);
+  const facts = boundFacts(said.bind, { home, io });
+  if (facts.reason) return fail(facts.reason);
+  const { sqlSha256, ...rest } = facts;
+  const fields = { ...rest, sqlSha256, summary: said.summary };
+  const built = facts.op === 'migration'
+    ? shortFormMatches(body, fields)
+    : lines[2].startsWith('Statements: ') && SQL_IN_REPLY_LINE.test(lines[3]) && framed({ ...fields, sha: sqlSha256 }, lines[2], [lines[3]]).join('\n') === body;
+  return built ? { ok: true, fields } : fail('the short form is not the one the pipeline builds');
 }
 
 // ---- the recorder -------------------------------------------------------------------------------------------------------------------
