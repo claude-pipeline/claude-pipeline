@@ -1908,6 +1908,8 @@ function makeMatchers(ctx) {
     let work = 0;
     let deepWork = 0; // what the `**` descents of one reading of this word have looked at
     let inDeep = 0; // > 0 while inside one
+    let capped = false; // (#1785: this word was given up on an ENTRY cap, MAX_LINK_GLOB)
+    const giveUp = () => (capped = true);
     // one more entry to look at. -> true: the allowance is spent (inside a descent: stop there; elsewhere: fail closed)
     const spent = () => (inDeep ? ++deepWork > MAX_DEEP_GLOB : ++work > MAX_LINK_GLOB);
     const listed = (p) => { checkDeadline(ctx.budget); if (!listings.has(p)) listings.set(p, ctx.linkReadDir(p)); return listings.get(p); };
@@ -1974,18 +1976,19 @@ function makeMatchers(ctx) {
         const after = segs.slice(i + 1);
         const deep = isDeepSeg(s);
         if (deep) {
-          if (spent()) return !inDeep;
+          if (spent()) return !inDeep && giveUp();
           if (walk(at, lex, after, depth + 1, dotted)) return true;
         }
         const re = globToRe(deep ? '*' : s, ctx.ci);
         if (re.unreadable) return true;
         const names = listed(real);
         if (names === null) return false;
-        if (!Array.isArray(names) || (!inDeep && names.length > MAX_LINK_GLOB)) return true;
+        if (!Array.isArray(names)) return true;
+        if (!inDeep && names.length > MAX_LINK_GLOB) return giveUp();
         if (deep) return s.length > 2 || below(real, lex, names, after, depth, dotted); // (zsh `***` follows links: given up on)
         for (const e of s.startsWith('.') ? [...names, '.', '..'] : names) {
           if (e !== s && (!re.test(e) || unexpanded(e, s))) continue; // (a folder may really be named `a[1]`)
-          if (spent()) return !inDeep;
+          if (spent()) return !inDeep && giveUp();
           const dot = e === '.' || e === '..';
           const onTheWay = dot && ((into && e === '..') || after.some((x) => x !== '' && x !== '.')); // (a last name `..` is no file to remove or copy FROM, but a destination written `into` is that parent folder)
           if (inDeep && !dot && at === real) { const hit = P.join(at, e); if (!isLink(hit)) realMemoPath.set(hit, hit); } // (no lookup per matched file of a big tree)
@@ -2000,7 +2003,8 @@ function makeMatchers(ctx) {
     const root = ((drivePaths && /^\/\/[^/*?[]+\/[^/*?[]+\//.exec(raw)) || /^(?:[A-Za-z]:)?\//.exec(raw))?.[0]; // (Windows: a `//server/share/` root is one piece, as drivePosix reads it)
     // (R3-F1: each reading has the descent allowance to itself: the literal `*.sh(N)` must not use up what `*.sh` needs)
     const over = root !== undefined && withoutQualifier(raw).some((q) => { deepWork = 0; return walk(root, root, q.slice(root.length).split('/'), 0); });
-    const got = over ? null : [...readings];
+    if (capped && ctx.budget) ctx.budget.globCapped = true;
+    const got = over && !(capped && ctx.budget?.capsOpen) ? null : [...readings]; // (capsOpen: see sizeCapReason)
     linkGlobMemo.set(memoKey, got);
     return got;
   };
@@ -7118,9 +7122,18 @@ export const evaluateBashForFiles = (command, opts = {}) => {
   const nested = evalNesting > 0;
   evalNesting++;
   let verdict;
-  try { verdict = evaluateBashForFilesChecked(command, nested ? { ...opts, shell: 'bash', typedLine: false } : opts); } finally { evalNesting--; }
-  return nested ? verdict : withCwdHint(verdict, opts);
+  const budget = nested ? null : opts._budget ?? newEvalBudget(opts.now, opts.cpu, opts.wall0);
+  try { verdict = evaluateBashForFilesChecked(command, nested ? { ...opts, shell: 'bash', typedLine: false } : { ...opts, _budget: budget }); } finally { evalNesting--; }
+  return nested ? verdict : withCwdHint(sizeCapReason(verdict, command, opts, budget), opts);
 };
+const SIZE_CAP_MSG = 'a wildcard on this line is refused for a size limit, not because it names a protected file: a folder it reads holds more than 4000 entries, or the wildcards of one word match more than 4000 entries in total, so it is too complex to check them all for a link to a protected file; name the files or a narrower folder, or run it from a smaller folder';
+// #1785: wording only, the decision stays deny. A refusal after a wildcard ran into an entry cap is judged once more with that cap not counting as a hit (the same clock, fresh allowances): only if the line then passes was
+// the size the one thing against it. A real protected hit anywhere on the line, or a second pass that fails for any reason, keeps the first reason.
+function sizeCapReason(verdict, command, opts, budget) {
+  if (verdict.decision !== 'deny' || budget.globCapped !== true) return verdict;
+  const open = { ...newEvalBudget(budget.now, budget.cpu, budget.wall0), evalStart: budget.evalStart, cpu0: budget.cpu0, capsOpen: true };
+  return evaluateSameText(command, { ...opts, _budget: open }).decision === 'allow' ? deny(SIZE_CAP_MSG) : verdict;
+}
 // #874 / #943: wording only. When the session's own working folder (the hook's cwd, not a `cd` target) is inside a protected pipeline folder, or in / directly above one (the config folder,
 // its skills folder, the codex folder, a repo's review folder, a project's transcript folder: the cwd cases insideRoot refuses, ctx.hitAncestor / hitTranscriptBelow), a refusal of a line may be caused by that (a relative or bare command resolves under it), and the reason alone ("<name> refers to a protected pipeline file ...")
 // does not say so. The one place that sees every verdict of the outermost call adds the possible cause and the fix; the decision and the original reason are untouched. The hint
