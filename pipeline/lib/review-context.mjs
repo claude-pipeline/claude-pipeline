@@ -26,6 +26,17 @@ export const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 // git.mjs#reviewBaseRef for the fallback.
 export const reviewBaseRef = (root, config, branch = hashBranch(root, config)) => gitReviewBaseRef(branch, { cwd: root });
 
+// Fetch origin/<branch> now. -> null, or the first line of why git could not (offline, no remote, a slow one: GitError, timeouts included). Anything but a GitError is a bug and throws.
+export function fetchOriginBranch(root, branch) {
+  try {
+    git(['fetch', '--no-tags', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { cwd: root, timeoutMs: NETWORK_TIMEOUT_MS });
+    return null;
+  } catch (err) {
+    if (!(err instanceof GitError)) throw err;
+    return String(err.message).split('\n')[0].slice(0, 200);
+  }
+}
+
 // Best-effort refresh of origin/<trusted default branch> (GitHub's default), for the commands that hash the content WITHOUT having fetched (review-complete,
 // state outcome, state mark-implemented; codex-review fetches on its own). The hash is the PR's diff against merge-base(origin/<branch>,
 // HEAD): after `update-branch` + `git pull --ff-only` (which fetches the PR branch only) the local origin/<branch> is older than the
@@ -35,17 +46,9 @@ export const reviewBaseRef = (root, config, branch = hashBranch(root, config)) =
 // that must not trust a stale ref (mark-implemented) refuses when usesRemoteRef && !refreshed. Anything but a GitError is a bug and throws.
 export function refreshBaseRef(root, config) {
   const branch = hashBranch(root, config); // the trusted default branch (risk.mjs#trustedDefaultBranch), the one the hash is measured from; `refreshed` says THAT fetch worked
-  let refreshed = false;
-  let reason;
-  try {
-    git(['fetch', '--no-tags', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { cwd: root, timeoutMs: NETWORK_TIMEOUT_MS });
-    refreshed = true;
-  } catch (err) {
-    if (!(err instanceof GitError)) throw err;
-    reason = String(err.message).split('\n')[0].slice(0, 200);
-  }
+  const reason = fetchOriginBranch(root, branch);
   const usesRemoteRef = reviewBaseRef(root, config, branch) === `refs/remotes/origin/${branch}`;
-  return { refreshed, ...(reason === undefined ? {} : { reason }), usesRemoteRef };
+  return { refreshed: reason === null, ...(reason === null ? {} : { reason }), usesRemoteRef };
 }
 
 // Best-effort refresh of origin/<TRUSTED default branch> (risk.mjs#trustedDefaultBranch: what the remote calls its default, never the working-tree config's value), for the readers of the
@@ -55,13 +58,7 @@ export function refreshBaseRef(root, config) {
 export function refreshTrustedDefault(root, config, { except } = {}) {
   const { branch, anchor, untrusted } = trustedDefaultBranch(root, config);
   if (anchor === 'config' || untrusted !== null || branch === except) return false;
-  try {
-    git(['fetch', '--no-tags', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { cwd: root, timeoutMs: NETWORK_TIMEOUT_MS });
-    return true;
-  } catch (err) {
-    if (!(err instanceof GitError)) throw err;
-    return false;
-  }
+  return fetchOriginBranch(root, branch) === null;
 }
 
 // What the branch changes relative to where it forked, minus the agent log. One definition, in git.mjs, shared with the
