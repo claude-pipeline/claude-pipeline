@@ -743,3 +743,4 @@ full record.
 - 2026-12-29 · #1982 · Set-aside findings on the guard files are filed and closed at once in this repo · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 588 runs (227 high)
 - 2026-12-29 · #1963 · Approving an extra round no longer pushes aside another copy's unpublished review work (#1459) · risk high · rounds 7 · arbiter 7 (fix-verify 1, opus 2) · merged · Codex 7d: 599 runs (232 high)
 - 2026-12-29 · #1986 · Guard: a quoted file name with a space, and the value of a harmless text-tool option, are no longer refused under an unknown folder (#1954 #1955) · risk high · rounds 1 · arbiter 0 · blocked · Codex 7d: 604 runs (236 high)
+- 2026-12-30 · #1986 · Guard: a quoted file name with a space is no longer refused under an unknown folder (#1954 #1955) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 625 runs (245 high)
