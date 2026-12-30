@@ -107,6 +107,22 @@ test('logDeny: only a listed program name is stored as cmd; a secret first word 
   logDeny({ hook: 'git', reason: 'x', command: "MSG='please git it' node x.mjs", session: SESSION, home });
   logDeny({ hook: 'git', reason: 'x', command: 'A=x\'y z\'w B="a \\" git b" npm test', session: SESSION, home });
   assert.deepEqual(lines(home).map((l) => l.cmd), ['other', 'git', 'git', 'node', 'npm']);
+  // so are the blanks inside a substitution or a list, however nested; `;` and `&&` also end a value
+  const CASES = [
+    ['GIT_DIR=$(git rev-parse --git-dir) git push --mirror', 'git'],
+    ['A="$(echo "x y" $(pwd))" node x.mjs', 'node'],
+    ['A=`date -u` npm test', 'npm'],
+    ['A=(a b) npm test', 'npm'],
+    ['A=${B:-x y} git status', 'git'],
+    ["A=$'it\\'s here' git status", 'git'],
+    ['A=1 && git push', 'git'],
+    ['X=$(date); git push', 'git'],
+    ['A=$(echo git', 'other'], // never closed: the value is the rest of the text
+    ['A=x\\', 'other'], // a backslash as the last character
+  ];
+  const more = freshHome();
+  for (const [command] of CASES) logDeny({ hook: 'git', reason: 'x', command, session: SESSION, home: more });
+  assert.deepEqual(lines(more).map((l, i) => [CASES[i][0], l.cmd]), CASES);
   assert.doesNotMatch(readFileSync(guardLogFile(home), 'utf8'), /SECRET|TOKEN/);
 });
 
