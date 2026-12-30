@@ -4,6 +4,7 @@
 // Home is /home/u and the filesystem is faked. Protected paths are built from parts so this file does not spell them either.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
 import { evaluateGitCommand } from '../pipeline/hooks/lib/git-policy.mjs';
 import { ADVICE, reasonCode, withAdvice } from '../pipeline/hooks/lib/deny-log.mjs';
@@ -93,7 +94,9 @@ test('#874: a call that is only a cd to the worktree stays allowed from the prot
 });
 
 // Failure caught: a refusal that ends with no next step (each retry re-reads the session), or with advice the guard itself refuses, or a second piece of advice under a text that already gives one.
-const gitRun = (command, o = {}) => evaluateGitCommand(command, { cwd: '/home/u/proj', home: '/home/u', env: {}, currentBranch: () => 'agent/x', pushDestination: () => null, issueLabels: () => [], readText: BASE.readText, readHead: () => null, pathExists: BASE.existsSync, readDir: () => null, ...o });
+// The git guard asks for a script by its natively resolved path (drive letter and backslashes on Windows), not by the key in `files`.
+const gitFile = (p) => Object.keys(files).find((k) => resolve(k) === p);
+const gitRun = (command, o = {}) => evaluateGitCommand(command, { cwd: '/home/u/proj', home: '/home/u', env: {}, currentBranch: () => 'agent/x', pushDestination: () => null, issueLabels: () => [], readText: (p) => files[gitFile(p)] ?? null, readHead: () => null, pathExists: (p) => gitFile(p) !== undefined, readDir: () => null, ...o });
 const boom = () => { throw new Error('boom'); };
 test('every reason code with an added line: a sample refusal ends with it, and both guards allow the command the line shows', () => {
   files['/home/u/proj/mirror.sh'] = 'git push --mirror';
