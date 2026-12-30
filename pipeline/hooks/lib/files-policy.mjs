@@ -9311,25 +9311,26 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1878: the options of these writers that take a value, as the next word (first) or attached (second): a run-time word there is no option
   const SED_VALUES = [/^(?:-[Enarsuz]*[ef]|--(?:expression|file))$/, /^(?:-[Enarsuz]*[ef]|--(?:expression|file)=)/];
   const PERL_VALUES = [/^-[acnpsSwW]*[eEIMmr]$/, /^-[acnpsSwW]*[eEIMmr]/];
-  // #1955: GNU sed's -l takes a value and ruby's -F the rest of its word; trusted only for a word that surely stays one (`-l$W` can split into `-l5 -i`). Left out: macOS sed's -l takes none (`-li.bak` edits in place), and perl reads a switch inside its -F word (`-F, -i`)
-  const GNU_SED_ONE = [/^(?:-[Enarsuz]*l|--line-length)$/, /^(?:-[Enarsuz]*l|--line-length=)/];
-  const RUBY_ONE = [null, /^-[acnpsSwW]*F/];
-  const oneWordOf = (c, w) => envFolderRun(c, ctx) && c.quotedWords?.has(w) === true && !ctx.envPartQuoted.has(w) && !RSYNC_LIST_WORD.test(w);
+  // (#1955: left out on purpose. sed -l: macOS sed takes no value (`-li.bak` edits in place), and GNU sed takes the next word when the text after it is empty, so another word becomes the option. perl -F: perl reads a switch inside that word, `-F, -i`.)
+  // #1954: a word of a command typed right behind `env` that surely arrives as ONE argument: wholly quoted, and every name in it is set once on the line, alone, to plain text (a list's `"$V"` is its first item; `V=$1` and any other computed value may be one piece of what the guard reads)
+  const plainlySet = (n) => {
+    const sets = cmds.filter((x) => Object.hasOwn(x.env ?? {}, n));
+    return sets.length === 1 && !sets[0].argv.length && !/[$`(]/.test(sets[0].env[n]) && !ctx.assigned?.has(n);
+  };
+  const oneWordOf = (c, w) => envFolderRun(c, ctx) && c.quotedWords?.has(w) === true && !ctx.envPartQuoted.has(w) && !w.includes('`')
+    && !/\$/.test(w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*)(?!\[))/g, (ref, a, b) => (plainlySet(a ?? b) ? '' : ref)));
   const CH_VALUES = [/^--(?:reference|from)$/, /^--(?:reference|from)=/];
   const FIND_VALUES = [/^-(?:i?(?:name|path|wholename|regex|lname)|[ac]?newer(?:[aBcm][aBcmt])?|[acmB](?:min|time)|size|user|group|uid|gid|perm|x?type|(?:max|min)depth|inum|links|samefile|used|fstype|context|regextype|printf|fprint0?|fprintf|fls|D)$/];
   const EDIT_VALUES = { sed: SED_VALUES, gsed: SED_VALUES, perl: PERL_VALUES, ruby: PERL_VALUES, chmod: CH_VALUES, chown: CH_VALUES, chgrp: CH_VALUES, chflags: CH_VALUES, find: FIND_VALUES };
   // #1878: where a word only known at run time may be an option (`$F`, `-$F`). A literal `$p`, the value of a known option and a word after `--` (find reads on) are none
   const openOptions = (c, name, args) => {
-    const gnuSed = name === 'gsed' || (name === 'sed' && (ctx.platform === 'linux' || ctx.platform === 'win32'));
     const [value, attached] = Object.hasOwn(EDIT_VALUES, name) ? EDIT_VALUES[name] : [];
-    const [oneValue, oneAttached] = gnuSed ? GNU_SED_ONE : name === 'ruby' ? RUBY_ONE : [];
     const at = new Set();
     for (let k = 0; value && k < args.length; k++) {
       const a = args[k];
       if (a === '--' && name !== 'find') break;
       if (value.test(a)) k += a === '-fprintf' ? 2 : 1;
-      else if (oneValue?.test(a) && oneWordOf(c, args[k + 1])) k++;
-      else if (/^[-$`]/.test(a) && RUN_TIME.test(a) && !c.litWords?.has(a) && !attached?.test(a) && !(oneAttached?.test(a) && oneWordOf(c, a))) at.add(k);
+      else if (/^[-$`]/.test(a) && RUN_TIME.test(a) && !c.litWords?.has(a) && !attached?.test(a)) at.add(k);
     }
     return at;
   };

@@ -4518,8 +4518,8 @@ test('#1840 under an unknown command folder the other writers are read from the 
   ]), []);
 });
 
-// #1954 #1955: failure caught = under an unknown folder `touch "$OUT"` (one file name with a blank in it) or `gsed -l"$W"` (a line length) is refused
-test('#1954 #1955 under an unknown command folder a quoted name is one word and an attached option value is no option', () => {
+// #1954: failure caught = under an unknown folder `touch "$OUT"` (one file name with a blank in it) is refused
+test('#1954 #1955 under an unknown command folder a quoted name is one word, and an option value that may hide a switch stays refused', () => {
   const OUT = 'OUT=\'old pipeline notes.txt\'; ';
   const F = 'F=\'my pipeline\'; ';
   // failure caught = a wholly quoted name with a blank is cut into words, and one of them is a protected name
@@ -4534,20 +4534,15 @@ test('#1954 #1955 under an unknown command folder a quoted name is one word and 
     'OUT=(old pipeline notes.txt); env -C "$X" touch "${OUT[@]}"', 'set -- old pipeline notes.txt; env -C "$X" touch "$@"',
     ...['parallel touch "$OUT" ::: 1', 'watch touch "$OUT"', 'sh -c "touch $OUT"'].map((cmd) => `${OUT}env -C "$X" ${cmd}`),
     `${OUT}eval env -C "$X" touch "$OUT"`, `${OUT}echo 1 | env -C "$X" xargs touch "$OUT"`, 'OUT=settings.json; env -C "$X" touch "$OUT"',
+    // (`"$V"` of a list is its first item, and a computed value may be one piece of what the guard reads)
+    'V=( settings.json x ); env -C "$X" touch "$V"', 'F=( -i x ); env -C "$X" sed "$F" s/a/b/ settings.json', 'D=( -delete ); env -C "$X" find pipeline "$D"',
+    'U=\'settings.json x\'; set -- $U; V=$1; env -C "$X" touch "$V"', 'V=\'settings.json x\'; V=settings.json; env -C "$X" touch "$V"',
     // (perl reads a switch inside one argument: `-F, -i` and `-p -i` edit in place)
     'D=\', -i\'; env -C "$X" perl -F"$D" -pe s/a/b/ settings.json', 'O=\'-p -i\'; env -C "$X" perl "$O" -e s/a/b/ settings.json',
   ], []), []);
-  // failure caught = the value of GNU sed's -l / --line-length or ruby's -F is taken for a possible in-place flag
-  // (the `w` command keeps a long form from passing as read-only anyway; a separate value that is all run-time, `-l "$W"`, stays refused by the home-folder check)
-  assert.deepEqual(wrongRows(protectedFake(), [], inUnknownDir([
-    'gsed -n -l"$W" l settings.json', 'gsed -n -l "-$W" l settings.json', 'sed -n -l"$W" l settings.json', 'ruby -F"$D" -ane p settings.json',
-    'gsed -n --line-length "-$W" -e \'w /tmp/o\' settings.json', 'gsed -n --line-length="-$W" -e \'w /tmp/o\' settings.json',
-  ])), []);
-  // failure caught = the same allowance for perl (`-F, -i` edits), macOS sed (-l takes no value: `-li.bak` edits) or an option nobody can tell lets an in-place edit through
+  // #1955: failure caught = taking these values for harmless lets an in-place edit through: perl `-F, -i`, macOS sed `-li.bak`, and a GNU sed -l with nothing after it takes the next word
   assert.deepEqual(wrongRows(protectedFake(), inUnknownDir([
-    'perl -F"$D" -ane \'print @F\' settings.json', 'gsed -$F s/a/b/ settings.json', 'ruby -$F -pe x settings.json',
-    // (unquoted, the value may split: `-l5 -i`)
-    'gsed -l$W s/a/b/ settings.json', 'gsed -l -$W s/a/b/ settings.json', 'sed -l$W s/a/b/ settings.json', 'ruby -F$D -pe x settings.json', 'gsed -l"$W" -$W s/a/b/ settings.json',
+    'perl -F"$D" -ane \'print @F\' settings.json', 'sed -n -l"$W" l settings.json', 'gsed -l"$W" -e "-$F" s/a/b/ settings.json', 'gsed -l -l "-$F" p settings.json', 'gsed -l"$W" p \'w settings.json\' settings.json',
   ]), []), []);
   assert.deepEqual(wrongRows({ ...protectedFake(), platform: 'darwin' }, inUnknownDir(['sed -n -l"$W" l settings.json']), []), []);
 });
