@@ -29,6 +29,9 @@ const LINES = [
   `node ${BIN} round codex --pr 12 --round 3 --base abc1234 --head def5678 --max-minutes 90`,
   `node ${BIN} round codex --pr 12 --round 2 --head $(git rev-parse HEAD)`,
   `node ${BIN} round publish --pr 12 --round 2`,
+  `node ${BIN} round apply --pr 12 --round 2 --agent-id a1b2c3d4e5f60718`,
+  `node ${BIN} round fixed --pr 12 --round 2 --ids R2-B1,R2-S1 --agent-id a1b2c3d4e5f60718 --retry`,
+  `node ${BIN} finish --pr 12`,
   `node ${BIN} job wait codex-r2 --run-id 5b0f2c1e --until-done --max-minutes 90`,
   `node ${BIN} job read codex-r2 --full`,
 ];
