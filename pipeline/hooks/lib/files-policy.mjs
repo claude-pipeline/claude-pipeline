@@ -6300,6 +6300,13 @@ const foregroundWrapped = (c) => {
   }
   return stripped > 0 && w.length === c.argv.length && w.every((x, i) => x === c.argv[i]);
 };
+// #1954: the command was typed right behind `env` and one folder option, nothing else between, and no text is read a second time: its wholly quoted words each arrive as ONE argument
+const envFolderRun = (c, ctx) => {
+  const t = c.typed;
+  if (!Array.isArray(t) || baseOf(t[0] ?? '') !== 'env' || c.fanWords || ctx.shadowed?.has(c) || (c.up ?? []).some((u) => u.kind === 'text')) return false;
+  const at = t[1] === '-C' || t[1] === '--chdir' ? 3 : /^(?:-C.|--chdir=)/.test(t[1] ?? '') ? 2 : 0;
+  return at > 0 && t.length === at + c.argv.length && c.argv.every((w, i) => w === t[at + i]);
+};
 // #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`, and #1366 the last stage after a group or subshell stage the record cannot place carries `pipeLast`: no `|` came after it)
 const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || (c.pipeRec === undefined && c.pipeLast !== true));
 // #1345: every stage after `c` in its pipeline is a consumer that cannot run its input as a program or write it to a file, so what `c` prints ends on the terminal. A small exact list: wc, head, tail (they only read their operands), uniq with letter flags only (its
@@ -8012,13 +8019,15 @@ function evaluateBashForFilesFrame(command, opts) {
     const set = envSetting(c, 'SIMPLE_BACKUP_SUFFIX', (lineEnv ??= lineEnvOf(cmds)));
     return set === undefined ? ctx.env.SIMPLE_BACKUP_SUFFIX : set;
   };
-  // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands), nor cp's (cpRecurses, #1777). Two sets: they are keyed by word text, so a cp's mark must never change how an rsync is read
+  // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands), nor cp's (cpRecurses, #1777). Separate sets: they are keyed by word text, so a cp's mark must never change how an rsync is read (#1954: the third is editsFromAbove's)
   ctx.partQuoted = new Set();
   ctx.cpPartQuoted = new Set();
+  ctx.envPartQuoted = new Set();
   for (const c of cmds) {
-    const held = ['rsync', 'cp'].includes(baseOf(c.argv[0] ?? '')) ? c.argv.filter((w) => RUNTIME_PART.test(w) && c.quotedWords?.has(w)) : [];
+    const name = baseOf(c.argv[0] ?? '');
+    const marks = name === 'rsync' ? ctx.partQuoted : name === 'cp' ? ctx.cpPartQuoted : envFolderRun(c, ctx) ? ctx.envPartQuoted : null;
+    const held = marks ? c.argv.filter((w) => RUNTIME_PART.test(w) && c.quotedWords?.has(w)) : [];
     if (!held.length) continue;
-    const marks = baseOf(c.argv[0]) === 'cp' ? ctx.cpPartQuoted : ctx.partQuoted;
     // (the space after a plain name keeps a quoted span that is cut out from joining the name to what follows, and reads `"${X}"` as `"$X"`; \x01 marks a name written against a quote or a backslash
     // (`$X"ude"`), which the word's own text does join to what follows: there the name is matched by its start)
     const t = withoutQuotes((c.raw === undefined ? undefined : dropTrailingComment(c.raw))?.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g, (_, a, b, q) => `$${a ?? b}${q ? '\x01' : ''} `))?.replace(/\\[\s\S]/g, '');
@@ -9466,6 +9475,14 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1878: the options of these writers that take a value, as the next word (first) or attached (second): a run-time word there is no option
   const SED_VALUES = [/^(?:-[Enarsuz]*[ef]|--(?:expression|file))$/, /^(?:-[Enarsuz]*[ef]|--(?:expression|file)=)/];
   const PERL_VALUES = [/^-[acnpsSwW]*[eEIMmr]$/, /^-[acnpsSwW]*[eEIMmr]/];
+  // (#1955: left out on purpose. sed -l: macOS sed takes no value (`-li.bak` edits in place), and GNU sed takes the next word when the text after it is empty, so another word becomes the option. perl -F: perl reads a switch inside that word, `-F, -i`.)
+  // #1954: a word of a command typed right behind `env` that surely arrives as ONE argument: wholly quoted, and every name in it is set once on the line, alone, to plain text (a list's `"$V"` is its first item; `V=$1` and any other computed value may be one piece of what the guard reads)
+  const plainlySet = (n) => {
+    const sets = cmds.filter((x) => Object.hasOwn(x.env ?? {}, n));
+    return sets.length === 1 && !sets[0].argv.length && !/[$`(]/.test(sets[0].env[n]) && !ctx.assigned?.has(n);
+  };
+  const oneWordOf = (c, w) => envFolderRun(c, ctx) && c.quotedWords?.has(w) === true && !ctx.envPartQuoted.has(w) && !w.includes('`')
+    && !/\$/.test(w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*)(?!\[))/g, (ref, a, b) => (plainlySet(a ?? b) ? '' : ref)));
   const CH_VALUES = [/^--(?:reference|from)$/, /^--(?:reference|from)=/];
   const FIND_VALUES = [/^-(?:i?(?:name|path|wholename|regex|lname)|[ac]?newer(?:[aBcm][aBcmt])?|[acmB](?:min|time)|size|user|group|uid|gid|perm|x?type|(?:max|min)depth|inum|links|samefile|used|fstype|context|regextype|printf|fprint0?|fprintf|fls|D)$/];
   const EDIT_VALUES = { sed: SED_VALUES, gsed: SED_VALUES, perl: PERL_VALUES, ruby: PERL_VALUES, chmod: CH_VALUES, chown: CH_VALUES, chgrp: CH_VALUES, chflags: CH_VALUES, find: FIND_VALUES };
@@ -9488,7 +9505,9 @@ function evaluateBashForFilesFrame(command, opts) {
     // #1878: and with the line's variables filled in, whole and split on blanks as in rsyncOperands: an option a variable holds is one, and one still only known at run time counts as the dangerous one
     const fill = (w) => (RUNTIME_PART.test(w) && !c.litWords?.has(w) ? expandRefs(w, ctx) : w);
     const whole = written.map(fill);
-    const split = written.flatMap((w) => { const e = fill(w); return e === w ? [w] : e.split(/[ \t\n]+/).filter(Boolean); });
+    // #1954: a wholly quoted word stays whole there too. Not for perl / ruby: they read a switch inside one argument (`' -i'`), which only the split words show
+    const kept = !['perl', 'ruby'].includes(name);
+    const split = written.flatMap((w) => { const e = fill(w); return e === w || (kept && oneWordOf(c, w)) ? [e] : e.split(/[ \t\n]+/).filter(Boolean); });
     return [whole, split].some((args) => editsAs(c, name, args, args, openOptions(c, name, args)));
   };
   const editsAs = (c, name, args, operands, open) => {
