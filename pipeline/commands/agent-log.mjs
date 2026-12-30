@@ -86,7 +86,6 @@ async function queue(rest, ctx) {
   return { exitCode: EXIT.OK, output: { ok: true, queued, file: queuePath(root) } };
 }
 
-// Queue + publish under the queue lock. `explicit` (or null) is queued first, so a failed push leaves it queued for the next run.
 async function publish(rest, ctx, { deprecated = false } = {}) {
   const { values } = parseCommandArgs(inlineOptionValues(rest, ['--line']), { line: { type: 'string' }, repo: { type: 'string' }, ...(deprecated ? { pr: { type: 'string' } } : {}) }, { allowPositionals: false });
   // `stage --pr N` is how an older ship skill records a run before merging: its line (--line, or the default one built below) is held
@@ -104,6 +103,12 @@ async function publish(rest, ctx, { deprecated = false } = {}) {
     } catch { /* an unreadable state only costs the risk/rounds columns */ }
     explicit = singleLine(buildAgentLogLine({ state, pr: heldFor, title, outcome: DEFAULT_OUTCOME }));
   }
+  return publishQueued({ root, ctx, config, gh, explicit, heldFor, deprecated });
+}
+
+// Queue + publish under the queue lock. `explicit` (or null) is queued first, so a failed push leaves it queued for the next run.
+// `summary` publishes its own run line through this too, so both paths share the lock, the outbound scan and the dedupe.
+export async function publishQueued({ root, ctx, config, gh, explicit, heldFor = undefined, deprecated = false }) {
   let file;
   let logRel;
   try {
