@@ -4132,7 +4132,14 @@ function globOptionRisky(name, args, raw, orig = args, lit = undefined) {
 // Returns { args, unknown }: the words isReadOnly judges (every word with a same-line name replaced by its value) and whether the call is unknown (no read-only call): a word of one of these tools that
 // still holds a run-time part anywhere (R2-F3), or an expanded word that is not one plain token (above).
 // A sed / awk program keeps its exemption: `$1` and `$NF` of a quoted program are no shell variables, so only a substitution, `${`, `$@`, `$*` or a name the line touches counts.
-function judgedWords(name, args, ctx) {
+// The words of a plain, unwrapped jq call that the shell takes as written (cmd.litWords: a quoted program or value): a `$` there is jq's own variable (`as $g`, `--arg d X 'select(.ts > $d)'`), no shell expansion.
+// jq has no option that writes a file or runs a program (it only loads code and files), so nothing else of its judgement changes: redirects and pipes are judged as for `cat`.
+function plainJqWords(cmd, ctx) {
+  const plain = bareName(cmd.argv[0]) === 'jq' && ctx.shell !== 'powershell' && (cmd.depth ?? 0) === 0 && !cmd.wrapped && !cmd.spawn && !cmd.viaRunner && !cmd.fanWords && !Object.keys(cmd.env ?? {}).length;
+  return plain ? cmd.litWords : undefined;
+}
+// `lit`: words judged as written (plainJqWords)
+function judgedWords(name, args, ctx, lit) {
   if (!args.some((a) => RUNTIME_PART.test(a))) return { args, unknown: false };
   const touched = (n) => Object.hasOwn(ctx.vars ?? {}, n) || ctx.unknownVars?.has(n) || ctx.pickUnknown?.has(n) || ctx.srcChanged?.has(n) || ctx.srcTouched?.has(n) || ctx.unknownAll === true;
   // #298: `python -m json.tool IN [OUT]` writes its second operand, so how many operands the words make is what judges it: it is read like an option tool (no run-time word, the split reading of an expanded word)
@@ -4146,7 +4153,7 @@ function judgedWords(name, args, ctx) {
   const words = [];
   for (const a of args) {
     if (ctx.budget) checkDeadline(ctx.budget); // (a word list of many expansions: the shared deadline is a checkpoint here too)
-    if (!RUNTIME_PART.test(a)) { words.push(a); continue; }
+    if (!RUNTIME_PART.test(a) || lit?.has(a)) { words.push(a); continue; }
     let e = expandRefs(a, ctx);
     // (#359 C) a sed / awk program that expandRefs changed only by reading its backslashes as `/` (`/3\.3/,$p`) is judged as written; not with a zsh expansion flag (`$=p`), whose name the check below does not see
     if (PROGRAM_TOOLS.has(name) && e === a.replace(/\\/g, '/') && !/\$[=~^+]/.test(a)) e = a;
@@ -4414,7 +4421,7 @@ function isReadOnly(cmd, ctx) {
   const name = baseOf(argv[0]);
   const shadow = ctx.shadowed?.get(cmd);
   if (shadow !== undefined && (shadow === 'all' ? !CD_CMDS.has(name) : !PATH_BUILTINS.has(name))) return false; // (#265 e)
-  const judged = judgedWords(name, argv.slice(1), ctx);
+  const judged = judgedWords(name, argv.slice(1), ctx, plainJqWords(cmd, ctx));
   if (judged.unknown) return false;
   if (evaluatesSubscript(name, argv.slice(1), ctx, cmd.raw)) return false;
   if (plantsSubscript(cmd, ctx)) return false;
