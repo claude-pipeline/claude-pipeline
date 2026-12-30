@@ -11,6 +11,16 @@ const MAX_VALUES = 2000;
 // Was the call made by a subagent (the hook input names its agent, or its transcript sits under subagents/)? Both hooks ask.
 export const isSubagentCall = (input) => (typeof input?.agent_id === 'string' && input.agent_id !== '') || /\/subagents\//.test(String(input?.transcript_path ?? '').replaceAll('\\', '/'));
 
+// Which place refused, for the deny log: `<file without .mjs>:<line>` of the first stack frame outside `helper` (a policy's own `deny`, which calls this). Undefined when the stack cannot be read.
+export function ruleAt(helper) {
+  try {
+    const at = {};
+    Error.captureStackTrace(at, helper);
+    const site = /([a-z-]+)\.mjs:(\d+):\d+\)?$/.exec(at.stack.split('\n')[1]);
+    return site ? `${site[1]}:${site[2]}` : undefined;
+  } catch { return undefined; }
+}
+
 // The command lines `tool` would run, as strings (empty when it runs none).
 export function commandTextsOf(tool, input) {
   if (SHELL_TOOLS.has(tool)) return [typeof input?.command === 'string' ? input.command : ''];

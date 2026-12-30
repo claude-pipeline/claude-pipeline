@@ -75,31 +75,45 @@ test('logDeny writes exactly one line with the documented fields and never the c
   const home = freshHome();
   const command = 'echo SECRET-TOKEN-1234 && git push --force origin agent/x';
   const reason = 'force-pushing is blocked. SECRET-REASON-TEXT';
-  assert.equal(logDeny({ hook: 'git', reason, command, session: 'sess-1', home, now: () => Date.parse('2026-10-14T01:02:03.000Z') }), true);
+  assert.equal(logDeny({ hook: 'git', reason, command, session: SESSION, rule: 'git-policy:12', sub: true, cwd: '/x/myrepo/.worktrees/feature', home, now: () => Date.parse('2026-10-14T01:02:03.000Z') }), true);
   const raw = readFileSync(guardLogFile(home), 'utf8');
   assert.ok(raw.endsWith('\n'));
   const [entry, ...rest] = lines(home);
   assert.equal(rest.length, 0);
   assert.deepEqual(entry, {
     ts: '2026-10-14T01:02:03.000Z',
-    session: 'sess-1',
+    session: SESSION,
     hook: 'git',
     reason_code: 'force',
     cmd_hash: createHash('sha256').update(command).digest('hex').slice(0, 16),
+    rule: 'git-policy:12',
+    v: null,
+    cmd: 'echo',
+    repo: 'myrepo',
+    sub: true,
   });
-  assert.deepEqual(Object.keys(entry), ['ts', 'session', 'hook', 'reason_code', 'cmd_hash']);
-  for (const secret of ['SECRET-TOKEN', 'SECRET-REASON', 'git push', 'echo']) assert.ok(!raw.includes(secret), secret);
+  assert.deepEqual(Object.keys(entry), ['ts', 'session', 'hook', 'reason_code', 'cmd_hash', 'rule', 'v', 'cmd', 'repo', 'sub']);
+  for (const secret of ['SECRET-TOKEN', 'SECRET-REASON', 'git push']) assert.ok(!raw.includes(secret), secret);
   assert.ok(guardLogFile(home).endsWith(join('.claude', 'pipeline-state', 'guard-log.jsonl')));
 });
 
-test('logDeny: a missing session is null, an unknown hook name falls back to git, a second call appends', () => {
+// Catches: a token typed as the first word, or given as `TOKEN=…` in front of the command, landing in the log through `cmd`.
+test('logDeny: only a listed program name is stored as cmd; a secret first word is "other" and a NAME=value prefix is skipped', () => {
   const home = freshHome();
-  logDeny({ hook: 'files', reason: 'x', command: 'a', home });
-  logDeny({ hook: 'nope', reason: 'x', command: 'b', session: 42, home });
+  logDeny({ hook: 'git', reason: 'x', command: 'sk-live-SECRET123 --now', session: SESSION, home });
+  logDeny({ hook: 'git', reason: 'x', command: 'TOKEN=hunter2SECRET /usr/bin/git status', session: SESSION, home });
+  assert.deepEqual(lines(home).map((l) => l.cmd), ['other', 'git']);
+  assert.doesNotMatch(readFileSync(guardLogFile(home), 'utf8'), /SECRET|TOKEN/);
+});
+
+test('logDeny: a missing or non-UUID session writes nothing; an unknown hook name falls back to git, a second call appends', () => {
+  const home = freshHome();
+  for (const session of [undefined, 42, 's', 'probe']) assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'a', session, home }), false, String(session));
+  assert.equal(existsSync(join(home, '.claude')), false);
+  logDeny({ hook: 'files', reason: 'x', command: 'a', session: SESSION, home });
+  logDeny({ hook: 'nope', reason: 'x', command: 'b', session: SESSION, home });
   const [a, b] = lines(home);
-  assert.equal(a.session, null);
   assert.equal(a.hook, 'files');
-  assert.equal(b.session, null);
   assert.equal(b.hook, 'git');
   assert.equal(a.reason_code, 'other');
 });
@@ -110,26 +124,26 @@ test('logDeny rotates to guard-log.1.jsonl past the cap and replaces an older .1
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'guard-log.1.jsonl'), 'OLDEST\n');
   writeFileSync(guardLogFile(home), `${'x'.repeat(200)}\n`);
-  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', home, maxBytes: 100 }), true);
+  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', session: SESSION,home, maxBytes: 100 }), true);
   assert.equal(readFileSync(join(dir, 'guard-log.1.jsonl'), 'utf8'), `${'x'.repeat(200)}\n`);
   assert.equal(lines(home).length, 1); // the fresh file holds only the new line
-  logDeny({ hook: 'git', reason: 'x', command: 'c', home, maxBytes: 100000 });
+  logDeny({ hook: 'git', reason: 'x', command: 'c', session: SESSION,home, maxBytes: 100000 });
   assert.equal(lines(home).length, 2); // under the cap: no rotation
   assert.deepEqual(readdirSync(dir).sort(), ['guard-log.1.jsonl', 'guard-log.jsonl']);
 });
 
 test('logDeny: PIPELINE_GUARD_LOG=0 writes nothing', () => {
   const home = freshHome();
-  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', home, env: { PIPELINE_GUARD_LOG: '0' } }), false);
+  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', session: SESSION,home, env: { PIPELINE_GUARD_LOG: '0' } }), false);
   assert.equal(existsSync(join(home, '.claude')), false);
 });
 
 test('logDeny never throws: a home that is a file, or odd arguments, return false', () => {
   const home = join(TMP, 'home-is-a-file');
   writeFileSync(home, 'not a directory');
-  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', home }), false);
-  assert.doesNotThrow(() => logDeny({ home: freshHome() })); // a scratch home: with no argument at all the line would land in the real ~/.claude log
-  assert.doesNotThrow(() => logDeny({ home: null, now: () => { throw new Error('clock'); } }));
+  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', session: SESSION,home }), false);
+  assert.doesNotThrow(() => logDeny({ home: freshHome(), session: SESSION })); // a scratch home: with no argument at all the line would land in the real ~/.claude log
+  assert.doesNotThrow(() => logDeny({ home: null, session: SESSION, now: () => { throw new Error('clock'); } }));
 });
 
 // ---- only a regular file is ever written: symlinks, FIFOs and a symlinked folder are refused --------------
@@ -144,7 +158,7 @@ test('logDeny refuses a symlink at the log path: the file it points to is left u
   const target = join(home, 'settings.json');
   writeFileSync(target, '{"keep":true}\n');
   symlinkSync(target, guardLogFile(home));
-  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', home }), false);
+  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', session: SESSION,home }), false);
   assert.equal(readFileSync(target, 'utf8'), '{"keep":true}\n');
   assert.ok(lstatSync(guardLogFile(home)).isSymbolicLink());
   // a dangling symlink is not created through either
@@ -152,7 +166,7 @@ test('logDeny refuses a symlink at the log path: the file it points to is left u
   mkdirSync(stateDir(home2), { recursive: true });
   const missing = join(home2, 'created-through-link.json');
   symlinkSync(missing, guardLogFile(home2));
-  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', home: home2 }), false);
+  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', session: SESSION,home: home2 }), false);
   assert.equal(existsSync(missing), false);
 });
 
@@ -162,7 +176,7 @@ test('logDeny refuses a pipeline-state folder that is a symlink: nothing lands i
   mkdirSync(elsewhere);
   mkdirSync(join(home, '.claude'));
   symlinkSync(elsewhere, stateDir(home));
-  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', home }), false);
+  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', session: SESSION,home }), false);
   assert.deepEqual(readdirSync(elsewhere), []);
 });
 
@@ -174,7 +188,7 @@ test('logDeny: rotation over a symlinked guard-log.1.jsonl replaces the link and
   writeFileSync(guardLogFile(home), 'x'.repeat(200));
   const older = guardLogFile(home).replace(/\.jsonl$/, '.1.jsonl');
   symlinkSync(target, older);
-  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', home, maxBytes: 100 }), true);
+  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', session: SESSION,home, maxBytes: 100 }), true);
   assert.equal(readFileSync(target, 'utf8'), 'keep\n');
   assert.ok(lstatSync(older).isFile());
   assert.equal(lines(home).length, 1);
@@ -185,11 +199,11 @@ test('logDeny refuses a FIFO at the log path at once (no hang) and a directory t
   mkdirSync(stateDir(home), { recursive: true });
   mkfifo(guardLogFile(home));
   const t0 = Date.now();
-  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', home }), false);
+  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', session: SESSION,home }), false);
   assert.ok(Date.now() - t0 < 2000);
   const home2 = freshHome();
   mkdirSync(guardLogFile(home2), { recursive: true });
-  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', home: home2 }), false);
+  assert.equal(logDeny({ hook: 'git', reason: 'x', command: 'c', session: SESSION,home: home2 }), false);
 });
 
 // ---- the hooks, spawned as Claude Code runs them -----------------------------------------------------------
@@ -201,7 +215,7 @@ function spawnHook(hooksDir, name, input, home, extraEnv = {}, timeout = undefin
   Object.assign(env, extraEnv);
   return spawnSync(process.execPath, [join(hooksDir, name)], { input: JSON.stringify(input), encoding: 'utf8', env, timeout });
 }
-const bashInput = (command, cwd) => ({ session_id: 'sess-h', cwd, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } });
+const bashInput = (command, cwd) => ({ session_id: SESSION,cwd, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } });
 // #1298: an empty stdout is an allow only when the hook ran to the end and exited 0 (a crash or a timeout also prints nothing).
 // A deny already written before a kill (the blocked-logger tests) still reads as that deny.
 const decisionOf = (r) => {
@@ -229,7 +243,8 @@ test('guard-git: a deny writes one line (hook git, the session id), an allow wri
   const [entry, ...rest] = lines(home);
   assert.equal(rest.length, 0);
   assert.equal(entry.hook, 'git');
-  assert.equal(entry.session, 'sess-h');
+  assert.equal(entry.session, SESSION);
+  assert.match(entry.rule, /^git-policy:\d+$/);
   assert.equal(entry.reason_code, 'force');
   assert.equal(entry.cmd_hash, createHash('sha256').update(FORCE_CMD).digest('hex').slice(0, 16));
   assert.ok(!readFileSync(guardLogFile(home), 'utf8').includes('agent/x'));
@@ -275,14 +290,14 @@ test('guard-files: a Bash deny writes one line (hook files), an allow and a file
   const [entry, ...rest] = lines(home);
   assert.equal(rest.length, 0);
   assert.equal(entry.hook, 'files');
-  assert.equal(entry.session, 'sess-h');
+  assert.equal(entry.session, SESSION);
   assert.equal(entry.reason_code, 'protected');
   assert.equal(entry.cmd_hash, createHash('sha256').update(cmd).digest('hex').slice(0, 16));
   assert.ok(!readFileSync(guardLogFile(home), 'utf8').includes('settings.json'));
   assert.match(reasonOf(spawnHook(HOOKS, 'guard-files.mjs', bashInput(cmd, TMP), freshHome())), / Allowed instead: /);
 
   assert.equal(decisionOf(spawnHook(HOOKS, 'guard-files.mjs', bashInput('ls', TMP), home)), 'allow');
-  const writeDeny = spawnHook(HOOKS, 'guard-files.mjs', { session_id: 's', cwd: TMP, tool_name: 'Write', tool_input: { file_path: protectedFile, content: 'x' } }, home);
+  const writeDeny = spawnHook(HOOKS, 'guard-files.mjs', { session_id: SESSION, cwd: TMP, tool_name: 'Write', tool_input: { file_path: protectedFile, content: 'x' } }, home);
   assert.equal(decisionOf(writeDeny), 'deny');
   assert.equal(lines(home).length, 1);
 });
@@ -297,6 +312,11 @@ test('guard-files: a refusal from a working folder named "plugin-dev" inside the
   const [entry, ...rest] = lines(home);
   assert.equal(rest.length, 0);
   assert.equal(entry.reason_code, 'protected');
+  // `rule` names the deny site, also through the hint wrapper's copy of the verdict: another site, another value
+  assert.equal(decisionOf(spawnHook(HOOKS, 'guard-files.mjs', bashInput('echo x > ~/.claude/settings.json', TMP), home)), 'deny');
+  const [hinted, direct] = lines(home).map((l) => l.rule);
+  for (const rule of [hinted, direct]) assert.match(rule, /^files-policy:\d+$/);
+  assert.notEqual(hinted, direct);
 });
 
 test('both hooks: a FIFO at the log path still gets the deny out at once, and nothing is logged', { skip: !POSIX }, () => {
@@ -353,8 +373,8 @@ test('guard-log: counts per day and code inside the window, skips bad lines, ign
   writeFileSync(file, [
     entryLine('2026-10-14T01:00:00.000Z', 'var'),
     entryLine('2026-10-14T02:00:00.000Z', 'var'),
-    entryLine('2026-10-14T03:00:00.000Z', 'force'),
-    entryLine('2026-10-12T03:00:00.000Z', 'dir'),
+    JSON.stringify({ ...JSON.parse(entryLine('2026-10-14T03:00:00.000Z', 'force')), rule: 'git-policy:410', cmd: 'git', repo: 'myrepo', sub: true }),
+    entryLine('2026-10-12T03:00:00.000Z', 'dir'), // no new fields, as older lines: counted, under `unknown`
     entryLine('2026-09-01T03:00:00.000Z', 'dir'), // outside 7 days
     'not json',
     '{"ts":"garbage"}',
@@ -371,6 +391,10 @@ test('guard-log: counts per day and code inside the window, skips bad lines, ign
     },
     total: 4,
     perDay: 2,
+    byRule: { unknown: 3, 'git-policy:410': 1 },
+    byCmd: { unknown: 3, git: 1 },
+    byRepo: { unknown: 3, myrepo: 1 },
+    subagent: 1,
     skipped: 2,
     nonUuid: 0,
   });
@@ -393,7 +417,7 @@ test('guard-log: a line whose session id is not a UUID is left out of the counts
 test('guard-log: a missing file is ok with zero totals; --days must be a positive integer', async () => {
   const { exitCode, output } = await guardLogRun(['--file', join(TMP, 'nope.jsonl')]);
   assert.equal(exitCode, 0);
-  assert.deepEqual({ ...output, file: '' }, { ok: true, file: '', days: {}, total: 0, perDay: 0, skipped: 0, nonUuid: 0 });
+  assert.deepEqual({ ...output, file: '' }, { ok: true, file: '', days: {}, total: 0, perDay: 0, byRule: {}, byCmd: {}, byRepo: {}, subagent: 0, skipped: 0, nonUuid: 0 });
   await assert.rejects(() => guardLogRun(['--days', '0']), /--days/);
   assert.deepEqual(summarize('', { now: NOW }).days, {});
 });

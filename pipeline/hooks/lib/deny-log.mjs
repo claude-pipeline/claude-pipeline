@@ -1,8 +1,10 @@
 // Why: the false-block rate of the guards (how often a harmless command is denied) could only be measured by scraping
 // transcripts. logDeny appends one line per deny to <home>/.claude/pipeline-state/guard-log.jsonl: when, which session, which
-// hook, a short reason slug and a hash of the command, so `pipeline guard-log` can count denies per day.
+// hook, a short reason slug, a hash of the command, the policy place that refused and its installed version, the first
+// command word (`cmd`), the repo folder's name and whether a subagent asked, so `pipeline guard-log` can count denies.
 // Privacy: the command text and the reason text are NEVER stored (a command can hold a secret); the hash only lets two
-// identical denies be told apart from two different ones.
+// identical denies be told apart from two different ones, and `cmd` is a name from a fixed list or "other", never the word itself.
+// Only a UUID session writes a line: anything else is a test or a probe.
 // Location: NOT under ~/.claude/pipeline/. The installer counts any extra file there as tampering
 // (scanExtraInstalledFiles in lib/installer.mjs), so a log written there would mark every install `.modified`.
 // pipeline-state/ is where the other runtime state (locks, notify state) already lives.
@@ -14,11 +16,40 @@
 // appended to) and O_NONBLOCK (a FIFO at the path fails at once instead of hanging the hook), and an open handle that
 // is not a regular file is closed unwritten.
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, renameSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 export const MAX_LOG_BYTES = 5 * 1024 * 1024;
+
+export const isSessionId = (s) => typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+
+// The only first words ever stored: any other word can be a secret or a file name.
+const COMMANDS = new Set(('git gh node npm npx pnpm yarn jq sed awk grep rg cat cp mv rm find xargs python python3 zsh bash sh curl ls cd for while if echo printf codex ccboard pipeline '
+  + 'supabase psql docker vercel brew make mkdir touch tee head tail wc sort cut tr stat diff chmod ln open sleep kill pwd export source').split(' '));
+function commandWord(command) {
+  const word = String(command ?? '').trim().split(/\s+/).find((w) => !/^[A-Za-z_]\w*\+?=/.test(w)) ?? '';
+  const name = word.split(/[\\/]/).pop();
+  return COMMANDS.has(name) ? name : 'other';
+}
+
+// The repo folder's name, told from the path alone (a worktree's main folder) or by one `.git` entry in the folder itself; no walk up, no git process.
+function repoName(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return null;
+  const dir = cwd.replaceAll('\\', '/');
+  const tree = /\/(?:\.claude\/worktrees|\.worktrees)\//.exec(dir);
+  if (tree) return path.posix.basename(dir.slice(0, tree.index)) || null;
+  try { lstatSync(path.join(cwd, '.git')); } catch { return null; }
+  return path.basename(cwd) || null;
+}
+
+// The source commit of the installed copy this file runs from (line numbers in `rule` move between versions); null in a checkout.
+function installedSha() {
+  try {
+    const { sourceSha } = JSON.parse(readFileSync(new URL('../../INSTALLED.json', import.meta.url), 'utf8'));
+    return typeof sourceSha === 'string' && sourceSha ? sourceSha.slice(0, 12) : null;
+  } catch { return null; }
+}
 
 // Ordered: the first pattern that matches the deny text names it; anything else is 'other'.
 const REASON_CODES = [
@@ -95,9 +126,9 @@ function openRegular(file) {
 export const guardLogFile = (home = os.homedir()) => path.join(home, '.claude', 'pipeline-state', 'guard-log.jsonl');
 
 // Returns true when a line was written, false when logging is off or anything failed.
-export function logDeny({ hook, reason, command, session, home = os.homedir(), now = Date.now, maxBytes = MAX_LOG_BYTES, env = process.env } = {}) {
+export function logDeny({ hook, reason, command, session, rule, sub, cwd, home = os.homedir(), now = Date.now, maxBytes = MAX_LOG_BYTES, env = process.env } = {}) {
   try {
-    if (env.PIPELINE_GUARD_LOG === '0') return false;
+    if (env.PIPELINE_GUARD_LOG === '0' || !isSessionId(session)) return false;
     const file = guardLogFile(home);
     const dir = path.dirname(file);
     mkdirSync(dir, { recursive: true });
@@ -112,10 +143,15 @@ export function logDeny({ hook, reason, command, session, home = os.homedir(), n
     }
     const line = JSON.stringify({
       ts: new Date(now()).toISOString(),
-      session: typeof session === 'string' && session !== '' ? session : null,
+      session,
       hook: hook === 'files' ? 'files' : 'git',
       reason_code: reasonCode(reason),
       cmd_hash: createHash('sha256').update(String(command ?? '')).digest('hex').slice(0, 16),
+      rule: typeof rule === 'string' && /^[a-z-]+:\d+$/.test(rule) ? rule : null,
+      v: installedSha(),
+      cmd: commandWord(command),
+      repo: repoName(cwd),
+      sub: sub === true,
     });
     try {
       writeSync(fd, `${line}\n`);

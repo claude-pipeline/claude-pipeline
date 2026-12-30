@@ -17,6 +17,7 @@
 // Backstop for installer runs: the installer itself refuses to run inside a Claude Code process (CLAUDECODE set, or a Claude Code
 // ancestor process); commands that unset or override CLAUDECODE are denied here.
 import fs from 'node:fs';
+import { ruleAt } from './command-fields.mjs';
 import { frontmatterHooksValue } from './frontmatter.mjs';
 import { SQL_UNKNOWN_VAR, SQL_CLIENT_NAMES, sqlFamilyOf } from './sql-clients.mjs';
 import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, targetReadings } from './package-scripts.mjs';
@@ -169,7 +170,7 @@ const noQualifier = (w) => String(w).replace(/\([^()]*\)$/, '');
 // (a folder may really be named `x(copy)`: the qualifier-free form is tried IN ADDITION to the original, never instead of it)
 const withoutQualifier = (w) => unique([String(w), noQualifier(w)]);
 const baseOf = commandName;
-const deny = (reason) => ({ decision: 'deny', reason });
+const deny = (reason) => ({ decision: 'deny', reason, rule: ruleAt(deny) });
 const allow = () => ({ decision: 'allow', reason: '' });
 
 function posixHome(home) {
