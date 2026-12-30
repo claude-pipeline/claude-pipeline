@@ -8139,13 +8139,14 @@ function evaluateBashForFilesFrame(command, opts) {
     const set = envSetting(c, 'SIMPLE_BACKUP_SUFFIX', (lineEnv ??= lineEnvOf(cmds)));
     return set === undefined ? ctx.env.SIMPLE_BACKUP_SUFFIX : set;
   };
-  // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands), nor cp's (cpRecurses, #1777). Separate sets: they are keyed by word text, so a cp's mark must never change how an rsync is read (#1954: the third is editsFromAbove's)
+  // #1720: cmd.quotedWords lists a word with ANY quoting, but bash still splits an unquoted expansion in it (`--exclude ""$X`): rsync's reading must not take such a word for one argument (rsyncOperands), nor cp's (cpRecurses, #1777). Separate sets: they are keyed by word text, so a cp's mark must never change how an rsync is read. #1954: editsFromAbove's marks are one set per env command (#1988: one command's text never changes how another's word is read)
   ctx.partQuoted = new Set();
   ctx.cpPartQuoted = new Set();
-  ctx.envPartQuoted = new Set();
+  ctx.envPartQuoted = new Map(); // command -> its set; no entry = no word of it is taken as one
   for (const c of cmds) {
     const name = baseOf(c.argv[0] ?? '');
-    const marks = name === 'rsync' ? ctx.partQuoted : name === 'cp' ? ctx.cpPartQuoted : envFolderRun(c, ctx) ? ctx.envPartQuoted : null;
+    let marks = name === 'rsync' ? ctx.partQuoted : name === 'cp' ? ctx.cpPartQuoted : null;
+    if (!marks && envFolderRun(c, ctx)) ctx.envPartQuoted.set(c, (marks = new Set()));
     const held = marks ? c.argv.filter((w) => RUNTIME_PART.test(w) && c.quotedWords?.has(w)) : [];
     if (!held.length) continue;
     // (the space after a plain name keeps a quoted span that is cut out from joining the name to what follows, and reads `"${X}"` as `"$X"`; \x01 marks a name written against a quote or a backslash
@@ -9605,7 +9606,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const text = () => new RegExp(`^${n}=(?:'[^']*'|"[^"$\`\\\\]*")$`).test(String(sets[0].raw ?? '').trim());
     return sets.length === 1 && !sets[0].argv.length && !/[$`]/.test(sets[0].env[n]) && (!sets[0].env[n].includes('(') || text()) && !ctx.assigned?.has(n);
   };
-  const oneWordOf = (c, w, known = plainlySet) => envFolderRun(c, ctx) && c.quotedWords?.has(w) === true && !ctx.envPartQuoted.has(w) && !w.includes('`')
+  const oneWordOf = (c, w, known = plainlySet) => ctx.envPartQuoted.get(c)?.has(w) === false && c.quotedWords?.has(w) === true && !w.includes('`')
     && !/\$/.test(w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*)(?![\w[]))/g, (ref, a, b) => (known(a ?? b) ? '' : ref)));
   // #1991 / #1992: where the word is only DATA to the program, its value does not matter, so a name the line never sets (from the environment: one string) makes one word too
   const oneValue = (c, w) => oneWordOf(c, w, (n) => plainlySet(n) || (!ctx.assigned?.has(n) && !cmds.some((x) => Object.hasOwn(x.env ?? {}, n))));

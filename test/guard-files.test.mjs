@@ -4765,6 +4765,14 @@ test('#1954 #1955 under an unknown command folder a quoted name is one word, and
       'gsed -n -l"$W" \'1e rm -r pipeline\' settings.json', 'gsed -l"$W" -l"$V" -i p settings.json', 'gsed -l"$W" $A p settings.json']),
     'W=\';w settings.json\'; env -C "$X" gsed -e -l"$W" x', 'A=\'x -i\'; env -C "$X" gsed -l"$W" $A p settings.json', 'F=-fx; env -C "$X" gsed -l"$W" $F p settings.json',
   ], []), []);
+  // #1988: failure caught = another command whose text cannot be read (`${Y:-.}`, `$(pwd)`) marks the word for the whole line, so a plain `touch "$OUT"` joined to it is refused
+  const touch = 'env -C "$X" touch "$OUT"';
+  const greps = ['"${Y:-.}"', '"$(pwd)"', '"${#Y}"'].map((dir) => `env -C ${dir} grep -F "$OUT" events.log`);
+  const joined = greps.flatMap((grep) => [`${grep} && ${touch}`, `${touch} && ${grep}`]);
+  assert.deepEqual(wrongRows(protectedFake(), [], [touch, ...greps, ...joined].map((cmd) => `${OUT}${cmd}`)), []);
+  // failure caught = the command that does split the word is read with the marks of one that quotes it wholly
+  const split = 'env -C "$X" touch ""$OUT';
+  assert.deepEqual(wrongRows(protectedFake(), [split, `${touch} && ${split}`, `${split} && ${touch}`].map((cmd) => `${OUT}${cmd}`), []), []);
 });
 
 // #1795: failure caught = `env -C sub env -C C:/Users/u/.claude rm -rf pipeline` passes on Windows: the parser read the drive path as a folder it cannot know
