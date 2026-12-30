@@ -63,11 +63,13 @@ export const ADVICE = {
   other: 'Allowed instead: read with the Read or Grep tool; run one plain command per call with literal values and absolute paths (like `cat /tmp/notes.txt`); if still refused, tell the owner.',
 };
 // A refusal that already says what to do (an instruction after a stop, comma or bracket) or who does it gets no second line.
-const TOLD = /(?:[.;:,)]\s+|--\s+|\bor\s+|\bthen\s+|\()(?:write|name|use|run|rewrite|assign|pass|push|split|copy|put|add|post|ask|switch|spell|queue|single-quote|chain|edit|remove|simplify|give|finish|compute|keep|hand|set|quote|save|apply|list|merge|show|wait|try|retry|lower)\b|reserved for the repository owner|only the (?:repository )?owner\b|\bowner (?:merges|runs|adds|applies|changes|fixes|does)\b|the main session does|marker only the pipeline posts/i;
+// It is judged with its backticked and double-quoted spans taken out: a verb inside a quoted command, name or path is not advice.
+const QUOTED = /`[^`]*`|"[^"]*"/g;
+const TOLD = /(?:[.;:,)]\s+|--\s+|\bor\s+(?!switch\b)|\bthen\s+|\()(?:write|name|use|run|rewrite|assign|pass|push|split|copy|put|add|post|ask|switch|spell|queue|single-quote|chain|edit|remove|simplify|give|finish|compute|keep|hand|set|quote|save|apply|list|merge|show|wait|try|retry|lower)\b|reserved for the repository owner|only the (?:repository )?owner\b|\bowner (?:merges|runs|adds|applies|changes|fixes|does)\b|the main session does|marker only the pipeline posts/i;
 
 export function withAdvice(reason) {
   const text = String(reason ?? '');
-  if (TOLD.test(text)) return text;
+  if (TOLD.test(text.replace(QUOTED, '_'))) return text;
   const code = reasonCode(text);
   return `${text}${/[.!?]$/.test(text) ? '' : '.'} ${ADVICE[Object.hasOwn(ADVICE, code) ? code : 'other']}`;
 }

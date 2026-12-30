@@ -123,8 +123,16 @@ test('every reason code with an added line: a sample refusal ends with it, and b
       assert.equal(g.decision, 'allow', `${code} (${shell}): ${example} -> ${g.reason}`);
     }
   }
-  // a text that says what to do, or who does it, keeps it as its one piece of advice
-  for (const command of ['git push --force origin agent/x', 'git push origin main', 'gh pr edit 5 --add-label human-approved']) {
+  // the noun in "protected pipeline file or switch" and a verb inside a quoted name are not advice: these end with a line like the rest
+  files['/home/u/proj/fed.txt'] = `echo ${S}\n`;
+  files['/home/u/proj/package.json'] = JSON.stringify({ scripts: { 'a; write': `echo x > ${S}` } });
+  for (const command of ['sed s/a/b/ fed.txt > t.sh; bash t.sh', 'npm run "a; write"', `sed -i s/a/b/ ${CFG}/pipeline/lib/cli.mjs`]) {
+    const r = run(command);
+    assert.equal(r.decision, 'deny', command);
+    assert.ok(withAdvice(r.reason).endsWith(` ${ADVICE.protected}`), `${command}: ${withAdvice(r.reason)}`);
+  }
+  // a text that says what to do (also partly in backticks), or who does it, keeps it as its one piece of advice
+  for (const command of ['git push --force origin agent/x', 'git push origin main', 'gh pr edit 5 --add-label human-approved', 'gh pr merge 5 --admin', 'git push --no-verify origin agent/x']) {
     const r = gitRun(command);
     assert.equal(withAdvice(r.reason), r.reason, command);
   }
