@@ -752,3 +752,4 @@ full record.
 - 2026-12-30 · #1996 · Guard: Git's own output file cannot overwrite the installer; a quoted Ruby separator and sed line width are no longer refused (#1995 #1991 #1989 #1992) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 640 runs (254 high)
 - 2026-12-30 · #2007 · Quick savings: shorter instructions and help, named binaries, early stale-terminal stop · risk high · rounds 4 · arbiter 4 (opus 3) · awaiting-owner-merge · Codex 7d: 649 runs (261 high)
 - 2026-12-30 · #2007 · Quick savings: shorter instructions and help, named binaries, early stale-terminal stop · risk high · rounds 4 · arbiter 4 (opus 3) · merged · Codex 7d: 660 runs (262 high)
+- 2026-12-30 · #2009 · Guard refusals say what is allowed instead; the refusal log records the rule · risk high · rounds 6 · arbiter 6 (fix-verify 2, opus 5) · substitute 1 · merged · Codex 7d: 628 runs (244 high)
