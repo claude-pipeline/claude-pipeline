@@ -748,3 +748,4 @@ full record.
 - 2026-12-30 · #1997 · Guard: one command on a line no longer changes how another command's quoted file name is read (#1988) · risk high · rounds 1 · arbiter 0 · blocked · Codex 7d: 651 runs (262 high)
 - 2026-12-30 · #1993 · Guard: a quoted name with a bracket, a folder with a fallback value and a known backup ending are no longer refused (#1990 #1987 #1945) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 660 runs (262 high)
 - 2026-12-30 · #1997 · Guard: one command on a line no longer changes how another command's quoted file name is read (#1988) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 660 runs (262 high)
+- 2026-12-30 · #1994 · Guard: three harmless commands are no longer refused (saving an old installer copy elsewhere, searching for a word that starts with dashes, a nested rsync backup) (#1979 #1985 #1965) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 660 runs (262 high)
