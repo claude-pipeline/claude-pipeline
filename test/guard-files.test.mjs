@@ -3805,6 +3805,26 @@ test('#1887 a backup that rsync writes is judged as a written file', () => {
   assert.equal(bash(`A=.setup; rsync -b --backup-dir="$A" /tmp/new/report ${M}/memory-sync.sh`, { ...fake, cwd: '/repo' }), 'deny');
 });
 
+// #1965: failure caught = `rsync -abR --backup-dir=/repo/.claude-plugin /tmp/release/ /tmp/metadata/plugin.json OUT` refused as a write of the manifest, though with -R both sources keep their path below the folder.
+test('#1965 a nested contents source under rsync -R puts no other basename at the top of an absolute backup folder; any other shape keeps every basename', () => {
+  const run = (opts, sources = '/tmp/release/ /tmp/metadata/plugin.json', dir = '--backup-dir=/repo/.claude-plugin') => `rsync ${opts} ${dir} ${sources} /tmp/out/`;
+  for (const cmd of [
+    run('-abR'), run('-abR', '/tmp/release/. /tmp/metadata/plugin.json'), run('-a -b --relative', 'release/ metadata/plugin.json'), run('-abR', '/tmp/release/ /tmp/metadata/plugin.json', '--backup-dir /repo/.claude-plugin'),
+    run('-abR', '/tmp/a/ /tmp/b/c/ /tmp/metadata/plugin.json'),
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    run('-ab'), run('-abR --no-R'), // no -R: the contents land at the top
+    ...['/tmp/release/./', '/tmp/release/./.', './', '.', '~', './release/', '/tmp/.x/release/', '/tmp/skills/', '/tmp/x/Hooks/.', 'host:/tmp/release/', '"$S"/', '/tmp/rel*/'].map((s) => run('-abR', `${s} /tmp/metadata/plugin.json`)),
+    run('-abR', '/tmp/release/ ./ /tmp/metadata/plugin.json'), run('-abR', '/tmp/release/ .* /tmp/metadata/plugin.json'),
+    run('-abR', '/tmp/release/ /tmp/x/plugin.json/'), // the folder source's own name stays
+    run('-ab --exclude {v}>f -R'), // the shell consumes {v}>f, so the -R is the exclude pattern
+    run('-abR --suffix=.json', '/tmp/release/ /tmp/metadata/plugin'), run('-abR $O', '/tmp/release/ /tmp/metadata/plugin.json'),
+    run('-abR', '/tmp/release/ /tmp/metadata/plugin.json', '--backup-dir=.claude-plugin'), run('-abR', '/tmp/release/ /tmp/metadata/plugin.json', '--backup-dir=/repo/x/../.claude-plugin'),
+    run('-abR', '/tmp/release/ /tmp/metadata/settings.json', '--backup-dir=/repo/.claude'),
+    `D=/repo/.claude-plugin; ${run('-abR', '/tmp/release/ /tmp/metadata/plugin.json', '--backup-dir="$D"')}`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
 // destination it reports is `.setup/`, which (R3-B3) is no longer judged as a holder. A contents copy (source `/.`, or a trailing slash on macOS, or -T) into a holder, or a folder that holds one, is refused; a copy of one
 // plain file into it, a folder copy that lands as a named subfolder, and a contents copy elsewhere stay open.
@@ -4967,10 +4987,11 @@ test('#1985 the word after git grep -e is its pattern; a -e that may be a value,
   ].map(grep).filter((cmd) => bash(cmd) !== 'allow'), []);
   assert.deepEqual([
     '-f -e --textconv', '-A -e --textconv', '-nA -e --textconv', '-e x --textconv', '-e -- -Oless', "-e '--textconv' --textconv", "-e '-Oless' -Oless", '-e "$X" -Oless', '-e "$X" --textconv', '-e $(echo x) --textconv',
-    '-e x* --textconv', "-e '' --textconv", '-e "" --textconv', '-e x^ -e --textconv', '-e {-Oless,x}', '-e {x,--textconv}', "--max-depth -e --textconv", "-m -e --textconv", "-O -e '--textconv'", "-e -e -Oless", "x -e '--textconv'", "-- -e '--textconv'", "-e--textconv -Oless", '"$F" -e --textconv',
+    '-e x* --textconv', "-e '' --textconv", '-e "" --textconv', '-e x^ -e --textconv', '-e {v}>f -e --textconv', '-e 12>f --textconv', '-e "$@" -e --textconv', '-e {-Oless,x}', '-e {x,--textconv}', "--max-depth -e --textconv", "-m -e --textconv", "-O -e '--textconv'", "-e -e -Oless", "x -e '--textconv'", "-- -e '--textconv'", "-e--textconv -Oless", '"$F" -e --textconv',
   ].map(grep).filter((cmd) => bash(cmd) !== 'deny'), []);
   assert.equal(bash(grep("-e '--textconv'"), { shell: 'powershell' }), 'deny'); // (PowerShell's native argument passing is not the shell's: as before)
   assert.equal(bash(`echo x | xargs -I-e ${grep("-e '--textconv'")}`), 'deny'); // (xargs puts its input where the -e stands)
+  assert.equal(bash(`V=( aa --textconv ); ${grep("-e '--textconv' -e \${V}")}`), 'deny'); // (zsh hands \${V} over as two words: the second is an option)
 });
 
 test('#359 C: what sits next to each allowed form stays refused (failure caught: a write, a program run, a loaded file or a hidden call rides in with an allowed form)', () => {
