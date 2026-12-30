@@ -1,9 +1,9 @@
 // Why: the false-block rate of the guards (how often a harmless command is denied) could only be measured by scraping
 // transcripts. logDeny appends one line per deny to <home>/.claude/pipeline-state/guard-log.jsonl: when, which session, which
-// hook, a short reason slug, a hash of the command, the policy place that refused and its installed version, the first
-// command word (`cmd`), the repo folder's name and whether a subagent asked, so `pipeline guard-log` can count denies.
+// hook, a short reason slug, a hash of the command, the policy place that refused and its installed version, the program
+// (`cmd`), the repo folder's name and whether a subagent asked, so `pipeline guard-log` can count denies.
 // Privacy: the command text and the reason text are NEVER stored (a command can hold a secret); the hash only lets two
-// identical denies be told apart from two different ones, and `cmd` is a name from a fixed list or "other", never the word itself.
+// identical denies be told apart from two different ones, and `cmd` is a name from a fixed list, "assignment" or "other".
 // Only a UUID session writes a line: anything else is a test or a probe.
 // Location: NOT under ~/.claude/pipeline/. The installer counts any extra file there as tampering
 // (scanExtraInstalledFiles in lib/installer.mjs), so a log written there would mark every install `.modified`.
@@ -24,45 +24,17 @@ export const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
 export const isSessionId = (s) => typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
 
-// The only first words ever stored: any other word can be a secret or a file name.
+// The only program names ever stored (else `cmd` is "assignment" or "other"): any other word can be a secret or a file name.
 const COMMANDS = new Set(('git gh node npm npx pnpm yarn jq sed awk grep rg cat cp mv rm find xargs python python3 zsh bash sh curl ls cd for while if echo printf codex ccboard pipeline '
   + 'supabase psql docker vercel brew make mkdir touch tee head tail wc sort cut tr stat diff chmod ln open sleep kill pwd export source').split(' '));
-// Where the value that starts at `i` ends: at a blank or `;&|` outside every quote, substitution and list, else at the end of the text.
-// One pass with a stack of the closers still awaited ("$'" is $'…', which honours a backslash; '"}' a ${ } inside "…", where ' is text): no backtracking, this runs in the hook.
-function valueEnd(text, i) {
-  const open = [];
-  for (; i < text.length; i += 1) {
-    const c = text[i];
-    const next = text[i + 1];
-    const top = open.at(-1);
-    const quoted = top === '"' || top === '"}';
-    if (c === '\\' && top !== "'") i += 1;
-    else if (top === "'" || top === "$'") { if (c === "'") open.pop(); }
-    else if (c === top || (c === '}' && top === '"}')) open.pop();
-    else if (c === '`') open.push('`');
-    else if (c === '$' && (next === '(' || next === '{')) { open.push(next === '(' ? ')' : quoted ? '"}' : '}'); i += 1; }
-    else if (top === '"') continue; // in "…" nothing else opens
-    else if (c === '"' || (c === "'" && !quoted)) open.push(c);
-    else if (c === '$' && next === "'" && !quoted) { open.push("$'"); i += 1; }
-    else if (c === '(' && top !== '}' && !quoted) open.push(')'); // in ${ } a ( is text
-    else if (!top && /[\s;&|]/.test(c)) break;
-  }
-  return Math.min(i, text.length); // (a last backslash steps past the end)
-}
-
-const NAME_EQUALS = /[A-Za-z_]\w*\+?=/y;
-const SEPARATORS = /[\s;&|]*/y;
-// A rough label: the first word after any leading NAME=value words, as a listed program's base name; a shape valueEnd cannot follow can count as 'other'.
+// The first word after any leading NAME=value words with a plain value, as a listed program's base name. No shell quoting is read here:
+// a word that is not plain (a quote, a `$`, an `=`) is never taken for a program, so the tail of a path inside a value is not one.
 function commandWord(command) {
   const text = String(command ?? '').trim();
-  let at = 0;
-  for (NAME_EQUALS.lastIndex = 0; NAME_EQUALS.test(text); NAME_EQUALS.lastIndex = at) {
-    SEPARATORS.lastIndex = valueEnd(text, NAME_EQUALS.lastIndex);
-    SEPARATORS.test(text);
-    at = SEPARATORS.lastIndex;
-  }
-  const name = text.slice(at).split(/\s+/, 1)[0].split(/[\\/]/).pop();
-  return COMMANDS.has(name) ? name : 'other';
+  const word = text.replace(/^(?:[A-Za-z_]\w*\+?=[\w./:@%+,=~-]*[ \t\n]+)*/, '').split(/\s+/, 1)[0];
+  const name = /^[\w./\\:@%+,~-]*$/.test(word) ? word.split(/[\\/]/).pop() : '';
+  if (COMMANDS.has(name)) return name;
+  return /^[A-Za-z_]\w*\+?=/.test(text) ? 'assignment' : 'other';
 }
 
 // The repo folder's name, told from the path alone (a worktree's main folder) or by one `.git` entry in the folder itself; no walk up, no git process.

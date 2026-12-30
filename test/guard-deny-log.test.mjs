@@ -97,38 +97,29 @@ test('logDeny writes exactly one line with the documented fields and never the c
   assert.ok(guardLogFile(home).endsWith(join('.claude', 'pipeline-state', 'guard-log.jsonl')));
 });
 
-// Catches: a token typed as the first word, or given as `TOKEN=…` in front of the command, landing in the log through `cmd`.
-test('logDeny: only a listed program name is stored as cmd; a secret first word is "other" and a NAME=value prefix is skipped', () => {
+// Catches: a token typed as the first word, or given as `TOKEN=…` in front of the command, landing in the log through `cmd`;
+// a refusal counted under a program that never ran, read out of quoted or substituted text.
+test('logDeny: cmd is a listed program name, "assignment" or "other"; only NAME=value words with a plain value are skipped', () => {
   const home = freshHome();
-  logDeny({ hook: 'git', reason: 'x', command: 'sk-live-SECRET123 --now', session: SESSION, home });
-  logDeny({ hook: 'git', reason: 'x', command: 'TOKEN=hunter2SECRET /usr/bin/git status', session: SESSION, home });
-  // a quoted value with blanks is part of its one word, also mixed with bare text or holding an escaped quote
-  logDeny({ hook: 'git', reason: 'x', command: "GIT_AUTHOR_NAME='Jane Doe' git push --mirror", session: SESSION, home });
-  logDeny({ hook: 'git', reason: 'x', command: "MSG='please git it' node x.mjs", session: SESSION, home });
-  logDeny({ hook: 'git', reason: 'x', command: 'A=x\'y z\'w B="a \\" git b" npm test', session: SESSION, home });
-  assert.deepEqual(lines(home).map((l) => l.cmd), ['other', 'git', 'git', 'node', 'npm']);
-  // so are the blanks inside a substitution or a list, however nested; `;` and `&&` also end a value
   const CASES = [
-    ['GIT_DIR=$(git rev-parse --git-dir) git push --mirror', 'git'],
-    ['A="$(echo "x y" $(pwd))" node x.mjs', 'node'],
-    ['A=`date -u` npm test', 'npm'],
-    ['A=(a b) npm test', 'npm'],
-    ['A=${B:-x y} git status', 'git'],
-    ["A=$'it\\'s here' git status", 'git'],
-    ['A=1 && git push', 'git'],
-    ['X=$(date); git push', 'git'],
-    ['A=$(echo git', 'other'], // never closed: the value is the rest of the text
-    ['A=x\\', 'other'], // a backslash as the last character
-    // inside ${ } a `(` is ordinary text, and so is a `'` when the ${ } sits in "…" (not in a $( ) there, nor outside quotes)
-    ['TAG=${LABEL%%(*} git push --mirror', 'git'],
-    ['MSG="${1:-it\'s done}" git push --mirror', 'git'],
-    ['A="${a:-${b:-it\'s}}" npm test', 'npm'],
-    ['A="${a:-$(echo \'x y\')}" node x.mjs', 'node'],
-    ["A=${a:-'x } y'} git status", 'git'],
+    ['sk-live-SECRET123 --now', 'other'],
+    ['TOKEN=hunter2SECRET /usr/bin/git status', 'git'],
+    ['/usr/bin/git status', 'git'],
+    ['A=1 B=x/y git push', 'git'],
+    ["GIT_AUTHOR_NAME='Jane Doe' git push --mirror", 'assignment'],
+    ["MSG='please git it' node x.mjs", 'assignment'],
+    ['GIT_DIR=$(git rev-parse --git-dir) git push --mirror', 'assignment'],
+    ['TAG=${LABEL%%(*} git push --mirror', 'assignment'],
+    ['MSG="${1:-it\'s done}" git push --mirror', 'assignment'],
+    ['TAG="${LABEL#\'}" git \'}" npm publish', 'assignment'],
+    ['A=1 && git push', 'assignment'],
+    ['A=1', 'assignment'],
+    // the tail of a path inside a value or a quoted name is not a program either
+    ['PATH=/usr/bin:$HOME/node git push', 'assignment'],
+    ['"/opt/git hooks/run.sh" --now', 'other'],
   ];
-  const more = freshHome();
-  for (const [command] of CASES) logDeny({ hook: 'git', reason: 'x', command, session: SESSION, home: more });
-  assert.deepEqual(lines(more).map((l, i) => [CASES[i][0], l.cmd]), CASES);
+  for (const [command] of CASES) logDeny({ hook: 'git', reason: 'x', command, session: SESSION, home });
+  assert.deepEqual(lines(home).map((l, i) => [CASES[i][0], l.cmd]), CASES);
   assert.doesNotMatch(readFileSync(guardLogFile(home), 'utf8'), /SECRET|TOKEN/);
 });
 
