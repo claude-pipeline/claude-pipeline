@@ -453,6 +453,31 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
   assert.equal(bash('cat install.mjs > /tmp/staging/other.mjs', linked), 'allow'); // (a link to an ordinary file)
 });
 
+// #1979: failure caught = `git -C CHECKOUT show HEAD:install.mjs >install.mjs` from a folder outside any checkout refused as an overwrite of the installer, though the shell opens the file in its own folder, not git's.
+test('#1979 a redirect is judged where the shell can be, not in the folder a git -C names; anything that may move the shell or is no redirect keeps the refusal', () => {
+  const link = '/tmp/empty/linked.mjs';
+  const co = { cwd: '/tmp/empty', existsSync: (p) => p === GUARD_IN_CHECKOUT || p === link, realpath: (p) => (p === link ? `${CHECKOUT}/install.mjs` : p) };
+  const show = `git -C ${CHECKOUT} show HEAD:install.mjs`;
+  for (const cmd of [
+    `${show} >install.mjs`, `${show} > install.mjs`, `${show} >> install.mjs`, `${show} >| install.mjs`, `${show} &> install.mjs`, `${show} 2>/dev/null >install.mjs`, `${show} 2> install.sh`,
+    `cd /tmp/other && ${show} > install.mjs`, `mkdir -p /tmp/x; cd /tmp/x; ${show} > install.mjs; ls -l`, `${show} | head -5 > install.mjs`, `(cd /tmp/x; ${show} > install.mjs)`,
+  ]) assert.equal(bash(cmd, co), 'allow', cmd);
+  for (const cmd of [
+    // the shell is, or may be, in the checkout
+    `cd ${CHECKOUT} && git -C /tmp show HEAD:install.mjs > install.mjs`, `(cd ${CHECKOUT}; git -C /tmp show HEAD:install.mjs > install.mjs)`, `pushd ${CHECKOUT}; ${show} > install.mjs`,
+    `cd $X; ${show} > install.mjs`, `cd -; ${show} > install.mjs`, `popd; ${show} > install.mjs`, `cd ${CHECKOUT.slice(1)}; ${show} > install.mjs`, `source /tmp/x.sh; ${show} > install.mjs`, `. /tmp/x.sh; ${show} > install.mjs`,
+    `f() { cd "$1"; }; f ${CHECKOUT}; ${show} > install.mjs`, `z pipeline; ${show} > install.mjs`, `git() { cd $X; }; ${show} > install.mjs`, `builtin cd ${CHECKOUT}; ${show} > install.mjs`, `eval "$X"; ${show} > install.mjs`,
+    // a command in a wrapper's script, or with a directory of its own, or in a command string
+    `env -C ${CHECKOUT} git show HEAD:x > install.mjs`, `env -C ${CHECKOUT} sh -c 'git show HEAD:x > install.mjs'`, `git -C ${CHECKOUT} -c alias.x='!cat > install.mjs' x`,
+    `git -C ${CHECKOUT} submodule foreach 'echo > install.mjs'`, `sh -c '${show} > install.mjs'`,
+    // not a shell redirect: the program opens it, in its own folder
+    `git -C ${CHECKOUT} diff --output install.mjs`, `${show} | tee install.mjs`, `time -o install.mjs git -C ${CHECKOUT} log`,
+    // the target itself lands on the installer
+    `${show} > ${CHECKOUT}/install.mjs`, `${show} > ../../home/u/Claude/claude-pipeline/install.mjs`, `${show} > linked.mjs`,
+  ]) assert.equal(bash(cmd, co), 'deny', cmd);
+  assert.equal(bash('git -C /tmp show HEAD:install.mjs > install.mjs', { ...co, cwd: CHECKOUT }), 'deny'); // (the hook's own folder is the checkout)
+});
+
 test('bash: an install.* script elsewhere is not a claude-pipeline installer', () => {
   assert.equal(bash('sh install.sh', { cwd: '/repo', existsSync: () => false }), 'allow');
   assert.equal(bash('node /opt/other/install.mjs', { cwd: '/repo', existsSync: (p) => p === GUARD_IN_CHECKOUT }), 'allow');

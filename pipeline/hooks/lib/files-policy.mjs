@@ -5999,7 +5999,14 @@ function scriptsReferenceInstaller(name, scripts, depth, seen) {
 // `ins""tall.mjs`, `'install'.mjs`, `inst\all.sh`: the shell reads them all as install.mjs, so look at the unquoted spelling too.
 const namesInstaller = (t) => INSTALLER_WORD.test(` ${t}`) || INSTALLER_WORD.test(` ${t.replace(/['"`\\]/g, '')}`);
 
-function findInstaller(cmds, raw, dirs, ctx, opts) {
+// #1979: the shell opens a redirect's file in the folder it stands in itself: a `git -C DIR` moves git, not the redirect. Sure only for a line whose every command is written on it (no wrapper, no command string), in literal
+// words, and either is one of these, which neither move the shell nor run text in it, or a `cd` / `pushd` to one absolute folder. A closed list: a `source`, a function or an alias may move the shell unseen.
+const SHELL_STAYS = new Set(['git', 'cat', 'head', 'tail', 'wc', 'grep', 'diff', 'ls', 'mkdir', 'echo', 'true']);
+const shellFolderKnown = (cmds, ctx) => ctx.dirsFull !== true && ctx.shell !== 'powershell' && !ctx.psHazard && !cmds.ctlBroken && !cmds.truncated && !cmds.dynamic && cmds.every((c) => (c.depth ?? 0) === 0 && !c.inWrapperScript && c.chdir === undefined
+  && !c.wrapped && !c.spawn && !c.viaRunner && !c.fanWords && !ctx.shadowed?.has(c) && c.argv.every((w) => c.litWords?.has(w))
+  && (c.argv[0] === 'cd' || c.argv[0] === 'pushd' ? c.argv.length === 2 && isAbs(c.argv[1]) : SHELL_STAYS.has(c.argv[0])));
+
+function findInstaller(cmds, raw, dirs, cwdDirs, ctx, opts) {
   const text = expandRefs(raw, ctx);
   const msg = (what) => `${what} installs the pipeline into ~/.claude; only the owner may run it, from a terminal or with PIPELINE_ADMIN=1 (node install.mjs --check and reading the file are allowed)`;
 
@@ -6045,12 +6052,13 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
     }
     return hit;
   };
+  const shellOnly = opts._unknownCwd !== true && shellFolderKnown(cmds, ctx) ? cwdDirs : dirs; // (#1979: for a plain redirect; a wrapper's own file is opened by its program)
   for (const [i, c] of cmds.entries()) {
     for (const r of writeTargetsOf(c, cmds[i + 1])) {
       if (!fileTarget(r)) continue;
       const t = expandRefs(r.target, ctx);
       const cd = typeof r.chdir === 'string' ? expandRefs(r.chdir, ctx) : r.chdir; // (a wrapper that changed the directory writes from there; null or run-time: it cannot be told)
-      const from = cd === undefined ? dirs : dirs.map((d) => (isAbs(cd ?? '') ? cd : pathsFor().join(d, cd ?? '.')));
+      const from = cd === undefined ? (r.kind === 'redirect' ? shellOnly : dirs) : dirs.map((d) => (isAbs(cd ?? '') ? cd : pathsFor().join(d, cd ?? '.')));
       const unknown = ctx.dirsFull === true || cd === null || /[$`]/.test(cd ?? '');
       if ((installerTarget.test(t) && !isAbs(t) && unknown) || from.some((d) => landsOnInstaller(t, d))) return 'a redirect or output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
     }
@@ -8123,7 +8131,7 @@ function evaluateBashForFilesFrame(command, opts) {
   ctx.startup = startupVarsOf(cmds, { env: startupEnv, inherited: inheritedStartup });
 
   // 3 and 4: installers and `protect --apply`
-  const installer = findInstaller(cmds, raw, dirs, ctx, opts);
+  const installer = findInstaller(cmds, raw, dirs, cwdDirs, ctx, opts);
   if (installer) return deny(installer);
   if (findDbRefsWrite(cmds, raw)) return deny('pipeline db-refs changes which databases count as live; only the owner may run it, from their own terminal (`pipeline db-refs show` is allowed)');
   {
