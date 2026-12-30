@@ -59,6 +59,31 @@ test('config: a valid repo prints the filled-in config, exit 0', (t) => {
   assert.equal(r.json.path, join(repo.dir, '.claude', 'pipeline.yml'));
 });
 
+// Failure caught: the review skill's `P config --keys …` line naming a key that does not resolve (the skill then has no value and no error it expects).
+test('config --keys: only the named values; the review skill\'s own list resolves here and on a minimal config; an unknown key is exit 2', (t) => {
+  const root = join(here, '..');
+  const keys = /`P config --keys ([\w.,]+)`/.exec(readFileSync(join(root, 'skills', 'review', 'SKILL.md'), 'utf8'))?.[1];
+  assert.ok(keys, 'skills/review/SKILL.md holds the `P config --keys …` command');
+  const minimal = createTmpRepo();
+  t.after(() => minimal.cleanup());
+  minimal.write('.claude/pipeline.yml', 'version: 1\nproject: p\nverify:\n  full: x\n  quick: y\n');
+  minimal.commit('base');
+  for (const dir of [root, minimal.dir]) {
+    const r = cli(dir, ['config', '--keys', keys]);
+    assertExit(r, 0);
+    assert.deepEqual(Object.keys(r.json.values), keys.split(','));
+    assert.equal(r.json.config, undefined);
+    assert.equal(typeof r.json.worktreeDir, 'string');
+  }
+  assert.equal(cli(minimal.dir, ['config', '--keys', 'ci.e2e_label']).json.values['ci.e2e_label'], null);
+  for (const bad of ['ci.e2e_labl', 'verify.quick.x', 'toString', 'verify.quick,']) {
+    const r = cli(minimal.dir, ['config', '--keys', bad]);
+    assertExit(r, 2, bad);
+    assert.equal(r.json.error, 'usage');
+    assert.match(r.json.message, /no such config key/);
+  }
+});
+
 // cp #353, #696: a relative worktree_dir resolved from inside a linked worktree nested the new worktree in it (invisible to cleanup).
 test('config: worktreeDir is absolute and rooted in the MAIN worktree, also when run from a linked worktree; an absolute worktree_dir is kept', (t) => {
   const repo = project();

@@ -330,6 +330,7 @@ load and validate .claude/pipeline.yml.
 
 ```
 pipeline config [--repo DIR]   -> {ok, path, config, worktreeDir}; exit 2 when missing or invalid. worktreeDir = the worktree_dir of the MAIN worktree (read the way `pipeline worktrees` reads it) made absolute against the MAIN worktree, null when that cannot be read; a relative path resolved from inside a linked worktree would nest the new worktree in it (cp #353, #696)
+pipeline config --keys a.b,c [--repo DIR]   -> {ok, path, worktreeDir, values: {"a.b": …}, warnings?}: only the named dotted keys, after defaults (null is a value); exit 2 usage for a key the config does not have
 ```
 
 Optional `merge.hold_command`, `merge.hold_release_command` and `merge.hold_check_command` (all three or none) are documented under Merge hold in the `merge` section.
