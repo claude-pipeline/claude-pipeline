@@ -1,6 +1,6 @@
 // Structure of .github/workflows/ci.yml, parsed with the vendored YAML reader. What it pins: the required check names in
 // .claude/pipeline.yml are real job names, and both suites are split behind an aggregate (Windows: shards behind "test (windows)";
-// Ubuntu: Node 20 and 24 jobs, each in shards, behind "test (ubuntu)") that is red (never green or skipped) unless every part succeeded, except on a
+// Ubuntu: a Node 24 job in shards behind "test (ubuntu)") that is red (never green or skipped) unless every part succeeded, except on a
 // draft PR, where the suite is skipped as a whole (ci.draft_while_iterating). Only a real CI run proves the matrix expands
 // and the runners schedule; this guards the wiring that would silently weaken the required check.
 import { test } from 'node:test';
@@ -182,11 +182,11 @@ test('the aggregate step exits 0 only for a result of exactly "success"', () => 
   }
 });
 
-test('the Ubuntu Node job runs Node 20 and 24, each sharded, in parallel and does not cancel its siblings', () => {
+test('the Ubuntu Node job runs Node 24, sharded, in parallel and does not cancel its siblings', () => {
   assert.equal(nodeJob['runs-on'], 'ubuntu-latest');
   assert.equal(nodeJob['timeout-minutes'], 45);
   assert.equal(nodeJob.strategy['fail-fast'], false);
-  assert.deepEqual(nodeJob.strategy.matrix.node, [20, 24]);
+  assert.deepEqual(nodeJob.strategy.matrix.node, [24]);
   const node = nodeJob.steps.filter((s) => String(s.uses).startsWith('actions/setup-node@'));
   assert.equal(node.length, 1);
   assert.equal(node[0].with['node-version'], '${{ matrix.node }}');
