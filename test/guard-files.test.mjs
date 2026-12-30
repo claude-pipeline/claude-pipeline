@@ -3778,8 +3778,15 @@ test('#1887 a backup that rsync writes is judged as a written file', () => {
   const forms = ['--suffix="$S"', '--suffix "$S"', '--suffix=$S', '--suffix $S', '--suf="$S"', '--suffix="${S}"'];
   const run = (suffix) => `rsync -b ${suffix} /tmp/x .setup/memory-sync`;
   const set = run('--suffix="$S"');
-  assert.deepEqual(wrongRows(fake, [], [...forms.map((f) => `S=.bak; ${run(f)}`), `export S=.bak; ${set}`]), []);
-  assert.deepEqual(wrongRows(fake, [
+  const typed = { ...fake, typedLine: true }; // (what the hook sets for the Bash tool's own command)
+  assert.deepEqual(wrongRows(typed, [], [...forms.map((f) => `S=.bak; ${run(f)}`), `export S=.bak; ${set}`, `ext=.bak; ${run('--suffix="${ext}"')}`]), []);
+  const sourced = { ...typed, existsSync: (p) => p === `${M}/b.sh`, readText: (p) => (p === `${M}/b.sh` ? `S=.shx\n${set}\n` : null) };
+  assert.deepEqual([...wrongRows(fake, [`S=.bak; ${set}`], []), ...wrongRows(sourced, ['typeset -L3 S; . ./b.sh'], []), ...wrongRows(typed, [
+    // (the shell rewrites what is assigned to its own names; a quoted or escaped `$` is text; a word joined to `$S` reaches the guard as a longer name)
+    ...['OPTIND=001', 'histchars=.shx', 'IFS=.bak'].map((a) => `${a}; ${run(`--suffix="$${a.split('=')[0]}"`)}`),
+    ...["--suffix='$S'", '--suffix=\\$S'].map((f) => `S=.bak; ${run(f)}`),
+    ...['--suffix="$S"UF', '--suffix "$S"UF', '--suffix=$S"UF"', '--suffix=$S\\UF', "--suffix=$S'U'F", '"--suffix=$S"UF'].map((f) => `SUF=.bak; ${run(f)}`),
+    `Ssh=.bak; ${run('--suffix="$S"sh')}`,
     ...forms.map((f) => `S=.sh; ${run(f)}`), `export S=.sh; ${set}`,
     `[ -n "$D" ] && S=.bak; ${set}`, `S=.bak; S=.sh; ${set}`, `S=.sh ${set}`, `S=.bak ${set}`, `for S in .bak .sh; do ${set}; done`, `S=.bak; read S; ${set}`,
     `S=.bak; S[2,4]=sh; ${set}`, `S=.bak; : \${S::=.sh}; ${set}`, `S=.bak & ${set}`, `if x; then S=.bak; fi; ${set}`, `(S=.bak); ${set}`, `f() { S=.sh; }; S=.bak; f; ${set}`,
@@ -3791,7 +3798,7 @@ test('#1887 a backup that rsync writes is judged as a written file', () => {
     ...['time S=.sh', 'noglob S=.sh', 'source ./env', 'nameref S=T', ': ${=S::=.sh}', 'x=read; $x S', 'autoload f; f'].map((other) => `S=.bak; ${other}; ${set}`),
     `S=.bak &! ${set}`, `coproc S=.bak; ${set}`,
     ...['${S::=.sh}', '$((S=1))', '*(e:S=.sh:)'].map((word) => `S=.bak; rsync -b ${word} --suffix="$S" /tmp/x .setup/memory-sync`),
-  ], []), []);
+  ], [])], []);
 });
 
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only

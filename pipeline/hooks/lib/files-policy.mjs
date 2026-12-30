@@ -7978,12 +7978,15 @@ function evaluateBashForFilesFrame(command, opts) {
   if (cmds.undecidable) return deny(UNDECIDABLE_HEREDOC);
   if (cmds.truncated) return deny(cmds.refused === REFUSED_WRAPPER_OUTS || cmds.refused === CARRIAGE_RETURN ? cmds.refused : cmds.refused ? `the command line uses ${cmds.refused}, which the guard does not read; ${refusalAdvice(cmds.refused)}` : 'the command line is too complex to check (the parser gave up); split it into simpler commands');
   ctx.shadowed = shadowedCommands(cmds, ctx);
-  // #1945: a backup ending `$S` is known in one shape only: the line starts `S=.bak;` (or `export`), rsync is the very next command, and nothing but plain names is expanded (no `${S::=.sh}`, no glob
-  // qualifier that runs code). Anything else keeps the word as written, so any ending: the ways to set a name are too many to list (a sourced file, `nameref`, `print -v`, `time S=.sh`)
+  // #1945: a backup ending `$S` is known in one shape only: the Bash tool's own typed line starts `S=.bak;` (or `export`), rsync is the very next command, S is one of the ordinary names below, and `$S`
+  // stands as a whole word and is the line's only `$` (`"$S"sh` arrives here as `$Ssh`, `'$S'` is no expansion). Anything else keeps the word as written, so any ending: the ways to set a name are too many
+  // to list (a sourced file, `nameref`, `print -v`, `time S=.sh`), a script's caller may have given it a width, and the shell rewrites its own names (`OPTIND=001`)
   ctx.sureSuffix = (value, c) => {
     const [, a, b] = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/.exec(value) ?? [];
-    if (!(a ?? b) || ctx.shell === 'powershell' || cmds[1] !== c || /[$`([]/.test(raw.replace(/\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})/g, ''))) return value;
-    return new RegExp(`^[ \\t\\n]*(?:export[ \\t]+)?${a ?? b}=(["']?)([\\w.-]+)\\1[ \\t]*[;\\n][ \\t\\n]*rsync[ \\t]`).exec(raw)?.[2] ?? value;
+    const name = a ?? b;
+    if (opts.typedLine !== true || ctx.shell === 'powershell' || cmds[1] !== c || !/^(?:S|SUF|SUFFIX|EXT|BAK|BACKUP_SUFFIX|s|suf|suffix|ext|bak|backup_suffix)$/.test(name)) return value;
+    if (/[`([]/.test(raw) || raw.split('$').length !== 2 || !new RegExp(`[ \\t=]("?)\\$(?:${name}|\\{${name}\\})\\1(?=[ \\t;&|\\n]|$)`).test(raw)) return value;
+    return new RegExp(`^[ \\t\\n]*(?:export[ \\t]+)?${name}=(["']?)([\\w.-]+)\\1[ \\t]*[;\\n][ \\t\\n]*rsync[ \\t]`).exec(raw)?.[2] ?? value;
   };
   // `pwd` is surely the builtin only on a line that defines, redefines, sources and evals nothing and is read whole (#1775: what `$(pwd)` prints)
   ctx.pwdBuiltin = !(cmds.fns?.size > 0) && cmds.redef !== true && !cmds.dynamic && !cmds.truncated && !cmds.some((c) => ['source', '.', 'eval'].includes(baseOf(c.argv[0] ?? '')));
@@ -8038,7 +8041,7 @@ function evaluateBashForFilesFrame(command, opts) {
     // (the space after a plain name keeps a quoted span that is cut out from joining the name to what follows, and reads `"${X}"` as `"$X"`; \x01 marks a name written against a quote or a backslash
     // (`$X"ude"`), which the word's own text does join to what follows: there the name is matched by its start)
     // #1987: under a folder run `${X:-word}` with a plain word is read as `$X` too (unquoted it still marks X); rsync's and cp's marks are read as before
-    const ref = marks === ctx.envPartQuoted ? /\$(?:\{([A-Za-z_]\w*)(?::?-[\w./~-]*)?\}|([A-Za-z_]\w*))(?=(["'\\])?)/g : /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g;
+    const ref = !['rsync', 'cp'].includes(name) ? /\$(?:\{([A-Za-z_]\w*)(?::?-[\w./~-]*)?\}|([A-Za-z_]\w*))(?=(["'\\])?)/g : /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g;
     const t = withoutQuotes((c.raw === undefined ? undefined : dropTrailingComment(c.raw))?.replace(ref, (_, a, b, q) => `$${a ?? b}${q ? '\x01' : ''} `))?.replace(/\\[\s\S]/g, '');
     // (null: cannot be told -- unreadable text, a substitution, or an expansion that is no plain name; every such word may be several)
     const unknown = t === undefined || /`|\$(?![\w@*#?$!-])/.test(t);
