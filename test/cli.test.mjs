@@ -92,6 +92,12 @@ test('<cmd> --help is short (every call form, no result parts), printed once; --
   assert.doesNotMatch(settle, /TRIP-WIRE|pipeline triage light-lane/);
   // a flag that every form carries is no subcommand
   assert.equal(cli('merge-hold', '--pr', '7', '--help').json.usage, cli('merge-hold', '--help').json.usage);
+  // a call form that wraps onto indented lines keeps them, and still no result part
+  for (const [cmd, flag] of [['cost', '--from-transcript'], ['checkpoint', '--tasks-file'], ['model-proof', '--expect-effort']]) {
+    const usage = cli(cmd, '--help').json.usage;
+    assert.ok(usage.includes(flag), `${cmd}: ${usage}`);
+    assert.doesNotMatch(usage, /-> /, cmd);
+  }
 });
 
 test('every command usage has call forms the short help can read', async () => {

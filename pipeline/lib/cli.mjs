@@ -67,8 +67,13 @@ export function helpText(name, usage, want) {
     };
     return named.flatMap(part).join('\n');
   }
-  // (3+ spaces part a call form from its `-> result` or its note)
-  return [...forms.map((i) => lines[i].replace(/\s{3,}.*$/, '')), `full text: pipeline ${name} --help full (\`pipeline ${name} <subcommand> --help\` prints that part)`].join('\n');
+  // (3+ spaces part a call form from its `-> result` or its note; a long form wraps onto indented lines that start `[`)
+  const call = (start) => {
+    let end = start + 1;
+    while (end < lines.length && /^\s+\[/.test(lines[end])) end += 1;
+    return lines.slice(start, end).map((line) => line.replace(/(\S)\s{3,}.*$/, '$1'));
+  };
+  return [...forms.flatMap(call), `full text: pipeline ${name} --help full (\`pipeline ${name} <subcommand> --help\` prints that part)`].join('\n');
 }
 
 // Commands return { exitCode, output }; output is serialised as the single stdout JSON object, indented unless the
