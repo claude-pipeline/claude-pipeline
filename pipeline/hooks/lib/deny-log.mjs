@@ -28,22 +28,23 @@ export const isSessionId = (s) => typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f
 const COMMANDS = new Set(('git gh node npm npx pnpm yarn jq sed awk grep rg cat cp mv rm find xargs python python3 zsh bash sh curl ls cd for while if echo printf codex ccboard pipeline '
   + 'supabase psql docker vercel brew make mkdir touch tee head tail wc sort cut tr stat diff chmod ln open sleep kill pwd export source').split(' '));
 // Where the value that starts at `i` ends: at a blank or `;&|` outside every quote, substitution and list, else at the end of the text.
-// One pass with a stack of the closers still awaited ("$'" is $'…', which honours a backslash): no backtracking, this runs in the hook.
+// One pass with a stack of the closers still awaited ("$'" is $'…', which honours a backslash; '"}' a ${ } inside "…", where ' is text): no backtracking, this runs in the hook.
 function valueEnd(text, i) {
   const open = [];
   for (; i < text.length; i += 1) {
     const c = text[i];
     const next = text[i + 1];
     const top = open.at(-1);
+    const quoted = top === '"' || top === '"}';
     if (c === '\\' && top !== "'") i += 1;
     else if (top === "'" || top === "$'") { if (c === "'") open.pop(); }
-    else if (c === top) open.pop();
+    else if (c === top || (c === '}' && top === '"}')) open.pop();
     else if (c === '`') open.push('`');
-    else if (c === '$' && (next === '(' || next === '{')) { open.push(next === '(' ? ')' : '}'); i += 1; }
+    else if (c === '$' && (next === '(' || next === '{')) { open.push(next === '(' ? ')' : quoted ? '"}' : '}'); i += 1; }
     else if (top === '"') continue; // in "…" nothing else opens
-    else if (c === '"' || c === "'") open.push(c);
-    else if (c === '$' && next === "'") { open.push("$'"); i += 1; }
-    else if (c === '(') open.push(')');
+    else if (c === '"' || (c === "'" && !quoted)) open.push(c);
+    else if (c === '$' && next === "'" && !quoted) { open.push("$'"); i += 1; }
+    else if (c === '(' && top !== '}' && !quoted) open.push(')'); // in ${ } a ( is text
     else if (!top && /[\s;&|]/.test(c)) break;
   }
   return Math.min(i, text.length); // (a last backslash steps past the end)
@@ -51,7 +52,7 @@ function valueEnd(text, i) {
 
 const NAME_EQUALS = /[A-Za-z_]\w*\+?=/y;
 const SEPARATORS = /[\s;&|]*/y;
-// The first word after any leading NAME=value words, as a listed program's base name.
+// A rough label: the first word after any leading NAME=value words, as a listed program's base name; a shape valueEnd cannot follow can count as 'other'.
 function commandWord(command) {
   const text = String(command ?? '').trim();
   let at = 0;

@@ -119,6 +119,12 @@ test('logDeny: only a listed program name is stored as cmd; a secret first word 
     ['X=$(date); git push', 'git'],
     ['A=$(echo git', 'other'], // never closed: the value is the rest of the text
     ['A=x\\', 'other'], // a backslash as the last character
+    // inside ${ } a `(` is ordinary text, and so is a `'` when the ${ } sits in "…" (not in a $( ) there, nor outside quotes)
+    ['TAG=${LABEL%%(*} git push --mirror', 'git'],
+    ['MSG="${1:-it\'s done}" git push --mirror', 'git'],
+    ['A="${a:-${b:-it\'s}}" npm test', 'npm'],
+    ['A="${a:-$(echo \'x y\')}" node x.mjs', 'node'],
+    ["A=${a:-'x } y'} git status", 'git'],
   ];
   const more = freshHome();
   for (const [command] of CASES) logDeny({ hook: 'git', reason: 'x', command, session: SESSION, home: more });
