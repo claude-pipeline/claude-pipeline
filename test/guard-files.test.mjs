@@ -4643,7 +4643,7 @@ test('#1954 #1955 under an unknown command folder a quoted name is one word, and
   // failure caught = an empty width makes -l take the next word, so another word becomes the script or an option; or the -l word is not read as -l at all
   assert.deepEqual(wrongRows(protectedFake(), [
     ...inUnknownDir(['gsed -l"$W" -e \'w settings.json\' x', 'gsed -n -l"$W" -i p settings.json', 'gsed -l"$W" -f x \'w settings.json\'', 'gsed -n -l$W l settings.json', 'gsed -n -l"$W"$V l settings.json',
-      'gsed -n -l"$W" \'1e rm -r pipeline\' settings.json','gsed -l"$W" -l"$V" -i p settings.json', 'gsed -l"$W" $A p settings.json']),
+      'gsed -n -l"$W" \'1e rm -r pipeline\' settings.json', 'gsed -l"$W" -l"$V" -i p settings.json', 'gsed -l"$W" $A p settings.json']),
     'W=\';w settings.json\'; env -C "$X" gsed -e -l"$W" x', 'A=\'x -i\'; env -C "$X" gsed -l"$W" $A p settings.json', 'F=-fx; env -C "$X" gsed -l"$W" $F p settings.json',
   ], []), []);
 });
