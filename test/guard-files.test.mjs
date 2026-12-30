@@ -4622,6 +4622,30 @@ test('#1954 #1955 under an unknown command folder a quoted name is one word, and
     'perl -F"$D" -ane \'print @F\' settings.json', 'sed -n -l"$W" l settings.json', 'gsed -l"$W" -e "-$F" s/a/b/ settings.json', 'gsed -l -l "-$F" p settings.json', 'gsed -l"$W" p \'w settings.json\' settings.json',
   ]), []), []);
   assert.deepEqual(wrongRows({ ...protectedFake(), platform: 'darwin' }, inUnknownDir(['sed -n -l"$W" l settings.json']), []), []);
+  // #1991 #1989: failure caught = ruby's quoted field separator is refused as if it edited the file (ruby takes ALL the rest of the -F word, a blank and `-i` included)
+  const D = 'D=\', -i\'; ';
+  assert.deepEqual(wrongRows(protectedFake(), [], [
+    ...inUnknownDir(['ruby -F"$D" -ane p settings.json', 'ruby -anF"$D" -e p settings.json', 'ruby -n -e p -F"$D" settings.json', 'ruby -w -F"${D}" -ane p settings.json']),
+    `${D}env -C "$X" ruby -F"$D" -ane p settings.json`, `${D}env -C "$X" ruby -anF"$D" -e p settings.json`, `${D}env -C "$X" ruby -F"$D" -F"$D" -ane p settings.json`,
+  ]), []);
+  // failure caught = the separator reading also covers a word the shell splits, a -F that takes no value (ruby then reads the next word as a switch), a word ruby does not read as -F, or a real -i beside it
+  assert.deepEqual(wrongRows(protectedFake(), [
+    ...inUnknownDir(['ruby -F$D -ane p settings.json', 'ruby -F"$D" -i -ane p settings.json', 'ruby -i -F"$D" -ane p settings.json', 'ruby "$D" -ane p settings.json', 'ruby -F "$D" -ane p settings.json',
+      'ruby -F"$D"$E -ane p settings.json', 'ruby -F"$D" -F$D -ane p settings.json', 'ruby -F"$@" -ane p settings.json', 'ruby -F"${D[@]}" -ane p settings.json', 'ruby -F"${=D}" -ane p settings.json',
+      'ruby x.rb -F"$D" settings.json', 'ruby -e $C -F"$D" settings.json']),
+    ...['-F$D -ane', '-F "$D" -ane', '"$D" -ane', 'x.rb -F"$D"', '-- -F"$D"', '-I -F"$D" -ane', '-e $C -F"$D"', '-e"$C" -F"$D"'].map((words) => `${D}env -C "$X" ruby ${words} p settings.json`),
+  ], []), []);
+  // #1992: failure caught = GNU sed's line width (`-l N`) held by a variable is refused as if it were an in-place edit
+  assert.deepEqual(wrongRows(protectedFake(), [], [
+    ...inUnknownDir(['gsed -n -l"$W" l settings.json', 'gsed -l"$W" -n l settings.json', 'gsed -nl"$W" p settings.json']),
+    'W=i; env -C "$X" gsed -n -l"$W" p settings.json',
+  ]), []);
+  // failure caught = an empty width makes -l take the next word, so another word becomes the script or an option; or the -l word is not read as -l at all
+  assert.deepEqual(wrongRows(protectedFake(), [
+    ...inUnknownDir(['gsed -l"$W" -e \'w settings.json\' x', 'gsed -n -l"$W" -i p settings.json', 'gsed -l"$W" -f x \'w settings.json\'', 'gsed -n -l$W l settings.json', 'gsed -n -l"$W"$V l settings.json',
+      'gsed -n -l"$W" \'1e rm -r pipeline\' settings.json','gsed -l"$W" -l"$V" -i p settings.json', 'gsed -l"$W" $A p settings.json']),
+    'W=\';w settings.json\'; env -C "$X" gsed -e -l"$W" x', 'A=\'x -i\'; env -C "$X" gsed -l"$W" $A p settings.json', 'F=-fx; env -C "$X" gsed -l"$W" $F p settings.json',
+  ], []), []);
 });
 
 // #1795: failure caught = `env -C sub env -C C:/Users/u/.claude rm -rf pipeline` passes on Windows: the parser read the drive path as a folder it cannot know

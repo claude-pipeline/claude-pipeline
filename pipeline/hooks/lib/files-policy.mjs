@@ -26,7 +26,7 @@ import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
 import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, envUnset, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED, unwrapWords } from './shell-parse.mjs';
-import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, xxdOperands, plainWord, flowStart, inFlow, mayNotRun, lineEnvOf, envSetting } from './line-writes.mjs';
+import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedPrograms, sedScan, sedWriteTargets, sedInPlaceArg,awkArgsPure, sortArgsPure, xxdOperands, plainWord, flowStart, inFlow, mayNotRun, lineEnvOf, envSetting } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
 
@@ -9513,8 +9513,10 @@ function evaluateBashForFilesFrame(command, opts) {
     const sets = cmds.filter((x) => Object.hasOwn(x.env ?? {}, n));
     return sets.length === 1 && !sets[0].argv.length && !/[$`(]/.test(sets[0].env[n]) && !ctx.assigned?.has(n);
   };
-  const oneWordOf = (c, w) => envFolderRun(c, ctx) && c.quotedWords?.has(w) === true && !ctx.envPartQuoted.has(w) && !w.includes('`')
-    && !/\$/.test(w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*)(?!\[))/g, (ref, a, b) => (plainlySet(a ?? b) ? '' : ref)));
+  const oneWordOf = (c, w, known = plainlySet) => envFolderRun(c, ctx) && c.quotedWords?.has(w) === true && !ctx.envPartQuoted.has(w) && !w.includes('`')
+    && !/\$/.test(w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*)(?![\w[]))/g, (ref, a, b) => (known(a ?? b) ? '' : ref)));
+  // #1991 / #1992: where the word is only DATA to the program, its value does not matter, so a name the line never sets (from the environment: one string) makes one word too
+  const oneValue = (c, w) => oneWordOf(c, w, (n) => plainlySet(n) || (!ctx.assigned?.has(n) && !cmds.some((x) => Object.hasOwn(x.env ?? {}, n))));
   const CH_VALUES = [/^--(?:reference|from)$/, /^--(?:reference|from)=/];
   const FIND_VALUES = [/^-(?:i?(?:name|path|wholename|regex|lname)|[ac]?newer(?:[aBcm][aBcmt])?|[acmB](?:min|time)|size|user|group|uid|gid|perm|x?type|(?:max|min)depth|inum|links|samefile|used|fstype|context|regextype|printf|fprint0?|fprintf|fls|D)$/];
   const EDIT_VALUES = { sed: SED_VALUES, gsed: SED_VALUES, perl: PERL_VALUES, ruby: PERL_VALUES, chmod: CH_VALUES, chown: CH_VALUES, chgrp: CH_VALUES, chflags: CH_VALUES, find: FIND_VALUES };
@@ -9530,17 +9532,35 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return at;
   };
+  // The word lists to judge for one command: its words as the program reads them, where a value only known at run time is surely no switch. Anything unsure keeps the words as written
+  const readAs = (c, name, args, fill) => {
+    // #1991: ruby takes ALL the rest of its -F word as the field separator (perl stops at a blank and reads on), so that word is the bare switch. Only where ruby surely reads it: behind flags
+    // that take no value and -e scripts written out, never after the script or `--`. (A bare `-F` takes no next word.)
+    if (name === 'ruby') {
+      const out = [...args];
+      const written = (w) => w !== undefined && (!/[$`{*?[(^#~]/.test(w) || (c.quotedWords?.has(w) === true && c.litWords?.has(w) === true));
+      for (let k = 0; k < args.length; k++) {
+        const sw = /^-[acdlnpsSvwyU]*F/.exec(args[k])?.[0];
+        if (sw && (sw === args[k] || oneValue(c, args[k]))) out[k] = sw;
+        else if (/^-[acdlnpsSvwyU]*e$/.test(args[k]) && written(args[k + 1])) k++;
+        else if (!(/^-[acdlnpsSvwyU]+$/.test(args[k]) || (/^-[acdlnpsSvwyU]*e./s.test(args[k]) && written(args[k])))) break;
+      }
+      return [out];
+    }
+    return [args];
+  };
   const editsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !dirsOf(c).unknown) return false;
-    const written = wordsOf(c).slice(1);
-    if (editsAs(c, name, written, operandsOf(c), new Set())) return true;
     // #1878: and with the line's variables filled in, whole and split on blanks as in rsyncOperands: an option a variable holds is one, and one still only known at run time counts as the dangerous one
     const fill = (w) => (RUNTIME_PART.test(w) && !c.litWords?.has(w) ? expandRefs(w, ctx) : w);
-    const whole = written.map(fill);
     // #1954: a wholly quoted word stays whole there too. Not for perl / ruby: they read a switch inside one argument (`' -i'`), which only the split words show
     const kept = !['perl', 'ruby'].includes(name);
-    const split = written.flatMap((w) => { const e = fill(w); return e === w || (kept && oneWordOf(c, w)) ? [e] : e.split(/[ \t\n]+/).filter(Boolean); });
-    return [whole, split].some((args) => editsAs(c, name, args, args, openOptions(c, name, args)));
+    return readAs(c, name, wordsOf(c).slice(1), fill).some((written) => {
+      if (editsAs(c, name, written, operandsOf(c), new Set())) return true;
+      const whole = written.map(fill);
+      const split = written.flatMap((w) => { const e = fill(w); return e === w || (kept && oneWordOf(c, w)) ? [e] : e.split(/[ \t\n]+/).filter(Boolean); });
+      return [whole, split].some((args) => editsAs(c, name, args, args, openOptions(c, name, args)));
+    });
   };
   const editsAs = (c, name, args, operands, open) => {
     const past = pastReferences(c, name, args);
