@@ -3576,13 +3576,13 @@ function awkReadOnly(args, env) {
 // #1985: the word after `-e` is git grep's pattern, no option. Surely so only while the words right after `grep` are clusters of flags that take no value (`git grep -h`; `-O` is none of them): past any other word the `-e`
 // may itself be a value (`-f -e`, `-A -e`, `--`), so the walk stops there. Every word up to the pattern is wholly literal and as written (`lit`: cmd.litWords). -> the indexes of the pattern words in `args`.
 const GREP_FLAG_CLUSTER = /^-(?=.)[niIwvhHEGPFlLcqorazWp]*(e?)$/;
-function grepPatternWords(args, orig, from, { raw }, lit) {
+function grepPatternWords(args, orig, from, { raw, fanWords, quotedWords }, lit) {
   const at = new Set();
   const plain = (k) => k < args.length && args[k] === orig[k] && lit.has(args[k]);
-  if (!lit || mayHoldBraces(raw) || !args.slice(0, from).every((_, k) => plain(k))) return at; // (braces are expanded before the words are listed)
+  if (!lit || fanWords || mayHoldBraces(raw) || !args.slice(0, from).every((_, k) => plain(k))) return at; // (braces are expanded before the words are listed; xargs -I can rewrite the `-e`)
   for (let k = from; plain(k); k++) {
     const m = GREP_FLAG_CLUSTER.exec(args[k]);
-    if (!m || (m[1] && !plain(k + 1))) break;
+    if (!m || (m[1] && !(plain(k + 1) && (quotedWords?.has(args[k + 1]) || !/[\^#~]/.test(args[k + 1]))))) break; // (zsh's extended globs)
     if (m[1]) at.add(++k);
   }
   return at;
@@ -6015,12 +6015,20 @@ function scriptsReferenceInstaller(name, scripts, depth, seen) {
 // `ins""tall.mjs`, `'install'.mjs`, `inst\all.sh`: the shell reads them all as install.mjs, so look at the unquoted spelling too.
 const namesInstaller = (t) => INSTALLER_WORD.test(` ${t}`) || INSTALLER_WORD.test(` ${t.replace(/['"`\\]/g, '')}`);
 
-// #1979: the shell opens a redirect's file in the folder it stands in itself: a `git -C DIR` moves git, not the redirect. Sure only for a line whose every command is written on it (no wrapper, no command string), in literal
-// words, and either is one of these, which neither move the shell nor run text in it, or a `cd` / `pushd` to one absolute folder. A closed list: a `source`, a function or an alias may move the shell unseen.
-const SHELL_STAYS = new Set(['git', 'cat', 'head', 'tail', 'wc', 'grep', 'diff', 'ls', 'mkdir', 'echo', 'true']);
-const shellFolderKnown = (cmds, ctx) => ctx.dirsFull !== true && ctx.shell !== 'powershell' && !ctx.psHazard && !cmds.ctlBroken && !cmds.truncated && !cmds.dynamic && cmds.every((c) => (c.depth ?? 0) === 0 && !c.inWrapperScript && c.chdir === undefined
-  && !c.wrapped && !c.spawn && !c.viaRunner && !c.fanWords && !ctx.shadowed?.has(c) && c.argv.every((w) => c.litWords?.has(w))
-  && (c.argv[0] === 'cd' || c.argv[0] === 'pushd' ? c.argv.length === 2 && isAbs(c.argv[1]) : SHELL_STAYS.has(c.argv[0])));
+// #1979: the shell opens a redirect's file in the folder it stands in itself: a `git -C DIR` moves git, not the redirect. A narrower reading is taken only for a line whose every command is written on it (no wrapper, no command
+// string, no `NAME=value` prefix), in literal words, and is a `cd` / `pushd` to one absolute folder, one of SHELL_STAYS, or a plain git read: these neither move the shell nor run text in it. A closed list: a `source`, a
+// function or an alias may move the shell unseen. And main's refusal may be all that stops a command writing in DIR by itself: git takes no `-c`, no alias and no option that writes or runs.
+const SHELL_STAYS = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'diff', 'ls', 'mkdir', 'echo', 'true']);
+const GIT_STAYS = new Set(['show', 'log', 'diff', 'status', 'cat-file', 'ls-files', 'ls-tree', 'rev-parse', 'blame']);
+const plainGitRead = (args) => {
+  let i = 0;
+  while (args[i] === '-C' || args[i] === '--no-pager') i += args[i] === '-C' ? 2 : 1;
+  return GIT_STAYS.has(args[i]) && !args.slice(i + 1).some((a) => { const o = a.split('=')[0]; return o.length > 2 && ['--output', '--ext-diff', '--textconv'].some((x) => x.startsWith(o)); });
+};
+const shellStaysFor = ({ argv: [name, ...args] }) => (name === 'cd' || name === 'pushd' ? args.length === 1 && isAbs(args[0]) : name === 'git' ? plainGitRead(args) : SHELL_STAYS.has(name));
+const shellFolderKnown = (cmds, ctx) => ctx.dirsFull !== true && ctx.shell !== 'powershell' && !ctx.psHazard && !cmds.ctlBroken && !cmds.truncated && !cmds.dynamic && cmds.every((c) => (c.depth ?? 0) === 0 && !c.inWrapperScript
+  && c.chdir === undefined && !c.wrapped && !c.spawn && !c.viaRunner && !c.fanWords && !ctx.shadowed?.has(c) && !Object.keys(c.env ?? {}).length && c.argv.every((w) => c.litWords?.has(w))
+  && !(c.redirects ?? []).some((r) => r.target?.includes('(')) && shellStaysFor(c)); // (`> *(e:…:)` runs code in this shell)
 
 function findInstaller(cmds, raw, dirs, cwdDirs, ctx, opts) {
   const text = expandRefs(raw, ctx);

@@ -467,9 +467,13 @@ test('#1979 a redirect is judged where the shell can be, not in the folder a git
     `cd ${CHECKOUT} && git -C /tmp show HEAD:install.mjs > install.mjs`, `(cd ${CHECKOUT}; git -C /tmp show HEAD:install.mjs > install.mjs)`, `pushd ${CHECKOUT}; ${show} > install.mjs`,
     `cd $X; ${show} > install.mjs`, `cd -; ${show} > install.mjs`, `popd; ${show} > install.mjs`, `cd ${CHECKOUT.slice(1)}; ${show} > install.mjs`, `source /tmp/x.sh; ${show} > install.mjs`, `. /tmp/x.sh; ${show} > install.mjs`,
     `f() { cd "$1"; }; f ${CHECKOUT}; ${show} > install.mjs`, `z pipeline; ${show} > install.mjs`, `git() { cd $X; }; ${show} > install.mjs`, `builtin cd ${CHECKOUT}; ${show} > install.mjs`, `eval "$X"; ${show} > install.mjs`,
+    `echo x > *(e:'cd ${CHECKOUT}':); ${show} > install.mjs`,
     // a command in a wrapper's script, or with a directory of its own, or in a command string
     `env -C ${CHECKOUT} git show HEAD:x > install.mjs`, `env -C ${CHECKOUT} sh -c 'git show HEAD:x > install.mjs'`, `git -C ${CHECKOUT} -c alias.x='!cat > install.mjs' x`,
     `git -C ${CHECKOUT} submodule foreach 'echo > install.mjs'`, `sh -c '${show} > install.mjs'`,
+    // git itself writes, or may write, in the folder -C names: the redirect was all that stopped the line
+    `git -C ${CHECKOUT} diff --output=install.mjs > install.mjs`, `git -C ${CHECKOUT} log --outp=install.mjs > install.mjs`, `git -C ${CHECKOUT} -c alias.x='!cat >install.mjs' x > INSTALL.MJS`,
+    `git -C ${CHECKOUT} x > install.mjs`, `git -C ${CHECKOUT} grep -Osh x > install.mjs`, `GIT_EXTERNAL_DIFF=x git -C ${CHECKOUT} diff > install.mjs`,
     // not a shell redirect: the program opens it, in its own folder
     `git -C ${CHECKOUT} diff --output install.mjs`, `${show} | tee install.mjs`, `time -o install.mjs git -C ${CHECKOUT} log`,
     // the target itself lands on the installer
@@ -4963,9 +4967,10 @@ test('#1985 the word after git grep -e is its pattern; a -e that may be a value,
   ].map(grep).filter((cmd) => bash(cmd) !== 'allow'), []);
   assert.deepEqual([
     '-f -e --textconv', '-A -e --textconv', '-nA -e --textconv', '-e x --textconv', '-e -- -Oless', "-e '--textconv' --textconv", "-e '-Oless' -Oless", '-e "$X" -Oless', '-e "$X" --textconv', '-e $(echo x) --textconv',
-    '-e x* --textconv', '-e {-Oless,x}', '-e {x,--textconv}', "--max-depth -e --textconv", "-m -e --textconv", "-O -e '--textconv'", "-e -e -Oless", "x -e '--textconv'", "-- -e '--textconv'", "-e--textconv -Oless", '"$F" -e --textconv',
+    '-e x* --textconv', "-e '' --textconv", '-e "" --textconv', '-e x^ -e --textconv', '-e {-Oless,x}', '-e {x,--textconv}', "--max-depth -e --textconv", "-m -e --textconv", "-O -e '--textconv'", "-e -e -Oless", "x -e '--textconv'", "-- -e '--textconv'", "-e--textconv -Oless", '"$F" -e --textconv',
   ].map(grep).filter((cmd) => bash(cmd) !== 'deny'), []);
   assert.equal(bash(grep("-e '--textconv'"), { shell: 'powershell' }), 'deny'); // (PowerShell's native argument passing is not the shell's: as before)
+  assert.equal(bash(`echo x | xargs -I-e ${grep("-e '--textconv'")}`), 'deny'); // (xargs puts its input where the -e stands)
 });
 
 test('#359 C: what sits next to each allowed form stays refused (failure caught: a write, a program run, a loaded file or a hidden call rides in with an allowed form)', () => {
