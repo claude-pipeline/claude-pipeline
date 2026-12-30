@@ -8,6 +8,9 @@ const COMMAND_KEYS = new Set(['command', 'cmd', 'script']);
 const MAX_DEPTH = 12;
 const MAX_VALUES = 2000;
 
+// Was the call made by a subagent (the hook input names its agent, or its transcript sits under subagents/)? Both hooks ask.
+export const isSubagentCall = (input) => (typeof input?.agent_id === 'string' && input.agent_id !== '') || /\/subagents\//.test(String(input?.transcript_path ?? '').replaceAll('\\', '/'));
+
 // The command lines `tool` would run, as strings (empty when it runs none).
 export function commandTextsOf(tool, input) {
   if (SHELL_TOOLS.has(tool)) return [typeof input?.command === 'string' ? input.command : ''];

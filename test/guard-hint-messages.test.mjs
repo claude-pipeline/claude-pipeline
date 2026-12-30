@@ -5,6 +5,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
+import { evaluateGitCommand } from '../pipeline/hooks/lib/git-policy.mjs';
+import { ADVICE, reasonCode, withAdvice } from '../pipeline/hooks/lib/deny-log.mjs';
 
 const CFG = ['~', '.claude'].join('/');
 const TR = `${CFG}/projects/-home-u-proj/0b0e0a3c-0000-4000-8000-000000000001.jsonl`;
@@ -88,4 +90,42 @@ test('#874: a refusal from a normal worktree gets no working-folder hint (it wou
 
 test('#874: a call that is only a cd to the worktree stays allowed from the protected folder (the hint would otherwise name a fix that is refused)', () => {
   assert.equal(runIn('cd /home/u/proj', INSIDE).decision, 'allow');
+});
+
+// Failure caught: a refusal that ends with no next step (each retry re-reads the session), or with advice the guard itself refuses, or a second piece of advice under a text that already gives one.
+const gitRun = (command, o = {}) => evaluateGitCommand(command, { cwd: '/home/u/proj', home: '/home/u', env: {}, currentBranch: () => 'agent/x', pushDestination: () => null, issueLabels: () => [], readText: BASE.readText, readHead: () => null, pathExists: BASE.existsSync, readDir: () => null, ...o });
+const boom = () => { throw new Error('boom'); };
+test('every reason code with an added line: a sample refusal ends with it, and both guards allow the command the line shows', () => {
+  files['/home/u/proj/mirror.sh'] = 'git push --mirror';
+  files['/home/u/proj/big.sh'] = null;
+  const samples = {
+    protected: run(`node scratch.mjs ${CFG}/pipeline/lib/cli.mjs`),
+    hooks: run(`jq . ${S} > /tmp/x && mv /tmp/x ${S}`),
+    'plugin-cache': run(`echo x > ${CFG}/pipeline/lib/plugin.mjs`),
+    'script-blocked': gitRun('bash mirror.sh'),
+    unread: gitRun('bash big.sh'),
+    main: gitRun('git push --mirror'),
+    internal: evaluateBashForFiles('bash mirror.sh', { ...BASE, readText: boom }),
+    other: gitRun('gh issue close 5', { issueLabels: boom }),
+  };
+  assert.deepEqual(Object.keys(samples).sort(), Object.keys(ADVICE).sort());
+  for (const [code, r] of Object.entries(samples)) {
+    assert.equal(r.decision, 'deny', code);
+    assert.equal(reasonCode(r.reason), code, r.reason);
+    assert.ok(withAdvice(r.reason).endsWith(` ${ADVICE[code]}`), `${code}: ${withAdvice(r.reason)}`);
+    assert.ok(ADVICE[code].length <= 200, `${code}: ${ADVICE[code].length}`);
+    const example = /`([^`]+)`/.exec(ADVICE[code])[1];
+    for (const shell of ['bash', 'powershell']) {
+      if (shell === 'powershell' && !/^cat /.test(example)) continue;
+      const f = evaluateBashForFiles(example, { ...BASE, shell });
+      assert.equal(f.decision, 'allow', `${code} (${shell}): ${example} -> ${f.reason}`);
+      const g = gitRun(example, { shell });
+      assert.equal(g.decision, 'allow', `${code} (${shell}): ${example} -> ${g.reason}`);
+    }
+  }
+  // a text that says what to do, or who does it, keeps it as its one piece of advice
+  for (const command of ['git push --force origin agent/x', 'git push origin main', 'gh pr edit 5 --add-label human-approved']) {
+    const r = gitRun(command);
+    assert.equal(withAdvice(r.reason), r.reason, command);
+  }
 });

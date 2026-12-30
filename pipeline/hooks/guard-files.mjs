@@ -32,13 +32,21 @@ function deny(reason) {
 // this, a log call that blocked the thread would also hold back the deny already queued)
 const stdoutFlushed = () => new Promise((resolve) => { try { process.stdout.write('', () => resolve()); } catch { resolve(); } });
 
+// A shell refusal gets the next allowed step (deny-log.mjs `withAdvice`); with that file missing or broken the text goes out as it is.
+async function advised(reason) {
+  try {
+    const { withAdvice } = await import('./lib/deny-log.mjs');
+    return withAdvice(reason);
+  } catch { return reason; }
+}
+
 // Why: only shell denies are logged (not Edit/Write). Imported dynamically inside try/catch like the policy, so a missing or
 // broken lib/deny-log.mjs can never change the verdict or crash the hook. Called only after the deny is written.
-async function recordDeny(input, reason) {
+async function recordDeny(input, reason, rule, sub) {
   try {
     await stdoutFlushed();
     const { logDeny } = await import('./lib/deny-log.mjs');
-    logDeny({ hook: 'files', reason, command: input.tool_input?.command, session: input.session_id });
+    logDeny({ hook: 'files', reason, rule, sub, command: input.tool_input?.command, cwd: input.cwd, session: input.session_id });
   } catch { /* logging only */ }
 }
 
@@ -62,19 +70,21 @@ async function main() {
     const { evaluateFileTool, evaluateBashForFiles } = await import('./lib/files-policy.mjs');
     const { HOOK_CLOCK } = await import('./lib/script-candidates.mjs');
     const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
-    const subagent = (typeof input.agent_id === 'string' && input.agent_id !== '') || /\/subagents\//.test(String(input.transcript_path ?? '').replaceAll('\\', '/')); // (a call made by a subagent: `live-db apply` is the main session's alone)
+    const { isSubagentCall } = await import('./lib/command-fields.mjs');
+    const subagent = isSubagentCall(input); // (`live-db apply` is the main session's alone)
     const opts = { home: os.homedir(), env: process.env, platform: process.platform, subagent, ...HOOK_CLOCK }; // one wall cap for the whole process, counted from its start (an MCP call judges one evaluation per command field)
     const verdict = isShell
       ? evaluateBashForFiles(input.tool_input?.command, { ...opts, cwd, shell: tool === 'PowerShell' ? 'powershell' : 'bash', typedLine: tool === 'Bash' }) // (#1112: only the Bash tool's own command is a typed line)
       : evaluateFileTool({ ...input, cwd }, opts);
     if (verdict?.decision === 'deny') {
-      deny(verdict.reason);
-      if (isShell) await recordDeny(input, verdict.logReason ?? verdict.reason); // the unhinted text: a working-folder name must not recode the logged reason (#874)
+      deny(isShell ? await advised(verdict.reason) : verdict.reason);
+      if (isShell) await recordDeny(input, verdict.logReason ?? verdict.reason, verdict.rule, subagent); // the unhinted text: a working-folder name or the added advice must not recode the logged reason (#874)
     }
     else if (verdict?.decision !== 'allow') throw new TypeError('the policy returned no decision');
   } catch (err) {
     if (process.env.PIPELINE_ADMIN === '1') return;
-    deny(`internal error (${String(err?.message ?? err).slice(0, 120)}); denied because the guard cannot verify this call`);
+    const why = `internal error (${String(err?.message ?? err).slice(0, 120)}); denied because the guard cannot verify this call`;
+    deny(isShell ? await advised(why) : why);
   }
 }
 

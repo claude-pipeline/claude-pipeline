@@ -38,6 +38,9 @@ const REASON_CODES = [
   ['script-blocked', /would run a blocked command|would run:/],
   ['budget', /too complex|too long|time budget|deadline/],
   ['internal', /internal error/],
+  // the two big families that were 'other'; ahead of 'main', so a folder of that name does not take them
+  ['hooks', /can declare hooks|disableAllHooks/],
+  ['unread', /too large to verify|cannot read (?:the (?:script|interpreter)|node_modules)|(?:scripts?|input) [^.]*too deeply|(?:what|script) (?:it )?runs? [^.]{0,60}cannot be|so what runs cannot be/],
   ['main', /\bmain\b|\bmaster\b/],
 ];
 
@@ -45,6 +48,28 @@ export function reasonCode(reason) {
   const text = String(reason ?? '');
   for (const [code, re] of REASON_CODES) if (re.test(text)) return code;
   return 'other';
+}
+
+// What to do next, per reason code; a code without a line here gets the 'other' line. Each line shows one backticked command the guards allow (a test runs it),
+// and never a way around them: where there is no allowed shape it says who does the step. A code is read off the text, so a line must stay true if it was misread.
+export const ADVICE = {
+  protected: 'Allowed instead: only read it, with the Read or Grep tool or a plain `cat ~/.claude/settings.json` (your file in its place); changes are the owner\'s.',
+  hooks: 'Allowed instead: read it with `cat .claude/settings.json`; change a project\'s permission rules with the Edit tool; hooks and the global settings are the owner\'s.',
+  'plugin-cache': 'Allowed instead: read the file with `cat ./hooks/hooks.json` (your path in its place); if it is a plugin\'s hooks file, only the owner changes it.',
+  'script-blocked': 'Allowed instead: run the steps one per call as plain commands (like `git status`), so each is judged alone; a step still refused is not yours: tell the owner.',
+  unread: 'Allowed instead: look at it with `cat ./script.sh` and run its steps one per call as plain commands; if a step is refused too, tell the owner.',
+  main: 'Allowed instead: your branch only, `git push -u origin HEAD:agent/my-change`; only the owner moves main (pipeline merge --pr N --owner-go, after their "merge").',
+  internal: 'Allowed instead: retry once as one short command (like `git status`); if it is refused again, tell the owner.',
+  other: 'Allowed instead: read with the Read or Grep tool; run one plain command per call with literal values and absolute paths (like `cat /tmp/notes.txt`); if still refused, tell the owner.',
+};
+// A refusal that already says what to do (an instruction after a stop, comma or bracket) or who does it gets no second line.
+const TOLD = /(?:[.;:,)]\s+|--\s+|\bor\s+|\bthen\s+|\()(?:write|name|use|run|rewrite|assign|pass|push|split|copy|put|add|post|ask|switch|spell|queue|single-quote|chain|edit|remove|simplify|give|finish|compute|keep|hand|set|quote|save|apply|list|merge|show|wait|try|retry|lower)\b|reserved for the repository owner|only the (?:repository )?owner\b|\bowner (?:merges|runs|adds|applies|changes|fixes|does)\b|the main session does|marker only the pipeline posts/i;
+
+export function withAdvice(reason) {
+  const text = String(reason ?? '');
+  if (TOLD.test(text)) return text;
+  const code = reasonCode(text);
+  return `${text}${/[.!?]$/.test(text) ? '' : '.'} ${ADVICE[Object.hasOwn(ADVICE, code) ? code : 'other']}`;
 }
 
 // O_NOFOLLOW and O_NONBLOCK do not exist on Windows (undefined there); the lstat checks still apply

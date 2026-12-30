@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { guardLogFile, logDeny, reasonCode } from '../pipeline/hooks/lib/deny-log.mjs';
+import { ADVICE, guardLogFile, logDeny, reasonCode } from '../pipeline/hooks/lib/deny-log.mjs';
 import { run as guardLogRun, summarize } from '../pipeline/commands/guard-log.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -233,6 +233,8 @@ test('guard-git: a deny writes one line (hook git, the session id), an allow wri
   assert.equal(entry.reason_code, 'force');
   assert.equal(entry.cmd_hash, createHash('sha256').update(FORCE_CMD).digest('hex').slice(0, 16));
   assert.ok(!readFileSync(guardLogFile(home), 'utf8').includes('agent/x'));
+  assert.doesNotMatch(reasonOf(denied), /Allowed instead/); // the force-push text already says what to do
+  assert.ok(reasonOf(spawnHook(HOOKS, 'guard-git.mjs', bashInput('git push --mirror', TMP), freshHome())).endsWith(ADVICE.main));
 
   assert.equal(decisionOf(spawnHook(HOOKS, 'guard-git.mjs', bashInput('git status', TMP), home)), 'allow');
   assert.equal(lines(home).length, 1);
@@ -277,6 +279,7 @@ test('guard-files: a Bash deny writes one line (hook files), an allow and a file
   assert.equal(entry.reason_code, 'protected');
   assert.equal(entry.cmd_hash, createHash('sha256').update(cmd).digest('hex').slice(0, 16));
   assert.ok(!readFileSync(guardLogFile(home), 'utf8').includes('settings.json'));
+  assert.match(reasonOf(spawnHook(HOOKS, 'guard-files.mjs', bashInput(cmd, TMP), freshHome())), / Allowed instead: /);
 
   assert.equal(decisionOf(spawnHook(HOOKS, 'guard-files.mjs', bashInput('ls', TMP), home)), 'allow');
   const writeDeny = spawnHook(HOOKS, 'guard-files.mjs', { session_id: 's', cwd: TMP, tool_name: 'Write', tool_input: { file_path: protectedFile, content: 'x' } }, home);
