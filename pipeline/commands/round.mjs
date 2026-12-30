@@ -13,6 +13,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { claudeCodeStatus } from '../lib/claude-code-version.mjs';
 import { EXIT, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { Fail, guarded, requireConfig, resolveRepo } from '../lib/cmd-common.mjs';
 import { revParse } from '../lib/git.mjs';
@@ -28,6 +29,7 @@ export const meta = {
     'pipeline round codex --pr N --round R [--base B] [--head H] [--max-minutes M] [--repo DIR]   (M default 60, max 120)   RUN IT IN THE BACKGROUND (Bash run_in_background): it waits for Codex',
     '  -> exit 0 {ok, codex:{counts, codexPath, baseOnly?, resolutionOnly?, catchUp?, testOnly?, reviewKind?, resolutionIneligible?, fromState?}, reviewer, arbiter?}   reviewKind = what the round reviewed (merge-base | previous | synthetic | resolution | conflict (a round on the changes of the PR itself plus how each conflict with the default branch was resolved; counted unless catchUp or testOnly is true: reviewed in full, not counted, no owner grant) | whole-pr; synthetic with no change of its own is baseOnly), resolutionIneligible = why the free resolution-only round was refused (the short code, e.g. history-nonmerge), display only   arbiter: the JSON of `arbiter needed --pr N --round R` verbatim, run once when reviewer is fable and the round has no arbiter record',
     '     (with an arbiter record: arbiterState:{recorded, proofOk}; `arbiter needed` is not a read, so it is not called again)',
+    '  -> exit 1 {ok:false, error:"stale-terminal", restartRequired:true, claudeCode, advice, started:false}, no step: a Fable round in a terminal whose Claude Code is older than the installed one stops before Codex runs; nothing was started or recorded. A finished or running job is still picked up',
     '  -> a failed `arbiter needed` (non-zero exit or no JSON): {ok:false, step:"arbiter-needed", error, result:<its JSON>, codex, reviewer} with the step\'s exit code (error copied from the child; same shape as round publish), e.g. stale-terminal with restartRequired',
     '  -> exit 0 {ok, state:"running", next:"rerun round codex"}: still running after M minutes; the same command adopts the same job',
     '  -> exit 1 {ok:false, error:"parent-gone", next:"rerun round codex"}: the process that started the command (read when it began) was gone before the job was started: nothing was started; gone later: the same with state:"running", the job keeps running',
@@ -279,6 +281,8 @@ async function roundCodexRun(rest, ctx, seen) {
       await holdAt('PIPELINE_ROUND_HOLD_AFTER_PLAN', ctx);
       // The process that started this command is already gone: start nothing (a job started now would have no waiter; the rerun starts it).
       if (gone()) return { exitCode: EXIT.FAILED, output: { ok: false, error: 'parent-gone', next: 'rerun round codex', message: 'the process that started this command is gone: no job was started' } };
+      const stale = staleTerminalStop(plan.json?.plan, ctx);
+      if (stale) return stale;
       const effort = plan.json?.expectedEffort;
       if (typeof effort !== 'string') {
         return { exitCode: EXIT.FAILED, output: { ok: false, error: 'plan-unreadable', message: 'codex-review --plan printed no expectedEffort', stdout: plan.stdout.slice(0, 2000) } };
@@ -320,6 +324,16 @@ async function roundCodexRun(rest, ctx, seen) {
   }
   if (recorded) checkHeadAtRecorded(); // a HEAD that moved during the wait: the finished job is not a review of it
   return marked(await finish({ root, ctx, pr, round, snap, jobInfo }));
+}
+
+// A Fable round needs `arbiter needed`, which refuses an outdated terminal: asked before Codex is spent. An unknown version never stops; a base-only round has no Fable pass.
+function staleTerminalStop(plan, ctx) {
+  if (plan?.reviewer !== 'fable' || plan.baseOnly === true) return null;
+  let claudeCode = null;
+  try { claudeCode = claudeCodeStatus(ctx?.env ?? process.env); } catch { /* unreadable: unknown, no stop */ }
+  if (claudeCode?.stale !== true) return null;
+  const advice = `this terminal runs Claude Code ${claudeCode.running} but ${claudeCode.installed} is installed: restart this terminal, then run \`round codex\` again`;
+  return { exitCode: EXIT.FAILED, output: { ok: false, error: 'stale-terminal', restartRequired: true, claudeCode, advice, started: false } };
 }
 
 // A step that did not succeed: its own JSON and exit code, unchanged (what the controller's table of exits keys on). No JSON at all is said so.
