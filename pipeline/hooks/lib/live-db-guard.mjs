@@ -12,6 +12,7 @@ import { autoEntry, isDevRef, readDbRefs, targetOf } from './db-refs.mjs';
 import { commandName, implicitBindsOf, NAME_DISPATCHED, parallelProgram, REDEF_CMDS, REDEF_TABLE, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram, ZSH_NAME_BINDERS } from './shell-parse.mjs';
 import { matchCatalogQuery } from './live-db-catalog.mjs';
 import { activeBinding, identify } from './mcp-servers.mjs';
+import { ruleAt } from './command-fields.mjs';
 import { isLoopHeaderOf, loopEpochName } from './git-policy.mjs';
 import { DATA_MAX_CHARS, LIVE_DB_MAX_AGE_MS, canonicalDataSql, liveDbRecords, migrationLayout, migrationVersionOf, numberedMigrationReason, isShortBlock, parseGo, sha256Of, shortFormMatches, verifyBlock, withGitDeadline } from './live-db-go.mjs';
 import { AUTO_MIN_CLAIM_MS, autoApply, claimGoMarker, claimNext, history } from './live-db-auto.mjs';
@@ -110,7 +111,7 @@ export const renderedRows = (text) => {
   while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
   return lines.reduce((n, l) => n + rowsOfLine(l), 0);
 };
-const deny = (reason) => ({ decision: 'deny', reason: `${PREFIX} ${reason}` });
+const deny = (reason) => ({ decision: 'deny', reason: `${PREFIX} ${reason}`, rule: ruleAt(deny) });
 const allow = () => ({ decision: 'allow', reason: '' });
 const plain = (t) => String(t ?? '').replace(/\r\n/g, '\n').trim();
 

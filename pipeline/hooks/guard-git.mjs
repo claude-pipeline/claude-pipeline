@@ -16,7 +16,8 @@ const stdoutFlushed = () => new Promise((resolve) => { try { process.stdout.writ
 async function recordDeny(input, command, verdict) {
   try {
     const { logDeny } = await import('./lib/deny-log.mjs');
-    logDeny({ hook: 'git', reason: verdict.reason, command, session: input.session_id });
+    const { isSubagentCall } = await import('./lib/command-fields.mjs');
+    logDeny({ hook: 'git', reason: verdict.reason, rule: verdict.rule, sub: isSubagentCall(input), command, cwd: input.cwd, session: input.session_id });
   } catch { /* logging only */ }
 }
 
@@ -44,7 +45,12 @@ async function evaluate(input) {
     const verdict = evaluateGitCommand(text, opts);
     if (verdict.decision === 'deny') {
       pendingDeny = { input, text, verdict };
-      return verdict;
+      // a shell refusal gets the next allowed step (deny-log.mjs `withAdvice`); the log keeps the text without it, and a missing or broken file changes nothing
+      if (!['Bash', 'PowerShell', 'Monitor'].includes(input.tool_name)) return verdict;
+      try {
+        const { withAdvice } = await import('./lib/deny-log.mjs');
+        return { ...verdict, reason: withAdvice(verdict.reason) };
+      } catch { return verdict; }
     }
   }
   return { decision: 'allow', reason: '' };

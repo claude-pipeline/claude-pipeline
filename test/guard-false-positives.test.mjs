@@ -708,3 +708,38 @@ test('#1562: wrapperOutputs and the SQL client lookup know only their own rows',
   }
   assert.equal(isSqlShellProgram('psql'), true);
 });
+
+// Failure caught: a plain jq read of a protected file was refused ("jq refers to a protected pipeline file") when its quoted program named a jq variable (`as $g`, `--arg d X '… $d'`, `--slurpfile a F '$a'`),
+// which was taken for a shell variable that could be an option. jq has no option that writes a file or runs a program.
+const PLOG = '~/.claude/pipeline-state/guard-log.jsonl';
+const PSET = '~/.claude/settings.json';
+const onlyFiles = (command, o) => files(command, fakeFs(PROJ, {}, DIRS), o);
+test('a plain jq read of a protected file is allowed when its program holds jq variables', () => {
+  for (const command of [
+    `jq -s 'group_by(.session) as $g | $g | length' ${PLOG}`,
+    `jq -r --arg d 2026-12-01 'select(.ts > $d) | .reason_code' ${PLOG}`,
+    `jq -c 'paths(scalars) as $p | $p' ${PSET} | head -50`,
+    `jq -n --slurpfile a ${PSET} '$a'`,
+    `jq -n --rawfile a ${PSET} '$a' 2>/dev/null`,
+  ]) {
+    const r = onlyFiles(command);
+    assert.equal(r.decision, 'allow', `${command} -> ${r.reason}`);
+  }
+});
+
+// Failure caught: the jq allowance reaching a write, a pipe into a shell or writer, xargs, or a word the shell does expand (which the guard cannot read).
+test('jq with a protected file stays refused when the line writes it, pipes it on to run or store it, or expands a word', () => {
+  for (const command of [
+    `jq --arg x y '.a = $x' ${PSET} > /tmp/x && mv /tmp/x ${PSET}`,
+    `jq --arg x y '.a = $x' ${PSET} > ${PSET}`,
+    `jq -n --arg x y '$x' ${PSET} | sh`,
+    `jq --arg x y '.a = $x' ${PSET} | sponge ${PSET}`,
+    `ls ~/.claude | xargs jq --arg x y '$x'`,
+    `jq -rn --arg f ${PSET} '$f' | xargs rm`,
+    `jq "$OPT" ${PSET}`,
+    `jq $OPT ${PSET}`,
+    `jq -i --arg x y '$x' ${PSET}`,
+    `env jq --arg x y '$x' ${PSET}`,
+    `sh -c "jq '\\$x' ${PSET}"`,
+  ]) assert.equal(onlyFiles(command).decision, 'deny', command);
+});

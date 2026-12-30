@@ -4,7 +4,10 @@
 // Home is /home/u and the filesystem is faked. Protected paths are built from parts so this file does not spell them either.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
+import { evaluateGitCommand } from '../pipeline/hooks/lib/git-policy.mjs';
+import { ADVICE, reasonCode, withAdvice } from '../pipeline/hooks/lib/deny-log.mjs';
 
 const CFG = ['~', '.claude'].join('/');
 const TR = `${CFG}/projects/-home-u-proj/0b0e0a3c-0000-4000-8000-000000000001.jsonl`;
@@ -88,4 +91,65 @@ test('#874: a refusal from a normal worktree gets no working-folder hint (it wou
 
 test('#874: a call that is only a cd to the worktree stays allowed from the protected folder (the hint would otherwise name a fix that is refused)', () => {
   assert.equal(runIn('cd /home/u/proj', INSIDE).decision, 'allow');
+});
+
+// Failure caught: a refusal that ends with no next step (each retry re-reads the session), or with advice the guard itself refuses, or a second piece of advice under a text that already gives one.
+// The git guard asks for a script by its natively resolved path (drive letter and backslashes on Windows), not by the key in `files`.
+const gitFile = (p) => Object.keys(files).find((k) => resolve(k) === p);
+const gitRun = (command, o = {}) => evaluateGitCommand(command, { cwd: '/home/u/proj', home: '/home/u', env: {}, currentBranch: () => 'agent/x', pushDestination: () => null, issueLabels: () => [], readText: (p) => files[gitFile(p)] ?? null, readHead: () => null, pathExists: (p) => gitFile(p) !== undefined, readDir: () => null, ...o });
+const boom = () => { throw new Error('boom'); };
+test('every reason code with an added line: a sample refusal ends with it, and both guards allow the command the line shows', () => {
+  files['/home/u/proj/mirror.sh'] = 'git push --mirror';
+  files['/home/u/proj/big.sh'] = null;
+  const samples = {
+    protected: run(`node scratch.mjs ${CFG}/pipeline/lib/cli.mjs`),
+    hooks: run(`jq . ${S} > /tmp/x && mv /tmp/x ${S}`),
+    'plugin-cache': run(`echo x > ${CFG}/pipeline/lib/plugin.mjs`),
+    'script-blocked': gitRun('bash mirror.sh'),
+    unread: gitRun('bash big.sh'),
+    main: gitRun('git push --mirror'),
+    internal: evaluateBashForFiles('bash mirror.sh', { ...BASE, readText: boom }),
+    other: gitRun('gh issue close 5', { issueLabels: boom }),
+  };
+  assert.deepEqual(Object.keys(samples).sort(), Object.keys(ADVICE).sort());
+  for (const [code, r] of Object.entries(samples)) {
+    assert.equal(r.decision, 'deny', code);
+    assert.equal(reasonCode(r.reason), code, r.reason);
+    assert.ok(withAdvice(r.reason).endsWith(` ${ADVICE[code]}`), `${code}: ${withAdvice(r.reason)}`);
+    assert.ok(ADVICE[code].length <= 200, `${code}: ${ADVICE[code].length}`);
+    const example = /`([^`]+)`/.exec(ADVICE[code])[1];
+    for (const shell of ['bash', 'powershell']) {
+      if (shell === 'powershell' && !/^cat /.test(example)) continue;
+      const f = evaluateBashForFiles(example, { ...BASE, shell });
+      assert.equal(f.decision, 'allow', `${code} (${shell}): ${example} -> ${f.reason}`);
+      const g = gitRun(example, { shell });
+      assert.equal(g.decision, 'allow', `${code} (${shell}): ${example} -> ${g.reason}`);
+    }
+  }
+  // the noun in "protected pipeline file or switch" and a verb inside a quoted name are not advice: these end with a line like the rest
+  files['/home/u/proj/fed.txt'] = `echo ${S}\n`;
+  files['/home/u/proj/package.json'] = JSON.stringify({ scripts: { 'a; write': `echo x > ${S}` } });
+  for (const command of ['sed s/a/b/ fed.txt > t.sh; bash t.sh', 'npm run "a; write"', `sed -i s/a/b/ ${CFG}/pipeline/lib/cli.mjs`]) {
+    const r = run(command);
+    assert.equal(r.decision, 'deny', command);
+    assert.ok(withAdvice(r.reason).endsWith(` ${ADVICE.protected}`), `${command}: ${withAdvice(r.reason)}`);
+  }
+  // review state is under the same code, but the pipeline's commands change it: the line must not hand that to the owner
+  assert.match(withAdvice(run('sed -i s/a/b/ .review/state.json').reason), /pipeline commands change review state, the owner changes the rest\.$/);
+  // a text that says what to do (also partly in backticks), or who does it, keeps it as its one piece of advice
+  for (const command of ['git push --force origin agent/x', 'git push origin main', 'gh pr edit 5 --add-label human-approved', 'gh pr merge 5 --admin', 'git push --no-verify origin agent/x']) {
+    const r = gitRun(command);
+    assert.equal(withAdvice(r.reason), r.reason, command);
+  }
+});
+
+// Failure caught: a refusal that repeats a long piece of the command took 11 to 18 s to get its line, before the deny was out; a hook that passes its 15 s limit lets the command run.
+test('a refusal text with 190,000 characters of the command in it gets its line at once, and keeps the text whole', () => {
+  const text = `the script ${'input '.repeat(32_000)} is too large to verify (over 1 MB), so what it runs cannot be known`;
+  const from = performance.now();
+  const told = withAdvice(text);
+  assert.equal(reasonCode(text), 'unread');
+  const ms = performance.now() - from;
+  assert.equal(told, `${text}. ${ADVICE.unread}`);
+  assert.ok(ms < 1000, `${Math.round(ms)} ms`);
 });
