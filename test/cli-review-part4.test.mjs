@@ -371,7 +371,7 @@ test('codex-review: a clean main merge plus only a small picture is a reviewed r
   assert.equal(r.json.baseOnly, undefined);
   assert.equal(w.state().rounds[1].reviewBaseKind, 'synthetic', 'precondition: only main was merged in besides the picture');
   const patch = readFileSync(w.roundFile(2, 'diff.patch'), 'utf8');
-  assert.match(patch, /assets\/pic\.png — binary \(4 B, blob [0-9a-f]{12}\), modified, content not shown/);
+  assert.match(patch, /^diff --git a\/assets\/pic\.png b\/assets\/pic\.png\nindex [0-9a-f]{40}\.\.([0-9a-f]{40}) 100644\nBinary content not shown; `git cat-file -p \1` prints it\.\n$/);
   assert.doesNotMatch(patch, /GIT binary patch/);
 });
 
