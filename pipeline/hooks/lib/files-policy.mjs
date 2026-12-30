@@ -3573,8 +3573,25 @@ function awkReadOnly(args, env) {
   return awkArgsPure(args, env); // (one reading of awk's options, shared with line-writes)
 }
 
+// #1985: the word after `-e` is git grep's pattern, no option. Surely so only while the words right after `grep` are clusters of flags that take no value (`git grep -h`; `-O` is none of them): past any other word the `-e`
+// may itself be a value (`-f -e`, `-A -e`, `--`), so the walk stops there. EVERY word of the command is wholly literal and as written (`lit`: cmd.litWords): a later `${V}` may be several words. -> the indexes of the
+// pattern words in `args`.
+const GREP_FLAG_CLUSTER = /^-(?=.)[niIwvhHEGPFlLcqorazWp]*(e?)$/;
+function grepPatternWords(args, orig, from, { raw, fanWords, quotedWords, redirects }, lit) {
+  const at = new Set();
+  const plain = (k) => k < args.length && args[k] === orig[k] && lit.has(args[k]);
+  // (braces are expanded before the words are listed; xargs -I can rewrite the `-e`; beside a redirect the words listed may not be the shell's: `{v}>f` is listed though it is none, the `12` of `12>f` is not though zsh passes it)
+  if (!lit || fanWords || redirects?.length || mayHoldBraces(raw) || !args.every((_, k) => plain(k))) return at;
+  for (let k = from; plain(k); k++) {
+    const m = GREP_FLAG_CLUSTER.exec(args[k]);
+    if (!m || (m[1] && !(plain(k + 1) && (quotedWords?.has(args[k + 1]) || !/[\^#~]/.test(args[k + 1]))))) break; // (zsh's extended globs)
+    if (m[1]) at.add(++k);
+  }
+  return at;
+}
+
 // (#359 C) `cmd` (with `orig`, the words as written) is the read-only judgement: only there are `grep` and `check-ignore` admitted, not in GIT_READ_ONLY (other rules share it) and not for the installer naming rule.
-function gitReadOnly(args, cmd, orig) {
+function gitReadOnly(args, cmd, orig, lit) {
   let i = 0;
   while (i < args.length) {
     const a = args[i];
@@ -3588,7 +3605,8 @@ function gitReadOnly(args, cmd, orig) {
     // grep's -O / --open-files-in-pager runs a program on the matches, and --textconv the converters the git config names: refused anywhere in the words, also after a `--`, which an option before it can take as its value (`-e -- -Oless`, `-e nomatch* -- -Oless`).
     const dashes = args.findIndex((a, k) => k > i && a === '--' && !args[k - 1].startsWith('-'));
     const end = dashes < 0 ? args.length : dashes;
-    if (args.slice(i + 1).some((a) => a.startsWith('--textc') || /^-(?!-).*O/.test(a) || (a.startsWith('--o') && '--open-files-in-pager'.startsWith(a.split('=')[0])))) return false;
+    const patterns = grepPatternWords(args, orig, i + 1, cmd, lit);
+    if (args.some((a, k) => k > i && !patterns.has(k) && (a.startsWith('--textc') || /^-(?!-).*O/.test(a) || (a.startsWith('--o') && '--open-files-in-pager'.startsWith(a.split('=')[0]))))) return false;
     if (globOptionRisky('git grep', args.slice(0, end), cmd.raw, orig.slice(0, end), cmd.litWords)) return false; // (`[-]Oless`: an unquoted glob that can become an option)
   }
   return !args.slice(i + 1).some((a) => a === '--output' || a.startsWith('--output=') || a === '--ext-diff');
@@ -4414,7 +4432,7 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
   }
   if (name === 'pwd') return argv[0] === 'pwd' && ctx.plainPwd === true && !cmd.depth && !ctx.shadowed?.has(cmd) && argv.slice(1).every((a) => /^-[LP]+$/.test(a)); // (#1791: see plainPwd)
   if (name === 'find') return !args.some((a) => FIND_UNSAFE.test(a));
-  if (name === 'git') return gitReadOnly(args, cmd, argv.slice(1)) && !toolEnvTouched(cmd, ctx, GIT_TOOL_ENV);
+  if (name === 'git') return gitReadOnly(args, cmd, argv.slice(1), ctx.shell === 'powershell' ? undefined : cmd.litWords) && !toolEnvTouched(cmd, ctx, GIT_TOOL_ENV);
   if (name === 'gh') return ghReadOnly(args, cmd, ctx);
   if (name === 'jq') return !args.some((a) => /^-[A-Za-z]*i/.test(a) || a === '--in-place');
   if (name === 'sed' || name === 'gsed') return sedReadOnly(args);
@@ -4696,12 +4714,20 @@ const rsyncWritten = (words, ctx, c) => unique([true, false].flatMap((split) => 
 const rsyncBackups = (words, ctx, c) => unique([true, false].flatMap((split) => rsyncOperands(words, ctx, c, split).backups.names));
 // (#1887) with -b / --backup / --backup-dir rsync renames a file it replaces to DEST + suffix (DEST/basename(SRC) when DEST is a folder), or moves it below DIR under its relative path; a relative DIR is below the
 // destination folder, which is DEST or the folder a file DEST is in. The suffix defaults to `~`, to none with a DIR; rsync refuses one with a `/` and reads no SIMPLE_BACKUP_SUFFIX. `dirs`: the DIR readings.
-// (#1946) with -R surely in force the relative path is the source's own (after a `/./`), never its basename: that reading is dropped only for a RSYNC_PLAIN_PATH source (literal, local, no `..`) with no contents source beside it; in doubt both stand
+// (#1946) with -R surely in force the relative path is the source's own (after a `/./`), never its basename: that reading is dropped only for a RSYNC_PLAIN_PATH source (literal, local, no `..`) with no contents source beside it (but see rsyncNested); in doubt both stand
 const RSYNC_FOLDER = /(?:^|\/)\.{1,2}\/*$|\/$|^~$/; // (a word that can only be a folder, or a source copied as its contents)
 const RSYNC_PLAIN_PATH = /^(?![~=])(?!.*(?:^|\/)\.\.(?:\/|$))[\w./=@,+%-]*$/;
 // (#1969: the -R path of a source, after a `/./`: the leading folders are built from it, so they are counted on it too)
 const rsyncRelPath = (src) => src.slice(src.indexOf('/./') < 0 ? 0 : src.indexOf('/./') + 3).replace(/^(?:\.?\/)+/, '');
-function rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
+// (#1965) with -R a nested `a/` or `a/.` puts its contents below its own path in DIR, not at the top, so beside only such contents sources another source's basename is dropped too (the folder's own stays). The cautious
+// shape only: DIR absolute and literal, with no `..` and in no `.claude` folder, no suffix, every source a RSYNC_PLAIN_PATH (a glob may expand to `.`), and every contents source one that ends in `/` or `/.` behind a
+// non-empty -R path, with no dot part (so no `/./`) and no part named like a pipeline folder. No redirect on the command: beside one the words listed may not be the shell's (`--exclude {v}>f -R` takes the -R).
+const RSYNC_PLAIN_DIR = /^(?!.*\/(?:\.\.|\.claude)(?:\/|$))\/[\w./=@,+%-]*$/i;
+const rsyncNested = (src) => {
+  const head = /^(.*)\/\.?$/.exec(src)?.[1];
+  return head !== undefined && rsyncRelPath(head) !== '' && !head.split('/').some((part) => /^(?:\.|(?:agents|commands|skills|plugins|hooks)$)/i.test(part));
+};
+function rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely, bare }, { dir, suffix = dir === undefined ? '~' : '', anySuffix }) {
   const sufs = unique([suffix, ...(anySuffix ? ['*'] : [])].map((s) => (RUN_TIME.test(s) ? '*' : s))).filter((s) => !s.includes('/') && (s !== '' || dir !== undefined));
   const names = [];
   const dirs = [];
@@ -4714,8 +4740,9 @@ function rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, { 
     const sources = expanded.slice(0, at).map((s) => remoteSource(toPosix(s)));
     const contents = sources.some((src) => RSYNC_FOLDER.test(src));
     const folder = RSYNC_FOLDER.test(pos[at]) || contents; // (not by the number of sources: a run-time word among them may be no operand at all)
+    const apart = !contents || (bare && suffix === '' && !anySuffix && dir !== undefined && RSYNC_PLAIN_DIR.test(dir) && sources.every((src, k) => RSYNC_PLAIN_PATH.test(expanded[k]) && (!RSYNC_FOLDER.test(src) || rsyncNested(src))));
     const below = sources.flatMap((s, k) => {
-      const names = relativeSurely && !contents && RSYNC_PLAIN_PATH.test(expanded[k]) ? [] : [posix.basename(trimSlashes(s))]; // (a contents source puts its own names at the top of DIR: every basename stands)
+      const names = relativeSurely && apart && !RSYNC_FOLDER.test(s) && RSYNC_PLAIN_PATH.test(expanded[k]) ? [] : [posix.basename(trimSlashes(s))]; // (any other contents source puts its own names at the top of DIR: every basename stands)
       if (!relative) return names;
       const rel = rsyncRelPath(s);
       // (rsync also backs up a file it replaces with an implied folder, under that folder's path: every leading folder of the -R path)
@@ -4853,7 +4880,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
         if (value && RSYNC_FILE_LONG.includes(name)) written.push(value, ...(name === 'log-file' ? [] : [`${value}.sh`]));
         if (name === 'backup') backup.asked = true;
         else if (name === 'backup-dir' && value) { backup.asked = true; backup.dir = value; } // (--backup-dir asks for the backup itself)
-        else if (name === 'suffix') backup.suffix = value;
+        else if (name === 'suffix') backup.suffix = value && ctx.sureSuffix(value, c);
         else if (name === 'list-only' && !sub && sure) listedAt = Math.min(listedAt, items[i][2]);
         if (o === 'no-n' || (o.length >= 4 && 'no-dry-run'.startsWith(o))) { dry = false; dryAt = Infinity; dryOff = true; }
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
@@ -4893,7 +4920,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
   const preview = !dryOff && Math.min(dryAt, listedAt) < readTo;
   // (#1946) -R is surely in force: nothing on the command can add or take away an option (--files-from names its own paths below the source)
   const relativeSurely = relative && !shifted && !filesFrom && loose === Infinity && !c.fanWords && !mayHoldBraces(c.raw) && !words.some((w) => RUNTIME_PART.test(w)) && !ctx.shadowed?.has(c) && ctx.shell !== 'powershell';
-  const backups = (backup.asked || backup.both || (backup.mayAsk && backup.suffix !== undefined)) && !preview ?rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely }, backup) : { names: [], dirs: [] };
+  const backups = (backup.asked || backup.both || (backup.mayAsk && backup.suffix !== undefined)) && !preview ?rsyncBackupNames({ pos, expanded, maybe, relative, relativeSurely, bare: !c.redirects?.length }, backup) : { names: [], dirs: [] };
   // #1744: an empty word that is surely an option's value. An allow-list: every word before it is plain, or surely one literal or quoted word, so no shell can change which option takes it.
   // (#1799: an unquoted brace may still be expanded (`-{e}`), and xargs / parallel can fill a word with anything, `-e` included)
   const emptyValues = new Set();
@@ -6006,7 +6033,23 @@ function envValueOf(c, n, ctx) {
   return c.env?.[n] ?? (Object.hasOwn(ctx.vars, n) || ctx.unknownVars.has(n) || ctx.pickUnknown.has(n) || ctx.srcChanged.has(n) ? `$${n}` : inherited);
 }
 
-function findInstaller(cmds, raw, dirs, ctx, opts) {
+// #1979: the shell opens a redirect's file in the folder it stands in itself: a `git -C DIR` moves git, not the redirect. A narrower reading is taken only for a line whose every command is written on it (no wrapper, no command
+// string, no `NAME=value` prefix), in literal words, and is a `cd` / `pushd` to one absolute folder, one of SHELL_STAYS, or a plain git read: these neither move the shell nor run text in it. A closed list: a `source`, a
+// function or an alias may move the shell unseen. And main's refusal may be all that stops a command writing in DIR by itself: git takes no `-c`, no alias, no option and no variable (inherited too) that writes or runs.
+const SHELL_STAYS = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'diff', 'ls', 'mkdir', 'echo', 'true']);
+const GIT_STAYS = new Set(['show', 'log', 'diff', 'status', 'cat-file', 'ls-files', 'ls-tree', 'rev-parse', 'blame']);
+const plainGitRead = (args) => {
+  let i = 0;
+  while (args[i] === '-C' || args[i] === '--no-pager') i += args[i] === '-C' ? 2 : 1;
+  return GIT_STAYS.has(args[i]) && !args.slice(i + 1).some((a) => { const o = a.split('=')[0]; return o.length > 2 && ['--output', '--ext-diff', '--textconv'].some((x) => x.startsWith(o)); });
+};
+const shellStaysFor = ({ argv: [name, ...args], redirects }) => (name === 'cd' || name === 'pushd' ? args.length === 1 && isAbs(args[0]) && !redirects?.length : // (`cd /a 12>f` hands zsh two words)
+  name === 'git' ? plainGitRead(args) : SHELL_STAYS.has(name));
+const shellFolderKnown = (cmds, ctx) => ctx.dirsFull !== true && ctx.shell !== 'powershell' && !ctx.psHazard && !cmds.ctlBroken && !cmds.truncated && !cmds.dynamic && cmds.every((c) => (c.depth ?? 0) === 0 && !c.inWrapperScript
+  && c.chdir === undefined && !c.wrapped && !c.spawn && !c.viaRunner && !c.fanWords && !ctx.shadowed?.has(c) && !Object.keys(c.env ?? {}).length && c.argv.every((w) => c.litWords?.has(w))
+  && !(c.redirects ?? []).some((r) => /[($`]/.test(r.target ?? '')) && shellStaysFor(c) && (c.argv[0] !== 'git' || !toolEnvTouched(c, ctx, GIT_TOOL_ENV))); // (a target made at run time; `> *(e:…:)` runs code in this shell)
+
+function findInstaller(cmds, raw, dirs, cwdDirs, ctx, opts) {
   const text = expandRefs(raw, ctx);
   const msg = (what) => `${what} installs the pipeline into ~/.claude; only the owner may run it, from a terminal or with PIPELINE_ADMIN=1 (node install.mjs --check and reading the file are allowed)`;
 
@@ -6052,12 +6095,13 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
     }
     return hit;
   };
+  const shellOnly = opts._unknownCwd !== true && shellFolderKnown(cmds, ctx) ? cwdDirs : dirs; // (#1979: for a plain redirect; a wrapper's own file is opened by its program)
   for (const [i, c] of cmds.entries()) {
     for (const r of writeTargetsOf(c, cmds[i + 1])) {
       if (!fileTarget(r)) continue;
       const t = expandRefs(r.target, ctx);
       const cd = typeof r.chdir === 'string' ? expandRefs(r.chdir, ctx) : r.chdir; // (a wrapper that changed the directory writes from there; null or run-time: it cannot be told)
-      const from = cd === undefined ? dirs : dirs.map((d) => (isAbs(cd ?? '') ? cd : pathsFor().join(d, cd ?? '.')));
+      const from = cd === undefined ? (r.kind === 'redirect' ? shellOnly : dirs) : dirs.map((d) => (isAbs(cd ?? '') ? cd : pathsFor().join(d, cd ?? '.')));
       const unknown = ctx.dirsFull === true || cd === null || /[$`]/.test(cd ?? '');
       if ((installerTarget.test(t) && !isAbs(t) && unknown) || from.some((d) => landsOnInstaller(t, d))) return 'a redirect or output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
     }
@@ -8044,6 +8088,16 @@ function evaluateBashForFilesFrame(command, opts) {
   if (cmds.undecidable) return deny(UNDECIDABLE_HEREDOC);
   if (cmds.truncated) return deny(cmds.refused === REFUSED_WRAPPER_OUTS || cmds.refused === CARRIAGE_RETURN ? cmds.refused : cmds.refused ? `the command line uses ${cmds.refused}, which the guard does not read; ${refusalAdvice(cmds.refused)}` : 'the command line is too complex to check (the parser gave up); split it into simpler commands');
   ctx.shadowed = shadowedCommands(cmds, ctx);
+  // #1945: a backup ending `$S` is known in one shape only: the Bash tool's own typed line starts `S=.bak;` (or `export`), rsync is the very next command, S is one of the ordinary names below, and `$S`
+  // stands as a whole word and is the line's only `$` (`"$S"sh` arrives here as `$Ssh`, `'$S'` is no expansion). Anything else keeps the word as written, so any ending: the ways to set a name are too many
+  // to list (a sourced file, `nameref`, `print -v`, `time S=.sh`), a script's caller may have given it a width, and the shell rewrites its own names (`OPTIND=001`)
+  ctx.sureSuffix = (value, c) => {
+    const [, a, b] = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/.exec(value) ?? [];
+    const name = a ?? b;
+    if (opts.typedLine !== true || ctx.shell === 'powershell' || cmds[1] !== c || !/^(?:S|SUF|SUFFIX|EXT|BAK|BACKUP_SUFFIX|s|suf|suffix|ext|bak|backup_suffix)$/.test(name)) return value;
+    if (/[`([]/.test(raw) || raw.split('$').length !== 2 || !new RegExp(`[ \\t=]("?)\\$(?:${name}|\\{${name}\\})\\1(?=[ \\t;&|\\n]|$)`).test(raw)) return value;
+    return new RegExp(`^[ \\t\\n]*(?:export[ \\t]+)?${name}=(["']?)([\\w.-]+)\\1[ \\t]*[;\\n][ \\t\\n]*rsync[ \\t]`).exec(raw)?.[2] ?? value;
+  };
   // `pwd` is surely the builtin only on a line that defines, redefines, sources and evals nothing and is read whole (#1775: what `$(pwd)` prints)
   ctx.pwdBuiltin = !(cmds.fns?.size > 0) && cmds.redef !== true && !cmds.dynamic && !cmds.truncated && !cmds.some((c) => ['source', '.', 'eval'].includes(baseOf(c.argv[0] ?? '')));
   // #1791: `pwd` only reads where no function can stand in for it: the Bash tool's own typed line, with the builtin, from a session folder that is not protected
@@ -8096,7 +8150,9 @@ function evaluateBashForFilesFrame(command, opts) {
     if (!held.length) continue;
     // (the space after a plain name keeps a quoted span that is cut out from joining the name to what follows, and reads `"${X}"` as `"$X"`; \x01 marks a name written against a quote or a backslash
     // (`$X"ude"`), which the word's own text does join to what follows: there the name is matched by its start)
-    const t = withoutQuotes((c.raw === undefined ? undefined : dropTrailingComment(c.raw))?.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g, (_, a, b, q) => `$${a ?? b}${q ? '\x01' : ''} `))?.replace(/\\[\s\S]/g, '');
+    // #1987: under a folder run `${X:-word}` with a plain word is read as `$X` too (unquoted it still marks X); rsync's and cp's marks are read as before
+    const ref = !['rsync', 'cp'].includes(name) ? /\$(?:\{([A-Za-z_]\w*)(?::?-[\w./~-]*)?\}|([A-Za-z_]\w*))(?=(["'\\])?)/g : /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g;
+    const t = withoutQuotes((c.raw === undefined ? undefined : dropTrailingComment(c.raw))?.replace(ref, (_, a, b, q) => `$${a ?? b}${q ? '\x01' : ''} `))?.replace(/\\[\s\S]/g, '');
     // (null: cannot be told -- unreadable text, a substitution, or an expansion that is no plain name; every such word may be several)
     const unknown = t === undefined || /`|\$(?![\w@*#?$!-])/.test(t);
     const whole = new Set();
@@ -8198,7 +8254,7 @@ function evaluateBashForFilesFrame(command, opts) {
   ctx.startup = startupVarsOf(cmds, { env: startupEnv, inherited: inheritedStartup });
 
   // 3 and 4: installers and `protect --apply`
-  const installer = findInstaller(cmds, raw, dirs, ctx, opts);
+  const installer = findInstaller(cmds, raw, dirs, cwdDirs, ctx, opts);
   if (installer) return deny(installer);
   if (findDbRefsWrite(cmds, raw)) return deny('pipeline db-refs changes which databases count as live; only the owner may run it, from their own terminal (`pipeline db-refs show` is allowed)');
   {
@@ -9545,7 +9601,9 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1954: a word of a command typed right behind `env` that surely arrives as ONE argument: wholly quoted, and every name in it is set once on the line, alone, to plain text (a list's `"$V"` is its first item; `V=$1` and any other computed value may be one piece of what the guard reads)
   const plainlySet = (n) => {
     const sets = cmds.filter((x) => Object.hasOwn(x.env ?? {}, n));
-    return sets.length === 1 && !sets[0].argv.length && !/[$`(]/.test(sets[0].env[n]) && !ctx.assigned?.has(n);
+    // #1990: without its quotes a list `V=( a b )` reads like text, so a `(` is taken only where the command's own text is one quoted value
+    const text = () => new RegExp(`^${n}=(?:'[^']*'|"[^"$\`\\\\]*")$`).test(String(sets[0].raw ?? '').trim());
+    return sets.length === 1 && !sets[0].argv.length && !/[$`]/.test(sets[0].env[n]) && (!sets[0].env[n].includes('(') || text()) && !ctx.assigned?.has(n);
   };
   const oneWordOf = (c, w, known = plainlySet) => envFolderRun(c, ctx) && c.quotedWords?.has(w) === true && !ctx.envPartQuoted.has(w) && !w.includes('`')
     && !/\$/.test(w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*)(?![\w[]))/g, (ref, a, b) => (known(a ?? b) ? '' : ref)));
