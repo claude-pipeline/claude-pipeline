@@ -137,3 +137,14 @@ test('every reason code with an added line: a sample refusal ends with it, and b
     assert.equal(withAdvice(r.reason), r.reason, command);
   }
 });
+
+// Failure caught: a refusal that repeats a long piece of the command took 11 to 18 s to get its line, before the deny was out; a hook that passes its 15 s limit lets the command run.
+test('a refusal text with 190,000 characters of the command in it gets its line at once, and keeps the text whole', () => {
+  const text = `the script ${'input '.repeat(32_000)} is too large to verify (over 1 MB), so what it runs cannot be known`;
+  const from = performance.now();
+  const told = withAdvice(text);
+  assert.equal(reasonCode(text), 'unread');
+  const ms = performance.now() - from;
+  assert.equal(told, `${text}. ${ADVICE.unread}`);
+  assert.ok(ms < 1000, `${Math.round(ms)} ms`);
+});

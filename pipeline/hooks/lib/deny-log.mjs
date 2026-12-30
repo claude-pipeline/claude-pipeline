@@ -75,8 +75,13 @@ const REASON_CODES = [
   ['main', /\bmain\b|\bmaster\b/],
 ];
 
+// A deny text can repeat a long piece of the command, and withAdvice reads it BEFORE the deny is out (a hook that passes its time limit lets the command run):
+// the patterns only ever see its first and last CLIP characters, where the policy's own words are.
+const CLIP = 2000;
+const clipped = (text) => (text.length > 2 * CLIP ? `${text.slice(0, CLIP)} … ${text.slice(-CLIP)}` : text);
+
 export function reasonCode(reason) {
-  const text = String(reason ?? '');
+  const text = clipped(String(reason ?? ''));
   for (const [code, re] of REASON_CODES) if (re.test(text)) return code;
   return 'other';
 }
@@ -100,7 +105,7 @@ const TOLD = /(?:[.;:,)]\s+|--\s+|\bor\s+(?!switch\b)|\bthen\s+|\()(?:write|name
 
 export function withAdvice(reason) {
   const text = String(reason ?? '');
-  if (TOLD.test(text.replace(QUOTED, '_'))) return text;
+  if (TOLD.test(clipped(text).replace(QUOTED, '_'))) return text;
   const code = reasonCode(text);
   return `${text}${/[.!?]$/.test(text) ? '' : '.'} ${ADVICE[Object.hasOwn(ADVICE, code) ? code : 'other']}`;
 }
