@@ -131,6 +131,8 @@ test('every reason code with an added line: a sample refusal ends with it, and b
     assert.equal(r.decision, 'deny', command);
     assert.ok(withAdvice(r.reason).endsWith(` ${ADVICE.protected}`), `${command}: ${withAdvice(r.reason)}`);
   }
+  // review state is under the same code, but the pipeline's commands change it: the line must not hand that to the owner
+  assert.match(withAdvice(run('sed -i s/a/b/ .review/state.json').reason), /pipeline commands change review state, the owner changes the rest\.$/);
   // a text that says what to do (also partly in backticks), or who does it, keeps it as its one piece of advice
   for (const command of ['git push --force origin agent/x', 'git push origin main', 'gh pr edit 5 --add-label human-approved', 'gh pr merge 5 --admin', 'git push --no-verify origin agent/x']) {
     const r = gitRun(command);

@@ -14,12 +14,12 @@ const TOP = 15;
 
 const round1 = (n) => Math.round(n * 10) / 10;
 
-// The TOP largest counts (ties by name), the others summed as `rest`.
+// The TOP largest counts (ties by name), the others summed as `/rest` (no folder, command or rule name starts with `/`).
 function top(counts) {
   const all = [...counts].sort(([a, m], [b, n]) => n - m || (a < b ? -1 : 1));
   const out = Object.fromEntries(all.slice(0, TOP));
   const rest = all.slice(TOP).reduce((sum, [, n]) => sum + n, 0);
-  if (rest) out.rest = rest;
+  if (rest) out['/rest'] = rest;
   return out;
 }
 

@@ -27,9 +27,12 @@ export const isSessionId = (s) => typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f
 // The only first words ever stored: any other word can be a secret or a file name.
 const COMMANDS = new Set(('git gh node npm npx pnpm yarn jq sed awk grep rg cat cp mv rm find xargs python python3 zsh bash sh curl ls cd for while if echo printf codex ccboard pipeline '
   + 'supabase psql docker vercel brew make mkdir touch tee head tail wc sort cut tr stat diff chmod ln open sleep kill pwd export source').split(' '));
+// A leading NAME=value word, quoted parts (and their blanks) included. Each alternative starts with its own character, so a miss backtracks once per character: this runs in the hook.
+const ASSIGNMENT = /^[A-Za-z_]\w*\+?=(?:[^\s'"\\]|\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*")*(?:\s+|$)/;
 function commandWord(command) {
-  const word = String(command ?? '').trim().split(/\s+/).find((w) => !/^[A-Za-z_]\w*\+?=/.test(w)) ?? '';
-  const name = word.split(/[\\/]/).pop();
+  let rest = String(command ?? '').trim();
+  for (let m; (m = ASSIGNMENT.exec(rest));) rest = rest.slice(m[0].length);
+  const name = rest.split(/\s+/, 1)[0].split(/[\\/]/).pop();
   return COMMANDS.has(name) ? name : 'other';
 }
 
@@ -89,12 +92,12 @@ export function reasonCode(reason) {
 // What to do next, per reason code; a code without a line here gets the 'other' line. Each line shows one backticked command the guards allow (a test runs it),
 // and never a way around them: where there is no allowed shape it says who does the step. A code is read off the text, so a line must stay true if it was misread.
 export const ADVICE = {
-  protected: 'Allowed instead: only read it, with the Read or Grep tool or a plain `cat ~/.claude/settings.json` (your file in its place); changes are the owner\'s.',
+  protected: 'Allowed instead: only read it, with the Read or Grep tool or a plain `cat ~/.claude/settings.json` (your file in its place); pipeline commands change review state, the owner changes the rest.',
   hooks: 'Allowed instead: read it with `cat .claude/settings.json`; change a project\'s permission rules with the Edit tool; hooks and the global settings are the owner\'s.',
   'plugin-cache': 'Allowed instead: read the file with `cat ./hooks/hooks.json` (your path in its place); if it is a plugin\'s hooks file, only the owner changes it.',
   'script-blocked': 'Allowed instead: run the steps one per call as plain commands (like `git status`), so each is judged alone; a step still refused is not yours: tell the owner.',
   unread: 'Allowed instead: look at it with `cat ./script.sh` and run its steps one per call as plain commands; if a step is refused too, tell the owner.',
-  main: 'Allowed instead: your branch only, `git push -u origin HEAD:agent/my-change`; only the owner moves main (pipeline merge --pr N --owner-go, after their "merge").',
+  main: 'Allowed instead: from your own branch, `git push -u origin HEAD`; only the owner moves main (pipeline merge --pr N --owner-go, after their "merge").',
   internal: 'Allowed instead: retry once as one short command (like `git status`); if it is refused again, tell the owner.',
   other: 'Allowed instead: read with the Read or Grep tool; run one plain command per call with literal values and absolute paths (like `cat /tmp/notes.txt`); if still refused, tell the owner.',
 };

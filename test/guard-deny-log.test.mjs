@@ -102,7 +102,11 @@ test('logDeny: only a listed program name is stored as cmd; a secret first word 
   const home = freshHome();
   logDeny({ hook: 'git', reason: 'x', command: 'sk-live-SECRET123 --now', session: SESSION, home });
   logDeny({ hook: 'git', reason: 'x', command: 'TOKEN=hunter2SECRET /usr/bin/git status', session: SESSION, home });
-  assert.deepEqual(lines(home).map((l) => l.cmd), ['other', 'git']);
+  // a quoted value with blanks is part of its one word, also mixed with bare text or holding an escaped quote
+  logDeny({ hook: 'git', reason: 'x', command: "GIT_AUTHOR_NAME='Jane Doe' git push --mirror", session: SESSION, home });
+  logDeny({ hook: 'git', reason: 'x', command: "MSG='please git it' node x.mjs", session: SESSION, home });
+  logDeny({ hook: 'git', reason: 'x', command: 'A=x\'y z\'w B="a \\" git b" npm test', session: SESSION, home });
+  assert.deepEqual(lines(home).map((l) => l.cmd), ['other', 'git', 'git', 'node', 'npm']);
   assert.doesNotMatch(readFileSync(guardLogFile(home), 'utf8'), /SECRET|TOKEN/);
 });
 
@@ -412,6 +416,16 @@ test('guard-log: a line whose session id is not a UUID is left out of the counts
   assert.deepEqual(out.days, { '2026-10-14': { total: 1, byCode: { var: 1 } } });
   assert.equal(out.nonUuid, 4); // the old non-UUID line is outside the window: not counted
   assert.equal(out.skipped, 0);
+});
+
+// Catches: the sum of the names past the 15 largest written over a repo folder of the same name, so `byRepo` no longer adds up to `total`.
+test('guard-log: a repo folder named "rest" keeps its own count beside the /rest sum', () => {
+  const from = (repo) => JSON.stringify({ ...JSON.parse(entryLine('2026-10-14T01:00:00.000Z', 'var')), repo });
+  const text = [...Array.from({ length: 20 }, () => from('rest')), ...Array.from({ length: 15 }, (_, i) => from(`repo${i}`))].join('\n');
+  const { byRepo, total } = summarize(text, { now: NOW });
+  assert.equal(Object.values(byRepo).reduce((sum, c) => sum + c, 0), total);
+  assert.equal(byRepo.rest, 20);
+  assert.equal(byRepo['/rest'], 1);
 });
 
 test('guard-log: a missing file is ok with zero totals; --days must be a positive integer', async () => {
