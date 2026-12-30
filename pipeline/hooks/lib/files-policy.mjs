@@ -9547,6 +9547,21 @@ function evaluateBashForFilesFrame(command, opts) {
       }
       return [out];
     }
+    // #1992: GNU sed's `-l N` is the line width (BSD sed's -l takes no value, so `sed` is left as it is). An empty value takes the NEXT word instead, so both readings are judged. Neither may run a
+    // command or take a script file, and the next word must surely be one word
+    if (name === 'gsed') {
+      const at = args.flatMap((w, k) => (/^-[nErsuz]*l[^]*\$/.test(w) ? [k] : []));
+      const [k] = at;
+      const next = args[k + 1];
+      if (at.length === 1 && args.slice(0, k).every((w) => /^-[nErsuz]+$/.test(w)) && oneValue(c, args[k]) && (next === undefined || !/[$`{*?[]/.test(next) || oneValue(c, next))) {
+        const readings = [args.toSpliced(k, 1), args.toSpliced(k, 2)];
+        const plain = readings.every((r) => [r.map(fill), r.flatMap((w) => fill(w).split(/[ \t\n]+/).filter(Boolean))].every((words) => {
+          const p = sedPrograms(words);
+          return !p.file && !p.progs.some((prog) => sedScan(prog).runs);
+        }));
+        if (plain) return readings;
+      }
+    }
     return [args];
   };
   const editsFromAbove = (c, name) => {
