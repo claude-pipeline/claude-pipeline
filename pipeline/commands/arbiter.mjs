@@ -261,7 +261,7 @@ function writeFableDiff(state, round, root, gate) {
   }
   const { patch, skipped } = reviewPatch(from, round.toHead, { cwd: root });
   const note = largeBinaryNote(skipped);
-  const text = note.length === 0 ? patch : `${patch}\nLarge binary files (content not shown):\n${note.join('\n')}\n`;
+  const text = note.length === 0 ? patch : `${patch}\nBinary files (content not shown):\n${note.join('\n')}\n`;
   const diffPath = path.join(ensureRoundDir(root, round.n), FABLE_DIFF);
   writeFileAtomic(diffPath, text);
   // The files the threat models and the regression bar are read from: a 'conflict' round's base is a tree, so they come from the whole PR (fork point..head), as a whole-PR round's do.

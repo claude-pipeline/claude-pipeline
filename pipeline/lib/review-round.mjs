@@ -112,7 +112,7 @@ export async function certainFreeRound({ root, config, gh, pr, state, head, pred
       else {
         empty = reviewsNothing({ root, config, state, base, head, baseOnly: isBaseOnly(range, reviewPatch(review.base, head, o)), wholePr, escalated, baseMergeOwed });
         if (escalated || ((stacked || predicted === 'test-only') && rated.baseConfig?.ok !== true)) free = null;
-        else if (stacked) free = isFreeTestRound({ state, review, conflict, largeBinaries: reviewPatch(review.base, head, o).skipped, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o) ? 'test-only' : null;
+        else if (stacked) free = isFreeTestRound({ state, review, conflict, largeBinaries: reviewPatch(review.base, head, o).large, baseMergeOwed, head, configs: roundConfigs(config, rated, root) }, o) ? 'test-only' : null;
       }
     } else free = null;
   } catch {
@@ -435,7 +435,7 @@ export function isCatchUp({ state, review, conflict, largeBinaries = [], head, b
 
 // Phase one. `base` and `head` are full SHAs (head is the checked-out HEAD). Returns the admitted round (opaque to the caller except
 // for these fields): { state, view, slug, ghRepo, prBase, forkPoint, level, rated, lane, fable, lightLane, review: {base, kind}, resolution,
-// resolutionOnly, resolutionView, conflict ({ conflicted, conflictedCount, records } of a 'conflict' round | null), resolutionIneligible, escalated, baseOnly, catchUp, patch, largeBinaries, preAdmission, priorRulings, confirmItems,
+// resolutionOnly, resolutionView, conflict ({ conflicted, conflictedCount, records } of a 'conflict' round | null), resolutionIneligible, escalated, baseOnly, catchUp, patch, binaries, largeBinaries, preAdmission, priorRulings, confirmItems,
 // hashAtHead, dir } plus the inputs it was given.
 export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   const o = { cwd: root };
@@ -507,9 +507,9 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   c.hadOrigin ||= hasOriginRemote(o);
   c.resolutionIneligible = resolutionIneligible;
   const resolutionOnly = resolution !== null;
-  // Large binary documents would overflow the buffer; they are named at the end of the patch and in the prompt instead.
+  // Binary documents are left out of the patch and named at its end and in the prompt instead. The round rules below ask only about the large ones.
   const shown = reviewPatch(review.base, head, o);
-  const { patch, skipped: largeBinaries } = shown;
+  const { patch, skipped: binaries, large: largeBinaries } = shown;
   const baseOnly = isBaseOnly({ review, baseMergeOwed }, shown);
   // A later round exists to review the fixes for what earlier rounds accepted. An empty range (or no change in the branch content
   // since the last round) reviews nothing, and would let an unfixed accepted item look resolved. It is judged HERE, once baseOnly
@@ -527,8 +527,8 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   checkPublished({ gh, pr, state, flags: { baseOnly, resolutionOnly, catchUp, testOnly } });
   const resolutionView = resolutionOnly ? resolutionSummary(resolution) : null;
   ensureRoundDir(root, round);
-  const note = largeBinaryNote(largeBinaries);
-  writeFileAtomic(path.join(dir, 'diff.patch'), note.length === 0 ? patch : `${patch}\nLarge binary files (content not shown):\n${note.join('\n')}\n`);
+  const note = largeBinaryNote(binaries);
+  writeFileAtomic(path.join(dir, 'diff.patch'), note.length === 0 ? patch : `${patch}\nBinary files (content not shown):\n${note.join('\n')}\n`);
 
   const priorItems = allItems(state ?? { rounds: [] });
   const cache = ruledCacheFrom(priorItems);
@@ -565,14 +565,14 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
 
   return {
     ...c, state, view, slug, host, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
-    baseOnly, catchUp, testOnly, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
+    baseOnly, catchUp, testOnly, patch, binaries, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
   };
 }
 
 // The exact prompt of an admitted round (the reviewer's whole brief: range, risk, prior rulings, confirm-fixed list, resolution).
 export const roundPrompt = (adm) => buildReviewPrompt({
   pr: adm.pr, title: adm.view.title, body: adm.view.body, base: adm.review.base, head: adm.head, risk: adm.level, round: adm.round,
-  lightLane: adm.lightLane, priorRulings: adm.priorRulings, rulesRef: adm.forkPoint, largeBinaries: adm.largeBinaries, baseKind: adm.review.kind,
+  lightLane: adm.lightLane, priorRulings: adm.priorRulings, rulesRef: adm.forkPoint, binaries: adm.binaries, baseKind: adm.review.kind,
   sensitivePaths: adm.lane.sensitivePaths, threatModels: adm.threatModels,
   ...(adm.regressionOnly ? { regressionOnly: adm.regressionOnly } : {}),
   ...(adm.confirmItems.length > 0 ? { confirmFixed: adm.confirmItems.map((i) => ({ id: i.id, title: i.title, file: i.file, detail: i.detail, via: i.implementedVia, merge: i.baseMergeSha })) } : {}),
