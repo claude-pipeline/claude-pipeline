@@ -451,6 +451,50 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
   const through = ['cat install.mjs > /tmp/staging/install.mjs', 'cat install.mjs > /tmp/staging/preview.mjs', 'cat install.mjs > /tmp/d/../install.mjs'];
   assert.deepEqual(through.filter((cmd) => bash(cmd, linked) !== 'deny'), []);
   assert.equal(bash('cat install.mjs > /tmp/staging/other.mjs', linked), 'allow'); // (a link to an ordinary file)
+  // #1995: failure caught = git's own output file (`--output`, archive's `-o`) empties the installer, though the same write by `>` is refused
+  const elsewhere = { cwd: '/repo', existsSync: (p) => p === GUARD_IN_CHECKOUT };
+  assert.deepEqual(wrongRows(inCheckout, [
+    'git diff --output=install.mjs', 'git diff --output install.mjs', 'git log --output=install.mjs', 'git show --output="install.sh"', 'git --no-pager diff --output=./INSTALL.PS1',
+    'git diff --output=install.mjs -- pipeline', 'git log --grep --output --output=install.mjs', 'F=install.mjs; git diff --output="$F"', 'F=install.mjs; git diff --output $F', 'O=--output=install.mjs; git diff $O',
+    'git archive -o install.mjs HEAD', 'git archive -oinstall.mjs HEAD', 'git archive --output=install.mjs HEAD', 'git archive HEAD --output install.mjs', 'git archive -o -- -o install.mjs HEAD',
+    'git "$S" -o install.mjs HEAD', 'cd /tmp && git -C /home/u/Claude/claude-pipeline diff --output=install.mjs',
+  ], [
+    'git diff -- --output=install.mjs', 'git grep -o x -- install.mjs', 'git log --grep=--output=install.mjs', 'git diff --output=preview.patch install.mjs', 'git diff --output=/tmp/install.mjs',
+    'git -C /tmp diff --output=install.mjs', 'git -C "$X" -C /tmp diff --output=install.mjs', 'git log -oinstall.mjs',
+  ]), []);
+  assert.deepEqual(wrongRows(elsewhere, [
+    `git -C ${CHECKOUT} diff --output=install.mjs`, `git -C ${CHECKOUT} diff --output install.mjs`, 'git -C /home/u -C Claude -C "" -C claude-pipeline log --output=install.mjs',
+    `D=${CHECKOUT}; git -C "$D" show --output=install.mjs`, `git -C ${CHECKOUT} -C pipeline diff --output=../install.mjs`, `env -C ${CHECKOUT} git diff --output=install.mjs`,
+    'git -C "$X" diff --output=install.mjs', 'env -C "$X" git diff --output install.mjs', `git -C ${CHECKOUT} archive HEAD -o install.mjs`, `git $Q -C ${CHECKOUT} diff --output=install.mjs`,
+  ], ['git diff --output=install.mjs', `git -C ${CHECKOUT} diff --output=notes.patch`, `git -C ${CHECKOUT} diff -- --output=install.mjs`]), []);
+  // failure caught = git writes the file elsewhere than read here: diff-files and stash show move into the named work tree first, a `--` can be a global option's value, and --shallow-file takes a value too (tried with git 2.39 and 2.56)
+  assert.deepEqual(wrongRows(elsewhere, [
+    `git --work-tree=${CHECKOUT} diff-files -p --output=install.mjs`, `git --work-tree ${CHECKOUT} stash show -p --output=install.mjs`, 'git -C /home/u --work-tree=Claude/claude-pipeline diff-files --output=install.mjs',
+    `git --work-tree=${CHECKOUT} -C /tmp diff-files --output=install.mjs`, `T=${CHECKOUT}; git --work-tree="$T" diff-files --output=install.mjs`, 'git --work-tree="$X" diff-files --output=install.mjs', 'git -C "$X" --work-tree=/tmp/tree diff --output=install.mjs',
+    `GIT_WORK_TREE=${CHECKOUT} git diff-files --output=install.mjs`, `env GIT_WORK_TREE=${CHECKOUT} git diff-files --output=install.mjs`, `export GIT_WORK_TREE=${CHECKOUT}; git diff-files --output=install.mjs`,
+    `git -C ${CHECKOUT} --namespace -- diff --output=install.mjs`, `N=--namespace; git -C ${CHECKOUT} $N -- diff --output=install.mjs`, `git -C ${CHECKOUT} $Q x --namespace -- diff --output=install.mjs`,
+    `git --shallow-file /tmp/none -C ${CHECKOUT} diff --output=install.mjs`, `git --attr-source HEAD -C ${CHECKOUT} diff --output=install.mjs`,
+  ], [
+    'git --work-tree=/tmp/tree diff-files --output=install.mjs', `git --work-tree=${CHECKOUT} diff-files --output=notes.patch`, 'GIT_WORK_TREE=/tmp/tree git diff-files --output=install.mjs',
+    `env -u GIT_WORK_TREE git diff-files --output=install.mjs`, `git -C ${CHECKOUT} --namespace x diff -- --output=install.mjs`, `git -C ${CHECKOUT} diff "$T" -- --output=install.mjs`, `git -C ${CHECKOUT} grep -c -- --output=install.mjs`,
+  ]), []);
+  assert.deepEqual(wrongRows({ ...elsewhere, env: { GIT_WORK_TREE: CHECKOUT } }, ['git diff-files --output=install.mjs'], ['env -u GIT_WORK_TREE git diff-files --output=install.mjs']), []);
+  // failure caught = a `--` that a subcommand's option takes as its value ends the reading (archive, log, show, format-patch and diff --no-index then write the file named behind it: tried with git 2.39 and 2.56), or a --work-tree behind a run-time word is not seen
+  const gaps = wrongRows(inCheckout, [
+    'git archive --exec -- --output=install.mjs HEAD', 'git archive --remote -- -o install.mjs HEAD', 'git log --decorate-refs -- --output=install.mjs', 'git show --decorate-refs -- --output install.mjs',
+    'git format-patch -1 --subject-prefix -- --output=install.mjs', 'git diff --no-index --src-prefix -- --output=install.mjs a b', 'E=--exec; git archive $E -- --output=install.mjs HEAD', 'E="-v --exec"; git archive $E -- --output=install.mjs HEAD',
+  ], ['git archive --exec=x -- --output=install.mjs', 'git log --decorate-refs=x HEAD -- --output=install.mjs', 'git archive HEAD -- -oinstall.mjs', 'git grep -n -- --output=install.mjs']);
+  gaps.push(...wrongRows(elsewhere, [
+    `git $Q --work-tree=${CHECKOUT} diff-files --output=install.mjs`, `git $Q --work-tree ${CHECKOUT} stash show -p --output=install.mjs`,
+  ], [`git $Q --work-tree=${CHECKOUT} diff-files --output=notes.patch`, 'git $Q diff-files --output=install.mjs']));
+  // (and the work tree that the repository's own config names is not read, though diff-files moves there)
+  const repoWith = (text) => ({ ...elsewhere, existsSync: (p) => [GUARD_IN_CHECKOUT, '/repo/.git', '/repo/.git/config'].includes(p), readText: (p) => (p === '/repo/.git/config' ? text : undefined) });
+  const ownTree = `[core]\n\tworktree = ${CHECKOUT}\n`;
+  const files = 'git diff-files --output=install.mjs';
+  gaps.push(...wrongRows(repoWith(ownTree), [files, `git --git-dir=.git diff-files --output=install.mjs`, `cd /tmp && GIT_DIR=/repo/.git git diff-files --output=install.mjs`], ['git diff-files --output=notes.patch', `git --work-tree=/tmp/tree diff-files --output=install.mjs`]));
+  gaps.push(...wrongRows(repoWith(null), [files], ['git diff-files --output=notes.patch']));
+  gaps.push(...wrongRows(repoWith('[core]\n\tbare = false\n'), ['git --git-dir="$X" diff-files --output=install.mjs'], [files, 'git --git-dir=.git diff-files --output=install.mjs']));
+  assert.deepEqual(gaps, []);
 });
 
 // #1979: failure caught = `git -C CHECKOUT show HEAD:install.mjs >install.mjs` from a folder outside any checkout refused as an overwrite of the installer, though the shell opens the file in its own folder, not git's.
@@ -4697,6 +4741,30 @@ test('#1954 #1955 under an unknown command folder a quoted name is one word, and
     'perl -F"$D" -ane \'print @F\' settings.json', 'sed -n -l"$W" l settings.json', 'gsed -l"$W" -e "-$F" s/a/b/ settings.json', 'gsed -l -l "-$F" p settings.json', 'gsed -l"$W" p \'w settings.json\' settings.json',
   ]), []), []);
   assert.deepEqual(wrongRows({ ...protectedFake(), platform: 'darwin' }, inUnknownDir(['sed -n -l"$W" l settings.json']), []), []);
+  // #1991 #1989: failure caught = ruby's quoted field separator is refused as if it edited the file (ruby takes ALL the rest of the -F word, a blank and `-i` included)
+  const D = 'D=\', -i\'; ';
+  assert.deepEqual(wrongRows(protectedFake(), [], [
+    ...inUnknownDir(['ruby -F"$D" -ane p settings.json', 'ruby -anF"$D" -e p settings.json', 'ruby -n -e p -F"$D" settings.json', 'ruby -w -F"${D}" -ane p settings.json']),
+    `${D}env -C "$X" ruby -F"$D" -ane p settings.json`, `${D}env -C "$X" ruby -anF"$D" -e p settings.json`, `${D}env -C "$X" ruby -F"$D" -F"$D" -ane p settings.json`,
+  ]), []);
+  // failure caught = the separator reading also covers a word the shell splits, a -F that takes no value (ruby then reads the next word as a switch), a word ruby does not read as -F, or a real -i beside it
+  assert.deepEqual(wrongRows(protectedFake(), [
+    ...inUnknownDir(['ruby -F$D -ane p settings.json', 'ruby -F"$D" -i -ane p settings.json', 'ruby -i -F"$D" -ane p settings.json', 'ruby "$D" -ane p settings.json', 'ruby -F "$D" -ane p settings.json',
+      'ruby -F"$D"$E -ane p settings.json', 'ruby -F"$D" -F$D -ane p settings.json', 'ruby -F"$@" -ane p settings.json', 'ruby -F"${D[@]}" -ane p settings.json', 'ruby -F"${=D}" -ane p settings.json',
+      'ruby x.rb -F"$D" settings.json', 'ruby -e $C -F"$D" settings.json']),
+    ...['-F$D -ane', '-F "$D" -ane', '"$D" -ane', 'x.rb -F"$D"', '-- -F"$D"', '-I -F"$D" -ane', '-e $C -F"$D"', '-e"$C" -F"$D"'].map((words) => `${D}env -C "$X" ruby ${words} p settings.json`),
+  ], []), []);
+  // #1992: failure caught = GNU sed's line width (`-l N`) held by a variable is refused as if it were an in-place edit
+  assert.deepEqual(wrongRows(protectedFake(), [], [
+    ...inUnknownDir(['gsed -n -l"$W" l settings.json', 'gsed -l"$W" -n l settings.json', 'gsed -nl"$W" p settings.json']),
+    'W=i; env -C "$X" gsed -n -l"$W" p settings.json',
+  ]), []);
+  // failure caught = an empty width makes -l take the next word, so another word becomes the script or an option; or the -l word is not read as -l at all
+  assert.deepEqual(wrongRows(protectedFake(), [
+    ...inUnknownDir(['gsed -l"$W" -e \'w settings.json\' x', 'gsed -n -l"$W" -i p settings.json', 'gsed -l"$W" -f x \'w settings.json\'', 'gsed -n -l$W l settings.json', 'gsed -n -l"$W"$V l settings.json',
+      'gsed -n -l"$W" \'1e rm -r pipeline\' settings.json', 'gsed -l"$W" -l"$V" -i p settings.json', 'gsed -l"$W" $A p settings.json']),
+    'W=\';w settings.json\'; env -C "$X" gsed -e -l"$W" x', 'A=\'x -i\'; env -C "$X" gsed -l"$W" $A p settings.json', 'F=-fx; env -C "$X" gsed -l"$W" $F p settings.json',
+  ], []), []);
   // #1988: failure caught = another command whose text cannot be read (`${Y:-.}`, `$(pwd)`) marks the word for the whole line, so a plain `touch "$OUT"` joined to it is refused
   const touch = 'env -C "$X" touch "$OUT"';
   const greps = ['"${Y:-.}"', '"$(pwd)"', '"${#Y}"'].map((dir) => `env -C ${dir} grep -F "$OUT" events.log`);

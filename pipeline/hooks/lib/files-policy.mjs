@@ -26,7 +26,7 @@ import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
 import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, envUnset, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED, unwrapWords } from './shell-parse.mjs';
-import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, xxdOperands, plainWord, flowStart, inFlow, mayNotRun, lineEnvOf, envSetting } from './line-writes.mjs';
+import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedPrograms, sedScan, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, xxdOperands, plainWord, flowStart, inFlow, mayNotRun, lineEnvOf, envSetting } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
 
@@ -6026,6 +6026,13 @@ function scriptsReferenceInstaller(name, scripts, depth, seen) {
 // `ins""tall.mjs`, `'install'.mjs`, `inst\all.sh`: the shell reads them all as install.mjs, so look at the unquoted spelling too.
 const namesInstaller = (t) => INSTALLER_WORD.test(` ${t}`) || INSTALLER_WORD.test(` ${t.replace(/['"`\\]/g, '')}`);
 
+// The value a command gets for a variable, as written (undefined: none). One the line does not set comes from the hook's own environment; on Windows its backslashes are separators
+function envValueOf(c, n, ctx) {
+  if (envUnset(c.env, n) === true) return undefined; // (`env -u NAME` / `env -i`: the command does not get it)
+  const inherited = ctx.platform === 'win32' && ctx.env[n] ? toPosix(ctx.env[n]) : ctx.env[n];
+  return c.env?.[n] ?? (Object.hasOwn(ctx.vars, n) || ctx.unknownVars.has(n) || ctx.pickUnknown.has(n) || ctx.srcChanged.has(n) ? `$${n}` : inherited);
+}
+
 // #1979: the shell opens a redirect's file in the folder it stands in itself: a `git -C DIR` moves git, not the redirect. A narrower reading is taken only for a line whose every command is written on it (no wrapper, no command
 // string, no `NAME=value` prefix), in literal words, and is a `cd` / `pushd` to one absolute folder, one of SHELL_STAYS, or a plain git read: these neither move the shell nor run text in it. A closed list: a `source`, a
 // function or an alias may move the shell unseen. And main's refusal may be all that stops a command writing in DIR by itself: git takes no `-c`, no alias, no option and no variable (inherited too) that writes or runs.
@@ -6097,6 +6104,65 @@ function findInstaller(cmds, raw, dirs, cwdDirs, ctx, opts) {
       const from = cd === undefined ? (r.kind === 'redirect' ? shellOnly : dirs) : dirs.map((d) => (isAbs(cd ?? '') ? cd : pathsFor().join(d, cd ?? '.')));
       const unknown = ctx.dirsFull === true || cd === null || /[$`]/.test(cd ?? '');
       if ((installerTarget.test(t) && !isAbs(t) && unknown) || from.some((d) => landsOnInstaller(t, d))) return 'a redirect or output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
+    }
+  }
+
+  // #1995: git writes a file itself: `--output F` / `--output=F`, and for `archive` also `-o F` / `-oF`. Judged like a redirect to F, from the folder -C moves to (several add up). Words after a lone `--` are pathspecs
+  // (unless the option before it may take it as its value: archive, log, show, format-patch and diff --no-index do so). No shortened `--output` writes (tried with git 2.39 and 2.56). The words are read as written and with variables filled in and split.
+  const GLOBAL_VALUE = /^(?:-C|-c|--(?:git-dir|work-tree|namespace|config-env|super-prefix|attr-source|shallow-file))$/; // (git stops at a global option it does not know)
+  const mayTakeNext = (w) => GLOBAL_VALUE.test(w) || /[$`]/.test(w);
+  // (any option written without `=` may take the next word. One only known at run time counts before the subcommand: every word up to there is an option, one only known at run time, or the value of such a word)
+  const isValue = (argv, i) => /(?:^|\s)-[^=\s]*$/.test(expandRefs(argv[i - 1], ctx)) || (mayTakeNext(argv[i - 1]) && argv.slice(1, i).every((w, k) => /^-|[$`]/.test(w) || (k > 0 && mayTakeNext(argv[k]))));
+  for (const c of cmds) {
+    if (!c.argv.length || (baseOf(c.argv[0]) !== 'git' && !/[$`]/.test(c.argv[0])) || !c.argv.some((w) => /^-o|^--output|\$/.test(w))) continue;
+    const cut = c.argv.findIndex((w, i) => w === '--' && !isValue(c.argv, i));
+    const own = cut < 0 ? c.argv : c.argv.slice(0, cut);
+    const filled = own.map((w) => expandRefs(w, ctx));
+    for (const words of [filled, filled.flatMap((e, i) => (e === own[i] ? [e] : e.split(/[ \t\n]+/).filter(Boolean)))]) {
+      if (baseOf(words[0] ?? '') !== 'git') continue;
+      let from = dirs;
+      let unknown = ctx.dirsFull === true;
+      const move = (to) => {
+        const blind = to === null || /[$`*?[{]/.test(to);
+        if (to !== null && isAbs(to)) { from = [to]; unknown = blind; } else { from = from.map((d) => pathsFor().join(d, to || '.')); unknown ||= blind; }
+      };
+      if (c.chdir !== undefined) move(typeof c.chdir === 'string' ? expandRefs(c.chdir, ctx) : null);
+      const trees = [envValueOf(c, 'GIT_WORK_TREE', ctx)].filter(Boolean).map((v) => expandRefs(v, ctx));
+      let gitDir = envValueOf(c, 'GIT_DIR', ctx);
+      let i = 1;
+      for (; i < words.length && words[i].startsWith('-'); i++) {
+        if (words[i].startsWith('--work-tree=')) trees.push(words[i].slice(12));
+        else if (words[i].startsWith('--git-dir=')) gitDir = words[i].slice(10);
+        else if (GLOBAL_VALUE.test(words[i])) {
+          i++;
+          if (words[i - 1] === '-C') move(words[i] ?? ''); else if (words[i - 1] === '--work-tree') trees.push(words[i] ?? ''); else if (words[i - 1] === '--git-dir') gitDir = words[i] ?? '';
+        }
+      }
+      const archive = /^archive$|[$`]/.test(words[i] ?? '');
+      const outputs = [];
+      for (let k = i + 1; k < words.length; k++) {
+        const w = words[k];
+        const t = w === '--output' || (archive && w === '-o') ? words[k + 1] : w.startsWith('--output=') ? w.slice(9) : archive && /^-o./.test(w) ? w.slice(2) : undefined;
+        if (t) outputs.push(t);
+      }
+      if (!outputs.length || words[i] === 'grep') continue; // (git grep writes no file: its -o and the words it looks for are no output option)
+      // (diff-files and stash show move into a named work tree before they open the file, the others do not: both folders are judged)
+      const [folder, blind] = [from, unknown];
+      const judged = [...folder];
+      let anywhere = blind;
+      for (const tree of trees) { [from, unknown] = [folder, blind]; move(tree); judged.push(...from); anywhere ||= unknown; }
+      // (with no work tree named, the repository's own config may name one, as for git rm: core.worktree)
+      if (!trees.length && gitDir !== undefined) {
+        const at = expandRefs(gitDir, ctx);
+        anywhere ||= /[$`*?[{]/.test(at) || folder.some((d) => mayMoveRoot(gitDirConfigs(pointedFrom(d, at), true, ctx)));
+      } else if (!trees.length) {
+        for (const d of folder) { const named = configWorkTrees(d, ctx); if (named === null) anywhere = true; else judged.push(...named); }
+      }
+      [from, unknown] = [judged, anywhere];
+      if (/[$`]/.test(words[i] ?? '') && words.some((w, k) => k > i && /^(?:-C$|--work-tree(?:=|$))/.test(w))) unknown = true; // (a run-time word may be a global option with a -C or --work-tree behind it)
+      for (const t of outputs) {
+        if ((installerTarget.test(t) && !isAbs(t) && unknown) || from.some((d) => landsOnInstaller(t, d))) return 'git\'s own output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
+      }
     }
   }
 
@@ -9540,8 +9606,10 @@ function evaluateBashForFilesFrame(command, opts) {
     const text = () => new RegExp(`^${n}=(?:'[^']*'|"[^"$\`\\\\]*")$`).test(String(sets[0].raw ?? '').trim());
     return sets.length === 1 && !sets[0].argv.length && !/[$`]/.test(sets[0].env[n]) && (!sets[0].env[n].includes('(') || text()) && !ctx.assigned?.has(n);
   };
-  const oneWordOf = (c, w) => ctx.envPartQuoted.get(c)?.has(w) === false && c.quotedWords?.has(w) === true && !w.includes('`')
-    && !/\$/.test(w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*)(?!\[))/g, (ref, a, b) => (plainlySet(a ?? b) ? '' : ref)));
+  const oneWordOf = (c, w, known = plainlySet) => ctx.envPartQuoted.get(c)?.has(w) === false && c.quotedWords?.has(w) === true && !w.includes('`')
+    && !/\$/.test(w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*)(?![\w[]))/g, (ref, a, b) => (known(a ?? b) ? '' : ref)));
+  // #1991 / #1992: where the word is only DATA to the program, its value does not matter, so a name the line never sets (from the environment: one string) makes one word too
+  const oneValue = (c, w) => oneWordOf(c, w, (n) => plainlySet(n) || (!ctx.assigned?.has(n) && !cmds.some((x) => Object.hasOwn(x.env ?? {}, n))));
   const CH_VALUES = [/^--(?:reference|from)$/, /^--(?:reference|from)=/];
   const FIND_VALUES = [/^-(?:i?(?:name|path|wholename|regex|lname)|[ac]?newer(?:[aBcm][aBcmt])?|[acmB](?:min|time)|size|user|group|uid|gid|perm|x?type|(?:max|min)depth|inum|links|samefile|used|fstype|context|regextype|printf|fprint0?|fprintf|fls|D)$/];
   const EDIT_VALUES = { sed: SED_VALUES, gsed: SED_VALUES, perl: PERL_VALUES, ruby: PERL_VALUES, chmod: CH_VALUES, chown: CH_VALUES, chgrp: CH_VALUES, chflags: CH_VALUES, find: FIND_VALUES };
@@ -9557,17 +9625,50 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     return at;
   };
+  // The word lists to judge for one command: its words as the program reads them, where a value only known at run time is surely no switch. Anything unsure keeps the words as written
+  const readAs = (c, name, args, fill) => {
+    // #1991: ruby takes ALL the rest of its -F word as the field separator (perl stops at a blank and reads on), so that word is the bare switch. Only where ruby surely reads it: behind flags
+    // that take no value and -e scripts written out, never after the script or `--`. (A bare `-F` takes no next word.)
+    if (name === 'ruby') {
+      const out = [...args];
+      const written = (w) => w !== undefined && (!/[$`{*?[(^#~]/.test(w) || (c.quotedWords?.has(w) === true && c.litWords?.has(w) === true));
+      for (let k = 0; k < args.length; k++) {
+        const sw = /^-[acdlnpsSvwyU]*F/.exec(args[k])?.[0];
+        if (sw && (sw === args[k] || oneValue(c, args[k]))) out[k] = sw;
+        else if (/^-[acdlnpsSvwyU]*e$/.test(args[k]) && written(args[k + 1])) k++;
+        else if (!(/^-[acdlnpsSvwyU]+$/.test(args[k]) || (/^-[acdlnpsSvwyU]*e./s.test(args[k]) && written(args[k])))) break;
+      }
+      return [out];
+    }
+    // #1992: GNU sed's `-l N` is the line width (BSD sed's -l takes no value, so `sed` is left as it is). An empty value takes the NEXT word instead, so both readings are judged. Neither may run a
+    // command or take a script file, and the next word must surely be one word
+    if (name === 'gsed') {
+      const at = args.flatMap((w, k) => (/^-[nErsuz]*l[^]*\$/.test(w) ? [k] : []));
+      const [k] = at;
+      const next = args[k + 1];
+      if (at.length === 1 && args.slice(0, k).every((w) => /^-[nErsuz]+$/.test(w)) && oneValue(c, args[k]) && (next === undefined || !/[$`{*?[]/.test(next) || oneValue(c, next))) {
+        const readings = [args.toSpliced(k, 1), args.toSpliced(k, 2)];
+        const plain = readings.every((r) => [r.map(fill), r.flatMap((w) => fill(w).split(/[ \t\n]+/).filter(Boolean))].every((words) => {
+          const p = sedPrograms(words);
+          return !p.file && !p.progs.some((prog) => sedScan(prog).runs);
+        }));
+        if (plain) return readings;
+      }
+    }
+    return [args];
+  };
   const editsFromAbove = (c, name) => {
     if (tooMany || opts._writesOnly === true || !dirsOf(c).unknown) return false;
-    const written = wordsOf(c).slice(1);
-    if (editsAs(c, name, written, operandsOf(c), new Set())) return true;
     // #1878: and with the line's variables filled in, whole and split on blanks as in rsyncOperands: an option a variable holds is one, and one still only known at run time counts as the dangerous one
     const fill = (w) => (RUNTIME_PART.test(w) && !c.litWords?.has(w) ? expandRefs(w, ctx) : w);
-    const whole = written.map(fill);
     // #1954: a wholly quoted word stays whole there too. Not for perl / ruby: they read a switch inside one argument (`' -i'`), which only the split words show
     const kept = !['perl', 'ruby'].includes(name);
-    const split = written.flatMap((w) => { const e = fill(w); return e === w || (kept && oneWordOf(c, w)) ? [e] : e.split(/[ \t\n]+/).filter(Boolean); });
-    return [whole, split].some((args) => editsAs(c, name, args, args, openOptions(c, name, args)));
+    return readAs(c, name, wordsOf(c).slice(1), fill).some((written) => {
+      if (editsAs(c, name, written, operandsOf(c), new Set())) return true;
+      const whole = written.map(fill);
+      const split = written.flatMap((w) => { const e = fill(w); return e === w || (kept && oneWordOf(c, w)) ? [e] : e.split(/[ \t\n]+/).filter(Boolean); });
+      return [whole, split].some((args) => editsAs(c, name, args, args, openOptions(c, name, args)));
+    });
   };
   const editsAs = (c, name, args, operands, open) => {
     const past = pastReferences(c, name, args);
@@ -9740,11 +9841,8 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // the work trees and the git directory that a git command's environment and global options name (undefined: not named)
   const namedTrees = (c, globals) => {
-    // (a variable the line does not set comes from the hook's own environment; on Windows its backslashes are separators)
-    const inherited = (n) => (ctx.platform === 'win32' && ctx.env[n] ? toPosix(ctx.env[n]) : ctx.env[n]);
-    const bound = (n) => (envUnset(c.env, n) === true ? undefined : c.env?.[n] ?? (Object.hasOwn(ctx.vars, n) || ctx.unknownVars.has(n) || ctx.pickUnknown.has(n) || ctx.srcChanged.has(n) ? `$${n}` : inherited(n))); // (`env -u NAME` / `env -i`: git does not get it)
-    const named = [bound('GIT_WORK_TREE')];
-    let gitDir = bound('GIT_DIR');
+    const named = [envValueOf(c, 'GIT_WORK_TREE', ctx)];
+    let gitDir = envValueOf(c, 'GIT_DIR', ctx);
     for (const [k, a] of globals.entries()) {
       const [, opt, glued] = /^(--work-tree|--git-dir)(?:=(.*))?$/s.exec(a) ?? []; // (git reads core.worktree from the repository's own config file only: `-c core.worktree=DIR` moves nothing)
       if (opt === '--git-dir') gitDir = glued ?? globals[k + 1] ?? '';
