@@ -108,6 +108,8 @@ async function publish(rest, ctx, { deprecated = false } = {}) {
 
 // Queue + publish under the queue lock. `explicit` (or null) is queued first, so a failed push leaves it queued for the next run.
 // `summary` publishes its own run line through this too, so both paths share the lock, the outbound scan and the dedupe.
+// -> {exitCode, output, unpublished?}: 'held' | 'discarded' when `explicit` did not reach the log because of the PR it was queued for
+// (told here, under the lock: a later queue read cannot tell a published line from a dropped one).
 export async function publishQueued({ root, ctx, config, gh, explicit, heldFor = undefined, deprecated = false }) {
   let file;
   let logRel;
@@ -119,7 +121,7 @@ export async function publishQueued({ root, ctx, config, gh, explicit, heldFor =
   }
   try {
     return await withQueueLock(root, () => {
-      if (explicit !== null) appendToQueue(root, explicit, undefined, { afterMerge: heldFor ?? null });
+      const own = explicit === null ? null : appendToQueue(root, explicit, undefined, { afterMerge: heldFor ?? null });
       // 1. Lines already published (log branch, or a legacy copy on origin/<default>) are done.
       const landed = landedLines(root, { logFile: file, defaultBranch: config.default_branch, fetch: true });
       let entries = readQueue(root);
@@ -133,6 +135,8 @@ export async function publishQueued({ root, ctx, config, gh, explicit, heldFor =
       // 1b. A line held for a PR: publish it once the PR merged, drop it when the PR was closed unmerged, otherwise (open, or
       //     GitHub unreadable) it stays queued. GitHub is asked only when such an entry exists.
       let held = 0;
+      let ownHeld = false;
+      const closed = new Set();
       if (entries.some((e) => e.afterMerge)) {
         const states = new Map();
         const stateOf = (n) => {
@@ -143,13 +147,15 @@ export async function publishQueued({ root, ctx, config, gh, explicit, heldFor =
           }
           return states.get(n);
         };
-        const closed = new Set();
         entries = entries.filter((e) => {
           if (!e.afterMerge) return true;
           const st = stateOf(e.afterMerge);
           if (st === 'MERGED') return true;
           if (st === 'CLOSED') closed.add(e);
-          else held += 1;
+          else {
+            held += 1;
+            if (e.line === own) ownHeld = true;
+          }
           return false;
         });
         if (closed.size > 0) {
@@ -158,7 +164,13 @@ export async function publishQueued({ root, ctx, config, gh, explicit, heldFor =
         }
       }
       const base = { ok: true, branch: AGENT_LOG_BRANCH, ...(deprecated ? { deprecated: true, committed: null } : {}), file: config.agent_log, dropped, ...(held > 0 ? { held } : {}) };
-      if (entries.length === 0) return { exitCode: EXIT.OK, output: { ...base, commit: null, pushed: false, lines: [], remaining: readQueue(root).length } };
+      // An entry with the same text that is published (or already landed) wins over one held or dropped.
+      let unpublished;
+      if (!entries.some((e) => e.line === own)) {
+        if (ownHeld) unpublished = 'held';
+        else if ([...closed].some((c) => c.line === own)) unpublished = 'discarded';
+      }
+      if (entries.length === 0) return { exitCode: EXIT.OK, output: { ...base, commit: null, pushed: false, lines: [], remaining: readQueue(root).length }, unpublished };
       // 2. Publish the rest. Only after the push succeeded do those entries leave the queue.
       // 1c. Outbound text guard: for a repository listed in the machine-local scan config the new lines are scanned BEFORE anything is pushed.
       //     A block (or a repository that cannot be looked up) leaves every line queued.
@@ -180,7 +192,7 @@ export async function publishQueued({ root, ctx, config, gh, explicit, heldFor =
         throw new Fail(EXIT.UNAVAILABLE, { ok: false, error: 'publish-failed', message: `could not publish the agent log (${err.message.slice(0, 300)}); the lines stay queued for the next run`, remaining: entries.length });
       }
       clearWritten(root, entries);
-      return { exitCode: EXIT.OK, output: { ...base, commit: result.commit, pushed: result.pushed, lines: result.lines, remaining: readQueue(root).length } };
+      return { exitCode: EXIT.OK, output: { ...base, commit: result.commit, pushed: result.pushed, lines: result.lines, remaining: readQueue(root).length }, unpublished };
     });
   } catch (err) {
     if (err instanceof LockTimeoutError) throw new Fail(EXIT.UNAVAILABLE, { ok: false, error: 'locked', message: err.message });

@@ -16,7 +16,7 @@ import { postCostBooking } from '../lib/cost-booking.mjs';
 import { costReport, guardLogFile, readGuardLog } from '../lib/run-cost.mjs';
 import { writeRunRecord } from '../lib/run-progress.mjs';
 import { readSummaryComment } from '../lib/summary-comment.mjs';
-import { DEFAULT_OUTCOME, buildAgentLogLine, readQueue } from '../lib/agentlog.mjs';
+import { DEFAULT_OUTCOME, buildAgentLogLine } from '../lib/agentlog.mjs';
 import { codexUsage, codexUsageSuffix } from '../lib/codex-usage.mjs';
 import { inlineOptionValues } from '../lib/cmd-io.mjs';
 import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
@@ -27,7 +27,7 @@ import { pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
   usage: 'pipeline summary --pr N --outcome O [--built TEXT] [--session ID]... [--no-publish] [--repo DIR]   -> {ok, url, agentLogLine, agentLog?, pendingLogLine?, cost, codexUsage, testsAdded?}   (testsAdded: "Tests added: N files, M cases; changed source lines : test lines = a : b" from the PR diff and integrity.test_globs; a soft signal, left out when it cannot be computed or the diff has no changed line)   (pendingLogLine: only for --outcome merged, the same line with outcome "merged — prod smoke pending"; both lines end with " · Codex 7d: N runs (H high[, X xhigh])" when the pipeline ran Codex in the last 7 days, any repo: codexUsage {runs, high, xhigh, failed}, from <home>/.claude/pipeline-state/codex-usage.jsonl)'
-    + '   agentLog: after the comment is posted, summary publishes its own agentLogLine as `agent-log publish --line` does (no second command): {published:true, commit?, lines, remaining}, or {published:false, held, commit?, lines, remaining} when an entry already queued for the same line keeps it held until its PR merges, or {published:false, error, message} plus a warning when it could not (the line stays queued unless the config or the queue lock stopped it first; the exit code does not change), or {published:false, skipped} when config.agent_log is empty. Not published, and no agentLog: --no-publish, and --outcome merged (that run chooses between agentLogLine and pendingLogLine and publishes it itself)',
+    + '   agentLog: after the comment is posted, summary publishes its own agentLogLine as `agent-log publish --line` does (no second command): {published:true, commit?, lines, remaining}, or {published:false, held, commit?, lines, remaining} when an entry already queued for the same line keeps it held until its PR merges, or {published:false, discarded, commit?, lines, remaining} when such an entry was dropped because its PR closed without merging (the line did not reach the log), or {published:false, error, message} plus a warning when it could not (the line stays queued unless the config or the queue lock stopped it first; the exit code does not change), or {published:false, skipped} when config.agent_log is empty. Not published, and no agentLog: --no-publish, and --outcome merged (that run chooses between agentLogLine and pendingLogLine and publishes it itself)',
 };
 
 // The run's own log line goes out with the comment (one command per stop, not two). The comment is already written, so nothing here changes the exit code.
@@ -37,10 +37,13 @@ async function publishOwnLine({ root, ctx, gh, line, warnings }) {
     if (!loaded.ok) throw new Fail(EXIT.USAGE, { ok: false, error: 'config', message: loaded.errors.join('; ') });
     const { config } = loaded;
     if (typeof config.agent_log !== 'string' || config.agent_log.trim() === '') return { published: false, skipped: 'config.agent_log is empty' };
-    const { output } = await publishQueued({ root, ctx, config, gh, explicit: line });
-    // An entry that already held this same line for a PR keeps its hold: the publish succeeds without it.
-    const held = readQueue(root).some((e) => e.line === line.trim());
-    return { published: !held, ...(held ? { held: 'an entry already queued for this line holds it until its PR merges' } : {}), ...(output.commit ? { commit: output.commit } : {}), lines: output.lines, remaining: output.remaining };
+    const { output, unpublished } = await publishQueued({ root, ctx, config, gh, explicit: line });
+    // An entry that already held this same line for a PR keeps its hold, or is dropped with its PR: the publish succeeds without it.
+    const why = {
+      held: { held: 'an entry already queued for this line holds it until its PR merges' },
+      discarded: { discarded: 'the entry queued for this line was dropped because its PR closed without merging' },
+    }[unpublished];
+    return { published: !why, ...why, ...(output.commit ? { commit: output.commit } : {}), lines: output.lines, remaining: output.remaining };
   } catch (err) {
     const error = (err instanceof Fail ? err.output?.error : undefined) ?? 'publish-failed';
     const message = String((err instanceof Fail ? err.output?.message : undefined) ?? err?.message ?? err).slice(0, 600);

@@ -37,7 +37,8 @@ function summaryState() {
   return addRound(s, { n: 2, fromHead: 'b', toHead: 'c', contentHashAtToHead: 'h2', items: [] });
 }
 
-const summaryGh = (existing = []) => createFakeGh([
+const summaryGh = (existing = [], extra = []) => createFakeGh([
+  ...extra,
   { match: '^pr view 12 --json title', stdoutJson: { title: 'Add widget' } },
   ME, REPO,
   { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: existing },
@@ -526,6 +527,13 @@ test('summary: publishes its own agent-log line once; a failed push keeps it que
   assertExit(held, 0, held.stderr + held.stdout);
   assert.deepEqual([held.json.agentLogLine, held.json.agentLog.published, typeof held.json.agentLog.held, 'error' in held.json.agentLog], [line, false, 'string', false]);
   assert.ok(!logged().includes(line) && readFileSync(queueFile, 'utf8').includes(line), 'still queued, not on the log branch');
+
+  // Failure caught: that held entry's PR closed unmerged, so the publish dropped it, and the line was reported as published because it had left the queue.
+  const closedGh = summaryGh([], [{ match: '^pr view 12 --json state', stdoutJson: { state: 'CLOSED' } }]);
+  const dropped = cli(['summary', '--pr', String(PR), '--outcome', 'blocked'], { dir: repo.dir, fake: closedGh });
+  assertExit(dropped, 0, dropped.stderr + dropped.stdout);
+  assert.deepEqual([dropped.json.agentLogLine, dropped.json.agentLog.published, typeof dropped.json.agentLog.discarded, 'held' in dropped.json.agentLog], [line, false, 'string', false]);
+  assert.ok(!logged().includes(line) && !existsSync(queueFile), 'neither queued (an empty queue has no file) nor on the log branch');
 
   repo.git(['remote', 'set-url', 'origin', join(bare, 'gone')]);
   const failed = summary('--outcome', 'awaiting-owner-merge');
