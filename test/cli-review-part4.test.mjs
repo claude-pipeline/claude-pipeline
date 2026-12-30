@@ -357,8 +357,8 @@ test('codex-review: a merge that also changes a large binary stays counted (no c
   assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
 });
 
-// Failure caught: small pictures are left out of the patch like large ones, so a round whose only own change is one has an empty patch: judged by the large ones alone it would be
-// recorded as base-only (nothing to review) and the picture never looked at.
+// Failure caught: a small picture's payload is left out of the patch (its headers and a note stay), so a round whose only own change is one shows no readable content: taken for
+// "nothing but main" it would be recorded as base-only (nothing to review) and the picture never looked at.
 test('codex-review: a clean main merge plus only a small picture is a reviewed round, not baseOnly', (t) => {
   const w = worldIgnoringReview(t, { yml: MAX1.replace('max_rounds: 1', 'max_rounds: 3'), featFiles: { 'src/x.test.js': testLines(1, 'pr'), 'assets/pic.png': '\0one' } });
   assertExit(w.codex(1, findingsOf()), 0);

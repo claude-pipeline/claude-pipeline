@@ -964,7 +964,7 @@ test('reviewPatch: only the payload of a listed-format binary is cut; headers, m
   repo.write('img/tiny.png', Buffer.from([0, 1, 2, 4]));
   repo.write('img/new.png', Buffer.from([0, 9, 9]));
   repo.write('img/text.png', 'not a picture\n');
-  repo.write('src/nul.mjs', 'const a = 1;\0\n');
+  repo.write('src/nul-byte.mjs', 'const a = 1;\0\n'); // not `nul.mjs`: Windows reserves that name
   repo.write('img/twin.png', Buffer.from([0, 7, 7, 7]));
   repo.write('src/twin.mjs', Buffer.from([0, 7, 7, 7]));
   repo.write('src/a.js', 'one\nTWO\nthree\n');
@@ -993,7 +993,7 @@ test('reviewPatch: only the payload of a listed-format binary is cut; headers, m
   assert.equal(section('img/gone.png'), `diff --git a/img/gone.png b/img/gone.png\ndeleted file mode 100644\nindex ${blob('main:img/gone.png')}..${zero}\n${shown(blob('main:img/gone.png'))}`);
   assert.match(patch, /\+TWO/);
   assert.match(patch, /\+not a picture/);
-  for (const p of ['src/nul.mjs', 'src/twin.mjs', 'img/twin.png']) assert.match(section(p), /^GIT binary patch$/m, p);
+  for (const p of ['src/nul-byte.mjs', 'src/twin.mjs', 'img/twin.png']) assert.match(section(p), /^GIT binary patch$/m, p);
 
   // with no binary in a listed format it is exactly git diff --binary
   repo.checkout('main');
