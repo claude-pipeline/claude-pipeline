@@ -66,7 +66,8 @@ export function roundWorld(t, { max = 1, review = '', yml = '', comments = [], s
     cli(args, env = {}) {
       // A private usage ledger per world: a run without the test runner's mark (`node test/x.test.mjs`) never reaches the account's real one.
       const merged = { ...process.env, ...fake.env, PIPELINE_CODEX: `node "${fakeCodex}"`, PIPELINE_LOCK_DIR: lockDir, PIPELINE_CODEX_USAGE_FILE: join(scratch, 'codex-usage.jsonl'), ...floorEnv(), ...env };
-      for (const k of ['PIPELINE_TEST_FORCE_ARBITER', 'PIPELINE_TEST_MODE', 'FAKE_CODEX_OUTPUT']) if (!(k in env)) delete merged[k];
+      // AI_AGENT, CLAUDE_CODE_EXECPATH: a real terminal's versions must not decide whether a Fable round is stopped as stale (as in cli-review-world.mjs).
+      for (const k of ['PIPELINE_TEST_FORCE_ARBITER', 'PIPELINE_TEST_MODE', 'FAKE_CODEX_OUTPUT', 'AI_AGENT', 'CLAUDE_CODE_EXECPATH']) if (!(k in env)) delete merged[k];
       const r = spawnSync(process.execPath, [bin, ...args], { cwd: repo.dir, env: merged, encoding: 'utf8' });
       let json = null;
       try { json = r.stdout ? JSON.parse(r.stdout) : null; } catch { /* the assertion on json says so */ }
