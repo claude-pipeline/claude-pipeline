@@ -162,29 +162,6 @@ function isPromptTurn(line) {
   return typeof content === 'string' || (Array.isArray(content) && content.some((b) => isPlainObject(b) && b.type === 'text'));
 }
 
-// The first prompt of a transcript (the dispatch), read from the start of the file only; null when the start holds none or cannot be read.
-const PROMPT_HEAD_BYTES = 1024 * 1024;
-export function firstPromptOf(jsonlPath) {
-  let head;
-  try {
-    const fd = fs.openSync(jsonlPath, 'r');
-    try {
-      const buf = Buffer.alloc(PROMPT_HEAD_BYTES);
-      head = buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, 0));
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return null;
-  }
-  for (const row of head.split('\n')) {
-    let line;
-    try { line = JSON.parse(row); } catch { continue; }
-    if (isPlainObject(line) && line.type === 'user' && !isHarnessNote(line)) return textBlocks(line.message?.content).join('\n');
-  }
-  return null;
-}
-
 const HANDBACK_TOOL = 'SubagentHandback';
 const blocksOf = (content) => (Array.isArray(content) ? content : []);
 const isHandbackCall = (b) => isPlainObject(b) && b.type === 'tool_use' && b.name === HANDBACK_TOOL;

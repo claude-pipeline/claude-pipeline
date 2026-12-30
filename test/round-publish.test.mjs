@@ -172,45 +172,34 @@ test('apply: a failed publish leaves `round publish`, which finishes the round w
   assert.deepEqual(rest.json.accepted.ids, ['R1-S1']);
 });
 
-const fixed = (w, ids, agent = 'i1', round = '1') => w.cli(['round', 'fixed', '--pr', '7', '--round', round, '--ids', ids, '--agent-id', agent]);
-const implementer = (w, id, agentType = 'implementer', prompt = `Fix round 1. Worktree: ${w.repo.dir}, branch feat/x.`) => w.agent(id, { agentType, description: 'fix round 1', prompt });
+const fixed = (w, ids, round = '1') => w.cli(['round', 'fixed', '--pr', '7', '--round', round, '--ids', ids]);
 
-// Failure caught: a cost booked and items marked for an id, a round or an agent that is not the fix's.
-test('fixed: an id that is no accepted item of round R, or an agent that is no implementer of this checkout: exit 2, nothing booked, nothing written', (t) => {
+// Failure caught: items marked for an id or a round that is not the fix's.
+test('fixed: an id that is no accepted item of round R: exit 2, nothing written', (t) => {
   const w = world(t);
-  implementer(w, 'i1');
-  implementer(w, 'j1', 'judge');
-  implementer(w, 'other', 'implementer', `Fix round 1. Worktree: ${w.repo.dir}-2, branch feat/y.`); // another PR's worktree, a longer name
-  implementer(w, 'below', 'implementer', `Fix round 1. Worktree: ${w.repo.dir}/.worktrees/y, branch feat/y.`); // one below this checkout
-  implementer(w, 'suffix', 'implementer', `Fix round 1. Worktree: /archive${w.repo.dir}, branch feat/y.`); // another checkout whose path ends in this one
-  implementer(w, 'accent', 'implementer', `Fix round 1. Worktree: ${w.repo.dir}é, branch feat/y.`);
   w.edit((s) => { s.rounds.push({ ...s.rounds[0], n: 2, items: [] }); }); // R1-S1 is accepted, but not in round 2
   const before = w.stateText();
-  for (const [r, error] of [[fixed(w, 'R1-S2'), 'not-accepted'], [fixed(w, 'R1-S1,R1-S9'), 'not-accepted'], [fixed(w, 'R1-S1', 'i1', '2'), 'not-accepted'], [fixed(w, 'R1-S1', 'j1'), 'not-implementer'], [fixed(w, 'R1-S1', 'other'), 'other-checkout'], [fixed(w, 'R1-S1', 'below'), 'other-checkout'], [fixed(w, 'R1-S1', 'suffix'), 'other-checkout'], [fixed(w, 'R1-S1', 'accent'), 'other-checkout']]) {
+  for (const r of [fixed(w, 'R1-S2'), fixed(w, 'R1-S1,R1-S9'), fixed(w, 'R1-S1', '2')]) {
     assertExit(r, 2, r.stdout);
-    assert.equal(r.json.error, error);
+    assert.equal(r.json.error, 'not-accepted');
   }
   assert.equal(w.stateText(), before);
-  assert.equal(w.fake.comments().length, 0, 'nothing booked');
 });
 
-// Failure caught: an empty fix reported as done; then a transcript that is not on disk yet keeping a real fix from being marked.
-test('fixed: no-code-change keeps its JSON and exit code; a missing transcript is only a warning', (t) => {
+// Failure caught: an empty fix reported as done; a real fix left unmarked; a cost booked here beside the controller's own `cost` line, counting the call twice.
+test('fixed: no-code-change keeps its JSON and exit code; a pushed fix is marked and says what comes next; nothing is booked', (t) => {
   const w = world(t);
-  // the dispatch may name only the accepted items' file under this checkout
-  implementer(w, 'i1', 'implementer', `Fix the items in ${join(w.repo.dir, '.review', 'round-1', 'accepted.json')}`);
   const empty = fixed(w, 'R1-S1');
   assertExit(empty, 2, empty.stdout + empty.stderr);
-  assert.deepEqual([empty.json.step, empty.json.ran, empty.json.error, empty.json.remaining], ['mark-implemented', ['cost'], 'no-code-change', []]);
+  assert.deepEqual([empty.json.step, empty.json.ran, empty.json.error, empty.json.remaining], ['mark-implemented', [], 'no-code-change', []]);
   assert.equal(empty.json.result.error, 'no-code-change');
-  assert.equal(empty.json.cost.recorded, true);
   w.repo.write('src/fix.js', 'export const fix = 1;\n');
   w.repo.commit('fix');
-  const late = fixed(w, 'R1-S1', 'absent');
-  assertExit(late, 0, late.stdout + late.stderr);
-  assert.deepEqual([late.json.cost, late.json.marked, late.json.next], [{ skipped: 'no-transcript' }, ['R1-S1'], 'round 2']);
-  assert.match(late.json.warnings.join(' '), /was not booked/);
+  const done = fixed(w, 'R1-S1');
+  assertExit(done, 0, done.stdout + done.stderr);
+  assert.deepEqual([done.json.marked, done.json.next], [['R1-S1'], 'round 2']);
   assert.equal(w.item('R1-S1').implemented, true);
+  assert.equal(w.fake.comments().filter((c) => c.body.includes('cost-booking')).length, 0, 'nothing booked');
 });
 
 test('publish: identity is checked before anything runs (no state, another PR, an unrecorded round)', (t) => {

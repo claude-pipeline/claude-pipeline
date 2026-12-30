@@ -7,10 +7,11 @@ import { EXIT, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { RUNNING_OTHER } from '../lib/ci-wait.mjs';
 import { Fail, guarded, requireConfig, resolveRepo } from '../lib/cmd-common.mjs';
 import { PROVENANCE_CHECKS, baseConfigAt } from '../lib/config.mjs';
-import { revParse } from '../lib/git.mjs';
+import { git, hasOriginRemote, revParse } from '../lib/git.mjs';
 import { createGitHub } from '../lib/github.mjs';
 import { APPROVAL_LABELS } from '../lib/guard-provenance.mjs';
 import { GhError } from '../lib/proc.mjs';
+import { parseRemote } from '../lib/remote-url.mjs';
 import { refreshBaseRef, reviewBaseRef, writeFileAtomic } from '../lib/review-context.mjs';
 import { parseReviewRecord } from '../lib/review-marker.mjs';
 import { trustedDefaultBranch } from '../lib/risk.mjs';
@@ -22,7 +23,7 @@ export const meta = {
   usage: [
     'pipeline finish --pr N [--repo DIR]   ONE SHOT per head, RUN IT IN THE BACKGROUND (Bash run_in_background): it waits for CI',
     '  -> exit 0 {ok, pr, head, base, draft:false, ran, level, hardstops:{blocking, advisory, ownerMerge}, integrity:{violations, ownerMerge}, label?, ci:<the ci-wait JSON>, stillRunning?, recheckError?, warnings}',
-    '  checks first, nothing written: exit 2 identity-mismatch (the review state is another PR\'s) · by-hand (owner_approval is not chat, the PR\'s base is not the default branch, the checkout\'s owner_approval or ci.e2e_label differs from the config at the default branch\'s current tip (fetched first): by hand use the default branch\'s values, which the message names, or that config cannot be read) · protected-label (ci.e2e_label is an approval, guard or pipeline label, or holds a comma, a double quote or a line break); exit 1 pr-closed; exit 1 withdrawn (a draft whose review-complete marker for this head was already followed by a ready_for_review: never finish that head again; its `remaining` is only for a draft this session made itself with `redraft`; a PR that turns into a draft while finish runs stops the same way, with nothing to run); exit 3 github',
+    '  checks first, nothing written: exit 2 identity-mismatch (the review state is another PR\'s) · by-hand (origin is not the repository gh resolves, or there is none; owner_approval is not chat, the PR\'s base is not the default branch, the checkout\'s owner_approval or ci.e2e_label differs from the config at the default branch\'s current tip (fetched first): by hand use the default branch\'s values, which the message names, or that config cannot be read) · protected-label (ci.e2e_label is an approval, guard or pipeline label, or holds a comma, a double quote or a line break); exit 1 pr-closed; exit 1 withdrawn (a draft whose review-complete marker for this head was already followed by a ready_for_review: never finish that head again; its `remaining` is only for a draft this session made itself with `redraft`; a PR that turns into a draft while finish runs stops the same way, with nothing to run); exit 3 github',
     '  steps, in order: review-complete (its review.head is the pinned head) · risk, hardstops (also written to .review/hardstops.json) and integrity, from the sha of origin/<default> to that head · the e2e label when risk is high · ready (skipped on a ready PR), then wait until GitHub shows it (every 2 s, at most 60 s) · ci-wait, run again a minute later while a guard check is flagged predatesReady (at most 5 runs in all, then guard-not-refreshed) and at most 3 more times while other checks still run (then ok with stillRunning)',
     '  the first failing step stops it: {ok:false, step, ran, error?, result:<that step\'s JSON>, remaining, draft:true|false|null (as last seen), recheckError?, warnings?} with that step\'s exit code. Do what `result` says, then run the single commands in `remaining` ([] = result alone says what to do); never finish again. A `remaining` that stops after the diff checks had no risk level yet: go on by hand (label, ready, ci-wait)',
   ].join('\n'),
@@ -61,12 +62,29 @@ export const run = guarded(async (argv, ctx) => {
   const state = readState(root);
   if (state && state.pr !== pr) throw wrong('identity-mismatch', `.review/state.json belongs to PR #${state.pr}, not #${pr}: nothing was run`);
   // Both settings decide whether and how this runs, and the checkout's copy is the PR's to edit: they must be the ones at the default branch's tip NOW.
-  const { branch, anchor, untrusted } = trustedDefaultBranch(root, config);
+  const { branch, untrusted } = trustedDefaultBranch(root, config);
   const refused = (why) => wrong('by-hand', `the default branch's config cannot be trusted (${why}): hand off by the single commands; nothing was run`);
   if (untrusted !== null) throw refused(untrusted);
+  const unreadable = (err) => {
+    if (!(err instanceof GhError)) return err;
+    return new Fail(EXIT.UNAVAILABLE, { ok: false, pr, error: 'github', message: `${oneLine(err)}: nothing was run` });
+  };
+  // They are read from origin, and the PR lives in the repository gh resolves (a fork checkout, GH_REPO, `gh repo set-default`): the two must be one.
+  let repo;
+  try {
+    repo = gh.repo();
+  } catch (err) {
+    throw unreadable(err);
+  }
+  // The configured URL, not `remote get-url`, which expands url.<x>.insteadOf: it is what names the repository.
+  const origin = hasOriginRemote({ cwd: root }) ? parseRemote(git(['config', '--get', 'remote.origin.url'], { cwd: root })) : null;
+  if (origin?.slug.toLowerCase() !== repo.slug.toLowerCase()) {
+    throw wrong('by-hand', `origin is ${origin?.slug ?? 'missing or names no repository'}, but gh resolves ${repo.slug}: the settings cannot be read from origin; hand off by the single commands with ${repo.slug}'s default-branch values; nothing was run`);
+  }
+  // A plain OWNER/REPO would be read against gh's default host.
+  const slug = repo.host && repo.host !== 'github.com' ? `${repo.host}/${repo.slug}` : repo.slug;
   const refresh = refreshBaseRef(root, config);
-  // Anchor 'config' with nothing untrusted is a clone with no origin remote: there is nothing to fetch.
-  if (anchor !== 'config' && !refresh.refreshed) throw new Fail(EXIT.UNAVAILABLE, { ok: false, pr, error: 'github', message: `origin/${branch} could not be refreshed (${refresh.reason}): nothing was run` });
+  if (!refresh.refreshed) throw new Fail(EXIT.UNAVAILABLE, { ok: false, pr, error: 'github', message: `origin/${branch} could not be refreshed (${refresh.reason}): nothing was run` });
   const trusted = baseConfigAt(reviewBaseRef(root, config, branch), root);
   if (!trusted.ok) throw refused(trusted.reason.replaceAll('the fork point', 'the default branch'));
   if (trusted.config.default_branch !== config.default_branch) throw refused(`it names default_branch ${JSON.stringify(trusted.config.default_branch)}, this checkout ${JSON.stringify(config.default_branch)}`);
@@ -83,20 +101,16 @@ export const run = guarded(async (argv, ctx) => {
   let view;
   let readyBefore;
   let marker;
-  let slug;
   try {
     view = read();
     if (view.state !== 'OPEN') throw new Fail(EXIT.FAILED, { ok: false, pr, error: 'pr-closed', message: `PR #${pr} is ${String(view.state).toLowerCase()}: nothing was run` });
     if (view.baseRefName !== branch) throw wrong('by-hand', `PR #${pr} targets ${view.baseRefName}, not ${branch}: hand off by the single commands; nothing was run`);
-    const { host, slug: name } = gh.repo();
-    slug = host && host !== 'github.com' ? `${host}/${name}` : name; // plain OWNER/REPO would be read against gh's default host
     readyBefore = newestReady(gh.timelineOf(pr));
     if (view.isDraft === true) {
       marker = gh.listComments(pr).filter((c) => parseReviewRecord(c.body)?.head === view.headRefOid).sort((x, y) => Number(x.id) - Number(y.id)).at(0); // the oldest: a later marker of this head erases nothing
     }
   } catch (err) {
-    if (!(err instanceof GhError)) throw err;
-    throw new Fail(EXIT.UNAVAILABLE, { ok: false, pr, error: 'github', message: `${oneLine(err)}: nothing was run` });
+    throw unreadable(err);
   }
   // These lines are typed wherever the controller stands, so they name the repository.
   const readyLine = `gh pr ready ${pr} --repo ${slug}`;

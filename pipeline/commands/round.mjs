@@ -7,7 +7,7 @@
 //   round publish --pr N --round R                                              the publish half of a round: cap-low deferral, triage comment, follow-up
 //                 issues, the comment again (issue links), the accepted items, state outcome.
 //   round apply   --pr N --round R --agent-id ID                                the judge or the arbiter came back: its cost, its ruling, then publish.
-//   round fixed   --pr N --round R --ids a,b --agent-id ID                      the fix is pushed: the implementer's cost, mark-implemented, state outcome.
+//   round fixed   --pr N --round R --ids a,b                                    the fix is pushed: mark-implemented, state outcome (it books nothing).
 //
 // Each step is the existing command, run as its own CLI process, so it keeps its own admission, lock, lease and JSON; a failing step's JSON
 // is handed back unchanged. Nothing here decides anything a step does not: codex and publish book and rule nothing, apply applies the ruling of
@@ -21,7 +21,7 @@ import { claudeCodeStatus } from '../lib/claude-code-version.mjs';
 import { EXIT, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
 import { Fail, guarded, requireConfig, resolveRepo } from '../lib/cmd-common.mjs';
 import { expectationOf } from '../lib/fix-verify.mjs';
-import { findSubagentTranscript, firstPromptOf } from '../lib/transcript.mjs';
+import { findSubagentTranscript } from '../lib/transcript.mjs';
 import { isAccepted } from './state.mjs';
 import { judgeTag, settleRefusal } from './triage.mjs';
 import { shQuote } from './update.mjs';
@@ -65,11 +65,11 @@ export const meta = {
     '  checks first, read only (exit 2, nothing booked or written): identity-mismatch (PR N, round R recorded) · not-found (no transcript of ID yet: the one stop where the same line is run again) · not-this-round (its description is neither the round\'s arbiter tag nor `pipeline-judge R<R> <d8>`, or it has the judge\'s description and is no `judge` agent) · fable-round',
     '  steps, in order: cost · arbiter apply --agent-id, or triage validate --agent-id (judge) · arbiter needed (judge) · round publish',
     '  the first failing step stops it: {ok:false, step, ran, error?, result:<that step\'s JSON>, remaining, cost, warnings?} with that step\'s exit code. Do what `result` says, then run the single commands in `remaining` ([] = result alone says what to do); never the bundle again',
-    'pipeline round fixed --pr N --round R --ids a,b --agent-id ID [--repo DIR]   ONE SHOT, run after the fix push: never again for the same id',
-    '  -> exit 0 {ok, cost, warnings, marked:[ids], outcome, next}; outcome is `state outcome` verbatim; next says in words what comes (round N, rulings, extra round, clean) and starts nothing',
-    '  checks first, read only (exit 2, nothing booked or written): identity-mismatch · not-accepted (every id is an accepted, unimplemented item of round R, as `state show --round R --accepted` lists them) · not-implementer (the agent type of ID) · other-checkout (the first prompt of ID names neither this checkout\'s absolute path nor a file under its .review/). No transcript of ID yet is only a warning: cost is {skipped:"no-transcript"}',
-    '  steps, in order: state mark-implemented --ids a,b --pr N · cost (role implementer; booked also when the mark is refused) · state outcome; it counts no retry: on a fix retry also run `cost --pr N --phase review --role implementer --round R --retry` once (no amounts: only the count)',
-    '  the first failing step stops it as in round apply (a failed `cost` never does); remaining is [] when mark-implemented refused (fix that first) and the two state commands when it could not look (exit 3)',
+    'pipeline round fixed --pr N --round R --ids a,b [--repo DIR]   ONE SHOT, run after the fix push: never again for the same ids',
+    '  -> exit 0 {ok, warnings, marked:[ids], outcome, next}; outcome is `state outcome` verbatim; next says in words what comes (round N, rulings, extra round, clean) and starts nothing',
+    '  checks first, read only (exit 2, nothing written): identity-mismatch · not-accepted (every id is an accepted, unimplemented item of round R, as `state show --round R --accepted` lists them)',
+    '  steps, in order: state mark-implemented --ids a,b --pr N · state outcome. It books no cost: in the same message send `cost --pr N --phase review --role implementer --round R --from-transcript <the agent\'s transcript>` (add --retry on a fix retry)',
+    '  the first failing step stops it as in round apply, with no cost; remaining is [] when mark-implemented refused (fix that first) and the two state commands when it could not look (exit 3)',
   ].join('\n'),
 };
 
@@ -626,34 +626,17 @@ function nextAfterFix(o) {
   return o.extraRound ? `round ${o.nextRound.round}, the one extra round` : `round ${o.nextRound.round}`;
 }
 
-// The dispatch names the checkout it is for: the path itself or a file under its .review/, never a longer name, a path ending in it or a checkout below it.
-// Both sides are allowlists of what may stand next to it: the text's edge, whitespace, quoting or punctuation, and after it also a sentence's full stop.
-function dispatchedFor(jsonlPath, root) {
-  const dir = root.replaceAll('\\', '/').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const named = new RegExp(`(?<![^\\s"'\`(\\[<=:,*])${dir}(?:/\\.review/|/?(?=$|\\s|["'\`)\\]>,;:*]|\\.(?:\\s|$)))`, process.platform === 'win32' ? 'i' : '');
-  return named.test(firstPromptOf(jsonlPath)?.replaceAll('\\', '/') ?? '');
-}
-
 async function roundFixed(rest, ctx) {
-  const { values } = parseCommandArgs(rest, {
-    pr: { type: 'string' }, round: { type: 'string' }, ids: { type: 'string' }, 'agent-id': { type: 'string' }, repo: { type: 'string' },
-  }, { allowPositionals: false });
+  const { values } = parseCommandArgs(rest, { pr: { type: 'string' }, round: { type: 'string' }, ids: { type: 'string' }, repo: { type: 'string' } }, { allowPositionals: false });
   const pr = intOption(values, 'pr', { required: true, min: 1 });
   const round = intOption(values, 'round', { required: true, min: 1 });
   const ids = [...new Set(requireOption(values, 'ids').split(',').map((s) => s.trim()).filter(Boolean))];
   if (ids.length === 0) throw new UsageError('--ids must list at least one item id');
-  const agentId = requireOption(values, 'agent-id');
   const root = resolveRepo(values, ctx);
   const accepted = new Set(recordedRound(root, pr, round).items.filter(isAccepted).map((i) => i.id));
   const others = ids.filter((id) => !accepted.has(id));
   if (others.length > 0) {
     throw wrong('not-accepted', `not an accepted, unimplemented item of round ${round}: ${others.join(', ')} (an item of an older round goes by \`state mark-implemented\`); nothing was run`);
-  }
-  const found = findSubagentTranscript({ agentId });
-  const meta = found?.meta ?? null;
-  if (meta !== null && meta.agentType !== 'implementer') throw wrong('not-implementer', `agent ${agentId} is not an implementer (agent type ${JSON.stringify(meta.agentType ?? null)}): nothing was run`);
-  if (meta !== null && !dispatchedFor(found.jsonlPath, root)) {
-    throw wrong('other-checkout', `the first prompt of agent ${agentId} does not name this checkout (${root}): nothing was run; if it is this fix's implementer, run \`cost\` and \`state mark-implemented\` themselves`);
   }
 
   const b = bundle(root, ctx, values.repo);
@@ -661,19 +644,11 @@ async function roundFixed(rest, ctx) {
   const outcomeArgs = ['state', 'outcome'];
   const outcomeLine = b.command(outcomeArgs.join(' '));
   const marked = b.run('mark-implemented', markArgs);
-  let cost;
-  if (meta === null) {
-    cost = { skipped: 'no-transcript' };
-    b.warnings.push(`no transcript (with its description) for agent id ${agentId} yet: the implementer call was not booked; book it with \`cost\` (role implementer, --round ${round}) once it is on disk`);
-  } else {
-    cost = b.cost(costArgs(pr, round, 'implementer', found.jsonlPath));
-  }
-
   // Only a dependency that could not be read is worth the same command again; a refusal needs a fix or a look first.
-  if (!marked.passed) return b.stop('mark-implemented', marked, marked.exitCode === EXIT.UNAVAILABLE ? [b.command(markArgs.join(' ')), outcomeLine] : [], { cost });
+  if (!marked.passed) return b.stop('mark-implemented', marked, marked.exitCode === EXIT.UNAVAILABLE ? [b.command(markArgs.join(' ')), outcomeLine] : []);
   const outcome = b.run('outcome', outcomeArgs);
-  if (!outcome.passed) return b.stop('outcome', outcome, [outcomeLine], { cost, marked: ids });
-  return { exitCode: EXIT.OK, output: { ok: true, cost, warnings: b.warnings, marked: ids, outcome: outcome.result, next: nextAfterFix(outcome.result) } };
+  if (!outcome.passed) return b.stop('outcome', outcome, [outcomeLine], { marked: ids });
+  return { exitCode: EXIT.OK, output: { ok: true, warnings: b.warnings, marked: ids, outcome: outcome.result, next: nextAfterFix(outcome.result) } };
 }
 
 export const run = guarded(async (argv, ctx) => {
@@ -682,5 +657,5 @@ export const run = guarded(async (argv, ctx) => {
   if (sub === 'publish') return roundPublish(rest, ctx);
   if (sub === 'apply') return roundApply(rest, ctx);
   if (sub === 'fixed') return roundFixed(rest, ctx);
-  throw new UsageError('usage: pipeline round (codex --pr N --round R [--base B] [--head H] [--max-minutes M] | publish --pr N --round R | apply --pr N --round R --agent-id ID | fixed --pr N --round R --ids a,b --agent-id ID)');
+  throw new UsageError('usage: pipeline round (codex --pr N --round R [--base B] [--head H] [--max-minutes M] | publish --pr N --round R | apply --pr N --round R --agent-id ID | fixed --pr N --round R --ids a,b)');
 });

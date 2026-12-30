@@ -36,7 +36,7 @@ In a repo whose base branch has a merge queue, main is merged into a PR branch o
 
 ## Old 2.5 and 2.6 (publish, fix, outcome)
 
-After the fix push, `P round fixed --pr N --round R --ids <ids> --agent-id ID` is `P state mark-implemented --ids <ids> --pr N`, `P cost … --role implementer --round R` and `P state outcome` in one; an item of an older round, `--fixed-by-base-merge` and a by-hand round use those single commands.
+After the fix push, `P round fixed --pr N --round R --ids <ids>` is `P state mark-implemented --ids <ids> --pr N` and `P state outcome` in one (the implementer's `P cost` is its own line: `cost-booking.md`); an item of an older round, `--fixed-by-base-merge` and a by-hand round use those single commands.
 
 5. **Publish and fix.** `P triage cap-defer --pr N --round R` FIRST (what `round publish` runs: at the last allowed round, accepts that are all low become follow-ups unapplied; `applied: false` is the normal answer, it never stops the flow; then `followups create` for EACH round in its `rounds`), then `P comment --pr N --kind triage`, then `P followups create --round R` for FOLLOW-UP items, then the triage comment again
    (issue links). ACCEPT items: one `implementer` dispatch with `P state show --round R --accepted`; it fixes (a test only when the accepted item is a behaviour bug or a database / permission item, per the implementer's test rules), runs `verify.quick`, commits (same line: return immediately when done; no background work; waits only via `job wait`, max 3).

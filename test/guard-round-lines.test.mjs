@@ -30,7 +30,7 @@ const LINES = [
   `node ${BIN} round codex --pr 12 --round 2 --head $(git rev-parse HEAD)`,
   `node ${BIN} round publish --pr 12 --round 2`,
   `node ${BIN} round apply --pr 12 --round 2 --agent-id a1b2c3d4e5f60718`,
-  `node ${BIN} round fixed --pr 12 --round 2 --ids R2-B1,R2-S1 --agent-id a1b2c3d4e5f60718`,
+  `node ${BIN} round fixed --pr 12 --round 2 --ids R2-B1,R2-S1`,
   `node ${BIN} finish --pr 12`,
   // the by-hand lines `finish` leaves in `remaining`
   'gh pr ready 12 --repo acme/widgets',

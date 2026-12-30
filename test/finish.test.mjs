@@ -32,15 +32,25 @@ const readyAnswer = (head) => ({ data: { markPullRequestReadyForReview: { pullRe
 
 const yml = (over) => `${pipelineYml()}  e2e_label: ${JSON.stringify(over.label)}\nowner_approval: ${over.approval}\n`;
 
+const originUrl = (slug) => `https://github.com/${slug}`;
+// `origin` names a GitHub repository and is served from this same directory.
+function addOrigin(repo, slug) {
+  repo.git(['remote', 'add', 'origin', originUrl(slug)]);
+  repo.git(['config', `url.${repo.dir}.insteadOf`, originUrl(slug)]);
+  repo.git(['fetch', '-q', 'origin']);
+  repo.git(['remote', 'set-head', 'origin', 'main']);
+}
+
 // A PR on feat/x. `views` / `timeline`: what GitHub answers on each read (functions of the head; the last answer repeats). `steps`: per command, the
 // step's answer by call number (from 0); every step is scripted, clean by default. `checkout`: what the PR's own commit changes in the config;
 // `untrusted`: the default branch has no config at all.
-function world(t, { label = 'run-e2e', approval = 'chat', views, timeline = [[], [readyEvent(READY)]], comments = () => [], answer, addLabel = 0, steps = {}, checkout, untrusted = false, repoUrl = REPO_VIEW.url } = {}) {
+function world(t, { label = 'run-e2e', approval = 'chat', views, timeline = [[], [readyEvent(READY)]], comments = () => [], answer, addLabel = 0, steps = {}, checkout, untrusted = false, repoUrl = REPO_VIEW.url, origin = 'acme/widgets' } = {}) {
   const repo = createTmpRepo();
   t.after(() => repo.cleanup());
   if (!untrusted) repo.write('.claude/pipeline.yml', yml({ label, approval }));
   repo.write('.gitignore', '.review/\n');
   repo.commit('init');
+  if (origin !== null) addOrigin(repo, origin);
   repo.branch('feat/x');
   if (checkout || untrusted) repo.write('.claude/pipeline.yml', yml({ label, approval, ...checkout }));
   repo.write('a.js', 'export const a = 1;\n');
@@ -75,6 +85,8 @@ function world(t, { label = 'run-e2e', approval = 'chat', views, timeline = [[],
     repo, head, fake, clock, ran,
     calls: (name) => ran.filter((a) => a[0] === name).length,
     writes: () => fake.lines().filter((l) => /^pr (edit|ready) |mutation |-X (POST|PATCH|DELETE)/.test(l)),
+    // every gh call but the read of the repository's own name, which comes first
+    asked: () => fake.lines().filter((l) => !l.startsWith('repo view ')),
     run: () => finish(['--pr', '7'], { cwd: repo.dir, env: { ...process.env, ...fake.env }, finish: { clock, step } }),
   };
 }
@@ -93,8 +105,21 @@ test('finish: a protected e2e label, a label-mode repo or settings only the PR c
     const r = await w.run();
     assert.equal(r.exitCode, 2, JSON.stringify(over));
     assert.equal(r.output.error, error, JSON.stringify(over));
-    assert.deepEqual([w.ran, w.fake.lines()], [[], []], JSON.stringify(over));
+    assert.deepEqual([w.ran, w.asked()], [[], []], JSON.stringify(over));
   }
+});
+
+// Failure caught: a fork checkout hands off the upstream PR under the fork's own approval settings.
+test('finish: an origin that is not the repository gh resolves, or no origin, writes nothing; letter case aside', async (t) => {
+  for (const [origin, named] of [['me/widgets', 'me/widgets'], [null, 'missing']]) {
+    const w = world(t, { origin });
+    const r = await w.run();
+    assert.deepEqual([r.exitCode, r.output.error], [2, 'by-hand'], named);
+    assert.ok(r.output.message.includes(named) && r.output.message.includes('acme/widgets'), r.output.message);
+    assert.deepEqual([w.ran, w.asked()], [[], []], named);
+  }
+  const cased = await world(t, { origin: 'Acme/Widgets' }).run();
+  assert.deepEqual([cased.exitCode, cased.output.ok], [0, true]);
 });
 
 // Failure caught: the default branch moved to label approval after this PR forked, and a ready PR is handed off under the old chat policy.
@@ -103,9 +128,12 @@ test('finish: the settings are read at the default branch\'s current tip, fetche
   const remote = createTmpRepo();
   t.after(() => remote.cleanup());
   remote.git(['config', 'receive.denyCurrentBranch', 'ignore']);
-  w.repo.git(['remote', 'add', 'origin', remote.dir]);
+  const serve = (from, to) => {
+    w.repo.git(['config', '--unset', `url.${from}.insteadOf`]);
+    w.repo.git(['config', `url.${to}.insteadOf`, originUrl('acme/widgets')]);
+  };
+  serve(w.repo.dir, remote.dir); // the same origin, served by another directory from here on
   w.repo.git(['push', '-q', 'origin', 'main']);
-  w.repo.git(['remote', 'set-head', 'origin', 'main']);
   w.repo.checkout('main');
   w.repo.write('.claude/pipeline.yml', yml({ label: 'run-e2e', approval: 'label' }));
   w.repo.commit('label approval');
@@ -116,10 +144,10 @@ test('finish: the settings are read at the default branch\'s current tip, fetche
   assert.deepEqual([r.exitCode, r.output.error], [2, 'by-hand']);
   assert.ok(r.output.message.includes('owner_approval "label", ci.e2e_label "run-e2e"'), r.output.message);
 
-  w.repo.git(['remote', 'set-url', 'origin', join(remote.dir, 'gone')]);
+  serve(remote.dir, join(remote.dir, 'gone'));
   const offline = await w.run();
   assert.deepEqual([offline.exitCode, offline.output.error], [3, 'github']);
-  assert.deepEqual([w.ran, w.fake.lines()], [[], []]);
+  assert.deepEqual([w.ran, w.asked()], [[], []]);
 });
 
 // Failure caught: a recovery line naming only OWNER/REPO acts on github.com's repository of that name, not the enterprise one.
@@ -257,6 +285,7 @@ test('finish: CI is not asked before GitHub shows the ready event, and a pass da
 test('finish: a new head after a fix is made ready, every step run as the real CLI', async (t) => {
   const w = roundWorld(t);
   assertExit(w.codex(1, findingsOf()), 0);
+  addOrigin(w.repo, w.slug);
   // The hand-off of an earlier head: its marker, then a ready event. The fix since then gave this head, so the PR is not withdrawn.
   w.fake.addComment(marker('c'.repeat(40), 'me'));
   const script = (isDraft, events) => [
