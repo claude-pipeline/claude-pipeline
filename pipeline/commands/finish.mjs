@@ -14,6 +14,7 @@ import { GhError } from '../lib/proc.mjs';
 import { reviewBaseRef, writeFileAtomic } from '../lib/review-context.mjs';
 import { parseReviewRecord } from '../lib/review-marker.mjs';
 import { trustedDefaultBranch } from '../lib/risk.mjs';
+import { trustedBaseConfig } from '../lib/round-status.mjs';
 import { bundle, readState, wrong } from './round.mjs';
 import { shQuote } from './update.mjs';
 
@@ -22,7 +23,7 @@ export const meta = {
   usage: [
     'pipeline finish --pr N [--repo DIR]   ONE SHOT per head, RUN IT IN THE BACKGROUND (Bash run_in_background): it waits for CI',
     '  -> exit 0 {ok, pr, head, base, draft:false, ran, level, hardstops:{blocking, advisory, ownerMerge}, integrity:{violations, ownerMerge}, label?, ci:<the ci-wait JSON>, stillRunning?, recheckError?, warnings}',
-    '  checks first, nothing written: exit 2 identity-mismatch (the review state is another PR\'s) · by-hand (owner_approval is not chat, or the PR\'s base is not the default branch) · protected-label (ci.e2e_label is an approval, guard or pipeline label, or holds a comma); exit 1 withdrawn (a draft whose review-complete marker for this head was already followed by a ready_for_review: never finish that head again; its `remaining` is only for a draft this session made itself with `redraft`); exit 3 github',
+    '  checks first, nothing written: exit 2 identity-mismatch (the review state is another PR\'s) · by-hand (owner_approval is not chat, the PR\'s base is not the default branch, the checkout\'s owner_approval or ci.e2e_label differs from the default branch\'s config, or that config cannot be read) · protected-label (ci.e2e_label is an approval, guard or pipeline label, or holds a comma, a double quote or a line break); exit 1 pr-closed; exit 1 withdrawn (a draft whose review-complete marker for this head was already followed by a ready_for_review: never finish that head again; its `remaining` is only for a draft this session made itself with `redraft`; a PR that turns into a draft while finish runs stops the same way, with nothing to run); exit 3 github',
     '  steps, in order: review-complete (its review.head is the pinned head) · risk, hardstops (also written to .review/hardstops.json) and integrity, from the sha of origin/<default> to that head · the e2e label when risk is high · ready (skipped on a ready PR), then wait until GitHub shows it (every 2 s, at most 60 s) · ci-wait, run again a minute later while a guard check is flagged predatesReady (at most 5 runs in all, then guard-not-refreshed) and at most 3 more times while other checks still run (then ok with stillRunning)',
     '  the first failing step stops it: {ok:false, step, ran, error?, result:<that step\'s JSON>, remaining, draft:true|false|null (as last seen), recheckError?, warnings?} with that step\'s exit code. Do what `result` says, then run the single commands in `remaining` ([] = result alone says what to do); never finish again. A `remaining` that stops after the diff checks had no risk level yet: go on by hand (label, ready, ci-wait)',
   ].join('\n'),
@@ -56,31 +57,42 @@ export const run = guarded(async (argv, ctx) => {
   const gh = createGitHub({ cwd: root, env: ctx?.env });
   const read = () => gh.prView(pr, ['state', 'isDraft', 'headRefOid', 'baseRefName']);
   const ciLine = b.command(`ci-wait --pr ${pr}`);
-  const readyLine = `gh pr ready ${pr}`;
 
   // 0. Who and what, before anything is written.
   const state = readState(root);
   if (state && state.pr !== pr) throw wrong('identity-mismatch', `.review/state.json belongs to PR #${state.pr}, not #${pr}: nothing was run`);
+  // Both settings decide whether and how this runs, and the checkout's copy is the PR's to edit: they must be the default branch's.
+  const trusted = trustedBaseConfig(root, config);
+  if (!trusted.config || trusted.problem) throw wrong('by-hand', `the default branch's config cannot be trusted (${trusted.problem}): hand off by the single commands; nothing was run`);
+  if (config.owner_approval !== trusted.config.owner_approval || config.ci.e2e_label !== trusted.config.ci.e2e_label) {
+    throw wrong('by-hand', 'owner_approval or ci.e2e_label here differs from the default branch\'s config: hand off by the single commands; nothing was run');
+  }
   if (config.owner_approval !== 'chat') throw wrong('by-hand', 'owner_approval is not chat: hand off by the single commands (ready-and-handoff.md); nothing was run');
   const label = config.ci.e2e_label;
-  if (label && (label.includes(',') || PROTECTED_LABELS.includes(label.trim().toLowerCase()))) {
-    throw wrong('protected-label', `ci.e2e_label ${JSON.stringify(label)} is a protected label or a comma list: hand off by the single commands; nothing was run`);
+  // `--add-label` reads its value as CSV: quotes, commas and line breaks make gh apply another name than the one written.
+  if (label && (/[",\r\n]/.test(label) || PROTECTED_LABELS.includes(label.trim().toLowerCase()))) {
+    throw wrong('protected-label', `ci.e2e_label ${JSON.stringify(label)} is a protected label, or holds a comma, a quote or a line break: hand off by the single commands; nothing was run`);
   }
   const { branch } = trustedDefaultBranch(root, config);
   let view;
   let readyBefore;
   let marker;
+  let slug;
   try {
     view = read();
+    if (view.state !== 'OPEN') throw new Fail(EXIT.FAILED, { ok: false, pr, error: 'pr-closed', message: `PR #${pr} is ${String(view.state).toLowerCase()}: nothing was run` });
     if (view.baseRefName !== branch) throw wrong('by-hand', `PR #${pr} targets ${view.baseRefName}, not ${branch}: hand off by the single commands; nothing was run`);
+    slug = gh.repo().slug;
     readyBefore = newestReady(gh.timelineOf(pr));
     if (view.isDraft === true) {
-      marker = gh.listComments(pr).filter((c) => parseReviewRecord(c.body)?.head === view.headRefOid).sort((x, y) => Number(x.id) - Number(y.id)).at(-1);
+      marker = gh.listComments(pr).filter((c) => parseReviewRecord(c.body)?.head === view.headRefOid).sort((x, y) => Number(x.id) - Number(y.id)).at(0); // the oldest: a later marker of this head erases nothing
     }
   } catch (err) {
     if (!(err instanceof GhError)) throw err;
     throw new Fail(EXIT.UNAVAILABLE, { ok: false, pr, error: 'github', message: `${oneLine(err)}: nothing was run` });
   }
+  // These lines are typed wherever the controller stands, so they name the repository.
+  const readyLine = `gh pr ready ${pr} --repo ${slug}`;
   // Somebody took this same reviewed head back to draft after it was ready: it is not made ready again.
   if (marker !== undefined && readyBefore !== null && readyBefore >= Date.parse(marker.created_at)) {
     throw new Fail(EXIT.FAILED, {
@@ -105,7 +117,7 @@ export const run = guarded(async (argv, ctx) => {
     b.command(`integrity --base ${base} --head ${head}`),
   ];
   const labelArg = label && !/^[\w.:/-]+$/.test(label) ? shQuote(label) : label;
-  const labelLines = (level) => (level === 'high' && label ? [`gh pr edit ${pr} --add-label ${labelArg}`] : []);
+  const labelLines = (level) => (level === 'high' && label ? [`gh pr edit ${pr} --repo ${slug} --add-label ${labelArg}`] : []);
   // After the checks. With a label configured and no risk level yet the next line is not known: the list ends there.
   const handOff = (level) => (label && level === undefined ? [] : [...labelLines(level), ...(draft ? [readyLine] : []), ciLine]);
 
@@ -147,7 +159,8 @@ export const run = guarded(async (argv, ctx) => {
     return fail('pr-read', EXIT.UNAVAILABLE, 'github', oneLine(err), handOff(level));
   }
   draft = seen.isDraft === true;
-  const gone = moved(seen);
+  // Ready at the first read and a draft now: somebody took it back during the checks, so it is not made ready again.
+  const gone = moved(seen) ?? (draft && view.isDraft !== true ? ['withdrawn', `PR #${pr} was taken back to draft while finish ran: it is not made ready again`] : null);
   if (gone) return fail('pr-read', EXIT.FAILED, ...gone);
 
   // 4. The label first (it must be there when the ready event starts CI), then ready.

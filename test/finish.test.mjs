@@ -16,8 +16,8 @@ const BEFORE = '2026-11-05T09:00:00Z';
 const MARKED = '2026-11-05T10:00:00Z';
 const READY = '2026-11-05T11:00:00Z';
 const readyEvent = (at) => ({ event: 'ready_for_review', created_at: at });
-const marker = (head, login) => ({
-  id: 900, user: { login }, created_at: MARKED, updated_at: MARKED,
+const marker = (head, login, at = MARKED, id = 900) => ({
+  id, user: { login }, created_at: at, updated_at: at,
   body: reviewCompleteBody({ contentHash: 'a'.repeat(64), base: 'b'.repeat(40), head, rounds: 1, codexModel: 'm', modelProofDigest: null }),
 });
 
@@ -31,14 +31,17 @@ const view = (head, over = {}) => ({ state: 'OPEN', isDraft: true, headRefOid: h
 const readyAnswer = (head) => ({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false, headRefOid: head, baseRefName: 'main' } } } });
 
 // A PR on feat/x. `views` / `timeline`: what GitHub answers on each read (functions of the head; the last answer repeats). `steps`: per command, the
-// step's answer by call number (from 0); every step is scripted, clean by default.
-function world(t, { label = 'run-e2e', approval = 'chat', views, timeline = [[], [readyEvent(READY)]], comments = () => [], answer, addLabel = 0, steps = {} } = {}) {
+// step's answer by call number (from 0); every step is scripted, clean by default. `checkout`: what the PR's own commit changes in the config;
+// `untrusted`: the default branch has no config at all.
+function world(t, { label = 'run-e2e', approval = 'chat', views, timeline = [[], [readyEvent(READY)]], comments = () => [], answer, addLabel = 0, steps = {}, checkout, untrusted = false } = {}) {
   const repo = createTmpRepo();
   t.after(() => repo.cleanup());
-  repo.write('.claude/pipeline.yml', `${pipelineYml()}  e2e_label: ${JSON.stringify(label)}\nowner_approval: ${approval}\n`);
+  const yml = (over) => `${pipelineYml()}  e2e_label: ${JSON.stringify(over.label)}\nowner_approval: ${over.approval}\n`;
+  if (!untrusted) repo.write('.claude/pipeline.yml', yml({ label, approval }));
   repo.write('.gitignore', '.review/\n');
   repo.commit('init');
   repo.branch('feat/x');
+  if (checkout || untrusted) repo.write('.claude/pipeline.yml', yml({ label, approval, ...checkout }));
   repo.write('a.js', 'export const a = 1;\n');
   const head = repo.commit('feature');
   const fake = createFakeGh([
@@ -75,10 +78,14 @@ function world(t, { label = 'run-e2e', approval = 'chat', views, timeline = [[],
   };
 }
 
-test('finish: a protected e2e label or a label-mode repo writes nothing', async (t) => {
+test('finish: a protected e2e label, a label-mode repo or settings only the PR changed write nothing', async (t) => {
   const cases = [
     { label: 'human-approved' }, { label: ' Human-Approved ' }, { label: 'run-e2e,test-change-approved' }, { label: 'needs-human' },
+    // gh reads the value as CSV: quotes come off, and only the first line counts
+    { label: '"human-approved"' }, { label: 'run-e2e\r\ntest-change-approved' }, { label: 'human-approved\nx' },
     { approval: 'label', error: 'by-hand' },
+    // the PR's own copy loosens the approval mode or drops the label; or the default branch has no config to hold it against
+    { approval: 'label', checkout: { approval: 'chat' }, error: 'by-hand' }, { checkout: { label: '' }, error: 'by-hand' }, { untrusted: true, error: 'by-hand' },
   ];
   for (const { error = 'protected-label', ...over } of cases) {
     const w = world(t, { ...over, steps: { risk: () => ({ ok: true, level: 'high' }) } });
@@ -107,7 +114,7 @@ test('finish: a label that cannot be added stops before ready, and reports the d
     const r = await w.run();
     assert.equal(r.exitCode, 3);
     assert.deepEqual([r.output.step, r.output.error, r.output.draft], ['label', 'label-failed', isDraft]);
-    assert.deepEqual(r.output.remaining, ['gh pr edit 7 --add-label run-e2e', ...(isDraft ? ['gh pr ready 7'] : []), 'ci-wait --pr 7']);
+    assert.deepEqual(r.output.remaining, ['gh pr edit 7 --repo acme/widgets --add-label run-e2e', ...(isDraft ? ['gh pr ready 7 --repo acme/widgets'] : []), 'ci-wait --pr 7']);
     assert.ok(!w.fake.lines().some((l) => /mutation MarkReady/.test(l)));
     assert.equal(w.calls('ci-wait'), 0);
   }
@@ -137,9 +144,23 @@ test('finish: a PR taken back to draft after its hand-off is not made ready agai
     const w = world(t, { timeline: [[readyEvent(READY)]], comments: (head) => [marker(head, login)] });
     const r = await w.run();
     assert.deepEqual([r.exitCode, r.output.error], [1, 'withdrawn'], login);
-    assert.deepEqual(r.output.remaining, ['gh pr ready 7', 'ci-wait --pr 7']);
+    assert.deepEqual(r.output.remaining, ['gh pr ready 7 --repo acme/widgets', 'ci-wait --pr 7']);
     assert.deepEqual([w.ran, w.writes()], [[], []], login);
   }
+  // a second marker of the head, posted after the ready event, does not hide that the first one was followed by it
+  const twice = world(t, { timeline: [[readyEvent(READY)]], comments: (head) => [marker(head, 'me'), marker(head, 'me', '2026-11-05T12:00:00Z', 901)] });
+  const r = await twice.run();
+  assert.deepEqual([r.exitCode, r.output.error, twice.ran], [1, 'withdrawn', []]);
+});
+
+test('finish: a PR drafted while it runs is not made ready again, and a closed one gets no write at all', async (t) => {
+  const drafted = world(t, { views: (head) => [view(head, { isDraft: false }), view(head)], steps: { risk: () => ({ ok: true, level: 'high' }) } });
+  let r = await drafted.run();
+  assert.deepEqual([r.exitCode, r.output.step, r.output.error, r.output.draft, r.output.remaining], [1, 'pr-read', 'withdrawn', true, []]);
+  assert.deepEqual(drafted.writes(), []);
+  const closed = world(t, { views: (head) => [view(head, { state: 'CLOSED' })] });
+  r = await closed.run();
+  assert.deepEqual([r.exitCode, r.output.error, closed.ran, closed.writes()], [1, 'pr-closed', [], []]);
 });
 
 test('finish: red CI and an unreadable GitHub come back as ci-wait answered them', async (t) => {
