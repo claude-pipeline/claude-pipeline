@@ -30,13 +30,14 @@ function simClock(onSleep = () => {}) {
 const view = (head, over = {}) => ({ state: 'OPEN', isDraft: true, headRefOid: head, baseRefName: 'main', ...over });
 const readyAnswer = (head) => ({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false, headRefOid: head, baseRefName: 'main' } } } });
 
+const yml = (over) => `${pipelineYml()}  e2e_label: ${JSON.stringify(over.label)}\nowner_approval: ${over.approval}\n`;
+
 // A PR on feat/x. `views` / `timeline`: what GitHub answers on each read (functions of the head; the last answer repeats). `steps`: per command, the
 // step's answer by call number (from 0); every step is scripted, clean by default. `checkout`: what the PR's own commit changes in the config;
 // `untrusted`: the default branch has no config at all.
-function world(t, { label = 'run-e2e', approval = 'chat', views, timeline = [[], [readyEvent(READY)]], comments = () => [], answer, addLabel = 0, steps = {}, checkout, untrusted = false } = {}) {
+function world(t, { label = 'run-e2e', approval = 'chat', views, timeline = [[], [readyEvent(READY)]], comments = () => [], answer, addLabel = 0, steps = {}, checkout, untrusted = false, repoUrl = REPO_VIEW.url } = {}) {
   const repo = createTmpRepo();
   t.after(() => repo.cleanup());
-  const yml = (over) => `${pipelineYml()}  e2e_label: ${JSON.stringify(over.label)}\nowner_approval: ${over.approval}\n`;
   if (!untrusted) repo.write('.claude/pipeline.yml', yml({ label, approval }));
   repo.write('.gitignore', '.review/\n');
   repo.commit('init');
@@ -45,7 +46,7 @@ function world(t, { label = 'run-e2e', approval = 'chat', views, timeline = [[],
   repo.write('a.js', 'export const a = 1;\n');
   const head = repo.commit('feature');
   const fake = createFakeGh([
-    { match: '^repo view', stdoutJson: REPO_VIEW },
+    { match: '^repo view', stdoutJson: { ...REPO_VIEW, url: repoUrl } },
     { match: '^pr view 7 --json state,isDraft', stdoutJsonSeq: views ? views(head) : [view(head), view(head), view(head, { isDraft: false })] },
     { match: 'query=query PrNodeId', stdoutJson: { data: { repository: { pullRequest: { id: 'PR_7' } } } } },
     { match: 'query=mutation MarkReady', stdoutJson: answer ? answer(head) : readyAnswer(head) },
@@ -94,6 +95,38 @@ test('finish: a protected e2e label, a label-mode repo or settings only the PR c
     assert.equal(r.output.error, error, JSON.stringify(over));
     assert.deepEqual([w.ran, w.fake.lines()], [[], []], JSON.stringify(over));
   }
+});
+
+// Failure caught: the default branch moved to label approval after this PR forked, and a ready PR is handed off under the old chat policy.
+test('finish: the settings are read at the default branch\'s current tip, fetched first; an unreachable remote writes nothing', async (t) => {
+  const w = world(t, { views: (head) => [view(head, { isDraft: false })] });
+  const remote = createTmpRepo();
+  t.after(() => remote.cleanup());
+  remote.git(['config', 'receive.denyCurrentBranch', 'ignore']);
+  w.repo.git(['remote', 'add', 'origin', remote.dir]);
+  w.repo.git(['push', '-q', 'origin', 'main']);
+  w.repo.git(['remote', 'set-head', 'origin', 'main']);
+  w.repo.checkout('main');
+  w.repo.write('.claude/pipeline.yml', yml({ label: 'run-e2e', approval: 'label' }));
+  w.repo.commit('label approval');
+  w.repo.git(['push', '-q', 'origin', 'main']);
+  w.repo.git(['update-ref', 'refs/remotes/origin/main', 'main~1']); // this clone has not seen it yet
+  w.repo.checkout('feat/x');
+  const r = await w.run();
+  assert.deepEqual([r.exitCode, r.output.error], [2, 'by-hand']);
+  assert.ok(r.output.message.includes('owner_approval "label", ci.e2e_label "run-e2e"'), r.output.message);
+
+  w.repo.git(['remote', 'set-url', 'origin', join(remote.dir, 'gone')]);
+  const offline = await w.run();
+  assert.deepEqual([offline.exitCode, offline.output.error], [3, 'github']);
+  assert.deepEqual([w.ran, w.fake.lines()], [[], []]);
+});
+
+// Failure caught: a recovery line naming only OWNER/REPO acts on github.com's repository of that name, not the enterprise one.
+test('finish: the gh lines name the host when it is not github.com', async (t) => {
+  const w = world(t, { repoUrl: 'https://ghe.example/acme/widgets', addLabel: 1, steps: { risk: () => ({ ok: true, level: 'high' }) } });
+  const r = await w.run();
+  assert.deepEqual(r.output.remaining, ['gh pr edit 7 --repo ghe.example/acme/widgets --add-label run-e2e', 'gh pr ready 7 --repo ghe.example/acme/widgets', 'ci-wait --pr 7']);
 });
 
 test('finish: a blocking hard-stop or an integrity failure stops before ready', async (t) => {

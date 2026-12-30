@@ -6,15 +6,14 @@ import path from 'node:path';
 import { EXIT, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { RUNNING_OTHER } from '../lib/ci-wait.mjs';
 import { Fail, guarded, requireConfig, resolveRepo } from '../lib/cmd-common.mjs';
-import { PROVENANCE_CHECKS } from '../lib/config.mjs';
+import { PROVENANCE_CHECKS, baseConfigAt } from '../lib/config.mjs';
 import { revParse } from '../lib/git.mjs';
 import { createGitHub } from '../lib/github.mjs';
 import { APPROVAL_LABELS } from '../lib/guard-provenance.mjs';
 import { GhError } from '../lib/proc.mjs';
-import { reviewBaseRef, writeFileAtomic } from '../lib/review-context.mjs';
+import { refreshBaseRef, reviewBaseRef, writeFileAtomic } from '../lib/review-context.mjs';
 import { parseReviewRecord } from '../lib/review-marker.mjs';
 import { trustedDefaultBranch } from '../lib/risk.mjs';
-import { trustedBaseConfig } from '../lib/round-status.mjs';
 import { bundle, readState, wrong } from './round.mjs';
 import { shQuote } from './update.mjs';
 
@@ -23,7 +22,7 @@ export const meta = {
   usage: [
     'pipeline finish --pr N [--repo DIR]   ONE SHOT per head, RUN IT IN THE BACKGROUND (Bash run_in_background): it waits for CI',
     '  -> exit 0 {ok, pr, head, base, draft:false, ran, level, hardstops:{blocking, advisory, ownerMerge}, integrity:{violations, ownerMerge}, label?, ci:<the ci-wait JSON>, stillRunning?, recheckError?, warnings}',
-    '  checks first, nothing written: exit 2 identity-mismatch (the review state is another PR\'s) · by-hand (owner_approval is not chat, the PR\'s base is not the default branch, the checkout\'s owner_approval or ci.e2e_label differs from the default branch\'s config, or that config cannot be read) · protected-label (ci.e2e_label is an approval, guard or pipeline label, or holds a comma, a double quote or a line break); exit 1 pr-closed; exit 1 withdrawn (a draft whose review-complete marker for this head was already followed by a ready_for_review: never finish that head again; its `remaining` is only for a draft this session made itself with `redraft`; a PR that turns into a draft while finish runs stops the same way, with nothing to run); exit 3 github',
+    '  checks first, nothing written: exit 2 identity-mismatch (the review state is another PR\'s) · by-hand (owner_approval is not chat, the PR\'s base is not the default branch, the checkout\'s owner_approval or ci.e2e_label differs from the config at the default branch\'s current tip (fetched first): by hand use the default branch\'s values, which the message names, or that config cannot be read) · protected-label (ci.e2e_label is an approval, guard or pipeline label, or holds a comma, a double quote or a line break); exit 1 pr-closed; exit 1 withdrawn (a draft whose review-complete marker for this head was already followed by a ready_for_review: never finish that head again; its `remaining` is only for a draft this session made itself with `redraft`; a PR that turns into a draft while finish runs stops the same way, with nothing to run); exit 3 github',
     '  steps, in order: review-complete (its review.head is the pinned head) · risk, hardstops (also written to .review/hardstops.json) and integrity, from the sha of origin/<default> to that head · the e2e label when risk is high · ready (skipped on a ready PR), then wait until GitHub shows it (every 2 s, at most 60 s) · ci-wait, run again a minute later while a guard check is flagged predatesReady (at most 5 runs in all, then guard-not-refreshed) and at most 3 more times while other checks still run (then ok with stillRunning)',
     '  the first failing step stops it: {ok:false, step, ran, error?, result:<that step\'s JSON>, remaining, draft:true|false|null (as last seen), recheckError?, warnings?} with that step\'s exit code. Do what `result` says, then run the single commands in `remaining` ([] = result alone says what to do); never finish again. A `remaining` that stops after the diff checks had no risk level yet: go on by hand (label, ready, ci-wait)',
   ].join('\n'),
@@ -61,11 +60,19 @@ export const run = guarded(async (argv, ctx) => {
   // 0. Who and what, before anything is written.
   const state = readState(root);
   if (state && state.pr !== pr) throw wrong('identity-mismatch', `.review/state.json belongs to PR #${state.pr}, not #${pr}: nothing was run`);
-  // Both settings decide whether and how this runs, and the checkout's copy is the PR's to edit: they must be the default branch's.
-  const trusted = trustedBaseConfig(root, config);
-  if (!trusted.config || trusted.problem) throw wrong('by-hand', `the default branch's config cannot be trusted (${trusted.problem}): hand off by the single commands; nothing was run`);
-  if (config.owner_approval !== trusted.config.owner_approval || config.ci.e2e_label !== trusted.config.ci.e2e_label) {
-    throw wrong('by-hand', 'owner_approval or ci.e2e_label here differs from the default branch\'s config: hand off by the single commands; nothing was run');
+  // Both settings decide whether and how this runs, and the checkout's copy is the PR's to edit: they must be the ones at the default branch's tip NOW.
+  const { branch, anchor, untrusted } = trustedDefaultBranch(root, config);
+  const refused = (why) => wrong('by-hand', `the default branch's config cannot be trusted (${why}): hand off by the single commands; nothing was run`);
+  if (untrusted !== null) throw refused(untrusted);
+  const refresh = refreshBaseRef(root, config);
+  // Anchor 'config' with nothing untrusted is a clone with no origin remote: there is nothing to fetch.
+  if (anchor !== 'config' && !refresh.refreshed) throw new Fail(EXIT.UNAVAILABLE, { ok: false, pr, error: 'github', message: `origin/${branch} could not be refreshed (${refresh.reason}): nothing was run` });
+  const trusted = baseConfigAt(reviewBaseRef(root, config, branch), root);
+  if (!trusted.ok) throw refused(trusted.reason.replaceAll('the fork point', 'the default branch'));
+  if (trusted.config.default_branch !== config.default_branch) throw refused(`it names default_branch ${JSON.stringify(trusted.config.default_branch)}, this checkout ${JSON.stringify(config.default_branch)}`);
+  const { owner_approval: approval, ci: { e2e_label: e2eLabel } } = trusted.config;
+  if (config.owner_approval !== approval || config.ci.e2e_label !== e2eLabel) {
+    throw wrong('by-hand', `owner_approval or ci.e2e_label here differs from the default branch's config: hand off by the single commands with the default branch's values (owner_approval ${JSON.stringify(approval)}, ci.e2e_label ${JSON.stringify(e2eLabel)}), not this checkout's; nothing was run`);
   }
   if (config.owner_approval !== 'chat') throw wrong('by-hand', 'owner_approval is not chat: hand off by the single commands (ready-and-handoff.md); nothing was run');
   const label = config.ci.e2e_label;
@@ -73,7 +80,6 @@ export const run = guarded(async (argv, ctx) => {
   if (label && (/[",\r\n]/.test(label) || PROTECTED_LABELS.includes(label.trim().toLowerCase()))) {
     throw wrong('protected-label', `ci.e2e_label ${JSON.stringify(label)} is a protected label, or holds a comma, a quote or a line break: hand off by the single commands; nothing was run`);
   }
-  const { branch } = trustedDefaultBranch(root, config);
   let view;
   let readyBefore;
   let marker;
@@ -82,7 +88,8 @@ export const run = guarded(async (argv, ctx) => {
     view = read();
     if (view.state !== 'OPEN') throw new Fail(EXIT.FAILED, { ok: false, pr, error: 'pr-closed', message: `PR #${pr} is ${String(view.state).toLowerCase()}: nothing was run` });
     if (view.baseRefName !== branch) throw wrong('by-hand', `PR #${pr} targets ${view.baseRefName}, not ${branch}: hand off by the single commands; nothing was run`);
-    slug = gh.repo().slug;
+    const { host, slug: name } = gh.repo();
+    slug = host && host !== 'github.com' ? `${host}/${name}` : name; // plain OWNER/REPO would be read against gh's default host
     readyBefore = newestReady(gh.timelineOf(pr));
     if (view.isDraft === true) {
       marker = gh.listComments(pr).filter((c) => parseReviewRecord(c.body)?.head === view.headRefOid).sort((x, y) => Number(x.id) - Number(y.id)).at(0); // the oldest: a later marker of this head erases nothing

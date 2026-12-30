@@ -71,7 +71,7 @@ export const meta = {
     '     exit 2 {error:no-base-merge} when there is none, {error:base-merge-conflicted} when the only candidates conflicted or were edited. The mark gets implementedVia \'base-merge\' and pins that merge as baseMergeSha (state version 15): the next codex-review round is then a confirm round',
     '     (counted; never base-only, catch-up or empty-range while the pinned merge is in the history of HEAD, even when it is already behind the head of the last round) over the classified range; the prompt names the merge by its sha as default-branch code to check at HEAD; review-complete waits for a confirmation made after the mark',
     '  -> every mark records item.implementedAfterRound, the newest round number at that time (triage defer-fixes uses it to tell a fix made before the last reviewed round from a later one)',
-    '  -> {ok, marked, already?}: already = the ids that were marked before this call',
+    '  -> {ok, marked}',
     '  -> exit 3 {ok:false, unavailable:true, reason:base-refresh} and nothing is marked when the trusted default branch (GitHub\'s default) cannot be fetched (offline, remote down) while the',
     '     hash would be measured from it - also with no origin remote but a leftover origin/<branch> ref: a stale base would count the default branch\'s commits as the fix',
     '  -> exit 3 {ok:false, unavailable:true, reason:untrusted-anchor, error:untrusted-anchor, message} and nothing is marked when the default branch cannot be anchored on the remote (the hash would be measured from the PR-editable default_branch); the message names the fix `git remote set-head origin -a`',
@@ -739,8 +739,6 @@ async function markImplemented(rest, ctx) {
       saveState(root, state);
       return { exitCode: EXIT.OK, output: { ok: true, marked: ids } };
     }
-    // Read under the lock: `round fixed` uses it to tell that another call marked the same ids first.
-    const already = found.filter(({ item }) => item.implemented === true).map(({ item }) => item.id);
     // An accepted item is only "implemented" by a change to the code: the branch content must differ from what the
     // round that accepted it reviewed. Otherwise an empty fix and an empty review round would clear a BLOCKING finding.
     const hash = currentContentHash(root, config);
@@ -814,7 +812,7 @@ async function markImplemented(rest, ctx) {
       state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: markRound(state, item, otherFiles.has(item.id) ? 'other-files' : undefined, undefined, hash), ...(otherFiles.has(item.id) ? { implementedVia: 'other-files' } : {}) }]);
     }
     saveState(root, state);
-    return { exitCode: EXIT.OK, output: { ok: true, marked: ids, ...(already.length > 0 ? { already } : {}) } };
+    return { exitCode: EXIT.OK, output: { ok: true, marked: ids } };
   });
 }
 

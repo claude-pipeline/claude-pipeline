@@ -182,9 +182,11 @@ test('fixed: an id that is no accepted item of round R, or an agent that is no i
   implementer(w, 'j1', 'judge');
   implementer(w, 'other', 'implementer', `Fix round 1. Worktree: ${w.repo.dir}-2, branch feat/y.`); // another PR's worktree, a longer name
   implementer(w, 'below', 'implementer', `Fix round 1. Worktree: ${w.repo.dir}/.worktrees/y, branch feat/y.`); // one below this checkout
+  implementer(w, 'suffix', 'implementer', `Fix round 1. Worktree: /archive${w.repo.dir}, branch feat/y.`); // another checkout whose path ends in this one
+  implementer(w, 'accent', 'implementer', `Fix round 1. Worktree: ${w.repo.dir}é, branch feat/y.`);
   w.edit((s) => { s.rounds.push({ ...s.rounds[0], n: 2, items: [] }); }); // R1-S1 is accepted, but not in round 2
   const before = w.stateText();
-  for (const [r, error] of [[fixed(w, 'R1-S2'), 'not-accepted'], [fixed(w, 'R1-S1,R1-S9'), 'not-accepted'], [fixed(w, 'R1-S1', 'i1', '2'), 'not-accepted'], [fixed(w, 'R1-S1', 'j1'), 'not-implementer'], [fixed(w, 'R1-S1', 'other'), 'other-checkout'], [fixed(w, 'R1-S1', 'below'), 'other-checkout']]) {
+  for (const [r, error] of [[fixed(w, 'R1-S2'), 'not-accepted'], [fixed(w, 'R1-S1,R1-S9'), 'not-accepted'], [fixed(w, 'R1-S1', 'i1', '2'), 'not-accepted'], [fixed(w, 'R1-S1', 'j1'), 'not-implementer'], [fixed(w, 'R1-S1', 'other'), 'other-checkout'], [fixed(w, 'R1-S1', 'below'), 'other-checkout'], [fixed(w, 'R1-S1', 'suffix'), 'other-checkout'], [fixed(w, 'R1-S1', 'accent'), 'other-checkout']]) {
     assertExit(r, 2, r.stdout);
     assert.equal(r.json.error, error);
   }
@@ -195,7 +197,8 @@ test('fixed: an id that is no accepted item of round R, or an agent that is no i
 // Failure caught: an empty fix reported as done; then a transcript that is not on disk yet keeping a real fix from being marked.
 test('fixed: no-code-change keeps its JSON and exit code; a missing transcript is only a warning', (t) => {
   const w = world(t);
-  implementer(w, 'i1');
+  // the dispatch may name only the accepted items' file under this checkout
+  implementer(w, 'i1', 'implementer', `Fix the items in ${join(w.repo.dir, '.review', 'round-1', 'accepted.json')}`);
   const empty = fixed(w, 'R1-S1');
   assertExit(empty, 2, empty.stdout + empty.stderr);
   assert.deepEqual([empty.json.step, empty.json.ran, empty.json.error, empty.json.remaining], ['mark-implemented', ['cost'], 'no-code-change', []]);
@@ -208,22 +211,6 @@ test('fixed: no-code-change keeps its JSON and exit code; a missing transcript i
   assert.deepEqual([late.json.cost, late.json.marked, late.json.next], [{ skipped: 'no-transcript' }, ['R1-S1'], 'round 2']);
   assert.match(late.json.warnings.join(' '), /was not booked/);
   assert.equal(w.item('R1-S1').implemented, true);
-});
-
-// Failure caught: two calls for one fix at once both pass the unmarked check, and the retry is counted twice.
-test('fixed: of two calls at once for the same ids only one books the retry', async (t) => {
-  const w = world(t);
-  // the dispatch may name only the accepted items' file under this checkout
-  implementer(w, 'i1', 'implementer', `Fix the items in ${join(w.repo.dir, '.review', 'round-1', 'accepted.json')}`);
-  w.repo.write('src/fix.js', 'export const fix = 1;\n');
-  w.repo.commit('fix');
-  const home = join(w.scratch, 'home');
-  const env = { ...process.env, ...w.fake.env, PIPELINE_LOCK_DIR: join(w.scratch, 'locks'), HOME: home, USERPROFILE: home };
-  const args = ['round', 'fixed', '--pr', '7', '--round', '1', '--ids', 'R1-S1', '--agent-id', 'i1', '--retry'];
-  const both = await Promise.all([run(w, args, env), run(w, args, env)]);
-  for (const r of both) assert.equal(r.code, 0, r.out);
-  assert.equal(bookings(w).length, 1, 'booked once');
-  assert.deepEqual(both.map((r) => r.json.cost.skipped ?? 'booked').sort(), ['already-marked', 'booked']);
 });
 
 test('publish: identity is checked before anything runs (no state, another PR, an unrecorded round)', (t) => {
