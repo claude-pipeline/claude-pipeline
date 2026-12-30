@@ -3774,6 +3774,20 @@ test('#1887 a backup that rsync writes is judged as a written file', () => {
   ]) assert.equal(bash(cmd, fake), 'allow', cmd);
   // a variable holding a relative backup folder is below the destination too, not only below the working folder
   assert.equal(bash(`A=.setup; rsync -b --backup-dir="$A" /tmp/new/report ${M}/memory-sync.sh`, { ...fake, cwd: '/repo' }), 'deny');
+  // #1945: failure caught = `S=.bak; rsync -b --suffix="$S"` is refused, a harmless ending read as any ending; or a variable that may hold `.sh` when rsync runs is read as the harmless one
+  const forms = ['--suffix="$S"', '--suffix "$S"', '--suffix=$S', '--suffix $S', '--suf="$S"', '--suffix="${S}"'];
+  const run = (suffix) => `rsync -b ${suffix} /tmp/x .setup/memory-sync`;
+  const set = run('--suffix="$S"');
+  assert.deepEqual(wrongRows(fake, [], [...forms.map((f) => `S=.bak; ${run(f)}`), `export S=.bak; ${set}`]), []);
+  assert.deepEqual(wrongRows(fake, [
+    ...forms.map((f) => `S=.sh; ${run(f)}`), `export S=.sh; ${set}`,
+    `[ -n "$D" ] && S=.bak; ${set}`, `S=.bak; S=.sh; ${set}`, `S=.sh ${set}`, `S=.bak ${set}`, `for S in .bak .sh; do ${set}; done`, `S=.bak; read S; ${set}`,
+    `S=.bak; S[2,4]=sh; ${set}`, `S=.bak; : \${S::=.sh}; ${set}`, `S=.bak & ${set}`, `if x; then S=.bak; fi; ${set}`, `(S=.bak); ${set}`, `f() { S=.sh; }; S=.bak; f; ${set}`,
+    // (the name is set in a way the list of setters does not show, or is one the guard answers from itself)
+    `S=.sh; f() { local S=.bak; }; ${set}`, `S=.bak; f() { local S=.sh; ${set}; }; f`, `S=.bak; print -v S .sh; ${set}`, `S=.bak; printf -vS %s .sh; ${set}`,
+    `S=.bak; zstyle -s :x y S; ${set}`, `S=.bak; set -A S .sh; ${set}`, `S=.bak; n=S; : \${(P)n::=.sh}; ${set}`,
+    'USER=.sh; rsync -b --suffix="$USER" /tmp/x .setup/memory-sync', 'LOGNAME=.sh; rsync -b --suffix="$LOGNAME" /tmp/x .setup/memory-sync',
+  ], []), []);
 });
 
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
@@ -4589,6 +4603,20 @@ test('#1954 #1955 under an unknown command folder a quoted name is one word, and
     `${F}env -C "$X" chmod a+w "$F"`, `${F}env -C "$X" find "$F" -delete`,
     ...['--chdir="$X"', '--chdir "$X"', '-C"$X"'].map((dir) => `${OUT}env ${dir} touch "$OUT"`),
   ]), []);
+  // #1990 #1987: failure caught = such a name is refused because it also holds a bracket, or because the folder has a plain fallback value
+  const BR = 'old pipeline notes (1).txt';
+  assert.deepEqual(wrongRows(protectedFake(), [], [
+    ...[`OUT='${BR}'; `, `OUT="${BR}"; `].flatMap((set) => ['touch', 'tee'].map((cmd) => `${set}env -C "$X" ${cmd} "$OUT"`)),
+    'F=\'my pipeline (1)\'; env -C "$X" find "$F" -delete',
+    ...['-C "${X:-.}"', '-C "${X-.}"', '-C "${X:-/tmp/out}"', '--chdir="${X:-.}"'].map((dir) => `${OUT}env ${dir} touch "$OUT"`),
+  ]), []);
+  // failure caught = reading a list as text, or dropping the mark of an unquoted name beside a fallback value, lets the line write the installed files
+  assert.deepEqual(wrongRows(protectedFake(), [
+    ...['V=( settings.json x )', 'V=""( settings.json x )', 'V=(settings.json\\ x)', 'V=x; V=\'settings.json (1)\'', 'V=\'a (1)\'; V=settings.json'].map((set) => `${set}; env -C "$X" touch "$V"`),
+    'OUT=\'old (1) settings.json\'; env -C "$X" touch $OUT',
+    ...['""$OUT', '$OUT', '"$OUT" ${OUT:-x}'].map((words) => `OUT='old settings.json'; env -C "\${X:-.}" touch ${words}`),
+    'OUT=\'settings.json\'; env -C "${X:-.}" touch "$OUT"', `${OUT}env -C "\${X:=.}" touch "$OUT"`,
+  ], []), []);
   // failure caught = keeping a word whole where the shell (or a second reading of the text) does split it lets the line write the installed files
   assert.deepEqual(wrongRows(protectedFake(), [
     ...['$OUT', '""$OUT', '"$OUT" $OUT'].map((words) => `${OUT}env -C "$X" touch ${words}`),
