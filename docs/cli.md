@@ -1093,8 +1093,9 @@ Without `.review/state.json` only `--outcome blocked`, `awaiting-review`, `stopp
 apply the judge triage, settle disputed bugs with test results, close the light lane, ask for and record owner rulings made in chat, record Claude's own rulings, run the blind Codex second review.
 
 ```
-pipeline triage validate --round R (--from-tag TAG | --file F) [--projects-dir DIR] [--max-age-ms N] [--repo DIR]
+pipeline triage validate --round R (--from-tag TAG | --file F | --agent-id ID) [--projects-dir DIR] [--max-age-ms N] [--repo DIR]
   -> {ok, round, counts:{ACCEPT,FOLLOW-UP,REJECT}, settled, unsettled, judgeProof}; exit 1 + errors when the judge output is invalid (state untouched)
+  -> --agent-id ID: that agent's transcript, and only when its description is `pipeline-judge R<n> <d8>` (d8: the first 8 hex of the sha256 of .review/round-n/codex.json): another one is exit 2 not-this-round, none (or no description yet) exit 2 not-found
 pipeline triage settle --id ID --result bug-confirmed|bug-disproved --test-cmd CMD --test-file FILE [--repo DIR]
   -> the CLI runs CMD in the repo itself (free-text evidence is not accepted): bug-disproved needs exit 0, bug-confirmed needs a failing exit; FILE must be a committed, clean test file at HEAD named in CMD
   -> only for a disputed bug with a possible settle test and no test result yet; exit 1 for an item that needs a human, was ruled by the arbiter or is implemented, or (error settle-head-moved, next `arbiter needed --pr N --round R --force`) when the tree differs from the round's reviewed head in a file that is not a test file, or a tracked file that is not a test file has uncommitted changes

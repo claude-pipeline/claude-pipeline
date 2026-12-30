@@ -2,9 +2,9 @@
 // the real CLI against a real git repo, a fake gh that remembers the PR's comments and a scripted fake codex (the setup of test/cli-triage-claude.test.mjs),
 // with a repository name of its own (the owner's recorded chat words live in one shared folder and match on repository, PR and round: test/helpers/owner-go.mjs).
 // maxRounds 1: round 1, then the one automatic extra round (2); both only accept fixes (`reviewAndFix`); round 3 then needs the owner.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,7 @@ import { createTmpRepo } from './tmprepo.mjs';
 import { createCommentsGh, pipelineYml, REPO_VIEW } from './fakegh-env.mjs';
 import { assertExit } from './assert-exit.mjs';
 import { floorEnv } from './floor-env.mjs';
+import { transcript } from './cli-review-world.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const bin = join(here, '..', '..', 'pipeline', 'bin', 'pipeline.mjs');
@@ -61,11 +62,13 @@ export function roundWorld(t, { max = 1, review = '', yml = '', comments = [], s
   ];
   const fake = createCommentsGh(script(head), { comments });
   const lockDir = join(scratch, 'locks');
+  const home = join(scratch, 'home');
+  let homeEnv = {}; // set by agent(): the commands then look their transcripts up under this world's own home
   const w = {
     repo, base, head, scratch, slug, fake, issueUrl,
     cli(args, env = {}) {
       // A private usage ledger per world: a run without the test runner's mark (`node test/x.test.mjs`) never reaches the account's real one.
-      const merged = { ...process.env, ...fake.env, PIPELINE_CODEX: `node "${fakeCodex}"`, PIPELINE_LOCK_DIR: lockDir, PIPELINE_CODEX_USAGE_FILE: join(scratch, 'codex-usage.jsonl'), ...floorEnv(), ...env };
+      const merged = { ...process.env, ...fake.env, PIPELINE_CODEX: `node "${fakeCodex}"`, PIPELINE_LOCK_DIR: lockDir, PIPELINE_CODEX_USAGE_FILE: join(scratch, 'codex-usage.jsonl'), ...floorEnv(), ...homeEnv, ...env };
       // AI_AGENT, CLAUDE_CODE_EXECPATH: a real terminal's versions must not decide whether a Fable round is stopped as stale (as in cli-review-world.mjs).
       for (const k of ['PIPELINE_TEST_FORCE_ARBITER', 'PIPELINE_TEST_MODE', 'FAKE_CODEX_OUTPUT', 'AI_AGENT', 'CLAUDE_CODE_EXECPATH']) if (!(k in env)) delete merged[k];
       const r = spawnSync(process.execPath, [bin, ...args], { cwd: repo.dir, env: merged, encoding: 'utf8' });
@@ -78,6 +81,17 @@ export function roundWorld(t, { max = 1, review = '', yml = '', comments = [], s
       writeFileSync(p, typeof content === 'string' ? content : JSON.stringify(content));
       return p;
     },
+    // A subagent's transcript, found by its id as Claude Code writes it (with some usage, so there is something to book).
+    agent(id, { agentType, description, prompt = 'Do it.', text = 'Done.', model = 'claude-sonnet-5-5', effort = 'medium' }) {
+      const dir = join(home, '.claude', 'projects', 'p', 's1', 'subagents');
+      mkdirSync(dir, { recursive: true });
+      const jsonl = transcript({ prompt, text, model, effort }).replace('"role":"assistant"', '"usage":{"input_tokens":100,"output_tokens":50},"role":"assistant"');
+      writeFileSync(join(dir, `agent-${id}.jsonl`), jsonl);
+      writeFileSync(join(dir, `agent-${id}.meta.json`), JSON.stringify({ toolUseId: 'toolu_01', spawnDepth: 1, agentType, description }));
+      homeEnv = { HOME: home, USERPROFILE: home };
+    },
+    // The judge's description as reference/judge-and-settle.md builds it.
+    judgeTag: (n) => `pipeline-judge R${n} ${createHash('sha256').update(readFileSync(join(repo.dir, '.review', `round-${n}`, 'codex.json'))).digest('hex').slice(0, 8)}`,
     codex(round, findings, { from = base, to = head } = {}) {
       return w.cli(['codex-review', '--pr', '7', '--round', String(round), '--base', from, '--head', to, '--effort', 'high'], { FAKE_CODEX_OUTPUT: w.file(`findings-${round}.json`, findings) });
     },

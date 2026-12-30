@@ -10,6 +10,7 @@
 // follow-ups; `defer-fixes` does that (see deferFixes below). `cap-defer` (the first step of `round publish`) does the same at the LAST allowed round for accepts nobody built yet (see capDefer below).
 import { shownText } from '../lib/ruling-rows.mjs';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { EXIT, UnavailableError, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
 import { Fail, guarded, requireConfig, resolveRepo, untrustedAnchorRefusal } from '../lib/cmd-common.mjs';
@@ -53,8 +54,9 @@ import { pastApprovalFirst, pastRoundsNeedingApproval } from '../lib/owner-grant
 export const meta = {
   summary: 'apply the judge triage, settle disputed bugs with test results, close the light lane, ask for and record owner rulings made in chat, record Claude\'s own rulings, run the blind Codex second review',
   usage: [
-    'pipeline triage validate --round R (--from-tag TAG | --file F) [--projects-dir DIR] [--max-age-ms N] [--repo DIR]',
+    'pipeline triage validate --round R (--from-tag TAG | --file F | --agent-id ID) [--projects-dir DIR] [--max-age-ms N] [--repo DIR]',
     '  -> {ok, round, counts:{ACCEPT,FOLLOW-UP,REJECT}, settled, unsettled, judgeProof}; exit 1 + errors when the judge output is invalid (state untouched)',
+    '  -> --agent-id ID: that agent\'s transcript, and only when its description is `pipeline-judge R<n> <d8>` (d8: the first 8 hex of the sha256 of .review/round-n/codex.json): another one is exit 2 not-this-round, none (or no description yet) exit 2 not-found',
     'pipeline triage settle --id ID --result bug-confirmed|bug-disproved --test-cmd CMD --test-file FILE [--repo DIR]',
     '  -> the CLI runs CMD in the repo itself (free-text evidence is not accepted): bug-disproved needs exit 0, bug-confirmed needs a failing exit; FILE must be a committed, clean test file at HEAD named in CMD',
     '  -> only for a disputed bug with a possible settle test and no test result yet; exit 1 for an item that needs a human, was ruled by the arbiter or is implemented, or (error settle-head-moved, next `arbiter needed --pr N --round R --force`) when the tree differs from the round\'s reviewed head in a file that is not a test file, or a tracked file that is not a test file has uncommitted changes',
@@ -163,18 +165,54 @@ function nonEmpty(values, name) {
   return values[name];
 }
 
+// The description the judge of round n is dispatched with (reference/judge-and-settle.md). The digest ties its transcript to the findings it read: after a round was
+// discarded and run again the ids are the same while the findings are new. null: there is no codex.json to tie it to.
+export function judgeTag(root, n) {
+  let bytes;
+  try {
+    bytes = readFileSync(path.join(roundDir(root, n), 'codex.json'));
+  } catch {
+    return null;
+  }
+  return `pipeline-judge R${n} ${sha256(bytes).slice(0, 8)}`;
+}
+
+// --agent-id: the transcript of exactly that agent, and only when it is the judge of this round.
+function judgeByAgentId(agentId, projectsDir, root, n) {
+  const found = findSubagentTranscript({ agentId, projectsDir });
+  if (!found || found.meta === null) {
+    throw new Fail(EXIT.USAGE, { ok: false, error: 'not-found', message: `no subagent transcript (with its description) for agent id ${agentId}` });
+  }
+  const expected = judgeTag(root, n);
+  if (expected === null || found.meta.description !== expected) {
+    throw new Fail(EXIT.USAGE, {
+      ok: false, error: 'not-this-round',
+      message: expected === null
+        ? `round ${n} has no codex.json to tie a judge to: nothing was saved`
+        : `agent ${agentId} is not the judge of round ${n}: its description is not ${JSON.stringify(expected)}; nothing was saved`,
+    });
+  }
+  return found;
+}
+
 // The judge's JSON comes from the transcript's final message. Proof failures are only recorded here (the judge's
 // model is not a trust boundary: its decisions are re-checked by the rules and the arbiter); a transcript that cannot
 // be found or read is exit 2 so the caller can retry once Claude Code has written it.
-function judgeOutput(values, ctx) {
+function judgeOutput(values, ctx, root, n) {
   if (values.file !== undefined) {
     return { text: readFileOrFail(path.resolve(ctx.cwd ?? process.cwd(), values.file), 'judge output'), judgeProof: null };
   }
-  const tag = nonEmpty(values, 'from-tag');
-  const maxAgeMs = intOption(values, 'max-age-ms', { min: 0 });
-  const found = findSubagentTranscript({ tag, projectsDir: nonEmpty(values, 'projects-dir'), maxAgeMs });
-  if (!found) {
-    throw new Fail(EXIT.USAGE, { ok: false, error: 'not-found', message: `no recent subagent transcript tagged ${JSON.stringify(tag)}` });
+  const projectsDir = nonEmpty(values, 'projects-dir');
+  let found;
+  if (values['agent-id'] !== undefined) {
+    found = judgeByAgentId(nonEmpty(values, 'agent-id'), projectsDir, root, n);
+  } else {
+    const tag = nonEmpty(values, 'from-tag');
+    const maxAgeMs = intOption(values, 'max-age-ms', { min: 0 });
+    found = findSubagentTranscript({ tag, projectsDir, maxAgeMs });
+    if (!found) {
+      throw new Fail(EXIT.USAGE, { ok: false, error: 'not-found', message: `no recent subagent transcript tagged ${JSON.stringify(tag)}` });
+    }
   }
   const jsonlText = readFileOrFail(found.jsonlPath, 'transcript');
   const metaText = found.metaPath === null ? undefined : readFileOrFail(found.metaPath, 'meta');
@@ -190,10 +228,11 @@ function judgeOutput(values, ctx) {
 function validate(rest, ctx) {
   const { values } = parseCommandArgs(rest, {
     round: { type: 'string' }, 'from-tag': { type: 'string' }, file: { type: 'string' }, repo: { type: 'string' },
-    'projects-dir': { type: 'string' }, 'max-age-ms': { type: 'string' },
+    'projects-dir': { type: 'string' }, 'max-age-ms': { type: 'string' }, 'agent-id': { type: 'string' },
   }, { allowPositionals: false });
   const n = intOption(values, 'round', { required: true, min: 1 });
-  if ((values['from-tag'] === undefined) === (values.file === undefined)) throw new UsageError('give exactly one of --from-tag or --file');
+  const sources = ['from-tag', 'file', 'agent-id'].filter((k) => values[k] !== undefined);
+  if (sources.length !== 1) throw new UsageError('give exactly one of --from-tag, --file or --agent-id');
   const root = resolveRepo(values, ctx);
   return withStateLock(root, ctx, () => validateLocked(values, n, root, ctx));
 }
@@ -209,7 +248,7 @@ async function validateLocked(values, n, root, ctx) {
     });
   }
 
-  const { text, judgeProof } = judgeOutput(values, ctx);
+  const { text, judgeProof } = judgeOutput(values, ctx, root, n);
   const invalid = (errors) => ({
     exitCode: EXIT.FAILED, output: { ok: false, round: n, errors, ...(judgeProof ? { judgeProof } : {}) },
   });
@@ -262,7 +301,7 @@ const tailOf = (s, n) => {
 // Why a test result may not be recorded for this item, or null. A test settles a DISPUTE: the judge called the item a bug
 // in dispute and said a test could decide it. It must not become a way to overrule a human's call, the arbiter, or
 // something already built.
-function settleRefusal(item, id) {
+export function settleRefusal(item, id) {
   if (item.final?.needsHuman === true) return `${id} needs a human decision; a test result cannot settle it`;
   if (item.final?.by === 'arbiter') return `${id} was already ruled by the arbiter`;
   if (isOwnerRuled(item)) return `${id} was already ruled by the owner`;
