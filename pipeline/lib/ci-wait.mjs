@@ -183,7 +183,7 @@ function identitiesOf(sources) {
 }
 
 // The `status` an `others` entry carries while its check is not finished (a check run's status, or a commit status's pending).
-const RUNNING_OTHER = new Set(['queued', 'in_progress', 'pending', 'waiting', 'requested']);
+export const RUNNING_OTHER = new Set(['queued', 'in_progress', 'pending', 'waiting', 'requested']);
 
 export async function waitForCi({ readers, options, clock, onProgress = () => {} }) {
   const { appearTimeoutMs, timeoutMs, intervalMs, waitAll, configChecks = [], mergeChecks = [] } = options;
