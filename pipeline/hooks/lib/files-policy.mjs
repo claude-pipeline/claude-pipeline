@@ -4853,7 +4853,7 @@ function rsyncOperands(words, ctx, c, split = true, spare = true) {
         if (value && RSYNC_FILE_LONG.includes(name)) written.push(value, ...(name === 'log-file' ? [] : [`${value}.sh`]));
         if (name === 'backup') backup.asked = true;
         else if (name === 'backup-dir' && value) { backup.asked = true; backup.dir = value; } // (--backup-dir asks for the backup itself)
-        else if (name === 'suffix') backup.suffix = value;
+        else if (name === 'suffix') backup.suffix = value && ctx.sureSuffix(value, c);
         else if (name === 'list-only' && !sub && sure) listedAt = Math.min(listedAt, items[i][2]);
         if (o === 'no-n' || (o.length >= 4 && 'no-dry-run'.startsWith(o))) { dry = false; dryAt = Infinity; dryOff = true; }
         // R6-B1: rsync takes any unambiguous abbreviation of a long option (`--file` is only files-from; `--fil` is filter too); the same prefix reading as `--del` in rsyncFlags
@@ -7978,6 +7978,13 @@ function evaluateBashForFilesFrame(command, opts) {
   if (cmds.undecidable) return deny(UNDECIDABLE_HEREDOC);
   if (cmds.truncated) return deny(cmds.refused === REFUSED_WRAPPER_OUTS || cmds.refused === CARRIAGE_RETURN ? cmds.refused : cmds.refused ? `the command line uses ${cmds.refused}, which the guard does not read; ${refusalAdvice(cmds.refused)}` : 'the command line is too complex to check (the parser gave up); split it into simpler commands');
   ctx.shadowed = shadowedCommands(cmds, ctx);
+  // #1945: a backup ending `$S` is known in one shape only: the line starts `S=.bak;` (or `export`), rsync is the very next command, and nothing but plain names is expanded (no `${S::=.sh}`, no glob
+  // qualifier that runs code). Anything else keeps the word as written, so any ending: the ways to set a name are too many to list (a sourced file, `nameref`, `print -v`, `time S=.sh`)
+  ctx.sureSuffix = (value, c) => {
+    const [, a, b] = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/.exec(value) ?? [];
+    if (!(a ?? b) || ctx.shell === 'powershell' || cmds[1] !== c || /[$`([]/.test(raw.replace(/\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})/g, ''))) return value;
+    return new RegExp(`^[ \\t\\n]*(?:export[ \\t]+)?${a ?? b}=(["']?)([\\w.-]+)\\1[ \\t]*[;\\n][ \\t\\n]*rsync[ \\t]`).exec(raw)?.[2] ?? value;
+  };
   // `pwd` is surely the builtin only on a line that defines, redefines, sources and evals nothing and is read whole (#1775: what `$(pwd)` prints)
   ctx.pwdBuiltin = !(cmds.fns?.size > 0) && cmds.redef !== true && !cmds.dynamic && !cmds.truncated && !cmds.some((c) => ['source', '.', 'eval'].includes(baseOf(c.argv[0] ?? '')));
   // #1791: `pwd` only reads where no function can stand in for it: the Bash tool's own typed line, with the builtin, from a session folder that is not protected
@@ -8030,7 +8037,9 @@ function evaluateBashForFilesFrame(command, opts) {
     if (!held.length) continue;
     // (the space after a plain name keeps a quoted span that is cut out from joining the name to what follows, and reads `"${X}"` as `"$X"`; \x01 marks a name written against a quote or a backslash
     // (`$X"ude"`), which the word's own text does join to what follows: there the name is matched by its start)
-    const t = withoutQuotes((c.raw === undefined ? undefined : dropTrailingComment(c.raw))?.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g, (_, a, b, q) => `$${a ?? b}${q ? '\x01' : ''} `))?.replace(/\\[\s\S]/g, '');
+    // #1987: under a folder run `${X:-word}` with a plain word is read as `$X` too (unquoted it still marks X); rsync's and cp's marks are read as before
+    const ref = marks === ctx.envPartQuoted ? /\$(?:\{([A-Za-z_]\w*)(?::?-[\w./~-]*)?\}|([A-Za-z_]\w*))(?=(["'\\])?)/g : /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=(["'\\])?)/g;
+    const t = withoutQuotes((c.raw === undefined ? undefined : dropTrailingComment(c.raw))?.replace(ref, (_, a, b, q) => `$${a ?? b}${q ? '\x01' : ''} `))?.replace(/\\[\s\S]/g, '');
     // (null: cannot be told -- unreadable text, a substitution, or an expansion that is no plain name; every such word may be several)
     const unknown = t === undefined || /`|\$(?![\w@*#?$!-])/.test(t);
     const whole = new Set();
@@ -9479,7 +9488,9 @@ function evaluateBashForFilesFrame(command, opts) {
   // #1954: a word of a command typed right behind `env` that surely arrives as ONE argument: wholly quoted, and every name in it is set once on the line, alone, to plain text (a list's `"$V"` is its first item; `V=$1` and any other computed value may be one piece of what the guard reads)
   const plainlySet = (n) => {
     const sets = cmds.filter((x) => Object.hasOwn(x.env ?? {}, n));
-    return sets.length === 1 && !sets[0].argv.length && !/[$`(]/.test(sets[0].env[n]) && !ctx.assigned?.has(n);
+    // #1990: without its quotes a list `V=( a b )` reads like text, so a `(` is taken only where the command's own text is one quoted value
+    const text = () => new RegExp(`^${n}=(?:'[^']*'|"[^"$\`\\\\]*")$`).test(String(sets[0].raw ?? '').trim());
+    return sets.length === 1 && !sets[0].argv.length && !/[$`]/.test(sets[0].env[n]) && (!sets[0].env[n].includes('(') || text()) && !ctx.assigned?.has(n);
   };
   const oneWordOf = (c, w) => envFolderRun(c, ctx) && c.quotedWords?.has(w) === true && !ctx.envPartQuoted.has(w) && !w.includes('`')
     && !/\$/.test(w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*)(?!\[))/g, (ref, a, b) => (plainlySet(a ?? b) ? '' : ref)));

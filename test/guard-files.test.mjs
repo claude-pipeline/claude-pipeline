@@ -3787,6 +3787,10 @@ test('#1887 a backup that rsync writes is judged as a written file', () => {
     `S=.sh; f() { local S=.bak; }; ${set}`, `S=.bak; f() { local S=.sh; ${set}; }; f`, `S=.bak; print -v S .sh; ${set}`, `S=.bak; printf -vS %s .sh; ${set}`,
     `S=.bak; zstyle -s :x y S; ${set}`, `S=.bak; set -A S .sh; ${set}`, `S=.bak; n=S; : \${(P)n::=.sh}; ${set}`,
     'USER=.sh; rsync -b --suffix="$USER" /tmp/x .setup/memory-sync', 'LOGNAME=.sh; rsync -b --suffix="$LOGNAME" /tmp/x .setup/memory-sync',
+    // (why only the line that starts with the assignment, rsync next: each of these leaves `.bak` in the text and another ending in the shell)
+    ...['time S=.sh', 'noglob S=.sh', 'source ./env', 'nameref S=T', ': ${=S::=.sh}', 'x=read; $x S', 'autoload f; f'].map((other) => `S=.bak; ${other}; ${set}`),
+    `S=.bak &! ${set}`, `coproc S=.bak; ${set}`,
+    ...['${S::=.sh}', '$((S=1))', '*(e:S=.sh:)'].map((word) => `S=.bak; rsync -b ${word} --suffix="$S" /tmp/x .setup/memory-sync`),
   ], []), []);
 });
 
