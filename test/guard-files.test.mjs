@@ -479,6 +479,22 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     `env -u GIT_WORK_TREE git diff-files --output=install.mjs`, `git -C ${CHECKOUT} --namespace x diff -- --output=install.mjs`, `git -C ${CHECKOUT} diff "$T" -- --output=install.mjs`, `git -C ${CHECKOUT} grep -c -- --output=install.mjs`,
   ]), []);
   assert.deepEqual(wrongRows({ ...elsewhere, env: { GIT_WORK_TREE: CHECKOUT } }, ['git diff-files --output=install.mjs'], ['env -u GIT_WORK_TREE git diff-files --output=install.mjs']), []);
+  // failure caught = a `--` that a subcommand's option takes as its value ends the reading (archive, log, show, format-patch and diff --no-index then write the file named behind it: tried with git 2.39 and 2.56), or a --work-tree behind a run-time word is not seen
+  const gaps = wrongRows(inCheckout, [
+    'git archive --exec -- --output=install.mjs HEAD', 'git archive --remote -- -o install.mjs HEAD', 'git log --decorate-refs -- --output=install.mjs', 'git show --decorate-refs -- --output install.mjs',
+    'git format-patch -1 --subject-prefix -- --output=install.mjs', 'git diff --no-index --src-prefix -- --output=install.mjs a b', 'E=--exec; git archive $E -- --output=install.mjs HEAD', 'E="-v --exec"; git archive $E -- --output=install.mjs HEAD',
+  ], ['git archive --exec=x -- --output=install.mjs', 'git log --decorate-refs=x HEAD -- --output=install.mjs', 'git archive HEAD -- -oinstall.mjs', 'git grep -n -- --output=install.mjs']);
+  gaps.push(...wrongRows(elsewhere, [
+    `git $Q --work-tree=${CHECKOUT} diff-files --output=install.mjs`, `git $Q --work-tree ${CHECKOUT} stash show -p --output=install.mjs`,
+  ], [`git $Q --work-tree=${CHECKOUT} diff-files --output=notes.patch`, 'git $Q diff-files --output=install.mjs']));
+  // (and the work tree that the repository's own config names is not read, though diff-files moves there)
+  const repoWith = (text) => ({ ...elsewhere, existsSync: (p) => [GUARD_IN_CHECKOUT, '/repo/.git', '/repo/.git/config'].includes(p), readText: (p) => (p === '/repo/.git/config' ? text : undefined) });
+  const ownTree = `[core]\n\tworktree = ${CHECKOUT}\n`;
+  const files = 'git diff-files --output=install.mjs';
+  gaps.push(...wrongRows(repoWith(ownTree), [files, `git --git-dir=.git diff-files --output=install.mjs`, `cd /tmp && GIT_DIR=/repo/.git git diff-files --output=install.mjs`], ['git diff-files --output=notes.patch', `git --work-tree=/tmp/tree diff-files --output=install.mjs`]));
+  gaps.push(...wrongRows(repoWith(null), [files], ['git diff-files --output=notes.patch']));
+  gaps.push(...wrongRows(repoWith('[core]\n\tbare = false\n'), ['git --git-dir="$X" diff-files --output=install.mjs'], [files, 'git --git-dir=.git diff-files --output=install.mjs']));
+  assert.deepEqual(gaps, []);
 });
 
 test('bash: an install.* script elsewhere is not a claude-pipeline installer', () => {

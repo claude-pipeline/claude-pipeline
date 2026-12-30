@@ -6064,11 +6064,11 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
   }
 
   // #1995: git writes a file itself: `--output F` / `--output=F`, and for `archive` also `-o F` / `-oF`. Judged like a redirect to F, from the folder -C moves to (several add up). Words after a lone `--` are pathspecs
-  // (unless archive's -o or a global option took it as its value). No shortened `--output` writes (tried with git 2.39 and 2.56). The words are read as written and with variables filled in and split.
+  // (unless the option before it may take it as its value: archive, log, show, format-patch and diff --no-index do so). No shortened `--output` writes (tried with git 2.39 and 2.56). The words are read as written and with variables filled in and split.
   const GLOBAL_VALUE = /^(?:-C|-c|--(?:git-dir|work-tree|namespace|config-env|super-prefix|attr-source|shallow-file))$/; // (git stops at a global option it does not know)
   const mayTakeNext = (w) => GLOBAL_VALUE.test(w) || /[$`]/.test(w);
-  // (a global option stands before the subcommand: every word up to there is an option, one only known at run time, or the value of such a word)
-  const isValue = (argv, i) => /^(?:--output|-o)$/.test(argv[i - 1]) || (mayTakeNext(argv[i - 1]) && argv.slice(1, i).every((w, k) => /^-|[$`]/.test(w) || (k > 0 && mayTakeNext(argv[k]))));
+  // (any option written without `=` may take the next word. One only known at run time counts before the subcommand: every word up to there is an option, one only known at run time, or the value of such a word)
+  const isValue = (argv, i) => /(?:^|\s)-[^=\s]*$/.test(expandRefs(argv[i - 1], ctx)) || (mayTakeNext(argv[i - 1]) && argv.slice(1, i).every((w, k) => /^-|[$`]/.test(w) || (k > 0 && mayTakeNext(argv[k]))));
   for (const c of cmds) {
     if (!c.argv.length || (baseOf(c.argv[0]) !== 'git' && !/[$`]/.test(c.argv[0])) || !c.argv.some((w) => /^-o|^--output|\$/.test(w))) continue;
     const cut = c.argv.findIndex((w, i) => w === '--' && !isValue(c.argv, i));
@@ -6084,26 +6084,40 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
       };
       if (c.chdir !== undefined) move(typeof c.chdir === 'string' ? expandRefs(c.chdir, ctx) : null);
       const trees = [envValueOf(c, 'GIT_WORK_TREE', ctx)].filter(Boolean).map((v) => expandRefs(v, ctx));
+      let gitDir = envValueOf(c, 'GIT_DIR', ctx);
       let i = 1;
       for (; i < words.length && words[i].startsWith('-'); i++) {
         if (words[i].startsWith('--work-tree=')) trees.push(words[i].slice(12));
+        else if (words[i].startsWith('--git-dir=')) gitDir = words[i].slice(10);
         else if (GLOBAL_VALUE.test(words[i])) {
           i++;
-          if (words[i - 1] === '-C') move(words[i] ?? ''); else if (words[i - 1] === '--work-tree') trees.push(words[i] ?? '');
+          if (words[i - 1] === '-C') move(words[i] ?? ''); else if (words[i - 1] === '--work-tree') trees.push(words[i] ?? ''); else if (words[i - 1] === '--git-dir') gitDir = words[i] ?? '';
         }
       }
+      const archive = /^archive$|[$`]/.test(words[i] ?? '');
+      const outputs = [];
+      for (let k = i + 1; k < words.length; k++) {
+        const w = words[k];
+        const t = w === '--output' || (archive && w === '-o') ? words[k + 1] : w.startsWith('--output=') ? w.slice(9) : archive && /^-o./.test(w) ? w.slice(2) : undefined;
+        if (t) outputs.push(t);
+      }
+      if (!outputs.length || words[i] === 'grep') continue; // (git grep writes no file: its -o and the words it looks for are no output option)
       // (diff-files and stash show move into a named work tree before they open the file, the others do not: both folders are judged)
       const [folder, blind] = [from, unknown];
       const judged = [...folder];
       let anywhere = blind;
       for (const tree of trees) { [from, unknown] = [folder, blind]; move(tree); judged.push(...from); anywhere ||= unknown; }
+      // (with no work tree named, the repository's own config may name one, as for git rm: core.worktree)
+      if (!trees.length && gitDir !== undefined) {
+        const at = expandRefs(gitDir, ctx);
+        anywhere ||= /[$`*?[{]/.test(at) || folder.some((d) => mayMoveRoot(gitDirConfigs(pointedFrom(d, at), true, ctx)));
+      } else if (!trees.length) {
+        for (const d of folder) { const named = configWorkTrees(d, ctx); if (named === null) anywhere = true; else judged.push(...named); }
+      }
       [from, unknown] = [judged, anywhere];
-      if (/[$`]/.test(words[i] ?? '') && words.indexOf('-C', i) > i) unknown = true; // (a run-time word may be a global option with a -C behind it)
-      const archive = /^archive$|[$`]/.test(words[i] ?? '');
-      for (let k = i + 1; k < words.length; k++) {
-        const w = words[k];
-        const t = w === '--output' || (archive && w === '-o') ? words[k + 1] : w.startsWith('--output=') ? w.slice(9) : archive && /^-o./.test(w) ? w.slice(2) : undefined;
-        if (t && ((installerTarget.test(t) && !isAbs(t) && unknown) || from.some((d) => landsOnInstaller(t, d)))) return 'git\'s own output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
+      if (/[$`]/.test(words[i] ?? '') && words.some((w, k) => k > i && /^(?:-C$|--work-tree(?:=|$))/.test(w))) unknown = true; // (a run-time word may be a global option with a -C or --work-tree behind it)
+      for (const t of outputs) {
+        if ((installerTarget.test(t) && !isAbs(t) && unknown) || from.some((d) => landsOnInstaller(t, d))) return 'git\'s own output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
       }
     }
   }
