@@ -479,6 +479,9 @@ test('#1979 a redirect is judged where the shell can be, not in the folder a git
     // the target itself lands on the installer
     `${show} > ${CHECKOUT}/install.mjs`, `${show} > ../../home/u/Claude/claude-pipeline/install.mjs`, `${show} > linked.mjs`,
   ]) assert.equal(bash(cmd, co), 'deny', cmd);
+  const diff = `git -C ${CHECKOUT} diff >install.mjs`; // (git runs an inherited helper as it runs one written on the line)
+  assert.equal(bash(diff, co), 'allow');
+  assert.equal(bash(diff, { ...co, env: { GIT_EXTERNAL_DIFF: 'x' } }), 'deny');
   assert.equal(bash('git -C /tmp show HEAD:install.mjs > install.mjs', { ...co, cwd: CHECKOUT }), 'deny'); // (the hook's own folder is the checkout)
 });
 

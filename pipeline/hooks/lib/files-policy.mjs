@@ -6028,7 +6028,7 @@ const namesInstaller = (t) => INSTALLER_WORD.test(` ${t}`) || INSTALLER_WORD.tes
 
 // #1979: the shell opens a redirect's file in the folder it stands in itself: a `git -C DIR` moves git, not the redirect. A narrower reading is taken only for a line whose every command is written on it (no wrapper, no command
 // string, no `NAME=value` prefix), in literal words, and is a `cd` / `pushd` to one absolute folder, one of SHELL_STAYS, or a plain git read: these neither move the shell nor run text in it. A closed list: a `source`, a
-// function or an alias may move the shell unseen. And main's refusal may be all that stops a command writing in DIR by itself: git takes no `-c`, no alias and no option that writes or runs.
+// function or an alias may move the shell unseen. And main's refusal may be all that stops a command writing in DIR by itself: git takes no `-c`, no alias, no option and no variable (inherited too) that writes or runs.
 const SHELL_STAYS = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'diff', 'ls', 'mkdir', 'echo', 'true']);
 const GIT_STAYS = new Set(['show', 'log', 'diff', 'status', 'cat-file', 'ls-files', 'ls-tree', 'rev-parse', 'blame']);
 const plainGitRead = (args) => {
@@ -6040,7 +6040,7 @@ const shellStaysFor = ({ argv: [name, ...args], redirects }) => (name === 'cd' |
   name === 'git' ? plainGitRead(args) : SHELL_STAYS.has(name));
 const shellFolderKnown = (cmds, ctx) => ctx.dirsFull !== true && ctx.shell !== 'powershell' && !ctx.psHazard && !cmds.ctlBroken && !cmds.truncated && !cmds.dynamic && cmds.every((c) => (c.depth ?? 0) === 0 && !c.inWrapperScript
   && c.chdir === undefined && !c.wrapped && !c.spawn && !c.viaRunner && !c.fanWords && !ctx.shadowed?.has(c) && !Object.keys(c.env ?? {}).length && c.argv.every((w) => c.litWords?.has(w))
-  && !(c.redirects ?? []).some((r) => /[($`]/.test(r.target ?? '')) && shellStaysFor(c)); // (a target made at run time; `> *(e:…:)` runs code in this shell)
+  && !(c.redirects ?? []).some((r) => /[($`]/.test(r.target ?? '')) && shellStaysFor(c) && (c.argv[0] !== 'git' || !toolEnvTouched(c, ctx, GIT_TOOL_ENV))); // (a target made at run time; `> *(e:…:)` runs code in this shell)
 
 function findInstaller(cmds, raw, dirs, cwdDirs, ctx, opts) {
   const text = expandRefs(raw, ctx);
