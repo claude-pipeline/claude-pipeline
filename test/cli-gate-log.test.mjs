@@ -519,6 +519,14 @@ test('summary: publishes its own agent-log line once; a failed push keeps it que
   assertExit(again, 0, again.stderr + again.stdout);
   assert.equal(logged().split(r.json.agentLogLine).length, 2, 'the line is in the log exactly once');
 
+  // Failure caught: its line already queued, held for an open PR, was reported as published although it never reached the log.
+  const line = summary('--outcome', 'blocked', '--no-publish').json.agentLogLine;
+  assertExit(cli(['agent-log', 'stage', '--pr', String(PR), '--line', line], { dir: repo.dir, fake }), 0);
+  const held = summary('--outcome', 'blocked');
+  assertExit(held, 0, held.stderr + held.stdout);
+  assert.deepEqual([held.json.agentLogLine, held.json.agentLog.published, typeof held.json.agentLog.held, 'error' in held.json.agentLog], [line, false, 'string', false]);
+  assert.ok(!logged().includes(line) && readFileSync(queueFile, 'utf8').includes(line), 'still queued, not on the log branch');
+
   repo.git(['remote', 'set-url', 'origin', join(bare, 'gone')]);
   const failed = summary('--outcome', 'awaiting-owner-merge');
   assertExit(failed, 0, failed.stderr + failed.stdout);
