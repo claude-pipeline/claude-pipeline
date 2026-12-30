@@ -357,6 +357,24 @@ test('codex-review: a merge that also changes a large binary stays counted (no c
   assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
 });
 
+// Failure caught: a small picture's payload is left out of the patch (its headers and a note stay), so a round whose only own change is one shows no readable content: taken for
+// "nothing but main" it would be recorded as base-only (nothing to review) and the picture never looked at.
+test('codex-review: a clean main merge plus only a small picture is a reviewed round, not baseOnly', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1.replace('max_rounds: 1', 'max_rounds: 3'), featFiles: { 'src/x.test.js': testLines(1, 'pr'), 'assets/pic.png': '\0one' } });
+  assertExit(w.codex(1, findingsOf()), 0);
+  mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
+  w.repo.write('assets/pic.png', '\0two');
+  const head = w.repo.commit('change the picture');
+  w.prHead(head);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: head });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.baseOnly, undefined);
+  assert.equal(w.state().rounds[1].reviewBaseKind, 'synthetic', 'precondition: only main was merged in besides the picture');
+  const patch = readFileSync(w.roundFile(2, 'diff.patch'), 'utf8');
+  assert.match(patch, /^diff --git a\/assets\/pic\.png b\/assets\/pic\.png\nindex [0-9a-f]{40}\.\.([0-9a-f]{40}) 100644\nBinary content not shown; `git cat-file -p \1` prints it\.\n$/);
+  assert.doesNotMatch(patch, /GIT binary patch/);
+});
+
 // Failure caught (#716 R1-B3): newAccepted stops at the last counted round, so an ACCEPT from round 1 that round 2 never implemented was invisible and a typed merge in round 3 rode along free.
 test('codex-review: an accepted item of an EARLIER round that was never implemented keeps the conflict round counted', (t) => {
   const w = worldIgnoringReview(t, { yml: `${pipelineYml()}review:\n  max_rounds: 5\n` });

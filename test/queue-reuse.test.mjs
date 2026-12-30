@@ -374,7 +374,7 @@ const rows = [['test-ubuntu-node', 2], ['test-windows-shard', 7]].flatMap(([id, 
 const GATE_NEW = "github.event_name != 'merge_group' || steps.reused.outputs.run != 'false'";
 
 test('every matrix row has the reuse step: merge_group only, soft-failing, its own job name, the BASE copy under $RUNNER_TEMP/base', () => {
-  assert.equal(rows.length, 4 + 7);
+  assert.equal(rows.length, 2 + 7);
   for (const row of rows) {
     const reuse = row.steps.find((st) => st.id === 'reused');
     assert.ok(reuse, `${row.name}: has the reuse step`);

@@ -37,7 +37,8 @@ function summaryState() {
   return addRound(s, { n: 2, fromHead: 'b', toHead: 'c', contentHashAtToHead: 'h2', items: [] });
 }
 
-const summaryGh = (existing = []) => createFakeGh([
+const summaryGh = (existing = [], extra = []) => createFakeGh([
+  ...extra,
   { match: '^pr view 12 --json title', stdoutJson: { title: 'Add widget' } },
   ME, REPO,
   { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: existing },
@@ -455,7 +456,7 @@ test('agent-log publish: needs no GitHub, no clean tree and no PR branch (defaul
 
 // ---- summary and the run record ---------------------------------------------------------------------
 
-test('summary: keeps the run record a checkpoint wrote (tasks survive), records how the run ended, edits the one comment', () => {
+test('summary: keeps the run record a checkpoint wrote (tasks survive), records how the run ended, edits the one comment', (t) => {
   const repo = createTmpRepo();
   repo.write('.claude/pipeline.yml', pipelineYml());
   repo.write('.gitignore', '.review/\n');
@@ -470,6 +471,7 @@ test('summary: keeps the run record a checkpoint wrote (tasks survive), records 
     { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: [{ id: 9, user: { login: 'me' }, body: `${MARKERS.summary}\n\n${encodeRecord(rec)}` }] },
     { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9' } },
   ]);
+  withOrigin(t, repo); // the line is published with the comment: with nowhere to push, that would be a warning
   const r = cli(['summary', '--pr', String(PR), '--outcome', 'awaiting-owner-merge'], { dir: repo.dir, fake });
   assertExit(r, 0);
   assert.deepEqual([r.json.action, r.json.step, r.json.warnings], ['updated', 'awaiting-owner-merge', []]);
@@ -481,4 +483,62 @@ test('summary: keeps the run record a checkpoint wrote (tasks survive), records 
   assert.deepEqual([decoded.record.outcome, decoded.record.head, decoded.record.agentLogLine], ['awaiting-owner-merge', 'e'.repeat(40), r.json.agentLogLine]);
   assert.match(body, /### Outcome/);
   assert.ok(!fake.lines().some((l) => l.includes('-X POST')));
+});
+
+// A bare origin holding main, so the log branch has somewhere to go.
+function withOrigin(t, repo) {
+  const bare = mkdtempSync(join(tmpdir(), 'cp-summary-origin-'));
+  t.after(() => rmSync(bare, { recursive: true, force: true, maxRetries: 3 }));
+  repo.git(['init', '--bare', '-q', '-b', 'main', bare]);
+  repo.git(['remote', 'add', 'origin', bare]);
+  repo.git(['push', '-q', 'origin', 'main']);
+  return bare;
+}
+
+// Failures caught: a stop needs a second command to log itself (or the line is doubled when that command is still run); a failed push turns a posted comment into a failed summary
+// or loses the line; a merged run logs "merged" before its caller chose between that line and the pending one.
+test('summary: publishes its own agent-log line once; a failed push keeps it queued and exit 0; merged and --no-publish publish nothing', (t) => {
+  const repo = pushRepo();
+  const bare = withOrigin(t, repo);
+  const queueFile = join(repo.dir, '.git', 'claude-pipeline', 'agent-log-queue.jsonl');
+  const fake = summaryGh();
+  const summary = (...args) => cli(['summary', '--pr', String(PR), ...args], { dir: repo.dir, fake });
+  const logged = () => repo.git(['--git-dir', bare, 'show', `pipeline-agent-log:${AGENT_LOG}`]);
+
+  for (const args of [['--outcome', 'merged'], ['--outcome', 'needs-human', '--no-publish']]) {
+    const none = summary(...args);
+    assertExit(none, 0, none.stderr + none.stdout);
+    assert.equal('agentLog' in none.json, false, args.join(' '));
+    assert.equal(existsSync(queueFile), false, `${args.join(' ')}: nothing queued`);
+  }
+
+  const r = summary('--outcome', 'needs-human');
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([r.json.agentLog.published, r.json.agentLog.lines, r.json.agentLog.remaining], [true, [r.json.agentLogLine], 0]);
+  assert.match(r.json.agentLog.commit, /^[0-9a-f]{40}$/);
+  const again = cli(['agent-log', 'publish', '--line', r.json.agentLogLine], { dir: repo.dir, fake });
+  assertExit(again, 0, again.stderr + again.stdout);
+  assert.equal(logged().split(r.json.agentLogLine).length, 2, 'the line is in the log exactly once');
+
+  // Failure caught: its line already queued, held for an open PR, was reported as published although it never reached the log.
+  const line = summary('--outcome', 'blocked', '--no-publish').json.agentLogLine;
+  assertExit(cli(['agent-log', 'stage', '--pr', String(PR), '--line', line], { dir: repo.dir, fake }), 0);
+  const held = summary('--outcome', 'blocked');
+  assertExit(held, 0, held.stderr + held.stdout);
+  assert.deepEqual([held.json.agentLogLine, held.json.agentLog.published, typeof held.json.agentLog.held, 'error' in held.json.agentLog], [line, false, 'string', false]);
+  assert.ok(!logged().includes(line) && readFileSync(queueFile, 'utf8').includes(line), 'still queued, not on the log branch');
+
+  // Failure caught: that held entry's PR closed unmerged, so the publish dropped it, and the line was reported as published because it had left the queue.
+  const closedGh = summaryGh([], [{ match: '^pr view 12 --json state', stdoutJson: { state: 'CLOSED' } }]);
+  const dropped = cli(['summary', '--pr', String(PR), '--outcome', 'blocked'], { dir: repo.dir, fake: closedGh });
+  assertExit(dropped, 0, dropped.stderr + dropped.stdout);
+  assert.deepEqual([dropped.json.agentLogLine, dropped.json.agentLog.published, typeof dropped.json.agentLog.discarded, 'held' in dropped.json.agentLog], [line, false, 'string', false]);
+  assert.ok(!logged().includes(line) && !existsSync(queueFile), 'neither queued (an empty queue has no file) nor on the log branch');
+
+  repo.git(['remote', 'set-url', 'origin', join(bare, 'gone')]);
+  const failed = summary('--outcome', 'awaiting-owner-merge');
+  assertExit(failed, 0, failed.stderr + failed.stdout);
+  assert.deepEqual([failed.json.ok, failed.json.agentLog.published, failed.json.agentLog.error], [true, false, 'publish-failed']);
+  assert.ok(failed.json.warnings.some((w) => w.startsWith('the agent-log line was not published (publish-failed)')), failed.json.warnings.join('; '));
+  assert.ok(readFileSync(queueFile, 'utf8').includes(failed.json.agentLogLine), 'the line stays queued');
 });

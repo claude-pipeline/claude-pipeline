@@ -811,7 +811,7 @@ function largeBinaryChanges(from, to, o) {
     if (m[1] === '-' && m[2] === '-') binary.add(key);
     i += renamed ? 3 : 1;
   }
-  if (binary.size === 0) return { skipped: [], order: new Map(), binary };
+  if (binary.size === 0) return { skipped: [], order: new Map(), binary, candidates: [], changes: [] };
 
   const changes = rawChanges(from, to, o);
   const order = new Map(changes.map((c, i) => [c.newPath ?? c.oldPath, i]));
@@ -824,7 +824,7 @@ function largeBinaryChanges(from, to, o) {
     && c.oldId !== c.newId
     && [c.oldPath, c.newPath].filter(Boolean).every(isBinaryFormat)
     && !hasDescendant(c));
-  if (candidates.length === 0) return { skipped: [], order, binary };
+  if (candidates.length === 0) return { skipped: [], order, binary, candidates, changes };
 
   const ids = [...new Set(candidates.flatMap((c) => [c.oldId, c.newId]).filter((id) => !/^0+$/.test(id)))];
   const sizes = new Map();
@@ -847,7 +847,7 @@ function largeBinaryChanges(from, to, o) {
     skipped.push(c);
     total -= c.printed;
   }
-  return { skipped, order, binary };
+  return { skipped, order, binary, candidates: sized, changes };
 }
 
 // Literal, repo-root pathspecs that leave the given changes (old and new path) out of a diff, as in contentHash: a name like
@@ -1029,17 +1029,49 @@ export function contentHash(base, head, { exclude = [], maxBuffer = DIFF_MAX_BYT
 }
 
 // The patch a review packet carries: `git diff --binary from..to`, minus the large binary documents (see diffFiles), which
-// would overflow the buffer; the caller names them in the packet instead. -> { patch, skipped: [{ status, oldPath, newPath,
-// size }] } (size = the larger blob, in bytes), sorted by path.
+// would overflow the buffer; the caller names them in the packet instead. Of every other binary change in a listed document
+// format only the base85 payload is cut (no reviewer can read it): its headers (paths, modes, rename, index) stay, and one
+// line says how to print the blob. -> { patch, skipped: [{ status, oldPath, newPath, size }] } (the large ones; size = the
+// larger blob, in bytes), sorted by path.
 export function reviewPatch(from, to, o) {
-  const { skipped } = largeBinaryChanges(from, to, o);
-  const patch = git([
-    'diff', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', `${from}..${assertRef(to, ['diff', to])}`,
+  const { skipped, candidates, changes } = largeBinaryChanges(from, to, o);
+  const raw = git([
+    'diff', '-M', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--submodule=short', `${from}..${assertRef(to, ['diff', to])}`,
     ...(skipped.length > 0 ? ['--', ':/', ...excludeSpecs(skipped)] : []),
   ], o);
+  // The payloads are cut out of git's output, not excluded by pathspec: a PR can hold hundreds of pictures, and a command line
+  // cannot. They go by blob pair, so a pair that a printed change shares (the same bytes as a source file) stays printed.
+  const at = (c) => c.newPath ?? c.oldPath;
+  const pair = (c) => `${c.oldId}..${c.newId}`;
+  const listed = new Set(candidates.map(at));
+  const printed = new Set(changes.filter((c) => !listed.has(at(c))).map(pair));
+  const drop = new Set(candidates.map(pair).filter((p) => !printed.has(p)));
+  // Lines end at LF only: a regex with /m also breaks one at CR, U+2028 or U+2029 inside file content, which could forge a
+  // header. A payload starts only among a section's headers (before any `@@`), where no line comes from file content.
+  const kept = [];
+  let header = false;
+  let blob = null;
+  let cutting = false;
+  for (const line of raw.split(/(?<=\n)/)) {
+    if (line.startsWith('diff --git ')) {
+      header = true;
+      blob = null;
+      cutting = false;
+    } else if (header) {
+      const ids = /^index ([0-9a-f]+)\.\.([0-9a-f]+)/.exec(line);
+      if (ids && drop.has(`${ids[1]}..${ids[2]}`)) blob = /^0+$/.test(ids[2]) ? ids[1] : ids[2];
+      else if (line.startsWith('@@')) header = false;
+      else if (blob && line === 'GIT binary patch\n') {
+        kept.push(`Binary content not shown; \`git cat-file -p ${blob}\` prints it.\n`);
+        header = false;
+        cutting = true;
+      }
+    }
+    if (!cutting) kept.push(line);
+  }
   const names = skipped.map(({ status, oldPath, newPath, size }) => ({ status, oldPath, newPath, size }));
-  names.sort((a, b) => ((a.newPath ?? a.oldPath) < (b.newPath ?? b.oldPath) ? -1 : 1));
-  return { patch, skipped: names };
+  names.sort((a, b) => (at(a) < at(b) ? -1 : 1));
+  return { patch: kept.join(''), skipped: names };
 }
 
 // Does this EXACT ref exist? `git rev-parse --verify refs/remotes/origin/<b>` resolves the exact ref first, but with it MISSING it falls through to refs/tags/<name> and refs/heads/<name> (and

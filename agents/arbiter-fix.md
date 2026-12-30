@@ -1,6 +1,6 @@
 ---
 name: arbiter-fix
-description: Pipeline arbiter, fix-verify variant (Fable at effort medium). Chosen by `arbiter needed` (its output names this agent) for a FIX ROUND of a medium/high-risk PR: the previous round had accepted items, and the input file lists them. Same job, model, input and JSON answer as the arbiter; the input asks it to verify each fix and the round diff instead of exploring the whole PR. Read-only. Called at most once per review round.
+description: Pipeline arbiter, fix-verify variant (Fable, effort medium) for a fix round. Dispatch only when `arbiter needed` names it. Read-only.
 model: fable
 effort: medium
 tools: Read, Grep, Glob

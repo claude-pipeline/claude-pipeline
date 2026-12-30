@@ -44,7 +44,7 @@ const mutations = (s) => s.fake.lines().filter((l) => l.includes('convertPullReq
 
 test('redraft is a registered command whose usage names its flags and refusals', () => {
   const s = world();
-  const r = cli(['redraft', '--help'], { dir: s.repo.dir, fake: s.fake });
+  const r = cli(['redraft', '--help', 'full'], { dir: s.repo.dir, fake: s.fake });
   assertExit(r, 0);
   assert.match(r.json.usage, /pipeline redraft --pr N \[--reason <new-commits\|/);
   assert.match(r.json.usage, /merge-in-progress/);

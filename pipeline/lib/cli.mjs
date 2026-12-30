@@ -50,6 +50,32 @@ export function intOption(values, name, { required = false, min = -Infinity, max
   return n;
 }
 
+// What `pipeline <cmd> --help` prints. A usage is call forms (lines that start `pipeline `), each followed by its indented prose. A big command's whole text is
+// tens of thousands of characters read back into a model's context, so by default only the call forms print, cut before their result part. `want`: 'full',
+// or the command's first own argument (a subcommand prints its own forms whole). A usage with no call form is printed whole.
+export function helpText(name, usage, want) {
+  const lines = usage.split('\n');
+  const forms = lines.flatMap((line, i) => (line.startsWith('pipeline ') ? [i] : []));
+  if (want === 'full' || forms.length === 0) return usage;
+  const named = forms.filter((i) => `${lines[i]} `.startsWith(`pipeline ${name} ${want} `));
+  // (a flag every form carries, `--pr`, names no subcommand)
+  if (named.length > 0 && !(want.startsWith('-') && named.length === forms.length)) {
+    const part = (start) => {
+      let end = start + 1;
+      while (end < lines.length && /^\s/.test(lines[end])) end += 1;
+      return lines.slice(start, end);
+    };
+    return named.flatMap(part).join('\n');
+  }
+  // (3+ spaces part a call form from its `-> result` or its note; a long form wraps onto indented lines that start `[`)
+  const call = (start) => {
+    let end = start + 1;
+    while (end < lines.length && /^\s+\[/.test(lines[end])) end += 1;
+    return lines.slice(start, end).map((line) => line.replace(/(\S)\s{3,}.*$/, '$1'));
+  };
+  return [...forms.flatMap(call), `full text: pipeline ${name} --help full (\`pipeline ${name} <subcommand> --help\` prints that part)`].join('\n');
+}
+
 // Commands return { exitCode, output }; output is serialised as the single stdout JSON object, indented unless the
 // command asks for `compact: true` (one line, for a log that is appended to). `silent: true` prints nothing at all (a
 // scheduled job's quiet run); only the exit code is returned.

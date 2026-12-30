@@ -374,13 +374,40 @@ test('a job that exits 0 for head A while round R was discarded and recorded at 
   assert.equal(w.state().rounds[0].toHead, h2);
 });
 
-test('a failed arbiter needed is ok:false, step arbiter-needed, the child\'s error and JSON as result, the child\'s exit code', (t) => {
-  const w = roundWorld(t, { max: 3, yml: 'risk:\n  high_risk_paths: ["src/a.js"]\n' });
+// A terminal that runs an older Claude Code than the one installed on disk.
+function staleTerminal(w) {
   const cc = join(w.scratch, 'claude-code-2.1.322');
   mkdirSync(join(cc, 'bin'), { recursive: true });
   writeFileSync(join(cc, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code', version: '2.1.322' }));
-  const stale = { AI_AGENT: 'claude-code_2-1-318_agent', CLAUDE_CODE_EXECPATH: join(cc, 'bin', 'claude.exe') };
-  const r = rc(w, [], { ...ok(w), ...stale });
+  return { AI_AGENT: 'claude-code_2-1-318_agent', CLAUDE_CODE_EXECPATH: join(cc, 'bin', 'claude.exe') };
+}
+
+test('a stale terminal stops a Fable round before Codex is spent: no Codex call, no job, no round recorded', (t) => {
+  const w = roundWorld(t, { max: 3, yml: 'risk:\n  high_risk_paths: ["src/a.js"]\n' });
+  const capture = join(w.scratch, 'capture.jsonl');
+  const r = rc(w, [], { ...ok(w), ...staleTerminal(w), FAKE_CODEX_CAPTURE: capture });
+  assertExit(r, 1, r.stdout + r.stderr);
+  assert.deepEqual([r.json.error, r.json.restartRequired, r.json.started, r.json.claudeCode.stale], ['stale-terminal', true, false, true]);
+  assert.equal('step' in r.json, false, 'the skill tells this stop from the one after the round by the missing step');
+  assert.equal(existsSync(capture), false, 'Codex did not run');
+  assert.equal(existsSync(jobsDir(w)), false, 'no job was started');
+  assert.equal(existsSync(join(w.repo.dir, '.review', 'state.json')), false, 'no round was recorded');
+});
+
+test('a stale terminal does not stop a judge round', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  const r = rc(w, [], { ...ok(w), ...staleTerminal(w) });
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.reviewer, 'judge');
+  assert.equal(w.state().rounds.length, 1);
+});
+
+test('a failed arbiter needed is ok:false, step arbiter-needed, the child\'s error and JSON as result, the child\'s exit code', (t) => {
+  const w = roundWorld(t, { max: 3, yml: 'risk:\n  high_risk_paths: ["src/a.js"]\n' });
+  // The terminal became outdated while Codex ran: the round is recorded and its job is picked up (a stale terminal never stops that).
+  assertExit(w.codex(1, findingsOf([], [low()])), 0);
+  startJob(w, tagOf(w, w.base, w.head), emitter(w)(0, ''));
+  const r = rc(w, [], staleTerminal(w));
   assertExit(r, 1, r.stdout + r.stderr);
   assert.equal(r.json.ok, false);
   assert.equal(r.json.step, 'arbiter-needed');

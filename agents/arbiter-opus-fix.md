@@ -1,6 +1,6 @@
 ---
 name: arbiter-opus-fix
-description: Pipeline arbiter, Opus later-rounds fix-verify variant (Opus at effort medium). Chosen by `arbiter needed` (its output names this agent) for a FIX ROUND that is also an ordinary later round (see arbiter-opus): the previous round had accepted items, and the input file lists them. Same job, input and JSON answer as the arbiter; the input asks it to verify each fix and the round diff instead of exploring the whole PR. Read-only. Called at most once per review round.
+description: Pipeline arbiter, fix-verify variant (Opus, effort medium) for a later fix round. Dispatch only when `arbiter needed` names it. Read-only.
 model: opus
 effort: medium
 tools: Read, Grep, Glob

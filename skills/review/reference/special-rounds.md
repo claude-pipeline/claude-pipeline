@@ -6,8 +6,8 @@ The old, still valid way to run a round one command at a time (what `P round cod
 
 ## Old rule 5 (jobs by hand)
 
-5. Anything over 2 minutes runs as `P job start <name> -- <command>`, then `P job wait <name> --run-id <runId> --timeout 540`
-   until `state` is `done` (`replaced`/`lost` ⇒ start it again once). Read `exitCode` (the command's own code) and the JSON in `tail`.
+5. Anything over 2 minutes runs as `P job start <name> -- <command>`, then `P job wait <name> --run-id <runId> --until-done`
+   in the background (one wake-up) until `state` is `done` (`replaced`/`lost` ⇒ start it again once). Read `exitCode` (the command's own code) and the JSON in `tail`.
 
 ## Old 2.1 Codex (one command at a time; the substitute path is in substitute.md)
 
@@ -42,4 +42,4 @@ In a repo whose base branch has a merge queue, main is merged into a PR branch o
    and exit 2 `no-code-change` means the fix changed no code (back to the implementer; marking never replaces a fix), except when the accepted item's ruling names a merge of the default branch as the fix and a clean merge brought it in: then `P state mark-implemented --ids <ids> --fixed-by-base-merge` (it pins the merge), and the next round is a counted confirm round that asks whether the merged code really fixes it.
 6. **Outcome.** `P state outcome`: `clean` ⇒ leave the loop; `needsHuman` non-empty ⇒ see Rulings; more rounds left ⇒ round R+1 (the Codex fix
    check reviews only what changed since this round's head); none left ⇒ park, cause `unresolved: <ids>`, except one case: `reachedMax`, no
-   `extraRound`, `owner_approval: chat`, and the fixes are pushed and `verify.quick` is green ⇒ ask the owner for one more round (Extra round, below): the ask shows rounds, booked cost and open-item severity, and when only low-severity fixes are left it recommends filing them as follow-ups instead (`reference/owner-merge.md`, Follow up instead of a round). Label mode ⇒ park.
+   `extraRound`, `owner_approval: chat`, and the fixes are pushed and `verify.quick` is green ⇒ ask the owner for one more round (Extra round, `reference/extra-round.md`): the ask shows rounds, booked cost and open-item severity, and when only low-severity fixes are left it recommends filing them as follow-ups instead (`reference/extra-round.md`, Follow up instead of a round). Label mode ⇒ park.

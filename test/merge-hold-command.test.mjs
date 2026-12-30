@@ -12,7 +12,7 @@ const hold = (s, args, env = {}) => cli(['merge-hold', '--pr', String(PR), ...ar
 
 test('merge-hold is a registered command with a usage text that names its three forms', () => {
   const s = world();
-  const r = cli(['merge-hold', '--help'], { dir: s.repo.dir, fake: s.fake });
+  const r = cli(['merge-hold', '--help', 'full'], { dir: s.repo.dir, fake: s.fake });
   assertExit(r, 0);
   assert.match(r.json.usage, /merge-hold --pr N --check/);
   assert.match(r.json.usage, /--release --reason <new-commits\|parked\|owner-declined\|handoff-withdrawn\|ci-failed\|update-conflict\|queued-behind\|hold-unreadable\|restart\|redraft>/);

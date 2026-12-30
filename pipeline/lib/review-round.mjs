@@ -676,6 +676,9 @@ export function trustedBaseOf(root, config, forkPoint) {
 // The stricter routing / substitute knobs for a command that decides whether a substitute may run (`forkPoint`: adm.rated.trustedFork where an admission exists).
 export const routeConfigFor = (root, config, forkPoint) => strictestRouteConfig(config, trustedBaseOf(root, config, forkPoint));
 
+// The reviewer after Codex, as the round records it (`codex-review --plan` prints the same answer). `state`: the one it is asked of (the fresh one at the save).
+export const reviewerOf = (adm, state = adm.state) => (adm.fable || state?.reviewer === 'fable' ? 'fable' : 'judge');
+
 // Who reviews this admitted round and at what effort (review-route.mjs has the table; this gathers its facts). A base-only round is never planned.
 // -> { route, evidence, effort, why, protected, small, lowered?, round, base, wholePr, spend, budget, governor, facts }
 export function planRound(adm, { env = process.env, now = Date.now() } = {}) {
@@ -830,7 +833,7 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
     }
     const base0 = fresh ? lowerCapTo(fresh, config.review.max_rounds) : emptyState({ repo: adm.slug, host: adm.host, pr, branch: adm.view.headRefName ?? 'HEAD', risk: adm.level, lightLane: adm.lightLane, maxRounds: config.review.max_rounds });
     const ruled = linkDeferredFollowups(reuseRuled(assignIds(findings, round, excerptFor, { contentHash: adm.hashAtHead }), ruledCacheFrom(allItems(base0)), { round }), allItems(base0));
-    const reviewer = adm.fable || fresh?.reviewer === 'fable' ? 'fable' : 'judge';
+    const reviewer = reviewerOf(adm, fresh);
     const reasons = adm.lane.reasons.length > 0 ? adm.lane.reasons : ['reviewed by Fable in an earlier round'];
     // maxRisk is read from the state as it was BEFORE this round overwrites state.risk (a legacy state without maxRisk starts it from what it recorded).
     const next = addRound({ ...base0, ...(fresh ? { maxRisk: maxRiskOf(fresh) } : {}), risk: adm.level, lightLane: reviewer === 'fable' ? false : adm.lightLane, reviewer, currentContentHash: adm.hashAtHead }, {

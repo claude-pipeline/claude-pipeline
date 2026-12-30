@@ -1,6 +1,6 @@
 ---
 name: arbiter-opus
-description: Pipeline arbiter, Opus later-rounds variant (Opus at effort high). Chosen by `arbiter needed` (its output names this agent) for an ORDINARY LATER ROUND of a PR whose first look was a whole-PR Fable pass: a plain previous-round slice that touches no sensitive file Fable never read. Same job, input and JSON answer as the arbiter (REVIEW mode, the full brief); the input file states the reviewer, brief, scope and range this pass is bound to. Read-only. Called at most once per review round.
+description: Pipeline arbiter (Opus, effort high) for an ordinary later round. Dispatch only when `arbiter needed` names it. Read-only.
 model: opus
 effort: high
 tools: Read, Grep, Glob

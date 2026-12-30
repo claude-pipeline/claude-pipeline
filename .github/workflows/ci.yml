@@ -1,9 +1,8 @@
 # Repo CI for claude-pipeline itself. The two check names "test (ubuntu)" and "test (windows)" are this repo's required
 # checks (.claude/pipeline.yml ci.required_checks): renaming either breaks branch protection. Both are AGGREGATE jobs:
-#   "test (ubuntu)"  the suite runs once per Node version, each in two shards in parallel ("test (ubuntu node 20 1/2)" ..
-#                    "test (ubuntu node 24 2/2)", not required on their own); the aggregate goes green only when all four
-#                    succeeded. (One serial job ran the suite twice, ~23 min each on a slow runner, and the 45-minute limit cut
-#                    it short with every test passing.)
+#   "test (ubuntu)"  the suite runs on Node 24 in two shards in parallel ("test (ubuntu node 24 1/2)" and "2/2", not required
+#                    on their own); the aggregate goes green only when both succeeded. (Node 20 was dropped 2026-12-30, owner:
+#                    past its end of life, and everything that runs the pipeline is on 24.)
 #   "test (windows)" the suite runs in seven shards ("test (windows 1/7)" .. "7/7", not required on their own); the aggregate
 #                    goes green only when every shard succeeded.
 # On a non-draft event a failed, cancelled or skipped Node job or shard makes its aggregate red, never green or skipped, so a
@@ -76,19 +75,19 @@ defaults:
     shell: bash
 
 jobs:
-  # The suite runs once per Node version, in two shards each, all in parallel: 20 is the oldest line the pipeline supports, 24 the
-  # current LTS. A whole run is ~12-23 min on a slow runner; run serially in one job they hit the 45-minute limit on 2026-11-12
-  # (PR #308) with every test green. node scripts/test.mjs --shard I/2 gives each job half of the test files, balanced by measured time.
+  # The suite runs once per Node version in the matrix, in two shards each, all in parallel. 24 is the only line the pipeline supports;
+  # a second version is one more entry in `node`. node scripts/test.mjs --shard I/2 gives each job half of the test files, balanced by
+  # measured time.
   test-ubuntu-node:
     name: test (ubuntu node ${{ matrix.node }} ${{ matrix.shard }}/2)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
-      # Let the other Node version finish so one run shows every failure; the aggregate below still goes red.
+      # Let the other shard finish so one run shows every failure; the aggregate below still goes red.
       fail-fast: false
       matrix:
-        node: [20, 24]
+        node: [24]
         shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -200,8 +199,7 @@ jobs:
   # The Windows suite is slow (~30-40 min as one job), so it runs as seven shards in parallel: node scripts/test.mjs
   # --shard I/7 gives each runner a seventh of the test files balanced by measured time (scripts/lib/test-weights.json, refreshed
   # with scripts/shard-weights.mjs from the file times printed below; files not measured yet are balanced by size).
-  # One Node version on Windows: Node 24, the current LTS line and what the actions themselves run on. Node 20 stays covered
-  # on ubuntu (test-ubuntu-node).
+  # Node 24, as on ubuntu: the only line the pipeline supports, and what the actions themselves run on.
   test-windows-shard:
     name: test (windows ${{ matrix.shard }}/7)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft

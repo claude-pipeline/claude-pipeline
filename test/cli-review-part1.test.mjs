@@ -142,7 +142,7 @@ test('codex-review: a large binary document in the range is left out of diff.pat
   assert.ok(patch.includes(note), 'the patch names the skipped file');
   const [call] = w.captured();
   assert.match(call.stdin, /## Large binary files/);
-  assert.ok(call.stdin.includes(`- ${note}`), 'and so does the prompt');
+  assert.ok(call.stdin.includes(`\`\`\`large binary files\n${note}\n\`\`\``), 'and so does the prompt, as fenced data');
   assert.equal(w.state().rounds[0].contentHashAtToHead, contentHash('main', 'HEAD', { cwd: repo.dir, exclude: ['docs/agent-log.md'] }));
 });
 test('codex-review: --model must be the configured (trusted) model; a bad effort or model is a usage error before anything runs', (t) => {

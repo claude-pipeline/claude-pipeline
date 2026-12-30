@@ -658,9 +658,15 @@ test('largeBinaryNote names each large binary with size and status; buildReviewP
 
   const p = buildReviewPrompt(promptArgs({ largeBinaries: changes }));
   assert.match(p, /## Large binary files/);
-  for (const line of largeBinaryNote(changes)) assert.ok(p.includes(`- ${line}`), line);
+  assert.ok(p.includes(`\`\`\`large binary files\n${largeBinaryNote(changes).join('\n')}\n\`\`\``), 'the names are fenced data');
   assert.doesNotMatch(buildReviewPrompt(promptArgs()), /Large binary files/);
   assert.doesNotMatch(buildReviewPrompt(promptArgs({ largeBinaries: [] })), /Large binary files/);
+
+  // Failure caught: the names are the change author's; uncapped, a PR that rewrites hundreds of documents fills the prompt with them.
+  const many = Array.from({ length: 33 }, (_, i) => ({ status: 'A', oldPath: null, newPath: `data/${i}.pdf`, size: 5 * MiB }));
+  const capped = buildReviewPrompt(promptArgs({ largeBinaries: many }));
+  assert.match(capped, /data\/29\.pdf[^\n]*\n\(\+3 more\)\n```/);
+  assert.doesNotMatch(capped, /data\/30\.pdf/);
 });
 
 test('buildReviewPrompt carries the three bucket definitions verbatim', () => {

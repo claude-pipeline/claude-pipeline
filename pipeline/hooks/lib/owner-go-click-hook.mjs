@@ -77,7 +77,7 @@ export function clickLine(result, { followUpVariant = false } = {}) {
   if (result?.instruction === 'follow-up') {
     const n = Array.isArray(result.prs) ? result.prs.find(Number.isInteger) : undefined;
     const where = result.repo && n !== undefined ? ` for ${result.repo} #${n}` : '';
-    const steps = `This is an instruction, not a grant: it admits no round and approves no merge. Do "Follow up instead of a round" (owner-merge.md): take the unreviewed commits out, push, verify.quick, ci-wait, then P triage defer-fixes --pr ${n ?? '<N>'} --ids <the open ids from round-request> --fix-head <the head the line named> --reason "<why they are low severity>". It re-checks everything and can refuse; if it does, say why and ask again with P triage round-request --pr ${n ?? '<N>'} --ask.`;
+    const steps = `This is an instruction, not a grant: it admits no round and approves no merge. Do "Follow up instead of a round" (extra-round.md): take the unreviewed commits out, push, verify.quick, ci-wait, then P triage defer-fixes --pr ${n ?? '<N>'} --ids <the open ids from round-request> --fix-head <the head the line named> --reason "<why they are low severity>". It re-checks everything and can refuse; if it does, say why and ask again with P triage round-request --pr ${n ?? '<N>'} --ask.`;
     return result.replay ? `${HEAD} the owner's click was already received (follow up${where}); do not redo steps already done. ${steps}` : `${HEAD} the owner's click is recorded: follow up${where}. ${steps}`;
   }
   if (result?.recorded) {
