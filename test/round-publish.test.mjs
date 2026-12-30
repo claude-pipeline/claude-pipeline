@@ -8,6 +8,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { roundWorld, findingsOf, low } from './helpers/round-world.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
+import { fenced } from './helpers/cli-review-world.mjs';
 import { publishSteps } from '../pipeline/commands/round.mjs';
 import { decodeFromComment, requiredStateVersion } from '../pipeline/lib/state.mjs';
 import { reviewContentHash, sameAsPublished } from '../pipeline/lib/review-publish.mjs';
@@ -39,6 +40,131 @@ const postFollowupsFail = (w) => w.fake.setScript([
   { match: `^api repos/${w.slug}/issues\\?creator=me&state=all&per_page=100 --paginate`, stdout: '[]' },
   { match: `^api -X POST repos/${w.slug}/issues `, code: 1, stderr: 'gh: boom' },
 ]);
+
+const decided = (id, decision, over = {}) => ({ id, decision, confidence: 'high', reason: `judge: ${decision} ${id}`, disputedBug: false, settleTest: { possible: false, plan: '' }, ...over });
+// The judge of round 1 as an agent with its own id, described for that round's codex.json.
+const judgeAgent = (w, id, items, description = w.judgeTag(1)) => w.agent(id, { agentType: 'judge', description, text: fenced({ items }) });
+
+// Failure caught: after a discarded and rerun round the ids are the same and the findings new, and the old judge's decisions are applied to them.
+test('triage validate --agent-id: only the judge of this round\'s own codex.json rules it', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  assertExit(w.codex(1, findingsOf([], [low()])), 0);
+  judgeAgent(w, 'jold', [decided('R1-S1', 'ACCEPT')], 'pipeline-judge R1 00000000');
+  judgeAgent(w, 'jnew', [decided('R1-S1', 'ACCEPT')]);
+  const before = w.stateText();
+  const old = w.cli(['triage', 'validate', '--round', '1', '--agent-id', 'jold']);
+  assertExit(old, 2, old.stdout);
+  assert.equal(old.json.error, 'not-this-round');
+  assert.equal(w.cli(['triage', 'validate', '--round', '1', '--agent-id', 'absent']).json.error, 'not-found');
+  assert.equal(w.stateText(), before, 'nothing was saved');
+  const ok = w.cli(['triage', 'validate', '--round', '1', '--agent-id', 'jnew']);
+  assertExit(ok, 0, ok.stdout + ok.stderr);
+  assert.equal(w.item('R1-S1').final.decision, 'ACCEPT');
+});
+
+const apply = (w, id, round = '1') => w.cli(['round', 'apply', '--pr', '7', '--round', round, '--agent-id', id]);
+const reviewPosts = (w) => w.fake.comments().filter((c) => !c.body.includes('cost-booking'));
+const bookings = (w) => w.fake.comments().filter((c) => c.body.includes('cost-booking'));
+// The arbiter of round 1 as an agent with its own id; a model that is not the pinned one makes its pass unproven.
+function arbiterAgent(w, id, needed, model) {
+  const rulings = needed.items.map((item) => ({ id: item, ruling: 'REJECT', confidence: 'high', reasoning: 'r' }));
+  w.agent(id, { agentType: needed.agent, description: needed.tag, prompt: needed.promptHeader, text: fenced({ rulings, ...(needed.mode === 'review' ? { findings: [] } : {}) }), model, effort: needed.effort });
+}
+
+// Failure caught: money and a ruling booked against another PR's state, another round's agent, or the judge of findings that are gone.
+test('apply: another PR, another round, or a judge of an older codex.json: exit 2, nothing booked, nothing written', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  assertExit(w.codex(1, findingsOf([], [low()])), 0);
+  judgeAgent(w, 'jold', [decided('R1-S1', 'ACCEPT')], 'pipeline-judge R1 00000000');
+  judgeAgent(w, 'jnew', [decided('R1-S1', 'ACCEPT')]);
+  const before = w.stateText();
+  for (const [r, error] of [[apply(w, 'jold'), 'not-this-round'], [apply(w, 'jnew', '2'), 'identity-mismatch'], [apply(w, 'absent'), 'not-found']]) {
+    assertExit(r, 2, r.stdout);
+    assert.equal(r.json.error, error);
+  }
+  w.edit((s) => { s.pr = 8; });
+  assertExit(apply(w, 'jnew'), 2);
+  w.edit((s) => { s.pr = 7; });
+  assert.equal(w.stateText(), before);
+  assert.equal(w.fake.comments().length, 0, 'nothing booked');
+});
+
+// Failure caught: the newest transcript with the judge's tag ruling instead of the one that was booked; a judge round that still needs the arbiter being published; an unproven ruling hidden.
+test('apply: the named judge rules; a round that needs the arbiter is not published; an unproven ruling on it leaves `round publish`', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  assertExit(w.codex(1, findingsOf([], [low()])), 0);
+  judgeAgent(w, 'jfirst', [decided('R1-S1', 'REJECT', { confidence: 'low' })]);
+  judgeAgent(w, 'jlater', [decided('R1-S1', 'ACCEPT')]);
+  const judged = apply(w, 'jfirst');
+  assertExit(judged, 0, judged.stdout + judged.stderr);
+  assert.deepEqual([judged.json.next, judged.json.remaining, judged.json.applied.counts.REJECT, judged.json.cost.recorded], ['arbiter', [], 1, true]);
+  assert.equal(reviewPosts(w).length, 0, 'not published');
+  arbiterAgent(w, 'a9', judged.json.arbiter, 'claude-sonnet-5-5');
+  const unproven = apply(w, 'a9');
+  assertExit(unproven, 1, unproven.stdout + unproven.stderr);
+  assert.deepEqual([unproven.json.step, unproven.json.ran, unproven.json.remaining], ['arbiter-apply', ['cost'], ['round publish --pr 7 --round 1']]);
+  assert.equal(unproven.json.result.ok, false);
+  assert.ok(unproven.json.result.errors.length > 0);
+  assert.equal(bookings(w).length, 2, 'booked');
+  assert.equal(reviewPosts(w).length, 0);
+});
+
+// Failure caught: a Fable round's unproven pass published as if it had reviewed.
+test('apply: an unproven pass on a Fable round leaves nothing to run', (t) => {
+  const w = roundWorld(t, { max: 3, review: '  arbiter_always_paths: ["src/**"]\n' });
+  assertExit(w.codex(1, findingsOf([], [low()])), 0);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']);
+  assertExit(needed, 0, needed.stdout + needed.stderr);
+  arbiterAgent(w, 'a9', needed.json, 'claude-sonnet-5-5');
+  const r = apply(w, 'a9');
+  assertExit(r, 1, r.stdout + r.stderr);
+  assert.deepEqual([r.json.step, r.json.remaining], ['arbiter-apply', []]);
+  assert.equal(reviewPosts(w).length, 0);
+});
+
+// Failure caught: an owner's ruling offered to a settle test that could overrule it.
+test('apply: only items a test can still decide are offered for a settle run, and nothing is published first', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  assertExit(w.codex(1, findingsOf([], [low({ title: 'One' }), low({ title: 'Two', line: 9 })])), 0);
+  const disputed = { disputedBug: true, settleTest: { possible: true, plan: 'run it' } };
+  w.edit((s) => { Object.assign(s.rounds[0].items[1], { judge: decided('R1-S2', 'REJECT', disputed), final: { decision: 'REJECT', by: 'owner', needsHuman: false, reason: 'no' } }); });
+  judgeAgent(w, 'j1', [decided('R1-S1', 'REJECT', disputed)]);
+  const r = apply(w, 'j1');
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual([r.json.next, r.json.settle], ['settle', ['R1-S1']]);
+  assert.deepEqual(r.json.remaining, ['arbiter needed --pr 7 --round 1', 'round publish --pr 7 --round 1']);
+  assert.equal(reviewPosts(w).length, 0);
+});
+
+// Failure caught: a booking that fails holding the round up, or losing the id of a comment that may be on the PR.
+test('apply: a failed booking does not stop the publish, and its answer with the id is kept', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  assertExit(w.codex(1, findingsOf([], [low()])), 0);
+  judgeAgent(w, 'j1', [decided('R1-S1', 'ACCEPT')]);
+  w.fake.setFail({ writeMatch: 'cost-booking' });
+  const r = apply(w, 'j1');
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual([r.json.cost.ok, r.json.cost.outcome, r.json.cost.exitCode], [false, 'unknown', 1]);
+  assert.ok(r.json.cost.id);
+  assert.deepEqual(r.json.accepted.ids, ['R1-S1']);
+  assert.equal(reviewPosts(w).length, 1);
+});
+
+// Failure caught: a controller that reruns the bundle after a failed publish (the ruling is already applied) instead of the one command left.
+test('apply: a failed publish leaves `round publish`, which finishes the round without ruling again', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  assertExit(w.codex(1, findingsOf([], [low()])), 0);
+  judgeAgent(w, 'j1', [decided('R1-S1', 'ACCEPT')]);
+  w.fake.setFail({ writeAfter: 1 }); // the booking goes through, the triage comment does not
+  const r = apply(w, 'j1');
+  assert.notEqual(r.code, 0);
+  assert.deepEqual([r.json.step, r.json.ran, r.json.remaining], ['round-publish', ['cost', 'triage-validate', 'arbiter-needed'], ['round publish --pr 7 --round 1']]);
+  assert.equal(r.json.applied.ok, true);
+  w.fake.setFail({});
+  const rest = pub(w);
+  assertExit(rest, 0, rest.stdout + rest.stderr);
+  assert.deepEqual(rest.json.accepted.ids, ['R1-S1']);
+});
 
 test('publish: identity is checked before anything runs (no state, another PR, an unrecorded round)', (t) => {
   const w = roundWorld(t, { max: 3 });

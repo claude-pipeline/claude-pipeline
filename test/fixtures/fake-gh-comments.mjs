@@ -1,6 +1,6 @@
 // A stand-in for `gh` that remembers the PR's comments, for the publication tests (test/review-publish.test.mjs, test/cli-triage-claude.test.mjs).
 // Same script format and call log as fake-gh.mjs (PIPELINE_FAKE_GH_SCRIPT, PIPELINE_FAKE_GH_LOG) plus a state file (PIPELINE_FAKE_GH_STATE):
-//   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed>, lostAnswer?: true, emptyAnswer?: true, hideReads?: <n> }, frozen?: [comments] }
+//   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed>, writeMatch?: <regex: a write whose body matches fails>, lostAnswer?: true, emptyAnswer?: true, hideReads?: <n> }, frozen?: [comments] }
 // `frozen`: the listing answers THIS list (a stale read) while writes still land on the live comments: a writer that read before another one wrote.
 // Routes: `api user` (the viewer), GET .../issues/N/comments --paginate, POST .../issues/N/comments, PATCH .../issues/comments/ID. Anything else is
 // answered by the script. A state file shared by two checkouts is how two worktrees of one PR see each other's publications.
@@ -74,7 +74,7 @@ const outSaved = (...args) => {
 const stamp = () => new Date(Date.UTC(2026, 10, 5, 10, 0, 0) + (state.seq = (state.seq ?? 0) + 1) * 1000).toISOString().replace('.000Z', 'Z');
 const writable = () => {
   state.writes = (state.writes ?? 0) + 1;
-  return !(state.fail?.write || (Number.isInteger(state.fail?.writeAfter) && state.writes > state.fail.writeAfter));
+  return !(state.fail?.write || (Number.isInteger(state.fail?.writeAfter) && state.writes > state.fail.writeAfter) || (state.fail?.writeMatch && new RegExp(state.fail.writeMatch).test(stdin)));
 };
 
 if (/^api user/.test(joined)) {

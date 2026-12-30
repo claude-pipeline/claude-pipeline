@@ -907,6 +907,12 @@ pipeline round publish --pr N --round R [--repo DIR]
   capDeferral = `triage cap-defer` verbatim: at the last allowed round, accepts that are ALL low severity are turned into follow-up issues UNAPPLIED (review.cap_low_accepts): applied true when it did so now, ids = every deferred item of the state (also on a rerun, when applied is false), rounds = the rounds still to file; accepted.ids then excludes them: no implementer for them. A refusal is applied false and never stops the bundle
   identity: .review/state.json is for PR N and records round R, else exit 1 identity-mismatch before anything runs
   the first failing step stops it: {ok:false, step, ran:[steps done], error, result:<that step's JSON>} with that step's exit code; every step is repeat-safe, so the recovery is to run it again
+pipeline round apply --pr N --round R --agent-id ID [--repo DIR]   ONE SHOT: run it once per agent call (the judge or the arbiter), never again for the same id
+  -> exit 0 {ok, applied, cost, warnings, ...the answer of round publish}; applied = the JSON of the ruling; cost = the whole `cost` JSON plus its exitCode (a failed booking never stops the bundle)
+  -> judge only, nothing published: {ok, next:"settle", settle:[ids], remaining} (a test can still decide them) or {ok, next:"arbiter", arbiter:<`arbiter needed` JSON>, remaining:[]} (run it, then `round apply` with its id)
+  checks first, read only (exit 2, nothing booked or written): identity-mismatch (PR N, round R recorded) · not-found (no transcript of ID yet: the one stop where the same line is run again) · not-this-round (its description is neither the round's arbiter tag nor `pipeline-judge R<R> <d8>`) · fable-round
+  steps, in order: cost · arbiter apply --agent-id, or triage validate --agent-id (judge) · arbiter needed (judge) · round publish
+  the first failing step stops it: {ok:false, step, ran, error?, result:<that step's JSON>, remaining, cost, warnings?} with that step's exit code. Do what `result` says, then run the single commands in `remaining` ([] = result alone says what to do); never the bundle again
 ```
 
 ## smoke
