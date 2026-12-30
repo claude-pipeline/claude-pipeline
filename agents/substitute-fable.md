@@ -1,6 +1,6 @@
 ---
 name: substitute-fable
-description: Pipeline substitute reviewer (Fable, effort high). Stands in for Codex on a round Codex could not review (its quota is spent, or the round is a small fix-check the Codex budget withheld) when the PR has ever been high risk. Its input file is the Codex review prompt plus an evidence map; it answers with Codex's findings JSON. Read-only. Called at most once per attempt; never the arbiter of the same round (a separate Fable call rules on its findings).
+description: Pipeline substitute reviewer (Fable, effort high), stands in for Codex. Dispatch only when `substitute prepare` or `triage second-review` names it. Read-only.
 model: fable
 effort: high
 tools: Read, Grep, Glob
