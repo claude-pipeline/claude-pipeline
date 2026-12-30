@@ -77,9 +77,9 @@ test('the owner-granted extra round: the review skill asks with round-request an
   assert.match(skillMd(), /`reachedMax`.*`owner_approval: chat`/s);
   const rulings = ref('park-and-rulings');
   assert.match(rulings, /P triage round-request --pr N/);
-  assert.match(ref('owner-merge'), /ends with the exact `line`\*\*, nothing after it/);
+  assert.match(ref('extra-round'), /ends with the exact `line`\*\*, nothing after it/);
   assert.match(rulings, /Never\s+type, paraphrase or forge the owner's words/);
-  assert.match(ref('owner-merge'), /Label mode ⇒ no grant exists: park as before/);
+  assert.match(ref('extra-round'), /Label mode ⇒ no grant exists: park as before/);
   const cli = read('docs/cli.md');
   assert.match(cli, /grantedRound/);
   assert.match(cli, /grantUsed/);
@@ -225,7 +225,7 @@ test('queue-branch-predates-switch: only branchState predates is sent to update-
 
 test('extra-round discipline: the ask shows rounds, cost and severity; "follow up" is the owner\'s literal words and starts a revert, CI wait and defer-fixes; one implementer builds a PR unless it is big', () => {
   const build = ref('build');
-  const merge = ref('owner-merge');
+  const merge = ref('extra-round');
   assert.match(merge, /pastes `summary`/);
   assert.match(merge, /only the owner's literal "follow up" or "file follow-ups" starts it/);
   assert.match(merge, /P ci-wait --pr N` on THAT head/);

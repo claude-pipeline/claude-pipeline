@@ -117,11 +117,11 @@ for (const doc of docs) {
 const skillsDir = join(root, 'skills');
 const skillDocs = docs.filter((d) => d.startsWith(skillsDir));
 const reviewSkill = readFileSync(join(skillsDir, 'review', 'SKILL.md'), 'utf8');
-const reviewRef = readFileSync(join(skillsDir, 'review', 'reference', 'owner-merge.md'), 'utf8');
 // every reference file the skill sends the agent to, by name
 const refDir = join(skillsDir, 'review', 'reference');
 const refFiles = readdirSync(refDir).filter((f) => f.endsWith('.md')).sort();
 const refText = Object.fromEntries(refFiles.map((f) => [f, readFileSync(join(refDir, f), 'utf8')]));
+const reviewRef = refText['owner-merge.md'];
 // a needle must live in SKILL.md or in one of the reference files (each assertion below says which)
 const inSomeFile = (needle) => [['SKILL.md', reviewSkill], ...Object.entries(refText)].filter(([, text]) => text.includes(needle)).map(([f]) => f);
 // the loop's order test reads SKILL.md alone: the order is the skill's
@@ -150,7 +150,7 @@ test('(c) the review skill stays short and keeps every step review-complete depe
     'review-complete', 'cost', '--from-transcript', 'Ready to merge', 'mark-implemented', 'ruling-request', 'owner-ruling',
     '## In plain English', 'triage validate', 'arbiter apply', 'codex-review', 'verify.quick',
     // every stop books its cost and writes the agent log; a protected-area PR ends with the owner-merge command, not the Head/Ready lines
-    'P summary', 'agent-log publish', 'agentLogLine', 'merge.command', '--expect-head',
+    'P summary', 'agentLog.published', 'merge.command', '--expect-head',
     // a high-risk PR gets the E2E label before CI; the CI wait is ci-wait (draft-era skips never pass); main's resolution-only rounds
     'ci.e2e_label', 'ci-wait --pr N', 'draft-era SKIPPED', '--dry-run', 'resolutionOnly', 'baseOnly',
     // a hold-recovery error with prMerged means the PR did merge
@@ -162,7 +162,11 @@ test('(c) the review skill stays short and keeps every step review-complete depe
   assert.match(reviewSkill, /^name: review$/m);
   assert.match(reviewSkill, /Head <sha12> · items <digest> · repo <owner\/name>/, 'the closing lines stay in SKILL.md too');
   assert.ok(reviewSkill.includes('reference/owner-merge.md'), 'SKILL.md must send the agent to reference/owner-merge.md');
-  for (const needle of ['## Owner override', 'Extra round', '3.3', 'ownerStep.rulings']) assert.ok(reviewRef.includes(needle), `reference/owner-merge.md must contain ${needle}`);
+  for (const needle of ['3.3', 'ownerStep.rulings']) assert.ok(reviewRef.includes(needle), `reference/owner-merge.md must contain ${needle}`);
+  for (const needle of ['## Owner override', '## Extra round']) assert.ok(refText['extra-round.md'].includes(needle), `reference/extra-round.md must contain ${needle}`);
+  // owner-merge.md is read at every merge: the exceptions live in its two siblings and must not grow back into it
+  assert.ok(Buffer.byteLength(reviewRef) < 34 * 1024, `reference/owner-merge.md is ${Buffer.byteLength(reviewRef)} bytes (cap 34 KB)`);
+  for (const sibling of ['extra-round.md', 'live-database.md']) assert.ok(reviewRef.includes(sibling), `reference/owner-merge.md must name ${sibling}`);
 });
 
 test('(c2) the review skill lists the steps in the order they must run: Codex, triage, comment, fix, mark-implemented, Codex check, review-complete, ready, merge request', () => {
