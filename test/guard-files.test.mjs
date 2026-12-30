@@ -467,6 +467,18 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     `D=${CHECKOUT}; git -C "$D" show --output=install.mjs`, `git -C ${CHECKOUT} -C pipeline diff --output=../install.mjs`, `env -C ${CHECKOUT} git diff --output=install.mjs`,
     'git -C "$X" diff --output=install.mjs', 'env -C "$X" git diff --output install.mjs', `git -C ${CHECKOUT} archive HEAD -o install.mjs`, `git $Q -C ${CHECKOUT} diff --output=install.mjs`,
   ], ['git diff --output=install.mjs', `git -C ${CHECKOUT} diff --output=notes.patch`, `git -C ${CHECKOUT} diff -- --output=install.mjs`]), []);
+  // failure caught = git writes the file elsewhere than read here: diff-files and stash show move into the named work tree first, a `--` can be a global option's value, and --shallow-file takes a value too (tried with git 2.39 and 2.56)
+  assert.deepEqual(wrongRows(elsewhere, [
+    `git --work-tree=${CHECKOUT} diff-files -p --output=install.mjs`, `git --work-tree ${CHECKOUT} stash show -p --output=install.mjs`, 'git -C /home/u --work-tree=Claude/claude-pipeline diff-files --output=install.mjs',
+    `git --work-tree=${CHECKOUT} -C /tmp diff-files --output=install.mjs`, `T=${CHECKOUT}; git --work-tree="$T" diff-files --output=install.mjs`, 'git --work-tree="$X" diff-files --output=install.mjs', 'git -C "$X" --work-tree=/tmp/tree diff --output=install.mjs',
+    `GIT_WORK_TREE=${CHECKOUT} git diff-files --output=install.mjs`, `env GIT_WORK_TREE=${CHECKOUT} git diff-files --output=install.mjs`, `export GIT_WORK_TREE=${CHECKOUT}; git diff-files --output=install.mjs`,
+    `git -C ${CHECKOUT} --namespace -- diff --output=install.mjs`, `N=--namespace; git -C ${CHECKOUT} $N -- diff --output=install.mjs`,
+    `git --shallow-file /tmp/none -C ${CHECKOUT} diff --output=install.mjs`, `git --attr-source HEAD -C ${CHECKOUT} diff --output=install.mjs`,
+  ], [
+    'git --work-tree=/tmp/tree diff-files --output=install.mjs', `git --work-tree=${CHECKOUT} diff-files --output=notes.patch`, 'GIT_WORK_TREE=/tmp/tree git diff-files --output=install.mjs',
+    `env -u GIT_WORK_TREE git diff-files --output=install.mjs`, `git -C ${CHECKOUT} --namespace x diff -- --output=install.mjs`,
+  ]), []);
+  assert.deepEqual(wrongRows({ ...elsewhere, env: { GIT_WORK_TREE: CHECKOUT } }, ['git diff-files --output=install.mjs'], ['env -u GIT_WORK_TREE git diff-files --output=install.mjs']), []);
 });
 
 test('bash: an install.* script elsewhere is not a claude-pipeline installer', () => {

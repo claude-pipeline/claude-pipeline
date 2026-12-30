@@ -5999,6 +5999,13 @@ function scriptsReferenceInstaller(name, scripts, depth, seen) {
 // `ins""tall.mjs`, `'install'.mjs`, `inst\all.sh`: the shell reads them all as install.mjs, so look at the unquoted spelling too.
 const namesInstaller = (t) => INSTALLER_WORD.test(` ${t}`) || INSTALLER_WORD.test(` ${t.replace(/['"`\\]/g, '')}`);
 
+// The value a command gets for a variable, as written (undefined: none). One the line does not set comes from the hook's own environment; on Windows its backslashes are separators
+function envValueOf(c, n, ctx) {
+  if (envUnset(c.env, n) === true) return undefined; // (`env -u NAME` / `env -i`: the command does not get it)
+  const inherited = ctx.platform === 'win32' && ctx.env[n] ? toPosix(ctx.env[n]) : ctx.env[n];
+  return c.env?.[n] ?? (Object.hasOwn(ctx.vars, n) || ctx.unknownVars.has(n) || ctx.pickUnknown.has(n) || ctx.srcChanged.has(n) ? `$${n}` : inherited);
+}
+
 function findInstaller(cmds, raw, dirs, ctx, opts) {
   const text = expandRefs(raw, ctx);
   const msg = (what) => `${what} installs the pipeline into ~/.claude; only the owner may run it, from a terminal or with PIPELINE_ADMIN=1 (node install.mjs --check and reading the file are allowed)`;
@@ -6057,11 +6064,12 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
   }
 
   // #1995: git writes a file itself: `--output F` / `--output=F`, and for `archive` also `-o F` / `-oF`. Judged like a redirect to F, from the folder -C moves to (several add up). Words after a lone `--` are pathspecs
-  // (unless archive's -o took it as its file). No shortened `--output` writes (tried with git 2.39 and 2.56). The words are read as written and with variables filled in and split.
-  const takesFile = (w) => w === '--output' || w === '-o';
+  // (unless archive's -o or a global option took it as its value). No shortened `--output` writes (tried with git 2.39 and 2.56). The words are read as written and with variables filled in and split.
+  const GLOBAL_VALUE = /^(?:-C|-c|--(?:git-dir|work-tree|namespace|config-env|super-prefix|attr-source|shallow-file))$/; // (git stops at a global option it does not know)
+  const takesNext = (w) => w === '--output' || w === '-o' || GLOBAL_VALUE.test(w) || /[$`]/.test(w);
   for (const c of cmds) {
     if (!c.argv.length || (baseOf(c.argv[0]) !== 'git' && !/[$`]/.test(c.argv[0])) || !c.argv.some((w) => /^-o|^--output|\$/.test(w))) continue;
-    const cut = c.argv.findIndex((w, i) => w === '--' && !takesFile(c.argv[i - 1]));
+    const cut = c.argv.findIndex((w, i) => w === '--' && !takesNext(c.argv[i - 1]));
     const own = cut < 0 ? c.argv : c.argv.slice(0, cut);
     const filled = own.map((w) => expandRefs(w, ctx));
     for (const words of [filled, filled.flatMap((e, i) => (e === own[i] ? [e] : e.split(/[ \t\n]+/).filter(Boolean)))]) {
@@ -6073,11 +6081,21 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
         if (to !== null && isAbs(to)) { from = [to]; unknown = blind; } else { from = from.map((d) => pathsFor().join(d, to || '.')); unknown ||= blind; }
       };
       if (c.chdir !== undefined) move(typeof c.chdir === 'string' ? expandRefs(c.chdir, ctx) : null);
+      const trees = [envValueOf(c, 'GIT_WORK_TREE', ctx)].filter(Boolean).map((v) => expandRefs(v, ctx));
       let i = 1;
       for (; i < words.length && words[i].startsWith('-'); i++) {
-        if (words[i] === '-C') move(words[++i] ?? '');
-        else if (/^(?:-c|--(?:git-dir|work-tree|namespace|config-env|super-prefix|attr-source))$/.test(words[i])) i++;
+        if (words[i].startsWith('--work-tree=')) trees.push(words[i].slice(12));
+        else if (GLOBAL_VALUE.test(words[i])) {
+          i++;
+          if (words[i - 1] === '-C') move(words[i] ?? ''); else if (words[i - 1] === '--work-tree') trees.push(words[i] ?? '');
+        }
       }
+      // (diff-files and stash show move into a named work tree before they open the file, the others do not: both folders are judged)
+      const [folder, blind] = [from, unknown];
+      const judged = [...folder];
+      let anywhere = blind;
+      for (const tree of trees) { [from, unknown] = [folder, blind]; move(tree); judged.push(...from); anywhere ||= unknown; }
+      [from, unknown] = [judged, anywhere];
       if (/[$`]/.test(words[i] ?? '') && words.indexOf('-C', i) > i) unknown = true; // (a run-time word may be a global option with a -C behind it)
       const archive = /^archive$|[$`]/.test(words[i] ?? '');
       for (let k = i + 1; k < words.length; k++) {
@@ -9748,11 +9766,8 @@ function evaluateBashForFilesFrame(command, opts) {
   };
   // the work trees and the git directory that a git command's environment and global options name (undefined: not named)
   const namedTrees = (c, globals) => {
-    // (a variable the line does not set comes from the hook's own environment; on Windows its backslashes are separators)
-    const inherited = (n) => (ctx.platform === 'win32' && ctx.env[n] ? toPosix(ctx.env[n]) : ctx.env[n]);
-    const bound = (n) => (envUnset(c.env, n) === true ? undefined : c.env?.[n] ?? (Object.hasOwn(ctx.vars, n) || ctx.unknownVars.has(n) || ctx.pickUnknown.has(n) || ctx.srcChanged.has(n) ? `$${n}` : inherited(n))); // (`env -u NAME` / `env -i`: git does not get it)
-    const named = [bound('GIT_WORK_TREE')];
-    let gitDir = bound('GIT_DIR');
+    const named = [envValueOf(c, 'GIT_WORK_TREE', ctx)];
+    let gitDir = envValueOf(c, 'GIT_DIR', ctx);
     for (const [k, a] of globals.entries()) {
       const [, opt, glued] = /^(--work-tree|--git-dir)(?:=(.*))?$/s.exec(a) ?? []; // (git reads core.worktree from the repository's own config file only: `-c core.worktree=DIR` moves nothing)
       if (opt === '--git-dir') gitDir = glued ?? globals[k + 1] ?? '';
