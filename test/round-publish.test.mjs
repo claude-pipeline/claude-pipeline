@@ -82,10 +82,11 @@ test('apply: another PR, another round, or a judge of an older codex.json: exit 
     assertExit(r, 2, r.stdout);
     assert.equal(r.json.error, error);
   }
-  w.edit((s) => { s.pr = 8; });
-  assertExit(apply(w, 'jnew'), 2);
-  w.edit((s) => { s.pr = 7; });
   assert.equal(w.stateText(), before);
+  w.edit((s) => { s.pr = 8; });
+  const another = w.stateText();
+  assertExit(apply(w, 'jnew'), 2);
+  assert.equal(w.stateText(), another);
   assert.equal(w.fake.comments().length, 0, 'nothing booked');
 });
 
@@ -127,7 +128,7 @@ test('apply: only items a test can still decide are offered for a settle run, an
   const w = roundWorld(t, { max: 3 });
   assertExit(w.codex(1, findingsOf([], [low({ title: 'One' }), low({ title: 'Two', line: 9 })])), 0);
   const disputed = { disputedBug: true, settleTest: { possible: true, plan: 'run it' } };
-  w.edit((s) => { Object.assign(s.rounds[0].items[1], { judge: decided('R1-S2', 'REJECT', disputed), final: { decision: 'REJECT', by: 'owner', needsHuman: false, reason: 'no' } }); });
+  w.edit((s) => { Object.assign(s.rounds[0].items[1], { judge: decided('R1-S2', 'REJECT', disputed), final: { decision: 'REJECT', by: 'owner', needsHuman: false, reason: 'no', ownerQuote: 'R1-S2: reject' } }); });
   judgeAgent(w, 'j1', [decided('R1-S1', 'REJECT', disputed)]);
   const r = apply(w, 'j1');
   assertExit(r, 0, r.stdout + r.stderr);
