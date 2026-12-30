@@ -51,10 +51,14 @@ test('triage validate --agent-id: only the judge of this round\'s own codex.json
   assertExit(w.codex(1, findingsOf([], [low()])), 0);
   judgeAgent(w, 'jold', [decided('R1-S1', 'ACCEPT')], 'pipeline-judge R1 00000000');
   judgeAgent(w, 'jnew', [decided('R1-S1', 'ACCEPT')]);
+  // the judge's description on an agent that is no judge: its answer is not a ruling
+  w.agent('jother', { agentType: 'general-purpose', description: w.judgeTag(1), text: fenced({ items: [decided('R1-S1', 'ACCEPT')] }) });
   const before = w.stateText();
-  const old = w.cli(['triage', 'validate', '--round', '1', '--agent-id', 'jold']);
-  assertExit(old, 2, old.stdout);
-  assert.equal(old.json.error, 'not-this-round');
+  for (const id of ['jold', 'jother']) {
+    const refused = w.cli(['triage', 'validate', '--round', '1', '--agent-id', id]);
+    assertExit(refused, 2, refused.stdout);
+    assert.equal(refused.json.error, 'not-this-round', id);
+  }
   assert.equal(w.cli(['triage', 'validate', '--round', '1', '--agent-id', 'absent']).json.error, 'not-found');
   assert.equal(w.stateText(), before, 'nothing was saved');
   const ok = w.cli(['triage', 'validate', '--round', '1', '--agent-id', 'jnew']);
@@ -77,8 +81,9 @@ test('apply: another PR, another round, or a judge of an older codex.json: exit 
   assertExit(w.codex(1, findingsOf([], [low()])), 0);
   judgeAgent(w, 'jold', [decided('R1-S1', 'ACCEPT')], 'pipeline-judge R1 00000000');
   judgeAgent(w, 'jnew', [decided('R1-S1', 'ACCEPT')]);
+  w.agent('jother', { agentType: 'general-purpose', description: w.judgeTag(1), text: fenced({ items: [decided('R1-S1', 'ACCEPT')] }) });
   const before = w.stateText();
-  for (const [r, error] of [[apply(w, 'jold'), 'not-this-round'], [apply(w, 'jnew', '2'), 'identity-mismatch'], [apply(w, 'absent'), 'not-found']]) {
+  for (const [r, error] of [[apply(w, 'jold'), 'not-this-round'], [apply(w, 'jother'), 'not-this-round'], [apply(w, 'jnew', '2'), 'identity-mismatch'], [apply(w, 'absent'), 'not-found']]) {
     assertExit(r, 2, r.stdout);
     assert.equal(r.json.error, error);
   }
@@ -168,16 +173,18 @@ test('apply: a failed publish leaves `round publish`, which finishes the round w
 });
 
 const fixed = (w, ids, agent = 'i1', round = '1') => w.cli(['round', 'fixed', '--pr', '7', '--round', round, '--ids', ids, '--agent-id', agent]);
-const implementer = (w, id, agentType = 'implementer') => w.agent(id, { agentType, description: 'fix round 1' });
+const implementer = (w, id, agentType = 'implementer', prompt = `Fix round 1. Worktree: ${w.repo.dir}, branch feat/x.`) => w.agent(id, { agentType, description: 'fix round 1', prompt });
 
 // Failure caught: a cost booked and items marked for an id, a round or an agent that is not the fix's.
-test('fixed: an id that is no accepted item of round R, or an agent that is no implementer: exit 2, nothing booked, nothing written', (t) => {
+test('fixed: an id that is no accepted item of round R, or an agent that is no implementer of this checkout: exit 2, nothing booked, nothing written', (t) => {
   const w = world(t);
   implementer(w, 'i1');
   implementer(w, 'j1', 'judge');
+  implementer(w, 'other', 'implementer', `Fix round 1. Worktree: ${w.repo.dir}-2, branch feat/y.`); // another PR's worktree, a longer name
+  implementer(w, 'below', 'implementer', `Fix round 1. Worktree: ${w.repo.dir}/.worktrees/y, branch feat/y.`); // one below this checkout
   w.edit((s) => { s.rounds.push({ ...s.rounds[0], n: 2, items: [] }); }); // R1-S1 is accepted, but not in round 2
   const before = w.stateText();
-  for (const [r, error] of [[fixed(w, 'R1-S2'), 'not-accepted'], [fixed(w, 'R1-S1,R1-S9'), 'not-accepted'], [fixed(w, 'R1-S1', 'i1', '2'), 'not-accepted'], [fixed(w, 'R1-S1', 'j1'), 'not-implementer']]) {
+  for (const [r, error] of [[fixed(w, 'R1-S2'), 'not-accepted'], [fixed(w, 'R1-S1,R1-S9'), 'not-accepted'], [fixed(w, 'R1-S1', 'i1', '2'), 'not-accepted'], [fixed(w, 'R1-S1', 'j1'), 'not-implementer'], [fixed(w, 'R1-S1', 'other'), 'other-checkout'], [fixed(w, 'R1-S1', 'below'), 'other-checkout']]) {
     assertExit(r, 2, r.stdout);
     assert.equal(r.json.error, error);
   }
@@ -201,6 +208,22 @@ test('fixed: no-code-change keeps its JSON and exit code; a missing transcript i
   assert.deepEqual([late.json.cost, late.json.marked, late.json.next], [{ skipped: 'no-transcript' }, ['R1-S1'], 'round 2']);
   assert.match(late.json.warnings.join(' '), /was not booked/);
   assert.equal(w.item('R1-S1').implemented, true);
+});
+
+// Failure caught: two calls for one fix at once both pass the unmarked check, and the retry is counted twice.
+test('fixed: of two calls at once for the same ids only one books the retry', async (t) => {
+  const w = world(t);
+  // the dispatch may name only the accepted items' file under this checkout
+  implementer(w, 'i1', 'implementer', `Fix the items in ${join(w.repo.dir, '.review', 'round-1', 'accepted.json')}`);
+  w.repo.write('src/fix.js', 'export const fix = 1;\n');
+  w.repo.commit('fix');
+  const home = join(w.scratch, 'home');
+  const env = { ...process.env, ...w.fake.env, PIPELINE_LOCK_DIR: join(w.scratch, 'locks'), HOME: home, USERPROFILE: home };
+  const args = ['round', 'fixed', '--pr', '7', '--round', '1', '--ids', 'R1-S1', '--agent-id', 'i1', '--retry'];
+  const both = await Promise.all([run(w, args, env), run(w, args, env)]);
+  for (const r of both) assert.equal(r.code, 0, r.out);
+  assert.equal(bookings(w).length, 1, 'booked once');
+  assert.deepEqual(both.map((r) => r.json.cost.skipped ?? 'booked').sort(), ['already-marked', 'booked']);
 });
 
 test('publish: identity is checked before anything runs (no state, another PR, an unrecorded round)', (t) => {
