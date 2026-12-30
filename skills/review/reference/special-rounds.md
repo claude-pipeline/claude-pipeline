@@ -6,8 +6,8 @@ The old, still valid way to run a round one command at a time (what `P round cod
 
 ## Old rule 5 (jobs by hand)
 
-5. Anything over 2 minutes runs as `P job start <name> -- <command>`, then `P job wait <name> --run-id <runId> --timeout 540`
-   until `state` is `done` (`replaced`/`lost` ⇒ start it again once). Read `exitCode` (the command's own code) and the JSON in `tail`.
+5. Anything over 2 minutes runs as `P job start <name> -- <command>`, then `P job wait <name> --run-id <runId> --until-done`
+   in the background (one wake-up) until `state` is `done` (`replaced`/`lost` ⇒ start it again once). Read `exitCode` (the command's own code) and the JSON in `tail`.
 
 ## Old 2.1 Codex (one command at a time; the substitute path is in substitute.md)
 
