@@ -106,7 +106,8 @@ const isPrefixOf = (name, full, min = 1) => name.length >= min && full.startsWit
 // Label names are case-insensitive on GitHub; a name only counts when it is not part of a longer one.
 const labelRe = (name) => new RegExp(`(?<![A-Za-z0-9_-])${escapeRe(name)}(?![A-Za-z0-9_-])`, 'i');
 const mentionsAny = (text, names) => names.some((n) => labelRe(n).test(text));
-const splitLabels = (v) => String(v ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+// As gh reads the value (CSV): quotes come off; a line break splits like a comma, since gh takes only the first record and would hide a name from a whole-value match.
+const splitLabels = (v) => String(v ?? '').replace(/"/g, '').split(/[,\r\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean);
 const safeDecode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
 const stripHeads = (b) => String(b).replace(/^refs\/heads\//, '').replace(/^heads\//, '');
 

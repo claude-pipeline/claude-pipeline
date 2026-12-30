@@ -274,6 +274,7 @@ const ALLOW = [
   ['gh api repos/o/r/branches/main/protection'],
   ['gh pr edit 12 --add-label needs-human'],
   ['gh pr edit 12 --remove-label run-e2e'],
+  ['gh pr edit 12 --add-label \'"good first issue"\''],
   ['gh issue close 9', { labels: ['bug'] }],
   ['gh pr view 12 --json labels'],
   ['npm run merge -- 12'],
@@ -414,6 +415,10 @@ const MORE_DENY = [
   ['gh -R o/r pr merge 12 --admin'],
   ['gh pr edit 12 --add-label=Human-Approved'],
   ['gh pr edit 12 --add-label bug --add-label test-change-approved'],
+  // gh reads the value as CSV: quotes come off, and only its first line is the list
+  ['gh pr edit 12 --add-label \'"human-approved"\''],
+  ['gh pr edit 12 --remove-label \'bug,"needs-human"\''],
+  ['gh pr edit 12 --add-label "human-approved\nbug"'],
   ['gh issue edit 5 --add-label human-approved'],
   ['gh issue edit 5 --remove-label=pipeline-rollback'],
   ['gh pr edit 12 --remove-label awaiting-review'],
