@@ -950,14 +950,17 @@ test('contentHash: a skipped large binary still moves the hash when its bytes, s
 });
 
 // Failure caught: a picture under the size limit was printed as base85 (2.1M characters in one packet) that no reviewer can read; and the other side of the fix, a
-// printed change (source with a NUL byte, text named .png, or the SAME bytes as a picture) being cut out with the pictures, which would hide it from the review.
-test('reviewPatch: binaries in a listed format are left out whatever their size and named; every other change prints as before', () => {
+// change the packet no longer shows: a picture's header (a chmod +x), a printed change that shares its bytes (NUL-byte source, the SAME bytes as a picture), text named
+// .png, or source lines after a CR / U+2028 / U+2029 that spells a fake binary header.
+test('reviewPatch: only the payload of a listed-format binary is cut; headers, modes and every source line stay', () => {
   const { repo, o } = baseRepo();
   repo.write('data/report.xlsx', binaryish(300 * 1024));
   repo.write('img/tiny.png', Buffer.from([0, 1, 2, 3]));
+  repo.write('img/gone.png', Buffer.from([0, 6, 6]));
   repo.commit('add');
   repo.branch('feat');
   repo.rm('data/report.xlsx');
+  repo.rm('img/gone.png');
   repo.write('img/tiny.png', Buffer.from([0, 1, 2, 4]));
   repo.write('img/new.png', Buffer.from([0, 9, 9]));
   repo.write('img/text.png', 'not a picture\n');
@@ -965,24 +968,39 @@ test('reviewPatch: binaries in a listed format are left out whatever their size 
   repo.write('img/twin.png', Buffer.from([0, 7, 7, 7]));
   repo.write('src/twin.mjs', Buffer.from([0, 7, 7, 7]));
   repo.write('src/a.js', 'one\nTWO\nthree\n');
+  const newId = git(['hash-object', 'img/new.png'], o).trim();
+  const seps = [['cr', '\r'], ['ls', '\u2028'], ['ps', '\u2029']];
+  for (const [name, sep] of seps) {
+    repo.write(`src/${name}.mjs`, `const ok = 1; //${sep}diff --git a/x b/x${sep}index ${'0'.repeat(40)}..${newId}${sep}GIT binary patch${sep}\nHIDDEN_${name}();\n`);
+  }
+  repo.git(['add', '-A']);
+  makeExecutable(repo, 'img/tiny.png');
+  makeExecutable(repo, 'img/new.png');
   repo.commit('change');
   const blob = (ref) => git(['rev-parse', ref], o).trim();
 
-  const { patch, skipped, large } = reviewPatch('main', 'feat', { ...o, largeBinaryBytes: LOW });
-  assert.deepEqual(skipped, [
-    { status: 'D', oldPath: 'data/report.xlsx', newPath: null, size: binaryish(300 * 1024).length, id: blob('main:data/report.xlsx') },
-    { status: 'A', oldPath: null, newPath: 'img/new.png', size: 3, id: blob('feat:img/new.png') },
-    { status: 'M', oldPath: 'img/tiny.png', newPath: 'img/tiny.png', size: 4, id: blob('feat:img/tiny.png') },
-  ]);
-  assert.deepEqual(large.map((c) => c.oldPath), ['data/report.xlsx'], 'what the round rules call a large binary stays as it was');
+  const { patch, skipped } = reviewPatch('main', 'feat', { ...o, largeBinaryBytes: LOW });
+  for (const [name] of seps) assert.ok(patch.includes(`\n+HIDDEN_${name}();\n`), `the code after the ${name} character is in the packet`);
+  assert.deepEqual(skipped, [{ status: 'D', oldPath: 'data/report.xlsx', newPath: null, size: binaryish(300 * 1024).length }], 'only the large ones are named');
   assert.ok(patch.length < 4000, `patch is ${patch.length} bytes`);
-  assert.doesNotMatch(patch, /report\.xlsx|img\/tiny\.png|img\/new\.png/);
+  assert.doesNotMatch(patch, /report\.xlsx/);
+
+  const section = (p) => `diff --git ${patch.split('\ndiff --git ').map((s) => s.replace(/^diff --git /, '')).find((s) => s.startsWith(`a/${p} `))}`.replace(/\n?$/, '\n');
+  const shown = (id) => `Binary content not shown; \`git cat-file -p ${id}\` prints it.\n`;
+  const zero = '0'.repeat(40);
+  assert.equal(section('img/tiny.png'), `diff --git a/img/tiny.png b/img/tiny.png\nold mode 100644\nnew mode 100755\nindex ${blob('main:img/tiny.png')}..${blob('feat:img/tiny.png')}\n${shown(blob('feat:img/tiny.png'))}`);
+  assert.equal(section('img/new.png'), `diff --git a/img/new.png b/img/new.png\nnew file mode 100755\nindex ${zero}..${newId}\n${shown(newId)}`);
+  assert.equal(section('img/gone.png'), `diff --git a/img/gone.png b/img/gone.png\ndeleted file mode 100644\nindex ${blob('main:img/gone.png')}..${zero}\n${shown(blob('main:img/gone.png'))}`);
   assert.match(patch, /\+TWO/);
   assert.match(patch, /\+not a picture/);
-  for (const shown of ['src/nul.mjs', 'src/twin.mjs', 'img/twin.png']) assert.match(patch, new RegExp(`diff --git a/${shown.replace('.', '\\.')} `), shown);
+  for (const p of ['src/nul.mjs', 'src/twin.mjs', 'img/twin.png']) assert.match(section(p), /^GIT binary patch$/m, p);
 
-  // the checks' diff is not the packet: it reads a small picture as before (the review hash: the golden test below, which holds a small .xlsx)
-  assert.equal(diffFiles('main', 'feat', o).find((f) => f.path === 'img/tiny.png').skippedLargeBinary, undefined);
+  // with no binary in a listed format it is exactly git diff --binary
+  repo.checkout('main');
+  repo.branch('code');
+  repo.write('src/a.js', 'one\nTWO\nthree\n');
+  repo.commit('code only');
+  assert.equal(reviewPatch('main', 'code', o).patch, git(['diff', '--binary', '--no-color', '--no-ext-diff', 'main..code'], o));
 });
 
 test('contentHash and treeFingerprint stay byte-exact for NUL and -diff files, even for invalid UTF-8 bytes', () => {

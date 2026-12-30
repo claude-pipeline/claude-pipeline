@@ -138,11 +138,11 @@ test('codex-review: a large binary document in the range is left out of diff.pat
   assert.ok(patch.length < 20_000, `diff.patch is ${patch.length} bytes`);
   assert.match(patch, /\+export const v12 = compute\(x\.y\);/, 'the rest of the diff is there');
   assert.doesNotMatch(patch, /GIT binary patch/);
-  const note = `data/old.xlsx — binary (5.0 MiB, blob ${repo.git(['rev-parse', `${fork}:data/old.xlsx`]).trim().slice(0, 12)}), deleted, content not shown`;
+  const note = 'data/old.xlsx — large binary (5.0 MiB), deleted, content not shown';
   assert.ok(patch.includes(note), 'the patch names the skipped file');
   const [call] = w.captured();
-  assert.match(call.stdin, /## Binary files \(content not shown\)/);
-  assert.ok(call.stdin.includes(`- ${note}`), 'and so does the prompt');
+  assert.match(call.stdin, /## Large binary files/);
+  assert.ok(call.stdin.includes(`\`\`\`large binary files\n${note}\n\`\`\``), 'and so does the prompt, as fenced data');
   assert.equal(w.state().rounds[0].contentHashAtToHead, contentHash('main', 'HEAD', { cwd: repo.dir, exclude: ['docs/agent-log.md'] }));
 });
 test('codex-review: --model must be the configured (trusted) model; a bad effort or model is a usage error before anything runs', (t) => {
