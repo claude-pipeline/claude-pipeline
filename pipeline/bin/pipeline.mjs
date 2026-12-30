@@ -5,7 +5,7 @@
 import { readdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { emit, errorResult, EXIT } from '../lib/cli.mjs';
+import { emit, errorResult, EXIT, helpText } from '../lib/cli.mjs';
 import { samePath, sameSpelling } from '../lib/paths.mjs';
 import { holdReviewLease, isLeasedCommand, readInstalledStamp, releaseHeldLease, settleReviewLease } from '../lib/review-lease-wiring.mjs';
 
@@ -57,9 +57,12 @@ export async function main(argv = process.argv.slice(2), ctx = {}) {
   // Only flags BEFORE a `--` ask for help: after it come a command's own arguments (`job start x -- ls -h`), and
   // answering those with usage + exit 0 would look like a job that started.
   const own = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
-  if (own.includes('--help') || own.includes('-h')) {
-    process.stderr.write(`${mod.meta?.usage ?? name}\n`);
-    return emit({ exitCode: EXIT.OK, output: { ok: true, usage: mod.meta?.usage ?? name } }, out);
+  const help = own.findIndex((a) => a === '--help' || a === '-h');
+  if (help !== -1) {
+    const usage = helpText(name, mod.meta?.usage ?? name, own[help + 1] === 'full' ? 'full' : own[0]);
+    // Once: the JSON carries it. The plain text is for a person at a terminal; a captured run would read it twice.
+    if (process.stderr.isTTY) process.stderr.write(`${usage}\n`);
+    return emit({ exitCode: EXIT.OK, output: { ok: true, usage } }, out);
   }
   let lease = { held: null };
   let result;
