@@ -4955,6 +4955,19 @@ test('#359 C: git grep and git check-ignore stay allowed (failure caught: a sear
   ].filter((cmd) => bash(cmd) !== 'allow'), []);
 });
 
+// #1985: failure caught = `git grep -e '--textconv' -- DIR` refused as if it ran the converters, though git takes the word after -e as the pattern.
+test('#1985 the word after git grep -e is its pattern; a -e that may be a value, or a pattern the shell builds, keeps the refusal', () => {
+  const grep = (opts) => `git grep ${opts} -- '.claude/**'`;
+  assert.deepEqual([
+    "-e '--textconv'", "-e '-Oless'", '-n -e --textconv', "-ne '--open-files-in-pager=less'", "-nI -i -e '-nO'", "-e '--textconv' -e '-Oless'", "-e '--textconv' --or -e abc", "-wFe '--textc'",
+  ].map(grep).filter((cmd) => bash(cmd) !== 'allow'), []);
+  assert.deepEqual([
+    '-f -e --textconv', '-A -e --textconv', '-nA -e --textconv', '-e x --textconv', '-e -- -Oless', "-e '--textconv' --textconv", "-e '-Oless' -Oless", '-e "$X" -Oless', '-e "$X" --textconv', '-e $(echo x) --textconv',
+    '-e x* --textconv', '-e {-Oless,x}', '-e {x,--textconv}', "--max-depth -e --textconv", "-m -e --textconv", "-O -e '--textconv'", "-e -e -Oless", "x -e '--textconv'", "-- -e '--textconv'", "-e--textconv -Oless", '"$F" -e --textconv',
+  ].map(grep).filter((cmd) => bash(cmd) !== 'deny'), []);
+  assert.equal(bash(grep("-e '--textconv'"), { shell: 'powershell' }), 'deny'); // (PowerShell's native argument passing is not the shell's: as before)
+});
+
 test('#359 C: what sits next to each allowed form stays refused (failure caught: a write, a program run, a loaded file or a hidden call rides in with an allowed form)', () => {
   const n = inlineNode;
   const argv = `console.log(${STATE},process.argv[1])`;

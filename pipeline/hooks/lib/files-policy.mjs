@@ -3573,8 +3573,23 @@ function awkReadOnly(args, env) {
   return awkArgsPure(args, env); // (one reading of awk's options, shared with line-writes)
 }
 
+// #1985: the word after `-e` is git grep's pattern, no option. Surely so only while the words right after `grep` are clusters of flags that take no value (`git grep -h`; `-O` is none of them): past any other word the `-e`
+// may itself be a value (`-f -e`, `-A -e`, `--`), so the walk stops there. Every word up to the pattern is wholly literal and as written (`lit`: cmd.litWords). -> the indexes of the pattern words in `args`.
+const GREP_FLAG_CLUSTER = /^-(?=.)[niIwvhHEGPFlLcqorazWp]*(e?)$/;
+function grepPatternWords(args, orig, from, { raw }, lit) {
+  const at = new Set();
+  const plain = (k) => k < args.length && args[k] === orig[k] && lit.has(args[k]);
+  if (!lit || mayHoldBraces(raw) || !args.slice(0, from).every((_, k) => plain(k))) return at; // (braces are expanded before the words are listed)
+  for (let k = from; plain(k); k++) {
+    const m = GREP_FLAG_CLUSTER.exec(args[k]);
+    if (!m || (m[1] && !plain(k + 1))) break;
+    if (m[1]) at.add(++k);
+  }
+  return at;
+}
+
 // (#359 C) `cmd` (with `orig`, the words as written) is the read-only judgement: only there are `grep` and `check-ignore` admitted, not in GIT_READ_ONLY (other rules share it) and not for the installer naming rule.
-function gitReadOnly(args, cmd, orig) {
+function gitReadOnly(args, cmd, orig, lit) {
   let i = 0;
   while (i < args.length) {
     const a = args[i];
@@ -3588,7 +3603,8 @@ function gitReadOnly(args, cmd, orig) {
     // grep's -O / --open-files-in-pager runs a program on the matches, and --textconv the converters the git config names: refused anywhere in the words, also after a `--`, which an option before it can take as its value (`-e -- -Oless`, `-e nomatch* -- -Oless`).
     const dashes = args.findIndex((a, k) => k > i && a === '--' && !args[k - 1].startsWith('-'));
     const end = dashes < 0 ? args.length : dashes;
-    if (args.slice(i + 1).some((a) => a.startsWith('--textc') || /^-(?!-).*O/.test(a) || (a.startsWith('--o') && '--open-files-in-pager'.startsWith(a.split('=')[0])))) return false;
+    const patterns = grepPatternWords(args, orig, i + 1, cmd, lit);
+    if (args.some((a, k) => k > i && !patterns.has(k) && (a.startsWith('--textc') || /^-(?!-).*O/.test(a) || (a.startsWith('--o') && '--open-files-in-pager'.startsWith(a.split('=')[0]))))) return false;
     if (globOptionRisky('git grep', args.slice(0, end), cmd.raw, orig.slice(0, end), cmd.litWords)) return false; // (`[-]Oless`: an unquoted glob that can become an option)
   }
   return !args.slice(i + 1).some((a) => a === '--output' || a.startsWith('--output=') || a === '--ext-diff');
@@ -4414,7 +4430,7 @@ function readOnlyWith(name, args, cmd, ctx, argv) {
   }
   if (name === 'pwd') return argv[0] === 'pwd' && ctx.plainPwd === true && !cmd.depth && !ctx.shadowed?.has(cmd) && argv.slice(1).every((a) => /^-[LP]+$/.test(a)); // (#1791: see plainPwd)
   if (name === 'find') return !args.some((a) => FIND_UNSAFE.test(a));
-  if (name === 'git') return gitReadOnly(args, cmd, argv.slice(1)) && !toolEnvTouched(cmd, ctx, GIT_TOOL_ENV);
+  if (name === 'git') return gitReadOnly(args, cmd, argv.slice(1), ctx.shell === 'powershell' ? undefined : cmd.litWords) && !toolEnvTouched(cmd, ctx, GIT_TOOL_ENV);
   if (name === 'gh') return ghReadOnly(args, cmd, ctx);
   if (name === 'jq') return !args.some((a) => /^-[A-Za-z]*i/.test(a) || a === '--in-place');
   if (name === 'sed' || name === 'gsed') return sedReadOnly(args);
