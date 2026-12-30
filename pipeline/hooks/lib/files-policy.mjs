@@ -6056,6 +6056,38 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
     }
   }
 
+  // #1995: git writes a file itself: `--output F` / `--output=F`, and for `archive` also `-o F` / `-oF`. Judged like a redirect to F, from the folder -C moves to (several add up). Words after a lone `--` are pathspecs
+  // (unless archive's -o took it as its file). No shortened `--output` writes (tried with git 2.39 and 2.56). The words are read as written and with variables filled in and split.
+  const takesFile = (w) => w === '--output' || w === '-o';
+  for (const c of cmds) {
+    if (!c.argv.length || (baseOf(c.argv[0]) !== 'git' && !/[$`]/.test(c.argv[0])) || !c.argv.some((w) => /^-o|^--output|\$/.test(w))) continue;
+    const cut = c.argv.findIndex((w, i) => w === '--' && !takesFile(c.argv[i - 1]));
+    const own = cut < 0 ? c.argv : c.argv.slice(0, cut);
+    const filled = own.map((w) => expandRefs(w, ctx));
+    for (const words of [filled, filled.flatMap((e, i) => (e === own[i] ? [e] : e.split(/[ \t\n]+/).filter(Boolean)))]) {
+      if (baseOf(words[0] ?? '') !== 'git') continue;
+      let from = dirs;
+      let unknown = ctx.dirsFull === true;
+      const move = (to) => {
+        const blind = to === null || /[$`*?[{]/.test(to);
+        if (to !== null && isAbs(to)) { from = [to]; unknown = blind; } else { from = from.map((d) => pathsFor().join(d, to || '.')); unknown ||= blind; }
+      };
+      if (c.chdir !== undefined) move(typeof c.chdir === 'string' ? expandRefs(c.chdir, ctx) : null);
+      let i = 1;
+      for (; i < words.length && words[i].startsWith('-'); i++) {
+        if (words[i] === '-C') move(words[++i] ?? '');
+        else if (/^(?:-c|--(?:git-dir|work-tree|namespace|config-env|super-prefix|attr-source))$/.test(words[i])) i++;
+      }
+      if (/[$`]/.test(words[i] ?? '') && words.indexOf('-C', i) > i) unknown = true; // (a run-time word may be a global option with a -C behind it)
+      const archive = /^archive$|[$`]/.test(words[i] ?? '');
+      for (let k = i + 1; k < words.length; k++) {
+        const w = words[k];
+        const t = w === '--output' || (archive && w === '-o') ? words[k + 1] : w.startsWith('--output=') ? w.slice(9) : archive && /^-o./.test(w) ? w.slice(2) : undefined;
+        if (t && ((installerTarget.test(t) && !isAbs(t) && unknown) || from.some((d) => landsOnInstaller(t, d)))) return 'git\'s own output file on this line would overwrite the pipeline installer (install.mjs / install.sh / install.ps1); send the output to another file';
+      }
+    }
+  }
+
   if (!namesInstaller(text) && !namesInstaller(raw)) return null;
   // is the cwd (or a cd target) inside a checkout, or does a named installer path resolve into one?
   let inCheckout = roots.length > 0;

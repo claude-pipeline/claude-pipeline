@@ -451,6 +451,22 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
   const through = ['cat install.mjs > /tmp/staging/install.mjs', 'cat install.mjs > /tmp/staging/preview.mjs', 'cat install.mjs > /tmp/d/../install.mjs'];
   assert.deepEqual(through.filter((cmd) => bash(cmd, linked) !== 'deny'), []);
   assert.equal(bash('cat install.mjs > /tmp/staging/other.mjs', linked), 'allow'); // (a link to an ordinary file)
+  // #1995: failure caught = git's own output file (`--output`, archive's `-o`) empties the installer, though the same write by `>` is refused
+  const elsewhere = { cwd: '/repo', existsSync: (p) => p === GUARD_IN_CHECKOUT };
+  assert.deepEqual(wrongRows(inCheckout, [
+    'git diff --output=install.mjs', 'git diff --output install.mjs', 'git log --output=install.mjs', 'git show --output="install.sh"', 'git --no-pager diff --output=./INSTALL.PS1',
+    'git diff --output=install.mjs -- pipeline', 'git log --grep --output --output=install.mjs', 'F=install.mjs; git diff --output="$F"', 'F=install.mjs; git diff --output $F', 'O=--output=install.mjs; git diff $O',
+    'git archive -o install.mjs HEAD', 'git archive -oinstall.mjs HEAD', 'git archive --output=install.mjs HEAD', 'git archive HEAD --output install.mjs', 'git archive -o -- -o install.mjs HEAD',
+    'git "$S" -o install.mjs HEAD', 'cd /tmp && git -C /home/u/Claude/claude-pipeline diff --output=install.mjs',
+  ], [
+    'git diff -- --output=install.mjs', 'git grep -o x -- install.mjs', 'git log --grep=--output=install.mjs', 'git diff --output=preview.patch install.mjs', 'git diff --output=/tmp/install.mjs',
+    'git -C /tmp diff --output=install.mjs', 'git -C "$X" -C /tmp diff --output=install.mjs', 'git log -oinstall.mjs',
+  ]), []);
+  assert.deepEqual(wrongRows(elsewhere, [
+    `git -C ${CHECKOUT} diff --output=install.mjs`, `git -C ${CHECKOUT} diff --output install.mjs`, 'git -C /home/u -C Claude -C "" -C claude-pipeline log --output=install.mjs',
+    `D=${CHECKOUT}; git -C "$D" show --output=install.mjs`, `git -C ${CHECKOUT} -C pipeline diff --output=../install.mjs`, `env -C ${CHECKOUT} git diff --output=install.mjs`,
+    'git -C "$X" diff --output=install.mjs', 'env -C "$X" git diff --output install.mjs', `git -C ${CHECKOUT} archive HEAD -o install.mjs`, `git $Q -C ${CHECKOUT} diff --output=install.mjs`,
+  ], ['git diff --output=install.mjs', `git -C ${CHECKOUT} diff --output=notes.patch`, `git -C ${CHECKOUT} diff -- --output=install.mjs`]), []);
 });
 
 test('bash: an install.* script elsewhere is not a claude-pipeline installer', () => {
