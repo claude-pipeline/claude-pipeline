@@ -33,7 +33,7 @@ function summary(flag, fake, outcome = 'blocked') {
   repo.write('.claude/pipeline.yml', flag === null ? pipelineYml() : `${pipelineYml()}  draft_while_iterating: ${flag}\n`);
   repo.write('.gitignore', '.review/\n.verify/\n');
   repo.commit('init');
-  return cli(['summary', '--pr', String(PR), '--outcome', outcome], { dir: repo.dir, fake });
+  return cli(['summary', '--pr', String(PR), '--outcome', outcome, '--no-publish'], { dir: repo.dir, fake }); // these pin the CI-usage warnings; publishing the log line has its own test (cli-gate-log)
 }
 const body = (fake) => JSON.parse(fake.calls().find((c) => c.argv.includes('POST') || c.argv.includes('PATCH')).stdin).body;
 const pushedReady = [run(1, sha('a'), T('09:30')), run(2, sha('b'), T('10:30')), run(3, sha('b'), T('10:30', 3), { name: 'guards' })];
