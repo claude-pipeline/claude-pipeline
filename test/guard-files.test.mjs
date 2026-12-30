@@ -453,6 +453,38 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
   assert.equal(bash('cat install.mjs > /tmp/staging/other.mjs', linked), 'allow'); // (a link to an ordinary file)
 });
 
+// #1979: failure caught = `git -C CHECKOUT show HEAD:install.mjs >install.mjs` from a folder outside any checkout refused as an overwrite of the installer, though the shell opens the file in its own folder, not git's.
+test('#1979 a redirect is judged where the shell can be, not in the folder a git -C names; anything that may move the shell or is no redirect keeps the refusal', () => {
+  const link = '/tmp/empty/linked.mjs';
+  const co = { cwd: '/tmp/empty', existsSync: (p) => p === GUARD_IN_CHECKOUT || p === link, realpath: (p) => (p === link ? `${CHECKOUT}/install.mjs` : p) };
+  const show = `git -C ${CHECKOUT} show HEAD:install.mjs`;
+  for (const cmd of [
+    `${show} >install.mjs`, `${show} > install.mjs`, `${show} >> install.mjs`, `${show} >| install.mjs`, `${show} &> install.mjs`, `${show} 2>/dev/null >install.mjs`, `${show} 2> install.sh`,
+    `cd /tmp/other && ${show} > install.mjs`, `mkdir -p /tmp/x; cd /tmp/x; ${show} > install.mjs; ls -l`, `${show} | head -5 > install.mjs`, `(cd /tmp/x; ${show} > install.mjs)`,
+  ]) assert.equal(bash(cmd, co), 'allow', cmd);
+  for (const cmd of [
+    // the shell is, or may be, in the checkout
+    `cd ${CHECKOUT} && git -C /tmp show HEAD:install.mjs > install.mjs`, `(cd ${CHECKOUT}; git -C /tmp show HEAD:install.mjs > install.mjs)`, `pushd ${CHECKOUT}; ${show} > install.mjs`,
+    `cd $X; ${show} > install.mjs`, `cd -; ${show} > install.mjs`, `popd; ${show} > install.mjs`, `cd ${CHECKOUT.slice(1)}; ${show} > install.mjs`, `source /tmp/x.sh; ${show} > install.mjs`, `. /tmp/x.sh; ${show} > install.mjs`,
+    `f() { cd "$1"; }; f ${CHECKOUT}; ${show} > install.mjs`, `z pipeline; ${show} > install.mjs`, `git() { cd $X; }; ${show} > install.mjs`, `builtin cd ${CHECKOUT}; ${show} > install.mjs`, `eval "$X"; ${show} > install.mjs`,
+    `echo x > *(e:'cd ${CHECKOUT}':); ${show} > install.mjs`,
+    // a command in a wrapper's script, or with a directory of its own, or in a command string
+    `env -C ${CHECKOUT} git show HEAD:x > install.mjs`, `env -C ${CHECKOUT} sh -c 'git show HEAD:x > install.mjs'`, `git -C ${CHECKOUT} -c alias.x='!cat > install.mjs' x`,
+    `git -C ${CHECKOUT} submodule foreach 'echo > install.mjs'`, `sh -c '${show} > install.mjs'`,
+    // git itself writes, or may write, in the folder -C names: the redirect was all that stopped the line
+    `git -C ${CHECKOUT} diff --output=install.mjs > install.mjs`, `git -C ${CHECKOUT} log --outp=install.mjs > install.mjs`, `git -C ${CHECKOUT} -c alias.x='!cat >install.mjs' x > INSTALL.MJS`,
+    `git -C ${CHECKOUT} x > install.mjs`, `git -C ${CHECKOUT} grep -Osh x > install.mjs`, `GIT_EXTERNAL_DIFF=x git -C ${CHECKOUT} diff > install.mjs`,
+    // not a shell redirect: the program opens it, in its own folder
+    `git -C ${CHECKOUT} diff --output install.mjs`, `${show} | tee install.mjs`, `time -o install.mjs git -C ${CHECKOUT} log`,
+    // the target itself lands on the installer
+    `${show} > ${CHECKOUT}/install.mjs`, `${show} > ../../home/u/Claude/claude-pipeline/install.mjs`, `${show} > linked.mjs`,
+  ]) assert.equal(bash(cmd, co), 'deny', cmd);
+  const diff = `git -C ${CHECKOUT} diff >install.mjs`; // (git runs an inherited helper as it runs one written on the line)
+  assert.equal(bash(diff, co), 'allow');
+  assert.equal(bash(diff, { ...co, env: { GIT_EXTERNAL_DIFF: 'x' } }), 'deny');
+  assert.equal(bash('git -C /tmp show HEAD:install.mjs > install.mjs', { ...co, cwd: CHECKOUT }), 'deny'); // (the hook's own folder is the checkout)
+});
+
 test('bash: an install.* script elsewhere is not a claude-pipeline installer', () => {
   assert.equal(bash('sh install.sh', { cwd: '/repo', existsSync: () => false }), 'allow');
   assert.equal(bash('node /opt/other/install.mjs', { cwd: '/repo', existsSync: (p) => p === GUARD_IN_CHECKOUT }), 'allow');
@@ -3801,6 +3833,26 @@ test('#1887 a backup that rsync writes is judged as a written file', () => {
   ], [])], []);
 });
 
+// #1965: failure caught = `rsync -abR --backup-dir=/repo/.claude-plugin /tmp/release/ /tmp/metadata/plugin.json OUT` refused as a write of the manifest, though with -R both sources keep their path below the folder.
+test('#1965 a nested contents source under rsync -R puts no other basename at the top of an absolute backup folder; any other shape keeps every basename', () => {
+  const run = (opts, sources = '/tmp/release/ /tmp/metadata/plugin.json', dir = '--backup-dir=/repo/.claude-plugin') => `rsync ${opts} ${dir} ${sources} /tmp/out/`;
+  for (const cmd of [
+    run('-abR'), run('-abR', '/tmp/release/. /tmp/metadata/plugin.json'), run('-a -b --relative', 'release/ metadata/plugin.json'), run('-abR', '/tmp/release/ /tmp/metadata/plugin.json', '--backup-dir /repo/.claude-plugin'),
+    run('-abR', '/tmp/a/ /tmp/b/c/ /tmp/metadata/plugin.json'),
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    run('-ab'), run('-abR --no-R'), // no -R: the contents land at the top
+    ...['/tmp/release/./', '/tmp/release/./.', './', '.', '~', './release/', '/tmp/.x/release/', '/tmp/skills/', '/tmp/x/Hooks/.', 'host:/tmp/release/', '"$S"/', '/tmp/rel*/'].map((s) => run('-abR', `${s} /tmp/metadata/plugin.json`)),
+    run('-abR', '/tmp/release/ ./ /tmp/metadata/plugin.json'), run('-abR', '/tmp/release/ .* /tmp/metadata/plugin.json'),
+    run('-abR', '/tmp/release/ /tmp/x/plugin.json/'), // the folder source's own name stays
+    run('-ab --exclude {v}>f -R'), // the shell consumes {v}>f, so the -R is the exclude pattern
+    run('-abR --suffix=.json', '/tmp/release/ /tmp/metadata/plugin'), run('-abR $O', '/tmp/release/ /tmp/metadata/plugin.json'),
+    run('-abR', '/tmp/release/ /tmp/metadata/plugin.json', '--backup-dir=.claude-plugin'), run('-abR', '/tmp/release/ /tmp/metadata/plugin.json', '--backup-dir=/repo/x/../.claude-plugin'),
+    run('-abR', '/tmp/release/ /tmp/metadata/settings.json', '--backup-dir=/repo/.claude'),
+    `D=/repo/.claude-plugin; ${run('-abR', '/tmp/release/ /tmp/metadata/plugin.json', '--backup-dir="$D"')}`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 // #1607: failure caught = `cp -a /tmp/backup/. .setup/` merges the CONTENTS of a folder into the folder that holds a linked script and replaces memory-sync.sh. splitOperands skips a source whose basename is `.`, so the only
 // destination it reports is `.setup/`, which (R3-B3) is no longer judged as a holder. A contents copy (source `/.`, or a trailing slash on macOS, or -T) into a holder, or a folder that holds one, is refused; a copy of one
 // plain file into it, a folder copy that lands as a named subfolder, and a contents copy elsewhere stay open.
@@ -4996,6 +5048,21 @@ test('#359 C: git grep and git check-ignore stay allowed (failure caught: a sear
     "git grep -e a --or -e b -- '.claude/**'",
     'git check-ignore -v .review/state.json',
   ].filter((cmd) => bash(cmd) !== 'allow'), []);
+});
+
+// #1985: failure caught = `git grep -e '--textconv' -- DIR` refused as if it ran the converters, though git takes the word after -e as the pattern.
+test('#1985 the word after git grep -e is its pattern; a -e that may be a value, or a pattern the shell builds, keeps the refusal', () => {
+  const grep = (opts) => `git grep ${opts} -- '.claude/**'`;
+  assert.deepEqual([
+    "-e '--textconv'", "-e '-Oless'", '-n -e --textconv', "-ne '--open-files-in-pager=less'", "-nI -i -e '-nO'", "-e '--textconv' -e '-Oless'", "-e '--textconv' --or -e abc", "-wFe '--textc'",
+  ].map(grep).filter((cmd) => bash(cmd) !== 'allow'), []);
+  assert.deepEqual([
+    '-f -e --textconv', '-A -e --textconv', '-nA -e --textconv', '-e x --textconv', '-e -- -Oless', "-e '--textconv' --textconv", "-e '-Oless' -Oless", '-e "$X" -Oless', '-e "$X" --textconv', '-e $(echo x) --textconv',
+    '-e x* --textconv', "-e '' --textconv", '-e "" --textconv', '-e x^ -e --textconv', '-e {v}>f -e --textconv', '-e 12>f --textconv', '-e "$@" -e --textconv', '-e {-Oless,x}', '-e {x,--textconv}', "--max-depth -e --textconv", "-m -e --textconv", "-O -e '--textconv'", "-e -e -Oless", "x -e '--textconv'", "-- -e '--textconv'", "-e--textconv -Oless", '"$F" -e --textconv',
+  ].map(grep).filter((cmd) => bash(cmd) !== 'deny'), []);
+  assert.equal(bash(grep("-e '--textconv'"), { shell: 'powershell' }), 'deny'); // (PowerShell's native argument passing is not the shell's: as before)
+  assert.equal(bash(`echo x | xargs -I-e ${grep("-e '--textconv'")}`), 'deny'); // (xargs puts its input where the -e stands)
+  assert.equal(bash(`V=( aa --textconv ); ${grep("-e '--textconv' -e \${V}")}`), 'deny'); // (zsh hands \${V} over as two words: the second is an option)
 });
 
 test('#359 C: what sits next to each allowed form stays refused (failure caught: a write, a program run, a loaded file or a hidden call rides in with an allowed form)', () => {
