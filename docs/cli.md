@@ -880,7 +880,7 @@ adds `sizeOnly`, `drivers`, `reviewer`, `laneReasons`, the lane `note` and, when
 
 ## round
 
-run Codex's review round (codex) or the publish half of a round (publish) as one command.
+one command for Codex's review round (codex), the publish half of a round (publish), a returned judge or arbiter (apply) or a pushed fix (fixed).
 
 ```
 pipeline round codex --pr N --round R [--base B] [--head H] [--max-minutes M] [--repo DIR]   (M default 60, max 120)   RUN IT IN THE BACKGROUND (Bash run_in_background): it waits for Codex
@@ -913,6 +913,11 @@ pipeline round apply --pr N --round R --agent-id ID [--repo DIR]   ONE SHOT: run
   checks first, read only (exit 2, nothing booked or written): identity-mismatch (PR N, round R recorded) · not-found (no transcript of ID yet: the one stop where the same line is run again) · not-this-round (its description is neither the round's arbiter tag nor `pipeline-judge R<R> <d8>`) · fable-round
   steps, in order: cost · arbiter apply --agent-id, or triage validate --agent-id (judge) · arbiter needed (judge) · round publish
   the first failing step stops it: {ok:false, step, ran, error?, result:<that step's JSON>, remaining, cost, warnings?} with that step's exit code. Do what `result` says, then run the single commands in `remaining` ([] = result alone says what to do); never the bundle again
+pipeline round fixed --pr N --round R --ids a,b --agent-id ID [--retry] [--repo DIR]   ONE SHOT, run after the fix push: never again for the same id
+  -> exit 0 {ok, cost, warnings, marked:[ids], outcome, next}; outcome is `state outcome` verbatim; next says in words what comes (round N, rulings, extra round, clean) and starts nothing
+  checks first, read only (exit 2, nothing booked or written): identity-mismatch · not-accepted (every id is an accepted, unimplemented item of round R, as `state show --round R --accepted` lists them) · not-implementer (the agent type of ID). No transcript of ID yet is only a warning: cost is {skipped:"no-transcript"}
+  steps, in order: cost (role implementer; --retry is passed to it) · state mark-implemented --ids a,b --pr N · state outcome
+  the first failing step stops it as in round apply (a failed `cost` never does); remaining is [] when mark-implemented refused (fix that first) and the two state commands when it could not look (exit 3)
 ```
 
 ## smoke

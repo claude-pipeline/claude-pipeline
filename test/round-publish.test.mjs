@@ -167,6 +167,42 @@ test('apply: a failed publish leaves `round publish`, which finishes the round w
   assert.deepEqual(rest.json.accepted.ids, ['R1-S1']);
 });
 
+const fixed = (w, ids, agent = 'i1', round = '1') => w.cli(['round', 'fixed', '--pr', '7', '--round', round, '--ids', ids, '--agent-id', agent]);
+const implementer = (w, id, agentType = 'implementer') => w.agent(id, { agentType, description: 'fix round 1' });
+
+// Failure caught: a cost booked and items marked for an id, a round or an agent that is not the fix's.
+test('fixed: an id that is no accepted item of round R, or an agent that is no implementer: exit 2, nothing booked, nothing written', (t) => {
+  const w = world(t);
+  implementer(w, 'i1');
+  implementer(w, 'j1', 'judge');
+  w.edit((s) => { s.rounds.push({ ...s.rounds[0], n: 2, items: [] }); }); // R1-S1 is accepted, but not in round 2
+  const before = w.stateText();
+  for (const [r, error] of [[fixed(w, 'R1-S2'), 'not-accepted'], [fixed(w, 'R1-S1,R1-S9'), 'not-accepted'], [fixed(w, 'R1-S1', 'i1', '2'), 'not-accepted'], [fixed(w, 'R1-S1', 'j1'), 'not-implementer']]) {
+    assertExit(r, 2, r.stdout);
+    assert.equal(r.json.error, error);
+  }
+  assert.equal(w.stateText(), before);
+  assert.equal(w.fake.comments().length, 0, 'nothing booked');
+});
+
+// Failure caught: an empty fix reported as done; then a transcript that is not on disk yet keeping a real fix from being marked.
+test('fixed: no-code-change keeps its JSON and exit code; a missing transcript is only a warning', (t) => {
+  const w = world(t);
+  implementer(w, 'i1');
+  const empty = fixed(w, 'R1-S1');
+  assertExit(empty, 2, empty.stdout + empty.stderr);
+  assert.deepEqual([empty.json.step, empty.json.ran, empty.json.error, empty.json.remaining], ['mark-implemented', ['cost'], 'no-code-change', []]);
+  assert.equal(empty.json.result.error, 'no-code-change');
+  assert.equal(empty.json.cost.recorded, true);
+  w.repo.write('src/fix.js', 'export const fix = 1;\n');
+  w.repo.commit('fix');
+  const late = fixed(w, 'R1-S1', 'absent');
+  assertExit(late, 0, late.stdout + late.stderr);
+  assert.deepEqual([late.json.cost, late.json.marked, late.json.next], [{ skipped: 'no-transcript' }, ['R1-S1'], 'round 2']);
+  assert.match(late.json.warnings.join(' '), /was not booked/);
+  assert.equal(w.item('R1-S1').implemented, true);
+});
+
 test('publish: identity is checked before anything runs (no state, another PR, an unrecorded round)', (t) => {
   const w = roundWorld(t, { max: 3 });
   assert.equal(pub(w).json.error, 'identity-mismatch');

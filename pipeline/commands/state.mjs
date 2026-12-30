@@ -103,7 +103,7 @@ export const meta = {
 
 // ---- show -----------------------------------------------------------------------------------
 
-const isAccepted = (i) => i.final?.decision === 'ACCEPT' && !i.implemented;
+export const isAccepted = (i) => i.final?.decision === 'ACCEPT' && !i.implemented;
 const isDisputed = (i) => i.judge?.disputedBug === true && i.judge.settleTest?.possible === true && (i.test?.status ?? 'none') === 'none';
 const needsHuman = (i) => i.final?.needsHuman === true;
 
