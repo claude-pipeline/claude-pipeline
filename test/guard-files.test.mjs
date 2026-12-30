@@ -472,11 +472,11 @@ test('#1961 #1962 a line of plain readers that names the installer is allowed; a
     `git --work-tree=${CHECKOUT} diff-files -p --output=install.mjs`, `git --work-tree ${CHECKOUT} stash show -p --output=install.mjs`, 'git -C /home/u --work-tree=Claude/claude-pipeline diff-files --output=install.mjs',
     `git --work-tree=${CHECKOUT} -C /tmp diff-files --output=install.mjs`, `T=${CHECKOUT}; git --work-tree="$T" diff-files --output=install.mjs`, 'git --work-tree="$X" diff-files --output=install.mjs', 'git -C "$X" --work-tree=/tmp/tree diff --output=install.mjs',
     `GIT_WORK_TREE=${CHECKOUT} git diff-files --output=install.mjs`, `env GIT_WORK_TREE=${CHECKOUT} git diff-files --output=install.mjs`, `export GIT_WORK_TREE=${CHECKOUT}; git diff-files --output=install.mjs`,
-    `git -C ${CHECKOUT} --namespace -- diff --output=install.mjs`, `N=--namespace; git -C ${CHECKOUT} $N -- diff --output=install.mjs`,
+    `git -C ${CHECKOUT} --namespace -- diff --output=install.mjs`, `N=--namespace; git -C ${CHECKOUT} $N -- diff --output=install.mjs`, `git -C ${CHECKOUT} $Q x --namespace -- diff --output=install.mjs`,
     `git --shallow-file /tmp/none -C ${CHECKOUT} diff --output=install.mjs`, `git --attr-source HEAD -C ${CHECKOUT} diff --output=install.mjs`,
   ], [
     'git --work-tree=/tmp/tree diff-files --output=install.mjs', `git --work-tree=${CHECKOUT} diff-files --output=notes.patch`, 'GIT_WORK_TREE=/tmp/tree git diff-files --output=install.mjs',
-    `env -u GIT_WORK_TREE git diff-files --output=install.mjs`, `git -C ${CHECKOUT} --namespace x diff -- --output=install.mjs`,
+    `env -u GIT_WORK_TREE git diff-files --output=install.mjs`, `git -C ${CHECKOUT} --namespace x diff -- --output=install.mjs`, `git -C ${CHECKOUT} diff "$T" -- --output=install.mjs`, `git -C ${CHECKOUT} grep -c -- --output=install.mjs`,
   ]), []);
   assert.deepEqual(wrongRows({ ...elsewhere, env: { GIT_WORK_TREE: CHECKOUT } }, ['git diff-files --output=install.mjs'], ['env -u GIT_WORK_TREE git diff-files --output=install.mjs']), []);
 });

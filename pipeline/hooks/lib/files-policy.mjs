@@ -6066,10 +6066,12 @@ function findInstaller(cmds, raw, dirs, ctx, opts) {
   // #1995: git writes a file itself: `--output F` / `--output=F`, and for `archive` also `-o F` / `-oF`. Judged like a redirect to F, from the folder -C moves to (several add up). Words after a lone `--` are pathspecs
   // (unless archive's -o or a global option took it as its value). No shortened `--output` writes (tried with git 2.39 and 2.56). The words are read as written and with variables filled in and split.
   const GLOBAL_VALUE = /^(?:-C|-c|--(?:git-dir|work-tree|namespace|config-env|super-prefix|attr-source|shallow-file))$/; // (git stops at a global option it does not know)
-  const takesNext = (w) => w === '--output' || w === '-o' || GLOBAL_VALUE.test(w) || /[$`]/.test(w);
+  const mayTakeNext = (w) => GLOBAL_VALUE.test(w) || /[$`]/.test(w);
+  // (a global option stands before the subcommand: every word up to there is an option, one only known at run time, or the value of such a word)
+  const isValue = (argv, i) => /^(?:--output|-o)$/.test(argv[i - 1]) || (mayTakeNext(argv[i - 1]) && argv.slice(1, i).every((w, k) => /^-|[$`]/.test(w) || (k > 0 && mayTakeNext(argv[k]))));
   for (const c of cmds) {
     if (!c.argv.length || (baseOf(c.argv[0]) !== 'git' && !/[$`]/.test(c.argv[0])) || !c.argv.some((w) => /^-o|^--output|\$/.test(w))) continue;
-    const cut = c.argv.findIndex((w, i) => w === '--' && !takesNext(c.argv[i - 1]));
+    const cut = c.argv.findIndex((w, i) => w === '--' && !isValue(c.argv, i));
     const own = cut < 0 ? c.argv : c.argv.slice(0, cut);
     const filled = own.map((w) => expandRefs(w, ctx));
     for (const words of [filled, filled.flatMap((e, i) => (e === own[i] ? [e] : e.split(/[ \t\n]+/).filter(Boolean)))]) {
