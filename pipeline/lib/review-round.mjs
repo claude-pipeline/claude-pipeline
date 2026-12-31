@@ -573,7 +573,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   }
 
   return {
-    ...c, state, view, slug, host, prNode, level,rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
+    ...c, state, view, slug, host, prNode, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
     baseOnly, catchUp, testOnly, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
   };
 }
