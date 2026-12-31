@@ -703,15 +703,42 @@ test('P cost: a --pr other than the review record\'s PR posts nothing (exit 2), 
   assert.equal(bookingComments(s).length, 1);
 });
 
-// Failure caught: a damaged review record loses the booking (cost is display only: it must not block on the check).
-test('P cost: a review record that cannot be read still books, with a warning that the PR was not checked', () => {
-  const s = scenario();
-  s.repo.write('.review/state.json', '{');
-  const r = book1(s);
-  assertExit(r, 0, r.stderr + r.stdout);
-  assert.equal(r.json.recorded, true);
-  assert.equal(bookingComments(s).length, 1);
-  assert.match(r.json.warnings.join('\n'), /could not be checked against the review record/);
+// Failure caught: a damaged review record, or one with no PR number (loadState takes any object), loses the booking (cost is display only: it must not block on the check).
+test('P cost: a review record that cannot be read, or names no PR, still books, with a warning that the PR was not checked', () => {
+  for (const record of ['{', '{}']) {
+    const s = scenario();
+    s.repo.write('.review/state.json', record);
+    const r = book1(s);
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.equal(r.json.recorded, true, record);
+    assert.equal(bookingComments(s).length, 1, record);
+    assert.match(r.json.warnings.join('\n'), /could not be checked against the review record/, record);
+  }
+});
+
+// Failure caught: the same PR number in another repository is another PR: with gh resolving that one, this run's spend is booked there for good. A renamed repository must not refuse every booking.
+test('P cost: a review record of another repository or host posts nothing (exit 2), so does a rename GitHub cannot confirm; a renamed or re-cased one books', () => {
+  const under = (repos, fields) => {
+    const s = stateful(scenario(), [], repos);
+    saveState(s.repo.dir, { ...reviewRecordOf(PR), ...fields });
+    return [s, book1(s)];
+  };
+  for (const [repos, fields, message] of [
+    [{ 'other/app': 'other/app' }, { repo: 'other/app' }, /other\/app.*acme\/widgets/],
+    [{}, { host: 'ghe.example' }, /ghe\.example.*github\.com/],
+    [{}, { repo: 'old/name' }, /could not confirm that old\/name is acme\/widgets renamed/],
+  ]) {
+    const [s, r] = under(repos, fields);
+    assertExit(r, 2, r.stderr + r.stdout);
+    assert.deepEqual([r.json.ok, r.json.recorded, r.json.error], [false, false, 'state-repo-mismatch']);
+    assert.match(r.json.message, message);
+    assert.equal(s.fake.comments().length, 0, 'nothing posted');
+  }
+  for (const [repos, fields] of [[{ 'old/name': 'Acme/Widgets' }, { repo: 'old/name' }], [{}, { repo: 'Acme/Widgets', host: 'GitHub.com' }]]) {
+    const [s, r] = under(repos, fields);
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.equal(bookingComments(s).length, 1, fields.repo);
+  }
 });
 
 test('P cost: books an entry into a fresh record, then adds to it', () => {
