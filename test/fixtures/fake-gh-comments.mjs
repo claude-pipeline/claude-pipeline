@@ -2,7 +2,7 @@
 // Same script format and call log as fake-gh.mjs (PIPELINE_FAKE_GH_SCRIPT, PIPELINE_FAKE_GH_LOG) plus a state file (PIPELINE_FAKE_GH_STATE):
 //   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed>, lostAnswer?: true, emptyAnswer?: true, hideReads?: <n> }, frozen?: [comments] }
 // `frozen`: the listing answers THIS list (a stale read) while writes still land on the live comments: a writer that read before another one wrote.
-// Routes: `api user` (the viewer), GET .../issues/N/comments --paginate, POST .../issues/N/comments, the GraphQL addComment mutation, PATCH
+// Routes: `api user` (the viewer), GET .../issues/N/comments --paginate (by repository name or `repositories/<id>`), POST .../issues/N/comments, the GraphQL addComment mutation, PATCH
 // .../issues/comments/ID. Anything else is answered by the script. A state file shared by two checkouts is how two worktrees of one PR see each other's publications.
 // The state is written atomically (temp file + rename, retried on Windows' transient EPERM/EACCES/EBUSY) and read with a bounded retry, so a process that
 // starts while another is mid-write never sees an empty or partial file (#998). The routes that change the state (POST, PATCH) run under an exclusive
@@ -79,8 +79,10 @@ const writable = () => {
 
 if (/^api user/.test(joined)) {
   out(`${state.me ?? 'me'}\n`);
-} else if (/^api repos\/[^/]+\/[^/]+\/issues\/\d+\/comments --paginate/.test(joined)) {
+} else if (/^api (repos\/[^/]+\/[^/]+|repositories\/\d+)\/issues\/\d+\/comments --paginate/.test(joined)) {
   if (state.fail?.list) out(undefined, 1, 'gh: Server Error (HTTP 502)');
+  // fail.renamed: the repository NAME now answers another PR (with no comments); `repositories/<id>` still answers this one
+  else if (state.fail?.renamed && joined.startsWith('api repos/')) out([]);
   else if (state.hidden?.reads > 0) {
     // fail.hideReads: the comment just posted is missing from the next n listings (a read-back that does not show it yet)
     const hide = state.hidden;
@@ -121,9 +123,6 @@ if (/^api user/.test(joined)) {
   }
 } else {
   const hit = JSON.parse(readFileSync(process.env.PIPELINE_FAKE_GH_SCRIPT, 'utf8')).find((e) => new RegExp(e.match).test(joined));
-  // `sequence`: as in fake-gh-seq.mjs, the Nth call this entry answers gets sequence[min(N, length-1)] (the log already holds this call)
-  const nth = () => readFileSync(process.env.PIPELINE_FAKE_GH_LOG, 'utf8').split('\n').filter((l) => l && new RegExp(hit.match).test(JSON.parse(l).argv.join(' '))).length - 1;
-  const answer = hit?.sequence ? hit.sequence[Math.min(nth(), hit.sequence.length - 1)] : hit;
-  if (!answer) out(undefined, 99, `fake-gh-comments: no match for ${joined}`);
-  else out(answer.stdoutJson !== undefined ? answer.stdoutJson : answer.stdout, answer.code ?? 0, answer.stderr ?? '');
+  if (!hit) out(undefined, 99, `fake-gh-comments: no match for ${joined}`);
+  else out(hit.stdoutJson !== undefined ? hit.stdoutJson : hit.stdout, hit.code ?? 0, hit.stderr ?? '');
 }

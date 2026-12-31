@@ -322,8 +322,9 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     editLabel: ({ name, color, description }) => (scanOut(() => labelText(name, description)), ok(['label', 'edit', name, '--color', color, '--description', description])),
 
     // `{ retry: true }`: a rate limit on any page re-runs the whole paged call (one `gh --paginate`), so a half list is never returned.
-    listComments(n, { retry = false } = {}) {
-      const read = () => commentList(['api', `repos/${self.repo().slug}/issues/${prNumber(n)}/comments`, '--paginate']);
+    // `repoId` (the repository's permanent numeric id) lists by `repositories/<id>`, which no rename can point at another repository.
+    listComments(n, { retry = false, repoId } = {}) {
+      const read = () => commentList(['api', `${repoId === undefined ? `repos/${self.repo().slug}` : `repositories/${repoId}`}/issues/${prNumber(n)}/comments`, '--paginate']);
       return retry ? retrying(read) : read();
     },
 

@@ -714,6 +714,19 @@ test('P cost: a review record that cannot be read, or names no PR, still books, 
     assert.equal(bookingComments(s).length, 1, record);
     assert.match(r.json.warnings.join('\n'), /could not be checked against the review record/, record);
   }
+  // Failure caught: a record with no PR number still names its server, and a live PR on another server is not its own.
+  const elsewhere = stateful(scenario());
+  elsewhere.repo.write('.review/state.json', '{"host":"ghe.example"}');
+  const r = book1(elsewhere);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.deepEqual([r.json.recorded, r.json.error, elsewhere.fake.comments().length], [false, 'state-pr-mismatch', 0]);
+  assert.match(r.json.message, /names another server/);
+  const same = stateful(scenario());
+  same.repo.write('.review/state.json', '{"host":"github.com"}');
+  const ok = book1(same);
+  assertExit(ok, 0, ok.stderr + ok.stdout);
+  assert.equal(bookingComments(same).length, 1);
+  assert.match(ok.json.warnings.join('\n'), /could not be checked against the review record/);
 });
 
 // Failure caught: the same PR number can be another PR (another repository or host, a renamed or reused name), and a booking on it is there for good. The record's PR node id tells them apart, the names do not.
@@ -749,26 +762,31 @@ test('P cost: a review record of another PR with the same number posts nothing (
   assert.deepEqual([f.json.recorded, f.json.error, sameId.fake.comments().length], [false, 'state-pr-mismatch', 0]);
 });
 
-// Failure caught: the name is taken over between the PR read and the comment list: a first booking would freeze the other PR's legacy cost as this PR's opening balance, for good.
-test('P cost: a first booking reads the PR again after the comments and posts nothing when the node id changed or cannot be read', () => {
-  const answer = { stdoutJson: { node_id: 'PR_node_12', head: { ref: 'agent/feature' }, html_url: 'https://github.com/acme/widgets/pull/12' } };
-  for (const [second, why] of [
-    [{ stdoutJson: { ...answer.stdoutJson, node_id: 'PR_node_other' } }, /not booked: .*another PR/],
-    [{ code: 1, stderr: 'gh: Server Error (HTTP 502)' }, /not booked: .*502/],
-  ]) {
-    const s = scenario();
-    s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^api repos/acme/widgets/pulls/12$', sequence: [answer, second] }] }));
-    const r = book1(s);
-    assertExit(r, 1, r.stderr + r.stdout);
-    assert.equal(r.json.recorded, false);
-    assert.match(r.json.warnings.join('\n'), why);
-    assert.equal(s.fake.comments().length, 0, 'nothing posted');
+// Failure caught: the name is taken over (even for a moment) between the PR read and the comment list: a first booking would freeze the other PR's comments as this PR's opening balance, for good.
+test('P cost: the comments are listed by the repository id of the PR reply, so a first booking keeps this PR\'s opening balance whatever the name answers', () => {
+  const s = scenario();
+  withComment(s, existing({ ...rec(), cost: priced(40) }));
+  s.fake.setFail({ renamed: true }); // by name the listing is now another PR's (empty)
+  const r = book1(s);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([r.json.confirmed, r.json.cost?.total.usd], [true, 42]);
+  const listings = s.fake.lines().filter((l) => l.includes('comments --paginate'));
+  assert.ok(listings.length >= 2 && listings.every((l) => l.startsWith('api repositories/1012/issues/12/comments ')), listings.join('\n'));
+  // no repository id in the PR reply: nothing to list by, nothing posted
+  for (const base of [undefined, { repo: { id: '1012' } }]) {
+    const none = scenario();
+    none.fake = createCommentsGh(ghEntries({ prHead: none.head, extra: [{ match: '^api repos/acme/widgets/pulls/12$', stdoutJson: { node_id: 'PR_node_12', base, html_url: 'https://github.com/acme/widgets/pull/12' } }] }));
+    const n = book1(none);
+    assertExit(n, 1, n.stderr + n.stdout);
+    assert.equal(n.json.recorded, false);
+    assert.match(n.json.warnings.join('\n'), /not booked: .*repository id/);
+    assert.equal(none.fake.comments().length, 0, 'nothing posted');
   }
 });
 
 // Failure caught: GH_HOST points `gh api` at another server than the checkout's, which holds the same owner/name and number: the comment would land there. A host that cannot be read on either side is no match.
 test('P cost: a `gh api` that answers from another host than the checkout\'s, or a host unknown on either side, posts nothing', () => {
-  const pull = (more) => ({ match: '^api repos/acme/widgets/pulls/12$', stdoutJson: { node_id: 'PR_node_12', head: { ref: 'agent/feature' }, ...more } });
+  const pull = (more) => ({ match: '^api repos/acme/widgets/pulls/12$', stdoutJson: { node_id: 'PR_node_12', head: { ref: 'agent/feature' }, base: { repo: { id: 1012 } }, ...more } });
   for (const [reply, why] of [
     [pull({ html_url: 'https://ghe.example/acme/widgets/pull/12' }), /not booked: .*ghe\.example.*github\.com/],
     [pull({}), /not booked: .*unknown.*github\.com/],

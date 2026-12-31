@@ -154,35 +154,36 @@ export function postCostBooking(gh, pr, patchCost, { expectNode, expectHost } = 
   let slug;
   let me;
   let view;
-  let comments;
   try {
     repo = gh.repo();
     slug = repo.slug;
     me = gh.viewer();
     // the path names the repository, so GH_REPO (which `gh pr view` follows) has no say; the comment is then written to this very PR by its node id
     view = gh.api('GET', `repos/${slug}/pulls/${pr}`);
-    comments = gh.listComments(pr);
   } catch (err) {
     return refused(sayErr(err));
   }
   const prNode = view?.node_id;
   if (typeof prNode !== 'string' || prNode === '') return refused('the PR\'s node id could not be read');
+  // The comments are listed by the repository's permanent id from the same reply: a name taken over since then cannot answer with another PR's.
+  const repoId = view.base?.repo?.id;
+  if (!Number.isSafeInteger(repoId) || repoId < 1) return refused('the PR\'s repository id could not be read');
   // `gh api` can answer from another server than the checkout's (GH_HOST): the comment would land there. A host that cannot be read on either side is no match.
   const host = /^https?:\/\/([^/]+)\//i.exec(String(view.html_url ?? ''))?.[1];
   if (!host || !repo.host || host.toLowerCase() !== repo.host.toLowerCase()) return refused(`gh api answers from ${host ?? 'an unknown host'}, but this checkout's repository is on ${repo.host ?? 'an unknown host'} (check GH_HOST)`);
   if ((expectNode !== undefined && prNode !== expectNode) || (expectHost !== undefined && expectHost.toLowerCase() !== repo.host.toLowerCase())) return { exitCode: EXIT.USAGE, output: { ok: false, recorded: false, error: 'state-pr-mismatch', call: null, cost: null, warnings: [] } };
+  let comments;
+  try {
+    comments = gh.listComments(pr, { repoId });
+  } catch (err) {
+    return refused(sayErr(err));
+  }
   if (ownSummaries(comments, me).some((c) => decodeRecord(c.body).status === 'unsupported')) return refused('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
   const warnings = [];
   const cls = classifyBookings({ comments, viewer: me, pr, prNode });
   warnings.push(...cls.warnings);
   let baseDecision;
   if (cls.local.length === 0) {
-    // The comments were listed by repository name after the PR was read: a rename in between would freeze another PR's cost here for good, so read the PR again.
-    try {
-      if (gh.api('GET', `repos/${slug}/pulls/${pr}`)?.node_id !== prNode) return refused('the repository name now answers with another PR than the one read before its comments (renamed meanwhile?)', warnings);
-    } catch (err) {
-      return refused(sayErr(err), warnings);
-    }
     const lb = legacyBase(comments, me, pr, { repo: slug, branch: view.head?.ref, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
     if (lb.refused !== undefined) return refused(lb.refused, [...warnings, ...lb.warnings]);
     baseDecision = lb.baseDecision;
@@ -226,7 +227,7 @@ export function postCostBooking(gh, pr, patchCost, { expectNode, expectHost } = 
   const readBack = () => {
     try {
       const viewer = gh.viewer();
-      after = { viewer, comments: gh.listComments(pr) };
+      after = { viewer, comments: gh.listComments(pr, { repoId }) };
       listError = null;
     } catch (err) {
       after = null;
