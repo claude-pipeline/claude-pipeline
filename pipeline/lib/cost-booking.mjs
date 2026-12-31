@@ -9,7 +9,7 @@ import { MARKERS } from './render.mjs';
 import { applyCostPatch, costMoneyProblem, costReport, emptyCost, costShapeProblem } from './run-cost.mjs';
 import { classifyBookings, costBookingProblem, isBookingComment, parseEvent, renderEvent } from './run-events.mjs';
 import { decodeRecord } from './run-record.mjs';
-import { DRIFT, VIEW_FIELDS } from './run-progress.mjs';
+import { DRIFT } from './run-progress.mjs';
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 // Key-sorted JSON: two cost sections are "the same" when this text is.
@@ -35,9 +35,10 @@ const lastMarkerDamaged = (body) => {
 //   { kind: 'unknown', why } the legacy cost cannot be trusted (a damaged or newer record, two different own sections, an unusable section)
 // -> { baseDecision, warnings }. A copy of another PR's summary is ignored (with a warning): it never suppresses an older own record. A record with NO cost section beside the own one is ignored too: the
 // writers turn a copied summary into a fresh own record without cost, and two racing first upserts can leave a duplicate.
-// `live` = { repo, branch, repoName } of the PR: a record of this number naming THIS repository (case-insensitively) is the PR's own whatever its branch (an old record has none, a PR's branch can be renamed: as `stats rounds` binds);
-// one naming ANOTHER repository counts only with this PR's branch (or none: an old record has no branch) AND when `repoName(slug)` (GitHub's answer for the old slug, which redirects a renamed repository) names this repository: else it is a copy. A cost section with no repo to decide
-// with makes the base unknown. -> { refused } (nothing is decided) when that lookup fails: a guess would freeze a copied balance.
+// `live` = { repo, branch, repoId, repoIdOf } of the PR: a record of this number naming THIS repository (case-insensitively) is the PR's own whatever its branch (an old record has none, a PR's branch can be renamed: as `stats rounds` binds);
+// one naming ANOTHER repository counts only with this PR's branch (or none: an old record has no branch) AND when `repoIdOf(slug)` (the id GitHub answers for the old slug, which redirects a renamed repository) is this repository's `repoId`: else it is a copy. The ids, never
+// the names: a name read now can differ from `repo`, read earlier (renamed back in between). A cost section with no repo to decide
+// with makes the base unknown. -> { refused } (nothing is decided) when that lookup fails or answers no id: a guess would freeze a copied balance.
 export function legacyBase(comments, viewer, pr, live = {}) {
   const warnings = [];
   const unknown = (why) => ({ baseDecision: { kind: 'unknown', why: String(why).slice(0, 200) }, warnings });
@@ -61,17 +62,18 @@ export function legacyBase(comments, viewer, pr, live = {}) {
       continue;
     }
     if (live.repo !== undefined && recRepo.toLowerCase() !== String(live.repo).toLowerCase()) {
-      // another repository: a rename keeps the PR number (and the branch, when the record has one); GitHub then answers the old slug with the new name
+      // another repository: a rename keeps the PR number (and the branch, when the record has one); GitHub then answers the old slug with the same repository
       if (live.branch !== undefined && d.record.branch !== undefined && d.record.branch !== '' && d.record.branch !== live.branch) { copy(); continue; }
       if (hasCost) {
-        let name;
+        let id;
         try {
-          if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(recRepo) || typeof live.repoName !== 'function') throw new Error('no lookup');
-          name = String(live.repoName(recRepo));
+          if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(recRepo) || typeof live.repoIdOf !== 'function') throw new Error('no lookup');
+          id = Number(String(live.repoIdOf(recRepo)).trim());
+          if (!Number.isSafeInteger(id) || id < 1) throw new Error('no id');
         } catch {
           return { refused: `could not confirm that ${recRepo} is this repository renamed`, warnings };
         }
-        if (name.trim().toLowerCase() !== String(live.repo).toLowerCase()) { copy(); continue; }
+        if (id !== live.repoId) { copy(); continue; }
       }
     }
     owned += 1;
@@ -147,29 +149,44 @@ const callOf = (entry, added) => (entry === undefined || added === undefined ? n
 // Books `patchCost` ({ entry?, transcript?, retries?, sessions?, guardBlocks?, guardBySession? }) for PR `pr` as its own never-edited comment. -> { exitCode, output: { ok, recorded, id?, confirmed?, outcome?, call, cost, warnings } }:
 // nothing posted (exit 1, ok false) when a pre-post read fails, the PR's summary holds a record from a newer CLI, the booking is malformed or too big; posted (ok true) with `confirmed: false` when the total could not be
 // read back (do NOT book again); `outcome: 'unknown'` + id (exit 1) when the POST failed in a way that may have landed and the read-back does not show it.
-export function postCostBooking(gh, pr, patchCost) {
+// `expectNode` (the PR node id the review record holds) and `expectHost` (the server it was made on), each when the record has it: another PR under this number posts nothing (exit 2, `error: 'state-pr-mismatch'`).
+export function postCostBooking(gh, pr, patchCost, { expectNode, expectHost } = {}) {
   const refused = (why, extra = []) => ({ exitCode: EXIT.FAILED, output: { ok: false, recorded: false, call: null, cost: null, warnings: [...extra, `not booked: ${why}`] } });
+  let repo;
   let slug;
   let me;
   let view;
-  let comments;
   try {
-    slug = gh.repo().slug;
+    repo = gh.repo();
+    slug = repo.slug;
     me = gh.viewer();
-    view = gh.prView(pr, [...VIEW_FIELDS]);
-    comments = gh.listComments(pr);
+    // the path names the repository, so GH_REPO (which `gh pr view` follows) has no say; the comment is then written to this very PR by its node id
+    view = gh.api('GET', `repos/${slug}/pulls/${pr}`);
   } catch (err) {
     return refused(sayErr(err));
   }
-  const prNode = view?.id;
+  const prNode = view?.node_id;
   if (typeof prNode !== 'string' || prNode === '') return refused('the PR\'s node id could not be read');
+  // The comments are listed by the repository's permanent id from the same reply: a name taken over since then cannot answer with another PR's.
+  const repoId = view.base?.repo?.id;
+  if (!Number.isSafeInteger(repoId) || repoId < 1) return refused('the PR\'s repository id could not be read');
+  // `gh api` can answer from another server than the checkout's (GH_HOST): the comment would land there. A host that cannot be read on either side is no match.
+  const host = /^https?:\/\/([^/]+)\//i.exec(String(view.html_url ?? ''))?.[1];
+  if (!host || !repo.host || host.toLowerCase() !== repo.host.toLowerCase()) return refused(`gh api answers from ${host ?? 'an unknown host'}, but this checkout's repository is on ${repo.host ?? 'an unknown host'} (check GH_HOST)`);
+  if ((expectNode !== undefined && prNode !== expectNode) || (expectHost !== undefined && expectHost.toLowerCase() !== repo.host.toLowerCase())) return { exitCode: EXIT.USAGE, output: { ok: false, recorded: false, error: 'state-pr-mismatch', call: null, cost: null, warnings: [] } };
+  let comments;
+  try {
+    comments = gh.listComments(pr, { repoId });
+  } catch (err) {
+    return refused(sayErr(err));
+  }
   if (ownSummaries(comments, me).some((c) => decodeRecord(c.body).status === 'unsupported')) return refused('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
   const warnings = [];
   const cls = classifyBookings({ comments, viewer: me, pr, prNode });
   warnings.push(...cls.warnings);
   let baseDecision;
   if (cls.local.length === 0) {
-    const lb = legacyBase(comments, me, pr, { repo: slug, branch: view?.headRefName, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
+    const lb = legacyBase(comments, me, pr, { repo: slug, branch: view.head?.ref, repoId, repoIdOf: (old) => gh.apiText(`repos/${old}`, '.id') });
     if (lb.refused !== undefined) return refused(lb.refused, [...warnings, ...lb.warnings]);
     baseDecision = lb.baseDecision;
     warnings.push(...lb.warnings);
@@ -201,7 +218,7 @@ export function postCostBooking(gh, pr, patchCost) {
 
   let postError = null;
   try {
-    gh.createComment(pr, out.body);
+    gh.createCommentOnNode(prNode, out.body);
   } catch (err) {
     // an error that is not gh's (the outbound scan, a usage error) was thrown BEFORE anything was sent: definitely not booked; a gh error may be a lost answer to a POST that landed
     if (!(err instanceof GhError)) return refused(sayErr(err), warnings);
@@ -212,7 +229,7 @@ export function postCostBooking(gh, pr, patchCost) {
   const readBack = () => {
     try {
       const viewer = gh.viewer();
-      after = { viewer, comments: gh.listComments(pr) };
+      after = { viewer, comments: gh.listComments(pr, { repoId }) };
       listError = null;
     } catch (err) {
       after = null;

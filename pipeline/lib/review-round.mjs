@@ -449,10 +449,22 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   let view;
   let slug;
   let host;
+  let prNode;
   try {
     view = gh.prView(pr, ['title', 'body', 'headRefName', 'baseRefName']);
     if (config.owner_approval === 'chat') c.ghRepo = gh.repo();
-    if (!state) ({ slug, host } = gh.repo());
+    if (!state) {
+      ({ slug, host } = gh.repo());
+      // The PR's node id for `P cost`, read by the route it compares against (`gh pr view` follows GH_REPO). Display only: an id that cannot be read is left out, never a stopped round.
+      try {
+        const live = gh.api('GET', `repos/${slug}/pulls/${pr}`);
+        // `gh api` can answer from another server than the repository's (GH_HOST): that server's id would make `P cost` refuse the right PR.
+        const answered = /^https?:\/\/([^/]+)\//i.exec(String(live?.html_url ?? ''))?.[1];
+        if (answered && host && answered.toLowerCase() === host.toLowerCase()) prNode = live.node_id;
+      } catch (err) {
+        if (!(err instanceof GhError)) throw err;
+      }
+    }
   } catch (err) {
     if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message });
     throw err;
@@ -564,7 +576,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   }
 
   return {
-    ...c, state, view, slug, host, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
+    ...c, state, view, slug, host, prNode, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
     baseOnly, catchUp, testOnly, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
   };
 }
@@ -831,7 +843,7 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
         }
       };
     }
-    const base0 = fresh ? lowerCapTo(fresh, config.review.max_rounds) : emptyState({ repo: adm.slug, host: adm.host, pr, branch: adm.view.headRefName ?? 'HEAD', risk: adm.level, lightLane: adm.lightLane, maxRounds: config.review.max_rounds });
+    const base0 = fresh ? lowerCapTo(fresh, config.review.max_rounds) : emptyState({ repo: adm.slug, host: adm.host, pr, prNode: adm.prNode, branch: adm.view.headRefName ?? 'HEAD', risk: adm.level, lightLane: adm.lightLane, maxRounds: config.review.max_rounds });
     const ruled = linkDeferredFollowups(reuseRuled(assignIds(findings, round, excerptFor, { contentHash: adm.hashAtHead }), ruledCacheFrom(allItems(base0)), { round }), allItems(base0));
     const reviewer = reviewerOf(adm, fresh);
     const reasons = adm.lane.reasons.length > 0 ? adm.lane.reasons : ['reviewed by Fable in an earlier round'];
