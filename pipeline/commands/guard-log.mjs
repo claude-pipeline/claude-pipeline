@@ -43,7 +43,9 @@ export function summarize(text, { days = 7, now = Date.now() } = {}) {
     // left out of the counts and counted in `nonUuid`, apart from the unreadable lines in `skipped`.
     if (!isSessionId(entry.session)) { nonUuid += 1; continue; }
     for (const [key, field] of Object.entries(fields)) {
-      const name = typeof entry[field] === 'string' && entry[field] !== '' ? entry[field] : 'unknown';
+      let name = typeof entry[field] === 'string' && entry[field] !== '' ? entry[field] : 'unknown';
+      // A rule is a line number, which moves between installed versions: one version's rows never join another's.
+      if (field === 'rule' && name !== 'unknown' && typeof entry.v === 'string' && entry.v !== '') name = `${name}@${entry.v.slice(0, 7)}`;
       counts[key].set(name, (counts[key].get(name) ?? 0) + 1);
     }
     if (entry.sub === true) subagent += 1;

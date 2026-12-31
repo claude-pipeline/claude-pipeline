@@ -421,6 +421,13 @@ test('guard-log: counts per day and code inside the window, skips bad lines, ign
 });
 
 // Catches: test noise (session ids like "s" or "probe", or none) in the real log counting as denies a person met, so the false-refusal rate cannot be read from it (#1615).
+// Failure caught: line numbers move between installed versions, so a window that spans an update adds two different rules into one row.
+test('guard-log: byRule keeps the same rule place of two installed versions apart, and a line without a version keeps the plain name', () => {
+  const from = (v) => JSON.stringify({ ...JSON.parse(entryLine('2026-10-14T01:00:00.000Z', 'var')), rule: 'files-policy:123', v });
+  const { byRule } = summarize([from('f94303d1aaaa'), from('e4eba3b1bbbb'), from(null)].join('\n'), { now: Date.parse('2026-10-14T12:00:00.000Z') });
+  assert.deepEqual(byRule, { 'files-policy:123@f94303d': 1, 'files-policy:123@e4eba3b': 1, 'files-policy:123': 1 });
+});
+
 test('guard-log: a line whose session id is not a UUID is left out of the counts and reported in nonUuid (not skipped), a UUID one is counted', () => {
   const day = '2026-10-14T01:00:00.000Z';
   const text = [entryLine(day, 'var'), entryLine(day, 'var', 's'), entryLine(day, 'var', 'probe'), entryLine(day, 'var', null), entryLine(day, 'var', ''), entryLine('2026-01-01T01:00:00.000Z', 'var', 'old')].join('\n');
