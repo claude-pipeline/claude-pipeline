@@ -22,6 +22,7 @@ import {
 import { summaryFromComments, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { transcriptUsage } from '../pipeline/commands/cost.mjs';
 import { UsageError } from '../pipeline/lib/cli.mjs';
+import { emptyState, saveState } from '../pipeline/lib/state.mjs';
 
 const NOW = Date.parse('2026-10-14T10:00:00Z');
 const rec = () => emptyRecord({ repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main' });
@@ -673,12 +674,44 @@ test('R1-B3 P cost: a scanner that rejects a session id in the booking payload s
 });
 
 test('P cost --pr <an issue, not a PR>: refused before anything is posted (#958)', () => {
-  const s = scenario();
+  const s = scenario({ state: null }); // (no review record: with one, another number is already refused before GitHub is asked)
   const r = cli(['cost', '--pr', '99', '--phase', 'build', '--role', 'judge', '--usd', '1'], { dir: ensureStateful(s).repo.dir, fake: s.fake, env: s.env });
   assertExit(r, 1);
   assert.equal(r.json.recorded, false);
   assert.equal(s.fake.comments().length, 0);
   assert.ok(!s.fake.lines().some((l) => /-X POST/.test(l)));
+});
+
+const reviewRecordOf = (pr) => emptyState({ repo: 'acme/widgets', pr, branch: 'agent/feature', risk: 'low' });
+
+// Failure caught: a mistyped or stale --pr books this run's spend on another PR (a never-edited comment: nothing takes it back).
+test('P cost: a --pr other than the review record\'s PR posts nothing (exit 2), for amounts, --retry and --session alike; the right record books', () => {
+  const s = scenario();
+  stateful(s);
+  saveState(s.repo.dir, reviewRecordOf(PR - 1));
+  // (the transcript does not exist: the refusal comes before it is read)
+  for (const args of [['--input', '10', '--usd', '2'], ['--retry'], ['--session', 'sess-1'], ['--from-transcript', '.review/missing.jsonl']]) {
+    const r = costCli(s, ['--phase', 'review', '--role', 'judge', ...args]);
+    assertExit(r, 2, r.stderr + r.stdout);
+    assert.deepEqual([r.json.ok, r.json.recorded, r.json.error], [false, false, 'state-pr-mismatch'], args[0]);
+    assert.match(r.json.message, /belongs to PR #11, not #12\..*state set-aside --pr 11/);
+  }
+  assert.equal(s.fake.comments().length, 0, 'nothing posted');
+  saveState(s.repo.dir, reviewRecordOf(PR));
+  const ok = book1(s);
+  assertExit(ok, 0, ok.stderr + ok.stdout);
+  assert.equal(bookingComments(s).length, 1);
+});
+
+// Failure caught: a damaged review record loses the booking (cost is display only: it must not block on the check).
+test('P cost: a review record that cannot be read still books, with a warning that the PR was not checked', () => {
+  const s = scenario();
+  s.repo.write('.review/state.json', '{');
+  const r = book1(s);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.recorded, true);
+  assert.equal(bookingComments(s).length, 1);
+  assert.match(r.json.warnings.join('\n'), /could not be checked against the review record/);
 });
 
 test('P cost: books an entry into a fresh record, then adds to it', () => {
