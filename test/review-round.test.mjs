@@ -65,7 +65,7 @@ test('round 1 records the node id of the PR in the resolved repository, not the 
   const w = await world(t);
   w.fake.setScript([
     { match: '^pr view 7', stdoutJson: { ...GH[0].stdoutJson, id: 'PR_node_other' } },
-    { match: '^api repos/acme/widgets/pulls/7$', stdoutJson: { node_id: 'PR_node_7' } },
+    { match: '^api repos/acme/widgets/pulls/7$', stdoutJson: { node_id: 'PR_node_7', html_url: 'https://GitHub.com/acme/widgets/pull/7' } },
     ...GH,
   ]);
   await recordRound({ adm: await w.admit(), findings: findings() });
@@ -73,6 +73,14 @@ test('round 1 records the node id of the PR in the resolved repository, not the 
   const unread = await world(t); // (no pulls route: the read fails)
   await recordRound({ adm: await unread.admit(), findings: findings() });
   assert.deepEqual([unread.state().rounds.length, unread.state().prNode], [1, undefined]);
+});
+
+// Failure caught: GH_HOST points `gh api` at another server during round 1; its node id in the record makes every later `P cost` refuse the right PR.
+test('round 1 leaves out the node id when `gh api` answers from another host than the repository\'s', async (t) => {
+  const w = await world(t);
+  w.fake.setScript([{ match: '^api repos/acme/widgets/pulls/7$', stdoutJson: { node_id: 'PR_node_ghe', html_url: 'https://ghe.example/acme/widgets/pull/7' } }, ...GH]);
+  await recordRound({ adm: await w.admit(), findings: findings() });
+  assert.deepEqual([w.state().rounds.length, w.state().prNode], [1, undefined]);
 });
 
 test('admitRound refuses a round that is not the next one (round-order)', async (t) => {

@@ -147,7 +147,7 @@ const callOf = (entry, added) => (entry === undefined || added === undefined ? n
 // Books `patchCost` ({ entry?, transcript?, retries?, sessions?, guardBlocks?, guardBySession? }) for PR `pr` as its own never-edited comment. -> { exitCode, output: { ok, recorded, id?, confirmed?, outcome?, call, cost, warnings } }:
 // nothing posted (exit 1, ok false) when a pre-post read fails, the PR's summary holds a record from a newer CLI, the booking is malformed or too big; posted (ok true) with `confirmed: false` when the total could not be
 // read back (do NOT book again); `outcome: 'unknown'` + id (exit 1) when the POST failed in a way that may have landed and the read-back does not show it.
-// `expectNode` (the PR node id the review record holds) or, for a record without one, `expectHost` (the server it was made on): another PR under this number posts nothing (exit 2, `error: 'state-pr-mismatch'`).
+// `expectNode` (the PR node id the review record holds) and `expectHost` (the server it was made on), each when the record has it: another PR under this number posts nothing (exit 2, `error: 'state-pr-mismatch'`).
 export function postCostBooking(gh, pr, patchCost, { expectNode, expectHost } = {}) {
   const refused = (why, extra = []) => ({ exitCode: EXIT.FAILED, output: { ok: false, recorded: false, call: null, cost: null, warnings: [...extra, `not booked: ${why}`] } });
   let repo;
@@ -177,6 +177,12 @@ export function postCostBooking(gh, pr, patchCost, { expectNode, expectHost } = 
   warnings.push(...cls.warnings);
   let baseDecision;
   if (cls.local.length === 0) {
+    // The comments were listed by repository name after the PR was read: a rename in between would freeze another PR's cost here for good, so read the PR again.
+    try {
+      if (gh.api('GET', `repos/${slug}/pulls/${pr}`)?.node_id !== prNode) return refused('the repository name now answers with another PR than the one read before its comments (renamed meanwhile?)', warnings);
+    } catch (err) {
+      return refused(sayErr(err), warnings);
+    }
     const lb = legacyBase(comments, me, pr, { repo: slug, branch: view.head?.ref, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
     if (lb.refused !== undefined) return refused(lb.refused, [...warnings, ...lb.warnings]);
     baseDecision = lb.baseDecision;

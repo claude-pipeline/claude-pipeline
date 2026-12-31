@@ -121,6 +121,9 @@ if (/^api user/.test(joined)) {
   }
 } else {
   const hit = JSON.parse(readFileSync(process.env.PIPELINE_FAKE_GH_SCRIPT, 'utf8')).find((e) => new RegExp(e.match).test(joined));
-  if (!hit) out(undefined, 99, `fake-gh-comments: no match for ${joined}`);
-  else out(hit.stdoutJson !== undefined ? hit.stdoutJson : hit.stdout, hit.code ?? 0, hit.stderr ?? '');
+  // `sequence`: as in fake-gh-seq.mjs, the Nth call this entry answers gets sequence[min(N, length-1)] (the log already holds this call)
+  const nth = () => readFileSync(process.env.PIPELINE_FAKE_GH_LOG, 'utf8').split('\n').filter((l) => l && new RegExp(hit.match).test(JSON.parse(l).argv.join(' '))).length - 1;
+  const answer = hit?.sequence ? hit.sequence[Math.min(nth(), hit.sequence.length - 1)] : hit;
+  if (!answer) out(undefined, 99, `fake-gh-comments: no match for ${joined}`);
+  else out(answer.stdoutJson !== undefined ? answer.stdoutJson : answer.stdout, answer.code ?? 0, answer.stderr ?? '');
 }

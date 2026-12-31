@@ -457,7 +457,10 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
       ({ slug, host } = gh.repo());
       // The PR's node id for `P cost`, read by the route it compares against (`gh pr view` follows GH_REPO). Display only: an id that cannot be read is left out, never a stopped round.
       try {
-        prNode = gh.api('GET', `repos/${slug}/pulls/${pr}`)?.node_id;
+        const live = gh.api('GET', `repos/${slug}/pulls/${pr}`);
+        // `gh api` can answer from another server than the repository's (GH_HOST): that server's id would make `P cost` refuse the right PR.
+        const answered = /^https?:\/\/([^/]+)\//i.exec(String(live?.html_url ?? ''))?.[1];
+        if (answered && host && answered.toLowerCase() === host.toLowerCase()) prNode = live.node_id;
       } catch (err) {
         if (!(err instanceof GhError)) throw err;
       }

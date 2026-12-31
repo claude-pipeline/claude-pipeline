@@ -743,6 +743,27 @@ test('P cost: a review record of another PR with the same number posts nothing (
   const [same, e] = under({ host: 'GitHub.com' });
   assertExit(e, 0, e.stderr + e.stdout);
   assert.equal(bookingComments(same).length, 1);
+  // Failure caught: a node id is unique only within one server, so another server's PR with the record's very id still books.
+  const [sameId, f] = under({ prNode: 'PR_node_12', host: 'ghe.example' });
+  assertExit(f, 2, f.stderr + f.stdout);
+  assert.deepEqual([f.json.recorded, f.json.error, sameId.fake.comments().length], [false, 'state-pr-mismatch', 0]);
+});
+
+// Failure caught: the name is taken over between the PR read and the comment list: a first booking would freeze the other PR's legacy cost as this PR's opening balance, for good.
+test('P cost: a first booking reads the PR again after the comments and posts nothing when the node id changed or cannot be read', () => {
+  const answer = { stdoutJson: { node_id: 'PR_node_12', head: { ref: 'agent/feature' }, html_url: 'https://github.com/acme/widgets/pull/12' } };
+  for (const [second, why] of [
+    [{ stdoutJson: { ...answer.stdoutJson, node_id: 'PR_node_other' } }, /not booked: .*another PR/],
+    [{ code: 1, stderr: 'gh: Server Error (HTTP 502)' }, /not booked: .*502/],
+  ]) {
+    const s = scenario();
+    s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^api repos/acme/widgets/pulls/12$', sequence: [answer, second] }] }));
+    const r = book1(s);
+    assertExit(r, 1, r.stderr + r.stdout);
+    assert.equal(r.json.recorded, false);
+    assert.match(r.json.warnings.join('\n'), why);
+    assert.equal(s.fake.comments().length, 0, 'nothing posted');
+  }
 });
 
 // Failure caught: GH_HOST points `gh api` at another server than the checkout's, which holds the same owner/name and number: the comment would land there. A host that cannot be read on either side is no match.
