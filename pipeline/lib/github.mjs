@@ -377,6 +377,16 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       return { id: r.id, url: r.html_url };
     },
 
+    // createComment addressed to a PR's (or issue's) node id: a repository name taken over since that id was read cannot redirect the write. The body goes on stdin (too long for a
+    // Windows command line) through `api`, which scans it first. Anything but the new comment in the reply is a GhError (outcome unknown, as above).
+    createCommentOnNode(subjectId, body) {
+      const query = 'mutation AddComment($subjectId:ID!,$body:String!){addComment(input:{subjectId:$subjectId,body:$body}){commentEdge{node{id url}}}}';
+      const r = api('POST', 'graphql', { query, variables: { subjectId, body } });
+      const node = r?.data?.addComment?.commentEdge?.node;
+      if (r?.errors?.length || node?.id === undefined) throw new GhError({ code: 0, stderr: 'the reply to the addComment mutation had errors or no comment id', args: ['api', '-X', 'POST', 'graphql'] });
+      return { id: node.id, url: node.url };
+    },
+
     // 200 / 403 (plan | permission) / 404 are answers; anything else (5xx, network) throws.
     protection(branch) {
       const args = ['api', `repos/${self.repo().slug}/branches/${encodePath(branch)}/protection`];

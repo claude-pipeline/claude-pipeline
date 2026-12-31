@@ -73,6 +73,8 @@ export const NO_COMMENTS = [
 export const GH = [
   { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute() to a.js', headRefName: 'feat/x', id: 'PR_node_7' } },
   { match: '^repo view', stdoutJson: REPO_VIEW },
+  // GET pulls/7: where round 1 reads the node id it saves. (Appended last: GH_CREATED takes the repo view by its index.)
+  { match: '^api repos/acme/widgets/pulls/7$', stdoutJson: { node_id: 'PR_node_7' } },
 ];
 
 export function transcript({ prompt, text, model = 'claude-fable-5-2', effort = 'high' }) {

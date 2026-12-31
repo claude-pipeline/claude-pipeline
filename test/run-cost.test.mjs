@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cli, scenario, ghEntries, PR } from './helpers/gate-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
-import { createCommentsGh } from './helpers/fakegh-env.mjs';
+import { createCommentsGh, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { PLANTED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
@@ -736,17 +736,42 @@ test('P cost: a review record of another PR with the same number posts nothing (
   assertExit(c, 0, c.stderr + c.stdout);
   assert.equal(bookingComments(older).length, 1);
   assert.match(c.json.warnings.join('\n'), /could not be checked against the review record: it holds no PR id/);
+  // Failure caught: a record with no id but made on another server is proof enough that the live PR is not its own; the host alone, in any case, is not.
+  const [elsewhere, d] = under({ host: 'ghe.example' });
+  assertExit(d, 2, d.stderr + d.stdout);
+  assert.deepEqual([d.json.recorded, d.json.error, elsewhere.fake.comments().length], [false, 'state-pr-mismatch', 0]);
+  const [same, e] = under({ host: 'GitHub.com' });
+  assertExit(e, 0, e.stderr + e.stdout);
+  assert.equal(bookingComments(same).length, 1);
 });
 
-// Failure caught: GH_HOST points `gh api` at another server than the checkout's, which holds the same owner/name and number: the comment would land there.
-test('P cost: a `gh api` that answers from another host than the checkout\'s posts nothing', () => {
+// Failure caught: GH_HOST points `gh api` at another server than the checkout's, which holds the same owner/name and number: the comment would land there. A host that cannot be read on either side is no match.
+test('P cost: a `gh api` that answers from another host than the checkout\'s, or a host unknown on either side, posts nothing', () => {
+  const pull = (more) => ({ match: '^api repos/acme/widgets/pulls/12$', stdoutJson: { node_id: 'PR_node_12', head: { ref: 'agent/feature' }, ...more } });
+  for (const [reply, why] of [
+    [pull({ html_url: 'https://ghe.example/acme/widgets/pull/12' }), /not booked: .*ghe\.example.*github\.com/],
+    [pull({}), /not booked: .*unknown.*github\.com/],
+    [{ match: '^repo view', stdoutJson: { ...REPO_VIEW, url: undefined } }, /not booked: .*github\.com.*unknown/],
+  ]) {
+    const s = scenario();
+    s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [reply] }));
+    const r = book1(s);
+    assertExit(r, 1, r.stderr + r.stdout);
+    assert.equal(r.json.recorded, false);
+    assert.match(r.json.warnings.join('\n'), why);
+    assert.equal(s.fake.comments().length, 0, 'nothing posted');
+  }
+});
+
+// Failure caught: a comment addressed by repository name and number lands on another PR when the name is taken over between the read and the write.
+test('P cost: the booking is written to the node id of the PR that was read, never by repository name and number', () => {
   const s = scenario();
-  s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^api repos/acme/widgets/pulls/12$', stdoutJson: { node_id: 'PR_node_12', head: { ref: 'agent/feature' }, html_url: 'https://ghe.example/acme/widgets/pull/12' } }] }));
   const r = book1(s);
-  assertExit(r, 1, r.stderr + r.stdout);
-  assert.equal(r.json.recorded, false);
-  assert.match(r.json.warnings.join('\n'), /not booked: .*ghe\.example.*github\.com/);
-  assert.equal(s.fake.comments().length, 0, 'nothing posted');
+  assertExit(r, 0, r.stderr + r.stdout);
+  const writes = s.fake.calls().filter((c) => c.argv.includes('POST'));
+  assert.deepEqual(writes.map((c) => c.argv.join(' ')), ['api -X POST graphql --input -']);
+  assert.equal(JSON.parse(writes[0].stdin).variables.subjectId, 'PR_node_12');
+  assert.equal(bookingComments(s).length, 1);
 });
 
 // Failure caught: with GH_REPO set, `gh pr view` reads another repository's PR while the comment is posted to this one: the booking carries that PR's node id and never counts in the total.

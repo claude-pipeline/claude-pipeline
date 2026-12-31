@@ -147,8 +147,8 @@ const callOf = (entry, added) => (entry === undefined || added === undefined ? n
 // Books `patchCost` ({ entry?, transcript?, retries?, sessions?, guardBlocks?, guardBySession? }) for PR `pr` as its own never-edited comment. -> { exitCode, output: { ok, recorded, id?, confirmed?, outcome?, call, cost, warnings } }:
 // nothing posted (exit 1, ok false) when a pre-post read fails, the PR's summary holds a record from a newer CLI, the booking is malformed or too big; posted (ok true) with `confirmed: false` when the total could not be
 // read back (do NOT book again); `outcome: 'unknown'` + id (exit 1) when the POST failed in a way that may have landed and the read-back does not show it.
-// `expectNode` (the PR node id the review record holds): another PR under this number posts nothing (exit 2, `error: 'state-pr-mismatch'`).
-export function postCostBooking(gh, pr, patchCost, { expectNode } = {}) {
+// `expectNode` (the PR node id the review record holds) or, for a record without one, `expectHost` (the server it was made on): another PR under this number posts nothing (exit 2, `error: 'state-pr-mismatch'`).
+export function postCostBooking(gh, pr, patchCost, { expectNode, expectHost } = {}) {
   const refused = (why, extra = []) => ({ exitCode: EXIT.FAILED, output: { ok: false, recorded: false, call: null, cost: null, warnings: [...extra, `not booked: ${why}`] } });
   let repo;
   let slug;
@@ -159,7 +159,7 @@ export function postCostBooking(gh, pr, patchCost, { expectNode } = {}) {
     repo = gh.repo();
     slug = repo.slug;
     me = gh.viewer();
-    // read by the route the comment is posted to and read back from: the path names the repository, so GH_REPO (which `gh pr view` follows) has no say
+    // the path names the repository, so GH_REPO (which `gh pr view` follows) has no say; the comment is then written to this very PR by its node id
     view = gh.api('GET', `repos/${slug}/pulls/${pr}`);
     comments = gh.listComments(pr);
   } catch (err) {
@@ -167,10 +167,10 @@ export function postCostBooking(gh, pr, patchCost, { expectNode } = {}) {
   }
   const prNode = view?.node_id;
   if (typeof prNode !== 'string' || prNode === '') return refused('the PR\'s node id could not be read');
-  // `gh api` can answer from another server than the checkout's (GH_HOST): the comment would land there
+  // `gh api` can answer from another server than the checkout's (GH_HOST): the comment would land there. A host that cannot be read on either side is no match.
   const host = /^https?:\/\/([^/]+)\//i.exec(String(view.html_url ?? ''))?.[1];
-  if (host && repo.host && host.toLowerCase() !== repo.host.toLowerCase()) return refused(`gh api answers from ${host}, but this checkout's repository is on ${repo.host} (check GH_HOST)`);
-  if (expectNode !== undefined && prNode !== expectNode) return { exitCode: EXIT.USAGE, output: { ok: false, recorded: false, error: 'state-pr-mismatch', call: null, cost: null, warnings: [] } };
+  if (!host || !repo.host || host.toLowerCase() !== repo.host.toLowerCase()) return refused(`gh api answers from ${host ?? 'an unknown host'}, but this checkout's repository is on ${repo.host ?? 'an unknown host'} (check GH_HOST)`);
+  if ((expectNode !== undefined && prNode !== expectNode) || (expectHost !== undefined && expectHost.toLowerCase() !== repo.host.toLowerCase())) return { exitCode: EXIT.USAGE, output: { ok: false, recorded: false, error: 'state-pr-mismatch', call: null, cost: null, warnings: [] } };
   if (ownSummaries(comments, me).some((c) => decodeRecord(c.body).status === 'unsupported')) return refused('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
   const warnings = [];
   const cls = classifyBookings({ comments, viewer: me, pr, prNode });
@@ -209,7 +209,7 @@ export function postCostBooking(gh, pr, patchCost, { expectNode } = {}) {
 
   let postError = null;
   try {
-    gh.createComment(pr, out.body);
+    gh.createCommentOnNode(prNode, out.body);
   } catch (err) {
     // an error that is not gh's (the outbound scan, a usage error) was thrown BEFORE anything was sent: definitely not booked; a gh error may be a lost answer to a POST that landed
     if (!(err instanceof GhError)) return refused(sayErr(err), warnings);

@@ -82,13 +82,17 @@ export const run = guarded(async (argv, ctx) => {
   // be read does not lose the booking: cost is display only.
   const unchecked = (why) => notes.push(`--pr ${pr} could not be checked against the review record: ${why}`);
   let expectNode; // the review record's PR node id, when its number is --pr: compared with the live PR before anything is posted
+  let expectHost; // a record with no id: the server it was made on, when it names one (a live PR on another server is not its own)
   try {
     const state = loadState(root, { cleanup: false });
     if (state) {
       if (!Number.isSafeInteger(state.pr) || state.pr < 1) unchecked('it names no PR number');
       else if (state.pr !== pr) return { exitCode: EXIT.USAGE, output: { ok: false, recorded: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${state.pr}, not #${pr}.${setAsideRemedy(state.pr)}` } };
       else if (typeof state.prNode === 'string' && state.prNode !== '') expectNode = state.prNode;
-      else unchecked('it holds no PR id (written by an older version)');
+      else {
+        if (typeof state.host === 'string' && state.host !== '') expectHost = state.host;
+        unchecked('it holds no PR id');
+      }
     }
   } catch (err) {
     unchecked(String(err.message).split('\n')[0].slice(0, 200));
@@ -157,8 +161,8 @@ export const run = guarded(async (argv, ctx) => {
   }
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => {
-    const { exitCode, output } = postCostBooking(gh, pr, patch.cost, { expectNode });
-    const mismatch = output.error === 'state-pr-mismatch' ? { message: `.review/state.json belongs to another PR with the same number #${pr}: nothing was booked. Check which repository gh resolves here (\`gh repo view\`, \`gh repo set-default\`); if it is the right one, this worktree holds another PR's review files: work on #${pr} in a fresh worktree.` } : {};
+    const { exitCode, output } = postCostBooking(gh, pr, patch.cost, { expectNode, expectHost });
+    const mismatch = output.error === 'state-pr-mismatch' ? { message: `.review/state.json belongs to another PR with the same number #${pr}: nothing was booked. Check which repository and server gh resolves here (\`gh repo view\`, \`gh repo set-default\`, GH_HOST);if it is the right one, this worktree holds another PR's review files: work on #${pr} in a fresh worktree.` } : {};
     const posted = output.recorded === true;
     return {
       exitCode,
