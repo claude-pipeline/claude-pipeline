@@ -481,7 +481,7 @@ test('recorder: a too-big record that stores resumed:false is still replaced mar
 
 // ---- review round 1 of #1113 ----------------------------------------------------------------------------------------------------
 
-const withId = (gh) => Object.assign(gh, { scanOutbound: (fn) => fn(), prView: () => ({ headRefOid: HEAD, headRefName: ID.branch, baseRefName: ID.baseRef, id: 'PR_node_4' }) });
+const withId = (gh) => Object.assign(gh, { scanOutbound: (fn) => fn(), api: () => ({ node_id: 'PR_node_4', head: { ref: ID.branch } }), prView: () => ({ headRefOid: HEAD, headRefName: ID.branch, baseRefName: ID.baseRef, id: 'PR_node_4' }) });
 const storedBody = (extra) => `${MARKERS.summary}\n\n${encodeRecord({ ...plain(), ...extra })}`;
 
 // Failure caught (R1-B1): with no stored record, an oversized first record (the caller's own tasks) was answered by a record with an empty task list and a resumed event, and the command said ok.

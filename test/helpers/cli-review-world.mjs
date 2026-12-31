@@ -71,7 +71,7 @@ export const NO_COMMENTS = [
 ];
 
 export const GH = [
-  { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute() to a.js', headRefName: 'feat/x' } },
+  { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute() to a.js', headRefName: 'feat/x', id: 'PR_node_7' } },
   { match: '^repo view', stdoutJson: REPO_VIEW },
 ];
 

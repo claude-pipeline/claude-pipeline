@@ -531,6 +531,9 @@ test('state set-aside: the state records the host it was made on; another host r
   const onHost = (w, host) => w.fake.setScript([{ match: '^repo view', stdoutJson: { ...REPO_VIEW, url: `https://${host}/acme/widgets` } }, ...JSON.parse(readFileSync(join(w.fake.dir, 'script.json'), 'utf8'))]);
   const w = setAsideWorld(t);
   assert.equal(w.state().host, 'github.com'); // recorded where the state was created
+  // and which PR it is, so that `P cost` can tell it from another PR with the same number (the view must ask for the id: a fake answers it either way)
+  assert.equal(w.state().prNode, 'PR_node_7');
+  assert.ok(w.fake.lines().some((l) => /^pr view 7 --json \S*\bid\b/.test(l)));
   const before = reviewEntries(w);
   editState(w, (s) => { s.host = 'ghe.example.com'; });
   const other = w.cli(['state', 'set-aside', '--pr', '7']);

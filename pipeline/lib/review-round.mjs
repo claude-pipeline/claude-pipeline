@@ -450,7 +450,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   let slug;
   let host;
   try {
-    view = gh.prView(pr, ['title', 'body', 'headRefName', 'baseRefName']);
+    view = gh.prView(pr, ['title', 'body', 'headRefName', 'baseRefName', 'id']);
     if (config.owner_approval === 'chat') c.ghRepo = gh.repo();
     if (!state) ({ slug, host } = gh.repo());
   } catch (err) {
@@ -831,7 +831,7 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
         }
       };
     }
-    const base0 = fresh ? lowerCapTo(fresh, config.review.max_rounds) : emptyState({ repo: adm.slug, host: adm.host, pr, branch: adm.view.headRefName ?? 'HEAD', risk: adm.level, lightLane: adm.lightLane, maxRounds: config.review.max_rounds });
+    const base0 = fresh ? lowerCapTo(fresh, config.review.max_rounds) : emptyState({ repo: adm.slug, host: adm.host, pr, prNode: adm.view.id, branch: adm.view.headRefName ?? 'HEAD', risk: adm.level, lightLane: adm.lightLane, maxRounds: config.review.max_rounds });
     const ruled = linkDeferredFollowups(reuseRuled(assignIds(findings, round, excerptFor, { contentHash: adm.hashAtHead }), ruledCacheFrom(allItems(base0)), { round }), allItems(base0));
     const reviewer = reviewerOf(adm, fresh);
     const reasons = adm.lane.reasons.length > 0 ? adm.lane.reasons : ['reviewed by Fable in an earlier round'];

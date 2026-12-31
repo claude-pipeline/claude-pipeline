@@ -716,41 +716,47 @@ test('P cost: a review record that cannot be read, or names no PR, still books, 
   }
 });
 
-// Failure caught: the same PR number in another repository is another PR: with gh resolving that one, this run's spend is booked there for good. A renamed repository must not refuse every booking.
-test('P cost: a review record of another repository or host posts nothing (exit 2), so does a rename GitHub cannot confirm; a renamed or re-cased one books', () => {
-  const under = (repos, fields) => {
-    const s = stateful(scenario(), [], repos);
+// Failure caught: the same PR number can be another PR (another repository or host, a renamed or reused name), and a booking on it is there for good. The record's PR node id tells them apart, the names do not.
+test('P cost: a review record of another PR with the same number posts nothing (exit 2); the same PR books whatever its repository was called; a record with no PR id books with a warning', () => {
+  const under = (fields) => {
+    const s = stateful(scenario());
     saveState(s.repo.dir, { ...reviewRecordOf(PR), ...fields });
     return [s, book1(s)];
   };
-  for (const [repos, fields, message] of [
-    [{ 'other/app': 'other/app' }, { repo: 'other/app' }, /other\/app.*acme\/widgets/],
-    [{}, { host: 'ghe.example' }, /ghe\.example.*github\.com/],
-    [{}, { repo: 'old/name' }, /could not confirm that old\/name is acme\/widgets renamed/],
-  ]) {
-    const [s, r] = under(repos, fields);
-    assertExit(r, 2, r.stderr + r.stdout);
-    assert.deepEqual([r.json.ok, r.json.recorded, r.json.error], [false, false, 'state-repo-mismatch']);
-    assert.match(r.json.message, message);
-    assert.equal(s.fake.comments().length, 0, 'nothing posted');
-  }
-  for (const [repos, fields] of [[{ 'old/name': 'Acme/Widgets' }, { repo: 'old/name' }], [{}, { repo: 'Acme/Widgets', host: 'GitHub.com' }]]) {
-    const [s, r] = under(repos, fields);
-    assertExit(r, 0, r.stderr + r.stdout);
-    assert.equal(bookingComments(s).length, 1, fields.repo);
-  }
+  // the very same repository name, host and number: only the id differs
+  const [other, a] = under({ prNode: 'PR_node_other', host: 'github.com' });
+  assertExit(a, 2, a.stderr + a.stdout);
+  assert.deepEqual([a.json.ok, a.json.recorded, a.json.error], [false, false, 'state-pr-mismatch']);
+  assert.match(a.json.message, /another PR with the same number.*state set-aside --pr 12/);
+  assert.equal(other.fake.comments().length, 0, 'nothing posted');
+  const [renamed, b] = under({ prNode: 'PR_node_12', repo: 'old/name' });
+  assertExit(b, 0, b.stderr + b.stdout);
+  assert.deepEqual([bookingComments(renamed).length, b.json.warnings], [1, []]);
+  const [older, c] = under({});
+  assertExit(c, 0, c.stderr + c.stdout);
+  assert.equal(bookingComments(older).length, 1);
+  assert.match(c.json.warnings.join('\n'), /could not be checked against the review record: it holds no PR id/);
+});
+
+// Failure caught: GH_HOST points `gh api` at another server than the checkout's, which holds the same owner/name and number: the comment would land there.
+test('P cost: a `gh api` that answers from another host than the checkout\'s posts nothing', () => {
+  const s = scenario();
+  s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^api repos/acme/widgets/pulls/12$', stdoutJson: { node_id: 'PR_node_12', head: { ref: 'agent/feature' }, html_url: 'https://ghe.example/acme/widgets/pull/12' } }] }));
+  const r = book1(s);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.equal(r.json.recorded, false);
+  assert.match(r.json.warnings.join('\n'), /not booked: .*ghe\.example.*github\.com/);
+  assert.equal(s.fake.comments().length, 0, 'nothing posted');
 });
 
 // Failure caught: with GH_REPO set, `gh pr view` reads another repository's PR while the comment is posted to this one: the booking carries that PR's node id and never counts in the total.
-test('P cost: the PR view is pinned to the repository the booking goes to, so GH_REPO cannot give it another PR\'s node id', () => {
+test('P cost: the booking carries the node id of the PR the comment goes to, whatever `gh pr view` answers under GH_REPO', () => {
   const s = scenario();
-  // the fake answers as gh under GH_REPO does: an unpinned read gives another PR's node; a pinned one (`--repo …` follows the fields) falls through to this PR's
-  s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^pr view 12 --json headRefOid,headRefName,baseRefName,id$', stdoutJson: { headRefName: 'agent/feature', id: 'PR_node_other' } }] }));
+  s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^pr view 12 --json ', stdoutJson: { headRefName: 'agent/feature', id: 'PR_node_other' } }] }));
   const r = book1(s);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(parseEvent(bookingComments(s)[0].body).data.prNode, 'PR_node_12');
   assert.equal(written(s).cost.total.usd, 2, 'the booking counts');
-  assert.ok(s.fake.lines().some((l) => l.endsWith(' --repo github.com/acme/widgets')));
 });
 
 test('P cost: books an entry into a fresh record, then adds to it', () => {

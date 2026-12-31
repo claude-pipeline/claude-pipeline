@@ -164,12 +164,13 @@ export function lowerCapTo(state, configuredMax) {
   return { ...state, maxRounds: configuredMax, capLoweredFrom: Math.max(stored, from ?? 0) };
 }
 
-export function emptyState({ repo, host, pr, branch, risk, lightLane = false, maxRounds = 3 }) {
+export function emptyState({ repo, host, pr, prNode, branch, risk, lightLane = false, maxRounds = 3 }) {
   return {
     version: 1,
     repo,
     ...(typeof host === 'string' && host !== '' ? { host } : {}), // the GitHub server `repo` is on (owner/name alone is another repository on another server); older states have none
     pr,
+    ...(typeof prNode === 'string' && prNode !== '' ? { prNode } : {}), // GitHub's permanent id of the PR (names can be reused or renamed): what `P cost` compares; older states have none
     branch,
     risk: risk ?? null,
     lightLane: lightLane === true,
