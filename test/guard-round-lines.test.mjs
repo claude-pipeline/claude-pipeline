@@ -31,12 +31,6 @@ const LINES = [
   `node ${BIN} round publish --pr 12 --round 2`,
   `node ${BIN} round apply --pr 12 --round 2 --agent-id a1b2c3d4e5f60718`,
   `node ${BIN} round fixed --pr 12 --round 2 --ids R2-B1,R2-S1`,
-  `node ${BIN} finish --pr 12`,
-  // the by-hand lines `finish` leaves in `remaining`
-  'gh pr ready 12 --repo acme/widgets',
-  'gh pr edit 12 --repo acme/widgets --add-label run-e2e',
-  'gh pr ready 12 --repo ghe.example/acme/widgets',
-  'gh pr edit 12 --repo ghe.example/acme/widgets --add-label run-e2e',
   `node ${BIN} job wait codex-r2 --run-id 5b0f2c1e --until-done --max-minutes 90`,
   `node ${BIN} job read codex-r2 --full`,
 ];

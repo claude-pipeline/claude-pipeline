@@ -52,7 +52,7 @@ import { isInstalledCopy, pipelineRoot, seamValue, stablePipelineRoot } from './
 import { claudeCodeAncestorPid } from './claude-ancestry.mjs';
 
 export const LEASED_COMMANDS = new Set([
-  'agent-log', 'arbiter', 'checkpoint', 'ci-wait', 'codex-review', 'comment', 'cost', 'final-gate', 'finish', 'followups', 'job', 'merge', 'merge-hold',
+  'agent-log', 'arbiter', 'checkpoint', 'ci-wait', 'codex-review', 'comment', 'cost', 'final-gate', 'followups', 'job', 'merge', 'merge-hold',
   'redraft', 'review-complete', 'round', 'smoke', 'state', 'substitute', 'summary', 'triage', 'update-branch', 'vendor', 'verify',
 ]);
 export const ADMISSION_WAIT_ENV = 'PIPELINE_ADMISSION_WAIT_MS';

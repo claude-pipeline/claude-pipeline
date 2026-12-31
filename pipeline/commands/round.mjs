@@ -68,7 +68,7 @@ export const meta = {
     'pipeline round fixed --pr N --round R --ids a,b [--repo DIR]   ONE SHOT, run after the fix push: never again for the same ids',
     '  -> exit 0 {ok, warnings, marked:[ids], outcome, next}; outcome is `state outcome` verbatim; next says in words what comes (round N, rulings, extra round, clean) and starts nothing',
     '  checks first, read only (exit 2, nothing written): identity-mismatch · not-accepted (every id is an accepted, unimplemented item of round R, as `state show --round R --accepted` lists them)',
-    '  steps, in order: state mark-implemented --ids a,b --pr N · state outcome. It books no cost: only after it answers ok, send `cost --pr N --phase review --role implementer --round R --from-transcript <the agent\'s transcript>` (add --retry on a fix retry), in the same message as the next command',
+    '  steps, in order: state mark-implemented --ids a,b --pr N · state outcome. It books no cost: wait for its answer, then send `cost --pr N --phase review --role implementer --round R --from-transcript <the agent\'s transcript>` (add --retry on a fix retry) in the same message as the next command, unless the answer is identity-mismatch (wrong PR number)',
     '  the first failing step stops it as in round apply, with no cost; remaining is [] when mark-implemented refused (fix that first) and the two state commands when it could not look (exit 3)',
   ].join('\n'),
 };
@@ -101,7 +101,7 @@ function parseJson(text) {
 const identityMismatch = (message, extra = {}) => new Fail(EXIT.FAILED, { ok: false, error: 'identity-mismatch', message, ...extra });
 
 // The review state on disk, or null; one that cannot be read is exit 2 `state`, never "none".
-export function readState(root) {
+function readState(root) {
   try {
     return loadState(root, { cleanup: false });
   } catch (err) {
@@ -504,7 +504,7 @@ async function roundPublish(rest, ctx) {
 // `remaining` the single commands still to run ([]: a blocked stop, or a new agent, the owner or a fix comes first). Nobody reruns the bundle.
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 
-export const wrong = (error, message) => new Fail(EXIT.USAGE, { ok: false, error, message });
+const wrong = (error, message) => new Fail(EXIT.USAGE, { ok: false, error, message });
 
 // Who and what, read only: a mismatch is exit 2 before the first write. -> the record of round R.
 function recordedRound(root, pr, round) {
@@ -516,9 +516,7 @@ function recordedRound(root, pr, round) {
 }
 
 // The steps of one bundle call: ran[] and the warnings of the steps that passed. `command` is a `remaining` line as the controller types it.
-// Also `finish` (commands/finish.mjs), which runs one step more than once and, in tests, scripts a step's answer (`scripted`).
-export function bundle(root, ctx, repo, scripted) {
-  const call = (args) => scripted?.(args) ?? step(root, args, ctx);
+function bundle(root, ctx, repo) {
   const ran = [];
   const warnings = [];
   const note = (json) => { for (const w of Array.isArray(json?.warnings) ? json.warnings : []) if (!warnings.includes(w)) warnings.push(w); };
@@ -528,9 +526,9 @@ export function bundle(root, ctx, repo, scripted) {
     warnings,
     command: (line) => (repo === undefined ? line : `${line} --repo=${shQuote(root)}`),
     run(id, args) {
-      const r = call(args);
+      const r = step(root, args, ctx);
       const passed = r.code === EXIT.OK && r.json !== null;
-      if (passed) { if (!ran.includes(id)) ran.push(id); note(r.json); }
+      if (passed) { ran.push(id); note(r.json); }
       return { passed, result: r.json ?? noJson(r), exitCode: r.code === EXIT.OK && r.json === null ? EXIT.FAILED : r.code };
     },
     stop(id, s, remaining, extra = {}) {

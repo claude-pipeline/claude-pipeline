@@ -1,6 +1,6 @@
 # Special rounds and the one-command-at-a-time flow
 
-The old, still valid way to run a round one command at a time (what `P round codex` / `P round publish` / `P round apply` / `P round fixed` / `P finish` chain; `apply`, `fixed` and `finish` run ONCE: after a stop, do what `result` says and go on with the single commands in `remaining`), and the special cases: an interrupted round (discard-round), `baseOnly`, `resolutionOnly`, `empty-range`, base/head moves, a job that is `lost`, `replaced` or `missing` (reconcile: never discard a round because of `replaced` alone, another session may own it).
+The old, still valid way to run a round one command at a time (what `P round codex` / `P round publish` / `P round apply` / `P round fixed` chain; `apply` and `fixed` run ONCE: after a stop, do what `result` says and go on with the single commands in `remaining`), and the special cases: an interrupted round (discard-round), `baseOnly`, `resolutionOnly`, `empty-range`, base/head moves, a job that is `lost`, `replaced` or `missing` (reconcile: never discard a round because of `replaced` alone, another session may own it).
 
 
 

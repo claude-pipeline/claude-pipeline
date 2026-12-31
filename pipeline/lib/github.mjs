@@ -558,16 +558,6 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       return { isDraft: p.isDraft === true, autoMergeArmed: p.autoMergeRequest !== null && p.autoMergeRequest !== undefined };
     },
 
-    // Marks a draft PR ready for review (`pipeline finish`), answering with the head and base it was made ready at. Throws GhError like convertToDraft.
-    markPullRequestReadyForReview(n) {
-      const id = self.prNodeId(n);
-      const args = ['api', 'graphql'];
-      const data = graphqlRun('mutation MarkReady($pullRequestId:ID!){markPullRequestReadyForReview(input:{pullRequestId:$pullRequestId}){pullRequest{isDraft headRefOid baseRefName}}}', { pullRequestId: id });
-      const p = data?.markPullRequestReadyForReview?.pullRequest;
-      if (!p || typeof p !== 'object') throw new GhError({ code: 0, stderr: 'markPullRequestReadyForReview returned no pull request', args });
-      return { isDraft: p.isDraft === true, headRefOid: p.headRefOid, baseRefName: p.baseRefName };
-    },
-
     // Takes the PR out of the queue (the owner's stop conditions, the pipeline's confirmed dequeue).
     dequeue(n) {
       const id = self.prNodeId(n);
