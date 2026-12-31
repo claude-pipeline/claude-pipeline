@@ -160,7 +160,7 @@ export const run = guarded(async (argv, ctx) => {
     if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(record?.repo ?? '')) {
       const { slug, host } = gh.repo();
       const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
-      const refuse = (why) => ({ exitCode: EXIT.USAGE, output: { ok: false, recorded: false, error: 'state-repo-mismatch', message: `${why}: nothing was booked (check GH_REPO and gh's default repository, \`gh repo set-default\`)` } });
+      const refuse = (why) => ({ exitCode: EXIT.USAGE, output: { ok: false, recorded: false, error: 'state-repo-mismatch', message: `${why}: nothing was booked (check gh's default repository: \`gh repo set-default\`)` } });
       if (record.host && host && !same(record.host, host)) return refuse(`.review/state.json belongs to PR #${pr} of ${record.repo} on ${record.host}, but gh resolves ${slug} on ${host}`);
       if (!same(record.repo, slug)) {
         let name; // what GitHub calls the recorded repository now (it answers a renamed one's old name), as cost-booking.mjs#legacyBase asks

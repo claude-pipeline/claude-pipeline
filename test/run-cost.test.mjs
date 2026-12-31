@@ -741,6 +741,18 @@ test('P cost: a review record of another repository or host posts nothing (exit 
   }
 });
 
+// Failure caught: with GH_REPO set, `gh pr view` reads another repository's PR while the comment is posted to this one: the booking carries that PR's node id and never counts in the total.
+test('P cost: the PR view is pinned to the repository the booking goes to, so GH_REPO cannot give it another PR\'s node id', () => {
+  const s = scenario();
+  // the fake answers as gh under GH_REPO does: an unpinned read gives another PR's node; a pinned one (`--repo …` follows the fields) falls through to this PR's
+  s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^pr view 12 --json headRefOid,headRefName,baseRefName,id$', stdoutJson: { headRefName: 'agent/feature', id: 'PR_node_other' } }] }));
+  const r = book1(s);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(parseEvent(bookingComments(s)[0].body).data.prNode, 'PR_node_12');
+  assert.equal(written(s).cost.total.usd, 2, 'the booking counts');
+  assert.ok(s.fake.lines().some((l) => l.endsWith(' --repo github.com/acme/widgets')));
+});
+
 test('P cost: books an entry into a fresh record, then adds to it', () => {
   const s = scenario();
   const r = costCli(s, ['--phase', 'build', '--role', 'implementer', '--input', '100', '--output', '50', '--cache-read', '7', '--cache-write', '3', '--usd', '0.4', '--session', 'sess-1']);

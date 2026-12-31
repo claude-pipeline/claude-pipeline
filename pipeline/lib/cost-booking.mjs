@@ -154,9 +154,11 @@ export function postCostBooking(gh, pr, patchCost) {
   let view;
   let comments;
   try {
-    slug = gh.repo().slug;
+    const repo = gh.repo();
+    slug = repo.slug;
     me = gh.viewer();
-    view = gh.prView(pr, [...VIEW_FIELDS]);
+    // pinned to the repository the comment goes to: `gh pr view` follows GH_REPO (`gh repo view` does not), and another repository's node id would leave the booking uncounted
+    view = gh.prView(pr, [...VIEW_FIELDS], { repo: repo.host ? `${repo.host}/${slug}` : slug });
     comments = gh.listComments(pr);
   } catch (err) {
     return refused(sayErr(err));
