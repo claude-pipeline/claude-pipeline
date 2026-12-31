@@ -7,11 +7,10 @@ import { EXIT, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { RUNNING_OTHER } from '../lib/ci-wait.mjs';
 import { Fail, guarded, requireConfig, resolveRepo } from '../lib/cmd-common.mjs';
 import { PROVENANCE_CHECKS, baseConfigAt } from '../lib/config.mjs';
-import { git, hasOriginRemote, revParse } from '../lib/git.mjs';
-import { createGitHub } from '../lib/github.mjs';
+import { hasOriginRemote, revParse } from '../lib/git.mjs';
+import { createGitHub, encodePath } from '../lib/github.mjs';
 import { APPROVAL_LABELS } from '../lib/guard-provenance.mjs';
 import { GhError } from '../lib/proc.mjs';
-import { parseRemote } from '../lib/remote-url.mjs';
 import { refreshBaseRef, reviewBaseRef, writeFileAtomic } from '../lib/review-context.mjs';
 import { parseReviewRecord } from '../lib/review-marker.mjs';
 import { trustedDefaultBranch } from '../lib/risk.mjs';
@@ -23,7 +22,7 @@ export const meta = {
   usage: [
     'pipeline finish --pr N [--repo DIR]   ONE SHOT per head, RUN IT IN THE BACKGROUND (Bash run_in_background): it waits for CI',
     '  -> exit 0 {ok, pr, head, base, draft:false, ran, level, hardstops:{blocking, advisory, ownerMerge}, integrity:{violations, ownerMerge}, label?, ci:<the ci-wait JSON>, stillRunning?, recheckError?, warnings}',
-    '  checks first, nothing written: exit 2 identity-mismatch (the review state is another PR\'s) · by-hand (origin is not the repository gh resolves, or there is none; owner_approval is not chat, the PR\'s base is not the default branch, the checkout\'s owner_approval or ci.e2e_label differs from the config at the default branch\'s current tip (fetched first): by hand use the default branch\'s values, which the message names, or that config cannot be read) · protected-label (ci.e2e_label is an approval, guard or pipeline label, or holds a comma, a double quote or a line break); exit 1 pr-closed; exit 1 withdrawn (a draft whose review-complete marker for this head was already followed by a ready_for_review: never finish that head again; its `remaining` is only for a draft this session made itself with `redraft`; a PR that turns into a draft while finish runs stops the same way, with nothing to run); exit 3 github',
+    '  checks first, nothing written: exit 2 identity-mismatch (the review state is another PR\'s) · by-hand (there is no origin remote; gh resolves the repository on a host other than github.com; GitHub\'s default branch is not the local one (remedy: git remote set-head origin -a); origin, fetched first, does not have the default branch at the commit GitHub has (it does not serve it, or the branch moved this second: then run finish again); owner_approval is not chat, the PR\'s base is not the default branch, the checkout\'s owner_approval or ci.e2e_label differs from the config at that commit: by hand use the default branch\'s values, which the message names, or that config cannot be read) · protected-label (ci.e2e_label is an approval, guard or pipeline label, or holds a comma, a double quote or a line break); exit 1 pr-closed; exit 1 withdrawn (a draft whose review-complete marker for this head was already followed by a ready_for_review: never finish that head again; its `remaining` is only for a draft this session made itself with `redraft`; a PR that turns into a draft while finish runs stops the same way, with nothing to run); exit 3 github',
     '  steps, in order: review-complete (its review.head is the pinned head) · risk, hardstops (also written to .review/hardstops.json) and integrity, from the sha of origin/<default> to that head · the e2e label when risk is high · ready (skipped on a ready PR), then wait until GitHub shows it (every 2 s, at most 60 s) · ci-wait, run again a minute later while a guard check is flagged predatesReady (at most 5 runs in all, then guard-not-refreshed) and at most 3 more times while other checks still run (then ok with stillRunning)',
     '  the first failing step stops it: {ok:false, step, ran, error?, result:<that step\'s JSON>, remaining, draft:true|false|null (as last seen), recheckError?, warnings?} with that step\'s exit code. Do what `result` says, then run the single commands in `remaining` ([] = result alone says what to do); never finish again. A `remaining` that stops after the diff checks had no risk level yet: go on by hand (label, ready, ci-wait)',
   ].join('\n'),
@@ -69,25 +68,34 @@ export const run = guarded(async (argv, ctx) => {
     if (!(err instanceof GhError)) return err;
     return new Fail(EXIT.UNAVAILABLE, { ok: false, pr, error: 'github', message: `${oneLine(err)}: nothing was run` });
   };
-  // They are read from origin, and the PR lives in the repository gh resolves (a fork checkout, GH_REPO, `gh repo set-default`): the two must be one.
+  // They are read from origin, and the PR lives in the repository gh resolves (a fork checkout, GH_REPO, `gh repo set-default`).
+  if (!hasOriginRemote({ cwd: root })) throw wrong('by-hand', 'there is no origin remote to read the settings from: hand off by the single commands; nothing was run');
   let repo;
   try {
     repo = gh.repo();
   } catch (err) {
     throw unreadable(err);
   }
-  // The configured URL, not `remote get-url`, which expands url.<x>.insteadOf: it is what names the repository.
-  const origin = hasOriginRemote({ cwd: root }) ? parseRemote(git(['config', '--get', 'remote.origin.url'], { cwd: root })) : null;
-  if (origin?.slug.toLowerCase() !== repo.slug.toLowerCase()) {
-    throw wrong('by-hand', `origin is ${origin?.slug ?? 'missing or names no repository'}, but gh resolves ${repo.slug}: the settings cannot be read from origin; hand off by the single commands with ${repo.slug}'s default-branch values; nothing was run`);
+  // As `P merge`: on another server this owner/name is another repository.
+  if (repo.host !== 'github.com') throw wrong('by-hand', `gh resolves this repository on ${repo.host ?? 'an unknown host'}, not github.com: hand off by the single commands; nothing was run`);
+  // As the final gate: a cached origin/HEAD outlives a switch of GitHub's default branch.
+  if (!repo.defaultBranchReported || repo.defaultBranch !== branch) {
+    throw wrong('by-hand', `GitHub's default branch is ${repo.defaultBranchReported ? JSON.stringify(repo.defaultBranch) : 'not reported'}, the local one ${JSON.stringify(branch)}: fix with \`git remote set-head origin -a\`; hand off by the single commands; nothing was run`);
   }
-  // A plain OWNER/REPO would be read against gh's default host.
-  const slug = repo.host && repo.host !== 'github.com' ? `${repo.host}/${repo.slug}` : repo.slug;
   const refresh = refreshBaseRef(root, config);
   if (!refresh.refreshed) throw new Fail(EXIT.UNAVAILABLE, { ok: false, pr, error: 'github', message: `origin/${branch} could not be refreshed (${refresh.reason}): nothing was run` });
-  const trusted = baseConfigAt(reviewBaseRef(root, config, branch), root);
+  // origin is whatever this checkout's git config makes it (a fork, a mirror, a url rewrite): it is good exactly when it serves GitHub's own tip, and THAT commit is read.
+  let tip;
+  try {
+    tip = gh.apiText(`repos/${repo.slug}/branches/${encodePath(branch)}`, '.commit.sha').trim();
+  } catch (err) {
+    throw unreadable(err);
+  }
+  if (tip !== revParse(`refs/remotes/origin/${branch}`, { cwd: root })) {
+    throw wrong('by-hand', `origin does not serve GitHub's ${branch} of ${repo.slug}, or ${branch} moved this second (then run finish again): otherwise hand off by the single commands with ${repo.slug}'s default-branch values; nothing was run`);
+  }
+  const trusted = baseConfigAt(tip, root);
   if (!trusted.ok) throw refused(trusted.reason.replaceAll('the fork point', 'the default branch'));
-  if (trusted.config.default_branch !== config.default_branch) throw refused(`it names default_branch ${JSON.stringify(trusted.config.default_branch)}, this checkout ${JSON.stringify(config.default_branch)}`);
   const { owner_approval: approval, ci: { e2e_label: e2eLabel } } = trusted.config;
   if (config.owner_approval !== approval || config.ci.e2e_label !== e2eLabel) {
     throw wrong('by-hand', `owner_approval or ci.e2e_label here differs from the default branch's config: hand off by the single commands with the default branch's values (owner_approval ${JSON.stringify(approval)}, ci.e2e_label ${JSON.stringify(e2eLabel)}), not this checkout's; nothing was run`);
@@ -113,7 +121,7 @@ export const run = guarded(async (argv, ctx) => {
     throw unreadable(err);
   }
   // These lines are typed wherever the controller stands, so they name the repository.
-  const readyLine = `gh pr ready ${pr} --repo ${slug}`;
+  const readyLine = `gh pr ready ${pr} --repo ${repo.slug}`;
   // Somebody took this same reviewed head back to draft after it was ready: it is not made ready again.
   if (marker !== undefined && readyBefore !== null && readyBefore >= Date.parse(marker.created_at)) {
     throw new Fail(EXIT.FAILED, {
@@ -138,7 +146,7 @@ export const run = guarded(async (argv, ctx) => {
     b.command(`integrity --base ${base} --head ${head}`),
   ];
   const labelArg = label && !/^[\w.:/-]+$/.test(label) ? shQuote(label) : label;
-  const labelLines = (level) => (level === 'high' && label ? [`gh pr edit ${pr} --repo ${slug} --add-label ${labelArg}`] : []);
+  const labelLines = (level) => (level === 'high' && label ? [`gh pr edit ${pr} --repo ${repo.slug} --add-label ${labelArg}`] : []);
   // After the checks. With a label configured and no risk level yet the next line is not known: the list ends there.
   const handOff = (level) => (label && level === undefined ? [] : [...labelLines(level), ...(draft ? [readyLine] : []), ciLine]);
 

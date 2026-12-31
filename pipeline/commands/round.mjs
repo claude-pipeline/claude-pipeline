@@ -68,7 +68,7 @@ export const meta = {
     'pipeline round fixed --pr N --round R --ids a,b [--repo DIR]   ONE SHOT, run after the fix push: never again for the same ids',
     '  -> exit 0 {ok, warnings, marked:[ids], outcome, next}; outcome is `state outcome` verbatim; next says in words what comes (round N, rulings, extra round, clean) and starts nothing',
     '  checks first, read only (exit 2, nothing written): identity-mismatch · not-accepted (every id is an accepted, unimplemented item of round R, as `state show --round R --accepted` lists them)',
-    '  steps, in order: state mark-implemented --ids a,b --pr N · state outcome. It books no cost: in the same message send `cost --pr N --phase review --role implementer --round R --from-transcript <the agent\'s transcript>` (add --retry on a fix retry)',
+    '  steps, in order: state mark-implemented --ids a,b --pr N · state outcome. It books no cost: only after it answers ok, send `cost --pr N --phase review --role implementer --round R --from-transcript <the agent\'s transcript>` (add --retry on a fix retry), in the same message as the next command',
     '  the first failing step stops it as in round apply, with no cost; remaining is [] when mark-implemented refused (fix that first) and the two state commands when it could not look (exit 3)',
   ].join('\n'),
 };
