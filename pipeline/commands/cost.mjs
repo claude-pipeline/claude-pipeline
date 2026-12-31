@@ -81,16 +81,16 @@ export const run = guarded(async (argv, ctx) => {
   // A booking is never edited or removed, so a --pr that is not the one this checkout reviews books nothing. No review record yet (build calls before round 1) is allowed, and one that cannot
   // be read does not lose the booking: cost is display only.
   const unchecked = (why) => notes.push(`--pr ${pr} could not be checked against the review record: ${why}`);
-  let expectNode; // the review record's PR node id, when its number is --pr: compared with the live PR before anything is posted
+  let expectNode; // the review record's PR node id, when it holds one, with or without a PR number (a record with another number is refused outright): compared with the live PR before anything is posted
   let expectHost; // the server that record was made on, when it names one, with or without a PR number or id (a live PR on another server is not its own)
   try {
     const state = loadState(root, { cleanup: false });
     if (state) {
       if (typeof state.host === 'string' && state.host !== '') expectHost = state.host;
+      if (typeof state.prNode === 'string' && state.prNode !== '') expectNode = state.prNode;
       if (!Number.isSafeInteger(state.pr) || state.pr < 1) unchecked('it names no PR number');
       else if (state.pr !== pr) return { exitCode: EXIT.USAGE, output: { ok: false, recorded: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${state.pr}, not #${pr}.${setAsideRemedy(state.pr)}` } };
-      else if (typeof state.prNode === 'string' && state.prNode !== '') expectNode = state.prNode;
-      else unchecked('it holds no PR id');
+      else if (expectNode === undefined) unchecked('it holds no PR id');
     }
   } catch (err) {
     unchecked(String(err.message).split('\n')[0].slice(0, 200));

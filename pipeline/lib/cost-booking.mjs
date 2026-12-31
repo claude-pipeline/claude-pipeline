@@ -35,9 +35,10 @@ const lastMarkerDamaged = (body) => {
 //   { kind: 'unknown', why } the legacy cost cannot be trusted (a damaged or newer record, two different own sections, an unusable section)
 // -> { baseDecision, warnings }. A copy of another PR's summary is ignored (with a warning): it never suppresses an older own record. A record with NO cost section beside the own one is ignored too: the
 // writers turn a copied summary into a fresh own record without cost, and two racing first upserts can leave a duplicate.
-// `live` = { repo, branch, repoName } of the PR: a record of this number naming THIS repository (case-insensitively) is the PR's own whatever its branch (an old record has none, a PR's branch can be renamed: as `stats rounds` binds);
-// one naming ANOTHER repository counts only with this PR's branch (or none: an old record has no branch) AND when `repoName(slug)` (GitHub's answer for the old slug, which redirects a renamed repository) names this repository: else it is a copy. A cost section with no repo to decide
-// with makes the base unknown. -> { refused } (nothing is decided) when that lookup fails: a guess would freeze a copied balance.
+// `live` = { repo, branch, repoId, repoIdOf } of the PR: a record of this number naming THIS repository (case-insensitively) is the PR's own whatever its branch (an old record has none, a PR's branch can be renamed: as `stats rounds` binds);
+// one naming ANOTHER repository counts only with this PR's branch (or none: an old record has no branch) AND when `repoIdOf(slug)` (the id GitHub answers for the old slug, which redirects a renamed repository) is this repository's `repoId`: else it is a copy. The ids, never
+// the names: a name read now can differ from `repo`, read earlier (renamed back in between). A cost section with no repo to decide
+// with makes the base unknown. -> { refused } (nothing is decided) when that lookup fails or answers no id: a guess would freeze a copied balance.
 export function legacyBase(comments, viewer, pr, live = {}) {
   const warnings = [];
   const unknown = (why) => ({ baseDecision: { kind: 'unknown', why: String(why).slice(0, 200) }, warnings });
@@ -61,17 +62,18 @@ export function legacyBase(comments, viewer, pr, live = {}) {
       continue;
     }
     if (live.repo !== undefined && recRepo.toLowerCase() !== String(live.repo).toLowerCase()) {
-      // another repository: a rename keeps the PR number (and the branch, when the record has one); GitHub then answers the old slug with the new name
+      // another repository: a rename keeps the PR number (and the branch, when the record has one); GitHub then answers the old slug with the same repository
       if (live.branch !== undefined && d.record.branch !== undefined && d.record.branch !== '' && d.record.branch !== live.branch) { copy(); continue; }
       if (hasCost) {
-        let name;
+        let id;
         try {
-          if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(recRepo) || typeof live.repoName !== 'function') throw new Error('no lookup');
-          name = String(live.repoName(recRepo));
+          if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(recRepo) || typeof live.repoIdOf !== 'function') throw new Error('no lookup');
+          id = Number(String(live.repoIdOf(recRepo)).trim());
+          if (!Number.isSafeInteger(id) || id < 1) throw new Error('no id');
         } catch {
           return { refused: `could not confirm that ${recRepo} is this repository renamed`, warnings };
         }
-        if (name.trim().toLowerCase() !== String(live.repo).toLowerCase()) { copy(); continue; }
+        if (id !== live.repoId) { copy(); continue; }
       }
     }
     owned += 1;
@@ -184,7 +186,7 @@ export function postCostBooking(gh, pr, patchCost, { expectNode, expectHost } = 
   warnings.push(...cls.warnings);
   let baseDecision;
   if (cls.local.length === 0) {
-    const lb = legacyBase(comments, me, pr, { repo: slug, branch: view.head?.ref, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
+    const lb = legacyBase(comments, me, pr, { repo: slug, branch: view.head?.ref, repoId, repoIdOf: (old) => gh.apiText(`repos/${old}`, '.id') });
     if (lb.refused !== undefined) return refused(lb.refused, [...warnings, ...lb.warnings]);
     baseDecision = lb.baseDecision;
     warnings.push(...lb.warnings);

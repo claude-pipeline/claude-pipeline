@@ -249,9 +249,13 @@ test('list prices: each transcript message at its own model, unknown models add 
 
 // The fake gh REMEMBERS the PR's comments (what a post or an edit wrote is what the next listing shows): `P cost` posts a comment per booking and reads the PR back, so a test runs the
 // real sequence of writers. `stateful` swaps the scenario's scripted gh for it (`comments`: what the PR already holds); `costCli` does so on first use.
-// `repos`: what GitHub answers a read of another repository's name ({ 'old/name': 'acme/widgets' }; a slug left out fails the read).
+// `repos`: what GitHub answers a read of another repository ({ 'old/name': 'acme/widgets' }; a slug left out fails the read): its name, and its id, which is this repository's (1012,
+// the pull reply's) when the name is, else another one. [name, id] sets the two apart.
 const stateful = (s, comments = [], repos = {}) => {
-  const lookups = Object.entries(repos).map(([slug, full]) => ({ match: `^api repos/${slug} --jq`, stdout: `${full}\n` }));
+  const lookups = Object.entries(repos).flatMap(([slug, answer]) => {
+    const [full, id] = Array.isArray(answer) ? answer : [answer, answer.toLowerCase() === 'acme/widgets' ? 1012 : 2000];
+    return [['full_name', full], ['id', id]].map(([field, value]) => ({ match: `^api repos/${slug} --jq \\.${field}$`, stdout: `${value}\n` }));
+  });
   s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^pr view 12 --json title', stdoutJson: { title: 'T' } }, ...lookups] }), { comments });
   return s;
 };
@@ -634,6 +638,16 @@ test('R2-B1 P cost: a $40 summary of another repository with the same PR number 
   const b = book1(renamed);
   assertExit(b, 0, b.stderr + b.stdout);
   assert.equal(b.json.cost.total.usd, 42, 'GitHub redirects the old slug to this repository: its $40 is frozen');
+  // R6-B2: renamed BACK after the pull reply was read: the old slug answers its own name again, but it is this very repository (its id), so the $40 is not a copy
+  const renamedBack = withComment(scenario(), foreign(), { 'other/app': ['other/app', 1012] });
+  const d = book1(renamedBack);
+  assertExit(d, 0, d.stderr + d.stdout);
+  assert.equal(d.json.cost.total.usd, 42, 'same repository id: not frozen as empty');
+  assert.equal(parseEvent(bookingComments(renamedBack)[0].body).data.baseDecision.kind, 'base');
+  // an answer that is no id confirms nothing, either way
+  const garbled = withComment(scenario(), foreign(), { 'other/app': ['Acme/Widgets', 'null'] });
+  assertExit(book1(garbled), 1);
+  assert.equal(bookingComments(garbled).length, 0, 'nothing is posted on a guess');
   const unread = withComment(scenario(), foreign());
   const c = book1(unread);
   assertExit(c, 1);
@@ -727,6 +741,18 @@ test('P cost: a review record that cannot be read, or names no PR, still books, 
   assertExit(ok, 0, ok.stderr + ok.stdout);
   assert.equal(bookingComments(same).length, 1);
   assert.match(ok.json.warnings.join('\n'), /could not be checked against the review record/);
+  // Failure caught: a record with a PR node id but no PR number still names its PR, and a live PR with another id is not its own.
+  const other = stateful(scenario());
+  other.repo.write('.review/state.json', '{"host":"github.com","prNode":"PR_node_other"}');
+  const o = book1(other);
+  assertExit(o, 2, o.stderr + o.stdout);
+  assert.deepEqual([o.json.recorded, o.json.error, other.fake.comments().length], [false, 'state-pr-mismatch', 0]);
+  const own = stateful(scenario());
+  own.repo.write('.review/state.json', '{"prNode":"PR_node_12"}');
+  const w = book1(own);
+  assertExit(w, 0, w.stderr + w.stdout);
+  assert.equal(bookingComments(own).length, 1);
+  assert.match(w.json.warnings.join('\n'), /could not be checked against the review record: it names no PR number/);
 });
 
 // Failure caught: the same PR number can be another PR (another repository or host, a renamed or reused name), and a booking on it is there for good. The record's PR node id tells them apart, the names do not.
