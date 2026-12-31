@@ -727,7 +727,7 @@ test('P cost: a review record of another PR with the same number posts nothing (
   const [other, a] = under({ prNode: 'PR_node_other', host: 'github.com' });
   assertExit(a, 2, a.stderr + a.stdout);
   assert.deepEqual([a.json.ok, a.json.recorded, a.json.error], [false, false, 'state-pr-mismatch']);
-  assert.match(a.json.message, /another PR with the same number.*state set-aside --pr 12/);
+  assert.match(a.json.message, /another PR with the same number #12: nothing was booked\. .*gh repo set-default/);
   assert.equal(other.fake.comments().length, 0, 'nothing posted');
   const [renamed, b] = under({ prNode: 'PR_node_12', repo: 'old/name' });
   assertExit(b, 0, b.stderr + b.stdout);

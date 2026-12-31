@@ -158,7 +158,7 @@ export const run = guarded(async (argv, ctx) => {
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => {
     const { exitCode, output } = postCostBooking(gh, pr, patch.cost, { expectNode });
-    const mismatch = output.error === 'state-pr-mismatch' ? { message: `.review/state.json belongs to another PR with the same number #${pr} (check gh's default repository: \`gh repo set-default\`): nothing was booked.${setAsideRemedy(pr)}` } : {};
+    const mismatch = output.error === 'state-pr-mismatch' ? { message: `.review/state.json belongs to another PR with the same number #${pr}: nothing was booked. Check which repository gh resolves here (\`gh repo view\`, \`gh repo set-default\`); if it is the right one, this worktree holds another PR's review files: work on #${pr} in a fresh worktree.` } : {};
     const posted = output.recorded === true;
     return {
       exitCode,
