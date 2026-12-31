@@ -2,8 +2,8 @@
 // Same script format and call log as fake-gh.mjs (PIPELINE_FAKE_GH_SCRIPT, PIPELINE_FAKE_GH_LOG) plus a state file (PIPELINE_FAKE_GH_STATE):
 //   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed>, writeMatch?: <regex: a write whose body matches fails>, lostAnswer?: true, emptyAnswer?: true, hideReads?: <n> }, frozen?: [comments] }
 // `frozen`: the listing answers THIS list (a stale read) while writes still land on the live comments: a writer that read before another one wrote.
-// Routes: `api user` (the viewer), GET .../issues/N/comments --paginate, POST .../issues/N/comments, PATCH .../issues/comments/ID. Anything else is
-// answered by the script. A state file shared by two checkouts is how two worktrees of one PR see each other's publications.
+// Routes: `api user` (the viewer), GET .../issues/N/comments --paginate (by repository name or `repositories/<id>`), POST .../issues/N/comments, the GraphQL addComment mutation, PATCH
+// .../issues/comments/ID. Anything else is answered by the script. A state file shared by two checkouts is how two worktrees of one PR see each other's publications.
 // The state is written atomically (temp file + rename, retried on Windows' transient EPERM/EACCES/EBUSY) and read with a bounded retry, so a process that
 // starts while another is mid-write never sees an empty or partial file (#998). The routes that change the state (POST, PATCH) run under an exclusive
 // lock file (read, change, save), so two concurrent writers never both start from the same snapshot; the read-only routes take no lock.
@@ -79,8 +79,10 @@ const writable = () => {
 
 if (/^api user/.test(joined)) {
   out(`${state.me ?? 'me'}\n`);
-} else if (/^api repos\/[^/]+\/[^/]+\/issues\/\d+\/comments --paginate/.test(joined)) {
+} else if (/^api (repos\/[^/]+\/[^/]+|repositories\/\d+)\/issues\/\d+\/comments --paginate/.test(joined)) {
   if (state.fail?.list) out(undefined, 1, 'gh: Server Error (HTTP 502)');
+  // fail.renamed: the repository NAME now answers another PR (with no comments); `repositories/<id>` still answers this one
+  else if (state.fail?.renamed && joined.startsWith('api repos/')) out([]);
   else if (state.hidden?.reads > 0) {
     // fail.hideReads: the comment just posted is missing from the next n listings (a read-back that does not show it yet)
     const hide = state.hidden;
@@ -88,19 +90,25 @@ if (/^api user/.test(joined)) {
     writeState(JSON.stringify(state));
     out((state.frozen ?? state.comments).filter((c) => c.id !== hide.id));
   } else out(state.frozen ?? state.comments);
-} else if (/^api -X POST repos\/[^/]+\/[^/]+\/issues\/\d+\/comments/.test(joined)) {
+} else if (/^api -X POST repos\/[^/]+\/[^/]+\/issues\/\d+\/comments/.test(joined) || (joined === 'api -X POST graphql --input -' && /addComment\(/.test(stdin))) {
+  // (the same comment, added by repository path (REST) or by the PR's node id (GraphQL addComment): only the request and the answer differ)
+  const byNode = joined.includes('graphql');
   if (!writable()) {
     outSaved(undefined, 1, 'gh: Server Error (HTTP 502)');
   } else {
     const t = stamp();
     const id = 1000 + (state.comments.length + 1);
-    state.comments.push({ id, body: JSON.parse(stdin).body, user: { login: state.me ?? 'me' }, created_at: t, updated_at: t, html_url: `https://github.com/x/y/pull/1#issuecomment-${id}` });
+    const sent = JSON.parse(stdin);
+    state.comments.push({ id, body: byNode ? sent.variables.body : sent.body, user: { login: state.me ?? 'me' }, created_at: t, updated_at: t, html_url: `https://github.com/x/y/pull/1#issuecomment-${id}` });
     if (state.fail?.hideReads) state.hidden = { id, reads: state.fail.hideReads };
     // fail.lostAnswer: the comment IS written but the caller gets an error (a response lost on the way back)
     if (state.fail?.lostAnswer) outSaved(undefined, 1, 'gh: Server Error (HTTP 502)');
     // fail.emptyAnswer: the comment IS written and gh exits 0, but the answer is empty (the caller reads null)
     else if (state.fail?.emptyAnswer) outSaved('');
-    else outSaved({ id, html_url: `https://github.com/x/y/pull/1#issuecomment-${id}` });
+    else {
+      const url = `https://github.com/x/y/pull/1#issuecomment-${id}`;
+      outSaved(byNode ? { data: { addComment: { commentEdge: { node: { id: `IC_${id}`, url } } } } } : { id, html_url: url });
+    }
   }
 } else if (/^api -X PATCH repos\/[^/]+\/[^/]+\/issues\/comments\/\d+/.test(joined)) {
   const c = state.comments.find((x) => String(x.id) === /comments\/(\d+)/.exec(joined)[1]);

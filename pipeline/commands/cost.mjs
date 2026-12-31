@@ -10,7 +10,9 @@ import { EXIT, UsageError, intOption, parseCommandArgs, requireOption } from '..
 import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { postCostBooking } from '../lib/cost-booking.mjs';
+import { setAsideRemedy } from '../lib/review-context.mjs';
 import { PRICE_TABLE_DATE, modelFamily, normalisePhase, normaliseRole, priceMessage, usageFromTranscript } from '../lib/run-cost.mjs';
+import { loadState } from '../lib/state.mjs';
 
 export const meta = {
   summary: 'book tokens / USD / retries of one agent call as its own PR comment (the PR cost shown by `P summary` is their sum)',
@@ -18,7 +20,8 @@ export const meta = {
     'pipeline cost --pr N --phase plan|build|verify|pr|review|gate|merge|... --role implementer|judge|arbiter|arbiter-opus|substitute-opus|substitute-fable|plan-review|plan-codex|verifier|controller|other',
     '              [--input N] [--output N] [--cache-read N] [--cache-write N] [--usd X | --model M] [--from-transcript FILE] [--round R] [--retry] [--session ID]... [--repo DIR]',
     '  -> {ok, recorded, skipped?, confirmed, id, call, cost, warnings}; `call` = what THIS call added to the PR total ({usd, input, output, cacheRead, cacheWrite, phase, role, round?}, after the transcript dedupe: a transcript booked before books only what it gained since, unless --usd is given: then every call books the full tokens and USD); null when nothing was booked (an empty-transcript skip, a retry/session-only call, an unconfirmed booking). `cost` = the PR total so far (every call booked for the PR), never one call: read a call\'s own figure from `call`. Each booking is its OWN PR comment (a `cost-booking` event bound to the PR\'s node id, never edited); the first one freezes the run record\'s legacy cost and the PR total is that base plus every booking, so two bookings at the same moment cannot overwrite each other and a copied or damaged summary cannot change the total. A total that cannot be trusted is `cost: null` with a "cost unavailable" warning, never a smaller number; the summary comment\'s cost line is the total as of its last render (every record write re-renders it). `confirmed: false` (with `call` and `cost` null) = the booking was posted (`id`) but the total could not be read back: do NOT book that call again. Exit 1 when nothing was booked (the PR is not a PR, the outbound scan refused, the amounts are malformed) or when posting failed and the booking may or may not exist (`outcome: "unknown"` and the `id`: the PR\'s comments were read again a few times and the booking is not there; a booking made only from a transcript is safe to run again (its ledger adds no tokens or USD twice), a booking with hand amounts (--usd / --input … / --retry) only after you look for that id on the PR a minute later), 2 usage (a negative or non-numeric amount, a --round that is not a whole number >= 1 or comes without an amount, an empty --from-transcript), 3 GitHub unavailable',
-    '  An unknown --role is booked as `other`, an unknown --phase as `other`. --from-transcript FILE: sum the message.usage of a Claude transcript (JSONL, at most 50 MB; a file that is not there yet is looked for 5 times over ~2 s, and a half-written last line is skipped; a transcript with no usable messages gives a warning, and when no --input/--output/--cache-*/--usd came with it NOTHING is booked for that call (no entry, no retry; `recorded` false, `skipped: "empty-transcript"`; `--session` is still recorded): run the same command again in a few seconds);',
+    '  --pr must be the PR of this checkout\'s review record, when it has one: another PR\'s number, or the same number of another repository\'s PR, books nothing (exit 2, `state-pr-mismatch`).',
+  '  An unknown --role is booked as `other`, an unknown --phase as `other`. --from-transcript FILE: sum the message.usage of a Claude transcript (JSONL, at most 50 MB; a file that is not there yet is looked for 5 times over ~2 s, and a half-written last line is skipped; a transcript with no usable messages gives a warning, and when no --input/--output/--cache-*/--usd came with it NOTHING is booked for that call (no entry, no retry; `recorded` false, `skipped: "empty-transcript"`; `--session` is still recorded): run the same command again in a few seconds);',
     '  explicit --input/--output/--cache-* then add to it. --retry alone (no amounts) only counts a retry.',
     '  --phase plan books a plan review (before the PR exists, like build calls): --role plan-review (a Fable/Opus/Sonnet plan reviewer, priced from its transcript) or plan-codex (a hand-run Codex plan review: tokens only, no USD unless --usd); `P summary` shows plan ahead of build.',
   '  --round R: the review round the call served (judge or arbiter of round R, and the implementer that fixes round R\'s accepts); the entry is also added to cost.byRound[R],',
@@ -74,6 +77,24 @@ export const run = guarded(async (argv, ctx) => {
 
   if (round !== undefined && !spent) throw new UsageError('--round books an amount: pass amounts (--input … --usd) with it');
   if (values.model !== undefined && modelFamily(values.model) === null) throw new UsageError(`--model ${values.model}: not one of opus, sonnet, haiku, fable`);
+  const notes = [];
+  // A booking is never edited or removed, so a --pr that is not the one this checkout reviews books nothing. No review record yet (build calls before round 1) is allowed, and one that cannot
+  // be read does not lose the booking: cost is display only.
+  const unchecked = (why) => notes.push(`--pr ${pr} could not be checked against the review record: ${why}`);
+  let expectNode; // the review record's PR node id, when it holds one, with or without a PR number (a record with another number is refused outright): compared with the live PR before anything is posted
+  let expectHost; // the server that record was made on, when it names one, with or without a PR number or id (a live PR on another server is not its own)
+  try {
+    const state = loadState(root, { cleanup: false });
+    if (state) {
+      if (typeof state.host === 'string' && state.host !== '') expectHost = state.host;
+      if (typeof state.prNode === 'string' && state.prNode !== '') expectNode = state.prNode;
+      if (!Number.isSafeInteger(state.pr) || state.pr < 1) unchecked('it names no PR number');
+      else if (state.pr !== pr) return { exitCode: EXIT.USAGE, output: { ok: false, recorded: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${state.pr}, not #${pr}.${setAsideRemedy(state.pr)}` } };
+      else if (expectNode === undefined) unchecked('it holds no PR id');
+    }
+  } catch (err) {
+    unchecked(String(err.message).split('\n')[0].slice(0, 200));
+  }
   const fromFile = values['from-transcript'] ? transcriptUsage(values['from-transcript'], root, values.model) : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, unpricedMessages: 0, byPrice: {} };
   const num = (flag) => {
     if (values[flag] === undefined) return 0;
@@ -83,7 +104,6 @@ export const run = guarded(async (argv, ctx) => {
     return n;
   };
   const patch = { cost: {} };
-  const notes = [];
   let bucketed = false;
   // A transcript with no usable message and no hand amount books NOTHING for this call (no entry, no transcript key, no retry): the re-run the warning asks for must be the one booking, or the call counts twice (#820).
   const handAmounts = ['input', 'output', 'cache-read', 'cache-write', 'usd'].some((k) => values[k] !== undefined);
@@ -139,11 +159,12 @@ export const run = guarded(async (argv, ctx) => {
   }
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => {
-    const { exitCode, output } = postCostBooking(gh, pr, patch.cost);
+    const { exitCode, output } = postCostBooking(gh, pr, patch.cost, { expectNode, expectHost });
+    const mismatch = output.error === 'state-pr-mismatch' ? { message: `.review/state.json names another server, or belongs to another PR with the same number #${pr}: nothing was booked. Check which repository and server gh resolves here (\`gh repo view\`, \`gh repo set-default\`, GH_HOST); if it is the right one, this worktree holds another PR's review files: work on #${pr} in a fresh worktree.` } : {};
     const posted = output.recorded === true;
     return {
       exitCode,
-      output: { ...output, recorded: posted && !emptyTranscript, ...(emptyTranscript ? { skipped: 'empty-transcript' } : {}), bucketed: output.ok === true && bucketed, warnings: [...notes, ...output.warnings] },
+      output: { ...output, ...mismatch, recorded: posted && !emptyTranscript, ...(emptyTranscript ? { skipped: 'empty-transcript' } : {}), bucketed: output.ok === true && bucketed, warnings: [...notes, ...output.warnings] },
     };
   });
 });

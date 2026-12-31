@@ -94,6 +94,7 @@ export function reviewState(hash, { pending = false } = {}) {
   // maxRounds 2 = the config default (review.max_rounds): the gate refuses a state whose cap exceeds the configured one.
   let s = emptyState({ repo: 'acme/widgets', pr: PR, branch: 'agent/feature', risk: 'low', maxRounds: 2 });
   s.currentContentHash = hash;
+  s.prNode = 'PR_node_12';
   const items = pending ? [{ id: 'F1', bucket: 'BLOCKING', title: 'open question', judge: { decision: 'ACCEPT', confidence: 'high', reason: 'x' } }] : [];
   s = addRound(s, { n: 1, fromHead: 'a', toHead: 'b', contentHashAtToHead: hash, items });
   return s;
@@ -123,7 +124,10 @@ export function ghEntries(o) {
     // The run record merge / update-branch keep in the summary comment: no comment yet, and writing one succeeds.
     { match: '^pr view 12 --json headRefOid,headRefName,baseRefName', stdoutJson: { headRefOid: o.prHead, headRefName: 'agent/feature', baseRefName: o.base ?? 'main', id: 'PR_node_12' } },
     { match: '^pr view 12 --json id$', stdoutJson: { id: 'PR_node_12' } },
-    { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJson: o.comments ?? [] },
+    // GET pulls/12: what a cost booking reads before it posts.
+    { match: '^api repos/acme/widgets/pulls/12$', stdoutJson: { node_id: 'PR_node_12', head: { ref: 'agent/feature' }, base: { repo: { id: 1012 } }, html_url: 'https://github.com/acme/widgets/pull/12' } },
+    // (by repository name, or by the id that reply gives: a cost booking lists by id)
+    { match: '(repos/acme/widgets|repositories/1012)/issues/12/comments --paginate', stdoutJson: o.comments ?? [] },
     { match: '-X POST repos/acme/widgets/issues/12/comments', stdoutJson: { id: 501, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-501' } },
     { match: '-X PATCH repos/acme/widgets/issues/comments/', stdoutJson: { id: 501, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-501' } },
     { match: '^pr view 12 --json state,mergeCommit', stdoutJson: { labels: [], ...(o.baseOid ? { baseRefOid: o.baseOid } : {}), baseRefName: o.base ?? 'main', ...(o.mergeView ?? { state: 'MERGED', mergeCommit: { oid: MERGE_SHA } }) } },
