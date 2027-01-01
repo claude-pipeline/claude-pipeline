@@ -10,8 +10,7 @@ import { GitError, headSha, isAncestor, treeFingerprint } from '../lib/git.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { LIMITS, STEPS, applyCheckpoint } from '../lib/run-record.mjs';
 import { VIEW_FIELDS, baseRecordFor, postResumedEvent, writeRunRecord } from '../lib/run-progress.mjs';
-import { readSummaryComment } from '../lib/summary-comment.mjs';
-import { prNodeReader } from '../lib/cost-booking.mjs';
+import { prNodeReader, readSummaryComment } from '../lib/summary-comment.mjs';
 
 export const meta = {
   summary: 'record where the review run stands in the PR summary comment (refuses unless local HEAD is the pushed PR head)',

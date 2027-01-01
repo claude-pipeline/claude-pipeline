@@ -23,7 +23,7 @@ import {
   GitError, conflictReviewBase, diffFiles, effectiveReviewBase, git, hasOriginRemote, headSha, isAncestor, mergeBase, resolutionReviewBase, reviewPatch, showFile,
 } from './git.mjs';
 import { createGitHub } from './github.mjs';
-import { prNodeReader } from './cost-booking.mjs';
+import { prNodeReader } from './summary-comment.mjs';
 import { assertPublishedHistory, decisionsArePublished, readPublished } from './review-publish.mjs';
 import { isRateLimited } from './gh-retry.mjs';
 import { GhError } from './proc.mjs';

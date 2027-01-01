@@ -2,7 +2,7 @@
 // `P summary`, `P comment --kind summary` and `P checkpoint` all go through it, so whichever part the caller does not
 // supply (the run record, or the summary sections) is kept from the comment already on the PR instead of being lost.
 import { MARKERS } from './render.mjs';
-import { prCost, prNodeReader } from './cost-booking.mjs';
+import { prCost } from './cost-booking.mjs';
 import { MAX_PROOFS, MAX_PROOF_STEP, STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock } from './run-record.mjs';
 
 // GitHub refuses a comment over 65,536 characters; a body over this is not posted (a margin for the count GitHub keeps).
@@ -24,6 +24,22 @@ export function sectionsOf(body) {
     if (end >= 0) rest = rest.slice(end + STATUS_END.length);
   }
   return rest.trim();
+}
+
+// The `prNode` every reader hands to `prCost`, read by the route the writer (cost-booking.mjs#postCostBooking) uses: the path names the repository, so GH_REPO (which `gh pr view` follows) has no say (#2017).
+// The function reads until it has an id, then keeps it. undefined when the id cannot be read or the reply comes from another server than the repository's (GH_HOST). Never throws.
+export function prNodeReader(gh, pr) {
+  let node;
+  return () => {
+    if (node !== undefined) return node;
+    try {
+      const { slug, host } = gh.repo();
+      const live = gh.api('GET', `repos/${slug}/pulls/${pr}`);
+      const answered = /^https?:\/\/([^/]+)\//i.exec(String(live?.html_url ?? ''))?.[1];
+      if (answered && host && answered.toLowerCase() === host.toLowerCase()) node = live.node_id;
+    } catch { /* unreadable: no id */ }
+    return node;
+  };
 }
 
 // The newest summary comment the viewer wrote that STARTS with the marker: the same one upsertComment edits.

@@ -2,9 +2,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, renameSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync, rmSync, openSync, renameSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { roundWorld, findingsOf, low } from './helpers/round-world.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { REPO_VIEW } from './helpers/fakegh-env.mjs';
@@ -629,4 +630,44 @@ test('usage: --max-minutes is bounded 1..120', (t) => {
   const w = roundWorld(t, { max: 3 });
   for (const v of ['0', '121', 'x']) assertExit(rc(w, ['--max-minutes', v], ok(w)), 2);
   assert.equal(existsSync(jobsDir(w)), false);
+});
+
+// The bundle's own steps in a version folder (an installed copy honours no test seam): what `codex-review --plan` and `job start` answer, and an update landing inside either of them.
+const VERSION_STEPS = `
+import { appendFileSync, rmSync, symlinkSync } from 'node:fs';
+const cmd = process.argv[2];
+const { during, to, link, log } = JSON.parse(process.env.STUB_STEPS);
+appendFileSync(log, cmd + ' ');
+if (during === cmd) { rmSync(link, { recursive: true, force: true }); if (to) symlinkSync(to, link, 'junction'); }
+const plan = cmd === 'codex-review';
+console.log(JSON.stringify(plan ? { plan: { reviewer: 'judge' }, expectedEffort: 'high' } : { ok: false, refused: true, reason: 'node refers to a protected pipeline file' }));
+process.exitCode = plan ? 0 : 1;
+`;
+
+// Failure caught (#2020): an update moves <home>/pipeline while `round codex` runs; `job start` asks the guard, which trusts only the installed CLI as it is NOW, so the old version's was refused
+// ("node refers to a protected pipeline file") and the controller got a guard refusal for what only needed a rerun.
+test('#2020 round codex run from a version folder answers pipeline-updated when the install link moves before or during the job start; with the link unmoved a refusal is unchanged', async (t) => {
+  const w = roundWorld(t, { max: 3 });
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cp-versions-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const [old, next, link, log] = [join(home, 'pipeline-versions', 'v1'), join(home, 'pipeline-versions', 'v2'), join(home, 'pipeline'), join(home, 'steps.log')];
+  cpSync(join(here, '..', 'pipeline'), old, { recursive: true });
+  mkdirSync(next);
+  writeFileSync(join(old, 'bin', 'pipeline.mjs'), VERSION_STEPS);
+  const { run } = await import(pathToFileURL(join(old, 'commands', 'round.mjs')).href);
+  const call = async (during, to) => {
+    rmSync(link, { recursive: true, force: true });
+    symlinkSync(old, link, 'junction');
+    writeFileSync(log, '');
+    const r = await run(['codex', '--pr', '7', '--round', '1', '--base', w.base, '--head', w.head, '--repo', w.repo.dir], { env: { ...process.env, STUB_STEPS: JSON.stringify({ during, to, link, log }) } });
+    return { ...r, steps: readFileSync(log, 'utf8').trim() };
+  };
+  const updated = (r, steps) => {
+    assert.deepEqual([r.exitCode, r.output.ok, r.output.error, r.output.next, r.output.started, r.steps], [1, false, 'pipeline-updated', 'rerun round codex', false, steps], JSON.stringify(r.output));
+  };
+  updated(await call('codex-review', next), 'codex-review'); // before the job start: none is tried
+  updated(await call('codex-review', null), 'codex-review'); // the link briefly missing (the Windows junction swap)
+  updated(await call('job', next), 'codex-review job'); // between the check and the guard
+  const refused = await call(null, null);
+  assert.deepEqual([refused.exitCode, refused.output], [1, { ok: false, refused: true, reason: 'node refers to a protected pipeline file' }]);
 });

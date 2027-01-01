@@ -10,8 +10,7 @@ import { hostname } from 'node:os';
 import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
 import { carriedLine } from './render.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
-import { prNodeReader } from './cost-booking.mjs';
-import { GITHUB_MAX_BODY, readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
+import { GITHUB_MAX_BODY, prNodeReader, readSummaryComment,summaryBody, writeSummaryComment } from './summary-comment.mjs';
 
 // (`id`, the PR's node id, is LAST so a scripted gh that matches the field list as a prefix still matches: it is what cost bookings are bound to)
 // The warning prCost (cost-booking.mjs) gives when the run record's cost section no longer matches what the first booking froze; defined here so the writer can test for it without importing cost-booking.

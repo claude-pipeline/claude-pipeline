@@ -14,7 +14,7 @@
 // the agent it is given, and no bundle discards a round, pushes, merges or asks the owner.
 // Exit codes follow the step that stopped the bundle (0 ok, 1 refused / failed, 2 usage / environment, 3 dependency unavailable).
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { claudeCodeStatus } from '../lib/claude-code-version.mjs';
@@ -28,7 +28,7 @@ import { shQuote } from './update.mjs';
 import { revParse } from '../lib/git.mjs';
 import { readJob, waitJob } from '../lib/jobs.mjs';
 import { defaultRoundRange } from '../lib/review-round.mjs';
-import { seamValue } from '../lib/seams.mjs';
+import { pipelineRoot, seamValue, stablePipelineRoot } from '../lib/seams.mjs';
 import { loadState } from '../lib/state.mjs';
 import { ensureRoundDir, roundDir, setAsideRemedy, writeFileAtomic } from '../lib/review-context.mjs';
 
@@ -42,6 +42,7 @@ export const meta = {
     '  -> a failed `arbiter needed` (non-zero exit or no JSON): {ok:false, step:"arbiter-needed", error, result:<its JSON>, codex, reviewer} with the step\'s exit code (error copied from the child; same shape as round publish), e.g. stale-terminal with restartRequired',
     '  -> exit 0 {ok, state:"running", next:"rerun round codex"}: still running after M minutes; the same command adopts the same job',
     '  -> exit 1 {ok:false, error:"parent-gone", next:"rerun round codex"}: the process that started the command (read when it began) was gone before the job was started: nothing was started; gone later: the same with state:"running", the job keeps running',
+    '  -> exit 1 {ok:false, error:"pipeline-updated", next:"rerun round codex", message, started:false}: an installed pipeline was updated while this ran (seen before the job start, or when the guard refused it): nothing was started; run the same command again',
     '  -> a refusal or failure of a step is that step\'s JSON, unchanged, with its exit code (codex-review --plan, job start, codex-review: empty-range, base-mismatch, head-moved, round-cap, exit 3 unavailable / substitute …);',
     '     update-in-progress adds next:"rerun in a minute"; a job that was replaced by a newer run: {state:"replaced", next:"reconcile"} (never discard-round on its own); lost / missing: the job JSON',
     '  identity (before anything runs, and again before the result and the arbiter call): no .review/state.json is fine for round 1; else its pr must be N and R the next round, else exit 1 identity-mismatch',
@@ -80,6 +81,20 @@ export const DEFAULT_MAX_MINUTES = 60;
 export const MAX_MAX_MINUTES = 120;
 const POLL_MS = 1000;
 const BIN = fileURLToPath(new URL('../bin/pipeline.mjs', import.meta.url));
+
+// Does <home>/pipeline no longer name the version folder this process runs from (#2020)? `job start` asks the guard, which trusts only the installed CLI as it is NOW: after an update BIN is refused.
+// A link that cannot be followed (the Windows junction swap) counts as updating. A checkout, or an install that is no version folder, has no link to ask.
+function updatedUnderUs() {
+  const root = pipelineRoot();
+  const stable = stablePipelineRoot(root);
+  if (stable === root) return false;
+  try {
+    return realpathSync.native(stable) !== realpathSync.native(root);
+  } catch {
+    return true;
+  }
+}
+const pipelineUpdated = () => ({ exitCode: EXIT.FAILED, output: { ok: false, error: 'pipeline-updated', next: 'rerun round codex', message: 'the pipeline was updated while this ran: run the same command again', started: false } });
 
 // One step: the pipeline CLI as a child process (its own lease, lock and JSON). -> { code, json, stdout, stderr }.
 function step(root, args, ctx) {
@@ -307,7 +322,10 @@ async function roundCodexRun(rest, ctx, seen) {
       if (typeof effort !== 'string') {
         return { exitCode: EXIT.FAILED, output: { ok: false, error: 'plan-unreadable', message: 'codex-review --plan printed no expectedEffort', stdout: plan.stdout.slice(0, 2000) } };
       }
+      if (updatedUnderUs()) return pipelineUpdated();
       const started = step(root, ['job', 'start', '--tag', tag, name, '--', 'node', BIN, 'codex-review', ...common, '--effort', effort], ctx);
+      // The update can land between that check and the guard: its refusal of the old BIN is then this answer too.
+      if (started.json?.refused === true && updatedUnderUs()) return pipelineUpdated();
       if (started.code !== EXIT.OK || typeof started.json?.runId !== 'string') {
         // Lost a race with another start of the same job: it is ours when the tag is.
         const again = readJob(name, { cwd: root });
