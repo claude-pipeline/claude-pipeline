@@ -136,8 +136,17 @@ export function triageComment(state, { omitFindings = false, notFiled = [] } = {
   else if (rows.length === 0) out.push('', '_Codex raised no findings._');
   const claudeLines = claudeRulingLines(rounds, omitFindings);
   if (claudeLines.length > 0) out.push('', '#### Claude rulings', '', ...claudeLines);
-  // followups.file `real` (review-context.mjs#leftUnfiled): the rows above still show these in full.
-  if (notFiled.length > 0) out.push('', '#### Not filed as an issue', '', `Follow-ups with no real failure, security gap or data gap named (followups.file: real); no issue is filed for: ${notFiled.map((id) => line(id, 60)).join(', ')}`);
+  // followups.file `real` (review-context.mjs#leftUnfiled): no issue holds these, and a row above cuts the title and shows no location or detail, so both are listed here.
+  if (notFiled.length > 0) {
+    const byId = new Map(rounds.flatMap((r) => (r.items ?? []).map((item) => [item.id, item])));
+    const unfiledLine = (id) => {
+      const item = byId.get(id);
+      if (omitFindings || !item) return `- ${line(id, 60)}`;
+      const where = item.file ? `${line(item.file, 200)}${item.line > 0 ? `:${line(item.line)}` : ''}` : '(no file)';
+      return `- ${line(id, 60)} (${where}): ${line(item.detail || item.title || '', 300)}`;
+    };
+    out.push('', '#### Not filed as an issue', '', 'Follow-ups with no real failure, security gap or data gap named (followups.file: real); no issue is filed for these:', '', ...notFiled.map(unfiledLine));
+  }
   const standIns = substituteLines(rounds);
   if (standIns.length > 0) out.push('', '#### Substitute reviews', '', ...standIns);
   const refusals = modelRefusalLines(rounds);
