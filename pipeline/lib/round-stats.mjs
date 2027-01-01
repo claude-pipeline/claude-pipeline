@@ -71,7 +71,9 @@ export function analysePr({ repo, pr, state, record, cost = record?.cost }) {
     const row = { n: r.n, k, pastCap: max !== null && k > max, reviewKind: kindOf(r), resolutionIneligible: ineligibleOf(r), usd: money(byRound[String(r.n)]?.usd), acceptedBlocking: items.some((i) => i.bucket === 'BLOCKING' && isNewAccept(i)) };
     // A round without `hardStopRules` was stored by an older version: what it cannot say is `unknown`, never "nothing".
     const stored = Array.isArray(r.hardStopRules);
-    const reasons = r.fableRequired === true && Array.isArray(r.fableReasons) ? r.fableReasons : [];
+    // `fableRequired` only marks the lane: Fable RAN when the arbiter pass is proven and was not the Opus one.
+    const fableRan = r.fableRequired === true && r.arbiter?.proofOk === true && r.arbiter.reviewer !== 'opus';
+    const reasons = fableRan && Array.isArray(r.fableReasons) ? r.fableReasons : [];
     row.fableWhy = reasons.length > 0 ? [...new Set(reasons.map(whyKind))] : stored ? [] : ['unknown'];
     row.hardStopRules = stored ? [...new Set(r.hardStopRules)] : ['unknown'];
     if (row.pastCap) {
