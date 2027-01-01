@@ -20,15 +20,13 @@ export const meta = {
     'pipeline finish --pr N [--repo DIR]   ONE SHOT per head, RUN IT IN THE BACKGROUND (Bash run_in_background): it waits for CI',
     '  -> exit 0 {ok, pr, head, base, draft:false, ran, level, hardstops:{blocking, advisory, ownerMerge}, integrity:{violations, ownerMerge}, label?, ci:<the ci-wait JSON>, recheckError?, warnings}',
     '  checks first, nothing run: exit 2 identity-mismatch (the review state is another PR\'s or repository\'s, or `gh pr view` and `gh api` do not reach one PR on the repository\'s host: check GH_REPO / GH_HOST) · base-not-default (the PR\'s base is not GitHub\'s default branch) · no-config (that branch has no valid .claude/pipeline.yml) · protected-label (ci.e2e_label there is an approval, guard or pipeline label, or holds a comma, a double quote or a line break); exit 3 github',
-    '  steps, in order: review-complete (its review.base and review.head pin the next three) · risk, hardstops (also written to .review/hardstops.json) and integrity · one look at the PR (exit 1 pr-closed, head-moved, base-changed or withdrawn: a draft that was turned back into one after this head was reviewed; exit 3 no-marker: a draft with no unedited review marker for this head by you or a repository owner, member or collaborator) · the label of the default branch when risk is high · ready (skipped on a ready PR), then wait until GitHub shows it (every 2 s, at most 60 s) · ci-wait, once',
+    '  steps, in order: review-complete (its review.base and review.head pin the next three) · risk, hardstops (also written to .review/hardstops.json) and integrity · one look at the PR (exit 1 pr-closed, head-moved, base-changed or withdrawn: a draft that was turned back into one after this head was reviewed; exit 3 no-marker: a draft with no unedited review marker for this head by you or by an approver (`ci.approvers`, else the repository owner)) · the label of the default branch when risk is high · ready (skipped on a ready PR), then wait until GitHub shows it (every 2 s, at most 60 s) · ci-wait, once',
     '  the first failing step stops it: {ok:false, step, ran, error?, result:<that step\'s JSON>, remaining, head? and base? (once review-complete passed), draft (as last seen), priorReadyAt? (ready-not-visible: the newest ready event before this one, or null), recheckError?, warnings?} with that step\'s exit code. Do what `result` says, then run the single commands in `remaining` ([] = a fix, a look or the owner comes first); never finish that head again. The `remaining` of `withdrawn` is only for a draft this session made itself with `redraft`',
   ].join('\n'),
 };
 
 // The CLI would add an approval label although the guard refuses the same `gh pr edit` line; the rest belong to the pipeline's own gates.
 const PROTECTED_LABELS = [...APPROVAL_LABELS, 'needs-human', 'pipeline-blocked', 'awaiting-review', 'pipeline-pause', 'pipeline-rollback'];
-// Another reviewer's marker dates a withdrawal too: the `author_association` values lib/issue-claim.mjs trusts.
-const TRUSTED_AUTHORS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
 const VISIBLE_EVERY_MS = 2000;
 const VISIBLE_MAX_MS = 60_000;
 
@@ -113,10 +111,12 @@ export const run = guarded(async (argv, ctx) => {
   try {
     view = gh.prView(pr, ['state', 'isDraft', 'headRefOid', 'baseRefName']);
     events = gh.timelineOf(pr);
-    // Only a never edited marker of ours or of a trusted author counts: anyone can post or edit one. The oldest: a later marker of this head erases nothing.
-    const me = gh.viewer();
+    // Only a never edited marker counts, of ours or of an approver by the review guard's rule (the default branch's `ci.approvers`, else the
+    // repository owner): anyone can post or edit one. The oldest: a later marker of this head erases nothing.
+    const { approvers } = at.config.ci;
+    const trusted = [gh.viewer(), ...(approvers.length > 0 ? approvers : [slug.split('/')[0]])].map((l) => l.toLowerCase());
     marker = gh.listComments(pr)
-      .filter((c) => (c.user?.login === me || TRUSTED_AUTHORS.includes(c.author_association)) && String(c.updated_at ?? '') === String(c.created_at ?? '') && parseReviewRecord(c.body)?.head === head)
+      .filter((c) => trusted.includes(c.user?.login?.toLowerCase()) && String(c.updated_at ?? '') === String(c.created_at ?? '') && parseReviewRecord(c.body)?.head === head)
       .sort((x, y) => Number(x.id) - Number(y.id)).at(0);
   } catch (err) {
     return fail('pr-read', EXIT.UNAVAILABLE, 'github', ghOnly(err));
@@ -126,7 +126,7 @@ export const run = guarded(async (argv, ctx) => {
   if (view.headRefOid !== head) return fail('pr-read', EXIT.FAILED, 'head-moved', `the head of PR #${pr} is ${view.headRefOid}, not the reviewed ${head}`);
   if (view.baseRefName !== branch) return fail('pr-read', EXIT.FAILED, 'base-changed', `PR #${pr} now targets ${view.baseRefName}, not ${branch}`);
   // Somebody took this reviewed head back to draft: it stays one. Without the marker nothing dates that, so a draft stays one too.
-  if (draft && !marker) return fail('pr-read', EXIT.UNAVAILABLE, 'no-marker', `PR #${pr} is a draft with no unedited review-complete comment for ${head} by you or a repository member, so a withdrawal cannot be ruled out: look at the PR, then go by hand`);
+  if (draft && !marker) return fail('pr-read', EXIT.UNAVAILABLE, 'no-marker', `PR #${pr} is a draft with no unedited review-complete comment for ${head} by you or an approver (\`ci.approvers\`, else the repository owner), so a withdrawal cannot be ruled out: look at the PR, then go by hand`);
   if (draft && events.some((e) => e?.event === 'convert_to_draft' && Date.parse(e.created_at) >= Date.parse(marker.created_at))) {
     return fail('pr-read', EXIT.FAILED, 'withdrawn', `PR #${pr} was turned back into a draft after this head was reviewed: run \`remaining\` only when this session drafted it itself (\`redraft\`); otherwise follow the \`draft\` rule of ready-and-handoff.md`, [...labelLines, readyLine, ciLine]);
   }

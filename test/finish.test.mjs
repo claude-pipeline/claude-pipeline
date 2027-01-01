@@ -179,21 +179,29 @@ test('finish: a reviewed head somebody took back to draft stays a draft; a redra
   assert.equal((await fixed.run()).exitCode, 0);
 });
 
-test('finish: only an unedited marker of yours or of a repository member dates a withdrawal, and a draft without one stays a draft', async (t) => {
+test('finish: only an unedited marker of yours or of an approver (`ci.approvers`, else the repository owner) dates a withdrawal, and a draft without one stays a draft', async (t) => {
   const back = event('convert_to_draft', '11:00');
   const timeline = [[back], [back, event('ready_for_review', '12:00')]];
-  const theirs = { ...marker(HEAD, '2026-11-05T08:00:00Z', 10), user: { login: 'outsider' }, author_association: 'NONE' };
-  // another reviewer completed this head, it was taken back, then our review-complete posted a second marker: the first still dates the withdrawal
-  for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
-    const other = { ...theirs, user: { login: 'colleague' }, author_association: association };
-    const w = world(t, { comments: [other, marker(HEAD, '2026-11-05T11:30:00Z')], timeline });
-    const stop = await w.run();
-    assert.deepEqual([stop.exitCode, stop.output.error, w.writes()], [1, 'withdrawn', []], association);
-  }
+  const by = (login, association) => ({ ...marker(HEAD, '2026-11-05T08:00:00Z', 10), user: { login }, author_association: association });
+  const theirs = by('colleague', 'COLLABORATOR');
   const edited = { ...marker(HEAD, '2026-11-05T08:00:00Z', 11), updated_at: '2026-11-05T11:45:00Z' };
-  const forged = world(t, { comments: [theirs, edited, marker(HEAD, '2026-11-05T11:30:00Z')], timeline });
-  const r = await forged.run();
-  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  // our own marker, posted after the PR was taken back (a login in another letter case is still ours)
+  const ours = { ...marker(HEAD, '2026-11-05T11:30:00Z'), user: { login: 'Me' } };
+  const listed = contents(`${withLabel('run-e2e')}  approvers: [Release-Lead]\n`);
+  // another reviewer completed this head, it was taken back, then our review-complete posted a second marker: the first still dates the withdrawal
+  const cases = [
+    ['a listed approver, whatever the association', { file: listed, comments: [by('release-lead', 'CONTRIBUTOR'), ours] }, [1, 'withdrawn']],
+    ['an unlisted member and the owner beside a list', { file: listed, comments: [by('colleague', 'MEMBER'), by('acme', 'OWNER'), ours] }, [0, undefined]],
+    ['no list: the repository owner', { comments: [by('Acme', 'NONE'), ours] }, [1, 'withdrawn']],
+    ['no list: a collaborator and an edited marker', { comments: [theirs, edited, ours] }, [0, undefined]],
+  ];
+  const seen = [];
+  for (const [name, over] of cases) {
+    const w = world(t, { ...over, timeline });
+    const r = await w.run();
+    seen.push([name, r.exitCode, r.output.error, w.writes().includes('mark-ready')]);
+  }
+  assert.deepEqual(seen, cases.map(([name, , [code, error]]) => [name, code, error, code === 0]));
   for (const comments of [[], [theirs], [edited]]) {
     const w = world(t, { comments, timeline });
     const stop = await w.run();
