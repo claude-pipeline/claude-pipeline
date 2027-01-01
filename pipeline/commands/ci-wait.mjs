@@ -6,8 +6,7 @@
 import { existsSync } from 'node:fs';
 import { EXIT, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { Fail, guarded, resolveRepo } from '../lib/cmd-common.mjs';
-import { loadConfig, requiredChecks, validateConfig } from '../lib/config.mjs';
-import { parseYaml } from '../lib/yaml.mjs';
+import { configAtDefault, loadConfig, requiredChecks } from '../lib/config.mjs';
 import { createGitHub, encodePath } from '../lib/github.mjs';
 import { waitForCi } from '../lib/ci-wait.mjs';
 import { readClassicRequired } from '../lib/protection.mjs';
@@ -22,25 +21,6 @@ export const DEFAULT_TIMEOUT_SECONDS = 3600;
 export const DEFAULT_INTERVAL_SECONDS = 15;
 
 const realClock = () => ({ now: () => Date.now(), sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) });
-
-// ci.advisory_checks as the repository's DEFAULT branch has them, read through the same GitHub client as every other read of the wait (never the
-// working tree's copy, never a remote or a PR's unmerged base branch an author controls: a PR must not exempt its own red check; ci.merge_checks can
-// come from the working tree because it only ever adds a wait). A PR whose base is not the default branch has no list. A file that is absent or an
-// invalid config is no list (the check is then judged like any non-required one); a read that could not look THROWS, and the wait retries it.
-function advisoryChecksAtDefault(gh, base) {
-  const repo = gh.repo();
-  const def = repo.defaultBranch;
-  if (repo.defaultBranchReported !== true || typeof def !== 'string' || def === '' || base !== def) return []; // a fallback 'main' (no default branch reported) is no confirmation
-  const file = gh.fileAt('.claude/pipeline.yml', def);
-  if (file?.found !== true) return [];
-  let parsed;
-  try {
-    parsed = validateConfig(parseYaml(file.text));
-  } catch {
-    return [];
-  }
-  return parsed.ok ? [...parsed.config.ci.advisory_checks] : [];
-}
 
 export const run = guarded(async (argv, ctx) => {
   const { values } = parseCommandArgs(argv, {
@@ -72,7 +52,9 @@ export const run = guarded(async (argv, ctx) => {
       return { head: v.headRefOid, isDraft: v.isDraft === true, createdAt: v.createdAt, base: v.baseRefName };
     },
     mergeable: async () => gh.prView(pr, ['mergeable', 'mergeStateStatus']), // only read when a required check never appeared: a conflicting PR runs no workflow (#471)
-    advisoryChecks: async (base) => advisoryChecksAtDefault(gh, base),
+    // Only the default branch's list (a PR must not exempt its own red check; ci.merge_checks can come from the working tree because it only ever adds a
+    // wait). No list: the check is then judged like any non-required one. A read that could not look throws, and the wait retries it.
+    advisoryChecks: async (base) => [...(configAtDefault(gh, base).config?.ci.advisory_checks ?? [])],
     classic: async (base) => readClassicRequired(gh, base),
     rules: async (base) => gh.branchRules(base),
     checkRuns: async (head) => gh.checkRunsOf(head),

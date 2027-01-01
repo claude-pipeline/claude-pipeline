@@ -65,8 +65,8 @@ Round `R`; `P codex-review` refuses any other (`round-cap`).
 
 Full text: `reference/ready-and-handoff.md`: read it before step 1 (verdicts, `update-branch`, queue mode (never merge the default branch in unless the PR is CONFLICTING), conflict merges, the freeze after clean and merge holds are only there).
 
-1. `P review-complete --pr N` (HEAD pushed). Exit 1 ⇒ read `reason` and go back to the round it names.
-2. Only after exit 0: if the head changed since 1.5 ran (any review fix), re-run 1.5 (`P risk`, `P hardstops`, `P integrity`) on it first; high risk (1.5's `P risk`) ⇒ `gh pr edit N --add-label <ci.e2e_label>` (if configured); then `gh pr ready N`, then CI via `P job start ci -- node ~/.claude/pipeline/bin/pipeline.mjs ci-wait --pr N` (never `gh pr checks --watch`).
+1. HEAD pushed ⇒ `P finish --pr N` (backgrounded, ONE SHOT) does 1–2. A stop ⇒ do what `result` says, then run `remaining`.
+2. By hand: `P review-complete --pr N`; after exit 0 re-run 1.5 if the head changed; high risk ⇒ `gh pr edit N --add-label <ci.e2e_label>` (if configured); then `gh pr ready N`, then `P job start ci -- node ~/.claude/pipeline/bin/pipeline.mjs ci-wait --pr N` (never `gh pr checks --watch`).
 3. **STOP** (outcome `awaiting-owner-merge`): stop ritual, tell the owner in plain English what changed, the PR link, review outcome, follow-ups; read `reference/owner-merge.md` (3.3): with `owner_approval: chat` run its dry run with `--ask` (several PRs: merge-many form) and pass `ask.questions` to AskUserQuestion unchanged (`ask: null` ⇒ typed only), never two `Head` blocks per reply; end the reply exactly as it says. Closing lines:
    `Head <sha12> · items <digest> · repo <owner/name>`
    `🔀 Ready to merge #N — say "merge"`
