@@ -23,6 +23,7 @@ import {
   GitError, conflictReviewBase, diffFiles, effectiveReviewBase, git, hasOriginRemote, headSha, isAncestor, mergeBase, resolutionReviewBase, reviewPatch, showFile,
 } from './git.mjs';
 import { createGitHub } from './github.mjs';
+import { prNodeReader } from './summary-comment.mjs';
 import { assertPublishedHistory, decisionsArePublished, readPublished } from './review-publish.mjs';
 import { isRateLimited } from './gh-retry.mjs';
 import { GhError } from './proc.mjs';
@@ -455,15 +456,8 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
     if (config.owner_approval === 'chat') c.ghRepo = gh.repo();
     if (!state) {
       ({ slug, host } = gh.repo());
-      // The PR's node id for `P cost`, read by the route it compares against (`gh pr view` follows GH_REPO). Display only: an id that cannot be read is left out, never a stopped round.
-      try {
-        const live = gh.api('GET', `repos/${slug}/pulls/${pr}`);
-        // `gh api` can answer from another server than the repository's (GH_HOST): that server's id would make `P cost` refuse the right PR.
-        const answered = /^https?:\/\/([^/]+)\//i.exec(String(live?.html_url ?? ''))?.[1];
-        if (answered && host && answered.toLowerCase() === host.toLowerCase()) prNode = live.node_id;
-      } catch (err) {
-        if (!(err instanceof GhError)) throw err;
-      }
+      // The PR's node id for `P cost`. Display only: an id that cannot be read is left out, never a stopped round.
+      prNode = prNodeReader(gh, pr)();
     }
   } catch (err) {
     if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message });

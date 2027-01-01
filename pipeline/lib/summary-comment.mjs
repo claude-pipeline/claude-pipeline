@@ -26,6 +26,22 @@ export function sectionsOf(body) {
   return rest.trim();
 }
 
+// The `prNode` every reader hands to `prCost`, read by the route the writer (cost-booking.mjs#postCostBooking) uses: the path names the repository, so GH_REPO (which `gh pr view` follows) has no say (#2017).
+// The function reads until it has an id, then keeps it. undefined when the id cannot be read or the reply comes from another server than the repository's (GH_HOST). Never throws.
+export function prNodeReader(gh, pr) {
+  let node;
+  return () => {
+    if (node !== undefined) return node;
+    try {
+      const { slug, host } = gh.repo();
+      const live = gh.api('GET', `repos/${slug}/pulls/${pr}`);
+      const answered = /^https?:\/\/([^/]+)\//i.exec(String(live?.html_url ?? ''))?.[1];
+      if (answered && host && answered.toLowerCase() === host.toLowerCase()) node = live.node_id;
+    } catch { /* unreadable: no id */ }
+    return node;
+  };
+}
+
 // The newest summary comment the viewer wrote that STARTS with the marker: the same one upsertComment edits.
 // -> {status: ok|absent|legacy|unsupported|invalid, record?, sections, url, id, cost}
 // `summaryFromComments(comments, viewerLogin, pr, prNode)` works on a comment list the caller already holds.
@@ -43,10 +59,10 @@ export function summaryFromComments(comments, viewerLogin, pr, prNode) {
   return withCost({ ...decoded, sections: sectionsOf(found.body), url: found.html_url ?? null, id: found.id });
 }
 
-// `prNode`: the PR's node id when the caller holds it (a string), else read lazily (`gh pr view --json id`), only if a cost is displayed and the PR has a booking comment.
+// `prNode`: the caller's prNodeReader when it reads the comment more than once, else one is made here; the id is read only if a cost is displayed and the PR has a booking comment.
 export function readSummaryComment(gh, pr, { prNode } = {}) {
   const me = gh.viewer(); // asked first: without a viewer there is nothing to match, so the comments are not even read
-  return summaryFromComments(gh.listComments(pr), me, pr, prNode ?? (() => gh.prView(pr, ['id']).id));
+  return summaryFromComments(gh.listComments(pr), me, pr, prNode ?? prNodeReader(gh, pr));
 }
 
 // `record` / `sections` left undefined are kept from the existing comment; pass `existing` (a readSummaryComment result)

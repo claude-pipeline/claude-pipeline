@@ -27,10 +27,21 @@ test('repo() parses gh repo view once and caches it', () => {
 });
 
 test('viewer() returns the trimmed login and is cached', () => {
-  const { fake, gh } = mk([ME]);
+  const { fake, gh } = mk([REPO, ME]);
   assert.equal(gh.viewer(), 'me');
   gh.viewer();
-  assert.equal(fake.calls().length, 1);
+  assert.equal(fake.calls().length, 2, 'one `repo view` and one `api user`');
+});
+
+// Failure caught (R2-B1): a login taken from gh's own host although the repository could not be read; and a report given --repo-slug failing outside one.
+test('viewer() throws when the repository cannot be read; { anyHost: true } asks gh\'s own host without reading it', () => {
+  const strict = mk([ME]);
+  assert.throws(() => strict.gh.viewer(), GhError);
+  assert.equal(strict.fake.lines().some((l) => l.startsWith('api user')), false);
+  const any = mk([ME]);
+  assert.equal(any.gh.viewer({ anyHost: true }), 'me');
+  any.gh.viewer({ anyHost: true });
+  assert.deepEqual(any.fake.lines(), ['api user -q .login']);
 });
 
 test('every method throws GhError when gh fails (an API error is never "fine")', () => {
@@ -145,6 +156,51 @@ test('upsertComment PATCHes the viewer\'s existing marker comment (the newest on
   const patch = fake.calls().find((c) => c.argv.includes('PATCH'));
   assert.deepEqual(JSON.parse(patch.stdin), { body: `${MARKER}\nnew body` });
   assert.ok(!fake.lines().some((l) => l.includes('-X POST')));
+});
+
+// Failure caught (R1-B2): GH_HOST names another server than the repository's: `gh api` listed and wrote the comment there, publishing the local findings to a same-named PR.
+test('gh api calls go to the repository\'s own host, not GH_HOST\'s: the listing, the login, the PATCH and the POST', () => {
+  for (const [mine, method] of [[[{ id: 5, body: `${MARKER}\nold`, user: { login: 'me' } }], 'PATCH'], [[], 'POST']]) {
+    const calls = [];
+    const ghFn = (args, { env }) => {
+      calls.push({ args, host: env?.GH_HOST });
+      const reply = args[0] === 'repo' ? { ...REPO_VIEW, url: 'https://ghe.a.example/acme/widgets' } : args.includes('--paginate') ? mine : { id: 5, html_url: 'u' };
+      return { code: 0, stdout: args[1] === 'user' ? 'me\n' : JSON.stringify(reply), stderr: '' };
+    };
+    createGitHub({ cwd, env: { GH_HOST: 'b.example' }, ghFn }).upsertComment(4, MARKER, `${MARKER}\nnew`);
+    const api = calls.filter((c) => c.args[0] === 'api');
+    assert.deepEqual(api.map((c) => c.host), ['ghe.a.example', 'ghe.a.example', 'ghe.a.example'], JSON.stringify(api));
+    assert.ok(api.some((c) => c.args.includes(method)), method);
+  }
+});
+
+// Failure caught (R2-B1): one failed `repo view` was swallowed and GH_HOST's login cached; the listing, pinned to the repository's host once it answered,
+// was then filtered by that login: another author's comment was PATCHed, or a duplicate POSTed.
+test('a failed repository lookup never leaves GH_HOST\'s login to pick the comment: the write throws, and the next one asks the repository\'s host', () => {
+  const writes = [];
+  let down = true;
+  const ghFn = (args, { env }) => {
+    const reply = (stdout, code = 0) => ({ code, stdout, stderr: code ? 'HTTP 502' : '' });
+    if (args[0] === 'repo') {
+      if (!down) return reply(JSON.stringify({ ...REPO_VIEW, url: 'https://ghe.a.example/acme/widgets' }));
+      down = false;
+      return reply('', 1);
+    }
+    if (args[1] === 'user') return reply(env.GH_HOST === 'ghe.a.example' ? 'me\n' : 'other\n');
+    if (args.includes('--paginate')) return reply(JSON.stringify([{ id: 10, body: MARKER, user: { login: 'me' } }, { id: 11, body: MARKER, user: { login: 'other' } }]));
+    writes.push(args.join(' '));
+    return reply(JSON.stringify({ id: 10, html_url: 'u' }));
+  };
+  const client = () => createGitHub({ cwd, env: { GH_HOST: 'b.example' }, ghFn });
+  const gh = client();
+  assert.throws(() => gh.upsertComment(4, MARKER, `${MARKER}\nnew`), GhError);
+  assert.deepEqual(writes, []);
+  gh.upsertComment(4, MARKER, `${MARKER}\nnew`);
+  assert.deepEqual(writes, ['api -X PATCH repos/acme/widgets/issues/comments/10 --input -']);
+  // a login read for no repository (preflight) is not reused once the repository's host is known
+  const later = client();
+  assert.equal(later.viewer({ anyHost: true }), 'other');
+  assert.equal(later.viewer(), 'me');
 });
 
 test('upsertComment POSTs when only ANOTHER user has a marker comment (never edit what is not ours)', () => {

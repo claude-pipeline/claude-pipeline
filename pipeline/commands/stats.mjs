@@ -36,7 +36,7 @@ async function rounds(rest, ctx) {
   const root = resolveRepo(values, ctx);
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => {
-    const me = gh.viewer(); // asked first: only the viewer's own comments are the pipeline's (summary-comment.mjs, review-publish.mjs)
+    const me = gh.viewer({ anyHost: values['repo-slug'] !== undefined }); // asked first: only the viewer's own comments are the pipeline's (summary-comment.mjs, review-publish.mjs)
     const repos = (values['repo-slug'] ?? []).length > 0 ? [...new Set(values['repo-slug'])] : [gh.repo().slug];
     const warnings = [];
     const analysed = [];

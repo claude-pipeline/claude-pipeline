@@ -15,7 +15,7 @@ import { recordForOutcome } from '../lib/run-record.mjs';
 import { postCostBooking } from '../lib/cost-booking.mjs';
 import { costReport, guardLogFile, readGuardLog } from '../lib/run-cost.mjs';
 import { writeRunRecord } from '../lib/run-progress.mjs';
-import { readSummaryComment } from '../lib/summary-comment.mjs';
+import { prNodeReader, readSummaryComment } from '../lib/summary-comment.mjs';
 import { DEFAULT_OUTCOME, buildAgentLogLine } from '../lib/agentlog.mjs';
 import { codexUsage, codexUsageSuffix } from '../lib/codex-usage.mjs';
 import { inlineOptionValues } from '../lib/cmd-io.mjs';
@@ -150,7 +150,9 @@ export const run = guarded(async (argv, ctx) => {
   const gh = createGitHub({ cwd: root, env: ctx.env });
   const ciUsage = await pushedWhileReadyOf({ root, gh, pr }); // ci.draft_while_iterating only; report only, never throws
   return guardGh(async () => {
-    const view = gh.prView(pr, ['title', 'headRefName', 'baseRefName', 'headRefOid', 'id']);
+    // Pinned to the repository the comment is written to: GH_REPO's PR of the same number has another branch, and the saved record would not bind to it.
+    const { slug, host } = gh.repo();
+    const view = gh.prView(pr, ['title', 'headRefName', 'baseRefName', 'headRefOid'], { repo: host ? `${host}/${slug}` : slug });
     const { title } = view;
     const testsAddedLine = await testsAddedFor(view.baseRefName);
     // The weekly Codex spend rides at the end of the line (agent-log close's pending-line match tolerates it).
@@ -158,7 +160,8 @@ export const run = guarded(async (argv, ctx) => {
     const usageText = codexUsageSuffix(usage);
     const agentLogLine = buildAgentLogLine({ state, pr, title, outcome }) + usageText;
     // The run record rides in the same comment: keep the one a checkpoint wrote, set how the run ended.
-    const existing = readSummaryComment(gh, pr, { prNode: view.id });
+    const prNode = prNodeReader(gh, pr);
+    const existing = readSummaryComment(gh, pr, { prNode });
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
     const known = knownSessions(existing);
     const guard = known === null ? { blocks: undefined, bySession: undefined, warnings: [] } : guardBlocksFor(known, values.session ?? [], ctx);
@@ -208,7 +211,7 @@ export const run = guarded(async (argv, ctx) => {
       omitFindings = true;
       warnings.push('the outbound scan refused the review-finding lists of the summary comment: they were left out (Outliers, Suggestions implemented, Follow-up issues, Rejected ideas)');
     }
-    const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
+    const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode });
     if (carried === undefined) warnings.push(...ciUsage.warnings);
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);

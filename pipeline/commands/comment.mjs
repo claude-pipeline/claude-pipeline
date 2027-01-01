@@ -10,7 +10,7 @@ import { loadState } from '../lib/state.mjs';
 import { MARKERS, summarySections, carriedLine, needsHumanComment, blockedComment, blockedReasonComment, awaitingReviewComment } from '../lib/render.mjs';
 import { recordForOutcome } from '../lib/run-record.mjs';
 import { writeRunRecord } from '../lib/run-progress.mjs';
-import { readSummaryComment } from '../lib/summary-comment.mjs';
+import { prNodeReader, readSummaryComment } from '../lib/summary-comment.mjs';
 import { createGitHub, commandCwd, guardGh, requireRepoRoot } from '../lib/github.mjs';
 import { parkStatusLines } from '../lib/round-status.mjs';
 import { allItems, readModelProofs, withReviewLock } from '../lib/review-context.mjs';
@@ -71,8 +71,10 @@ async function reportPath(root) {
 // The summary comment also carries the run record: write the sections through the one writer, which keeps an existing
 // record (and sets how the run ended on it).
 function summaryKind(gh, pr, sections, outcome) {
-  const view = gh.prView(pr, ['headRefName', 'baseRefName', 'headRefOid', 'id']);
-  const existing = readSummaryComment(gh, pr, { prNode: view.id });
+  const { slug, host } = gh.repo();
+  const view = gh.prView(pr, ['headRefName', 'baseRefName', 'headRefOid'], { repo: host ? `${host}/${slug}` : slug }); // the repository the comment is written to, not GH_REPO's
+  const prNode = prNodeReader(gh, pr);
+  const existing = readSummaryComment(gh, pr, { prNode });
   if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
   const outcomeOpts = {
     repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
@@ -80,7 +82,7 @@ function summaryKind(gh, pr, sections, outcome) {
   };
   const { warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, outcomeOpts);
   const record = (fresh) => recordForOutcome(fresh.status === 'ok' ? fresh.record : null, outcomeOpts).record;
-  const r = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
+  const r = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode });
   for (const w of r.warnings) if (!warnings.includes(w)) warnings.push(w);
   return { exitCode: EXIT.OK, output: { ok: true, kind: 'summary', pr, action: r.action, url: r.url, id: r.id, step: r.record.step, warnings } };
 }

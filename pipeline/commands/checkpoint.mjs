@@ -10,7 +10,7 @@ import { GitError, headSha, isAncestor, treeFingerprint } from '../lib/git.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { LIMITS, STEPS, applyCheckpoint } from '../lib/run-record.mjs';
 import { VIEW_FIELDS, baseRecordFor, postResumedEvent, writeRunRecord } from '../lib/run-progress.mjs';
-import { readSummaryComment } from '../lib/summary-comment.mjs';
+import { prNodeReader, readSummaryComment } from '../lib/summary-comment.mjs';
 
 export const meta = {
   summary: 'record where the review run stands in the PR summary comment (refuses unless local HEAD is the pushed PR head)',
@@ -102,7 +102,8 @@ export const run = guarded(async (argv, ctx) => {
   const local = headSha({ cwd: root });
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => {
-    const view = gh.prView(pr, [...VIEW_FIELDS]);
+    const { slug, host } = gh.repo();
+    const view = gh.prView(pr, [...VIEW_FIELDS], { repo: host ? `${host}/${slug}` : slug }); // the repository the record is written to, not GH_REPO's
     const remote = view.headRefOid;
     if (local !== remote) {
       // ahead of the remote = unpushed work; an ancestor of it = someone pushed past us; anything else (including a PR
@@ -133,7 +134,8 @@ export const run = guarded(async (argv, ctx) => {
       patch.resumed = { at: new Date().toISOString(), host: hostname(), head: local };
     }
 
-    const existing = readSummaryComment(gh, pr, { prNode: view.id });
+    const prNode = prNodeReader(gh, pr);
+    const existing = readSummaryComment(gh, pr, { prNode });
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
     const base = baseRecordFor(existing, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: local, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
     warnings.push(...base.warnings);
@@ -161,7 +163,7 @@ export const run = guarded(async (argv, ctx) => {
         throw new UsageError(err.message);
       }
     };
-    const posted = writeRunRecord(gh, pr, { record: build, firstRead: existing, skipResumedEvent: Boolean(values.resumed), retry: true, prNode: view.id });
+    const posted = writeRunRecord(gh, pr, { record: build, firstRead: existing, skipResumedEvent: Boolean(values.resumed), retry: true, prNode });
     // The writer's own re-read can find the record unreadable and stamp it resumed (#407); baseRecordFor may have said the same already.
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     return { exitCode: EXIT.OK, output: { ok: true, url: posted.url, action: posted.action, record: posted.record, warnings } };

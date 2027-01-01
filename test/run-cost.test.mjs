@@ -19,7 +19,7 @@ import {
 import {
   STEPS, applyCheckpoint, decodeRecord, emptyRecord, encodeRecord, recordForOutcome, renderStatusBlock,
 } from '../pipeline/lib/run-record.mjs';
-import { summaryFromComments, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
+import { readSummaryComment, summaryFromComments, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { transcriptUsage } from '../pipeline/commands/cost.mjs';
 import { UsageError } from '../pipeline/lib/cli.mjs';
 import { emptyState, saveState } from '../pipeline/lib/state.mjs';
@@ -486,10 +486,28 @@ test('R8-B1 writeSummaryComment: a sections-only write of a summary copied from 
   const other = sumC(1, { ...rec(), pr: PR - 1, cost: priced(40) });
   const booking = bk(9, 'b-1', { ...e2, baseDecision: { kind: 'empty' } });
   let body = '';
-  const gh = { viewer: () => 'me', listComments: () => [other, booking], prView: () => ({ id: NODE }), updateComment: (id, m, b) => { body = b; return { id, url: 'u', action: 'updated' }; } };
+  const gh = { viewer: () => 'me', listComments: () => [other, booking], repo: () => ({ slug: 'acme/widgets', host: 'github.com' }), api: () => ({ node_id: NODE, html_url: 'https://github.com/acme/widgets/pull/12' }), updateComment: (id, m, b) => { body = b; return { id, url: 'u', action: 'updated' }; } };
   const r = writeSummaryComment(gh, PR, { sections: 'notes' });
   assert.equal(r.cost.cost.total.usd, 2, 'only this PR\'s booking');
   assert.doesNotMatch(body, /\$4[02]/, 'the status block does not show the other PR\'s $40');
+});
+
+// Failure caught (#2017): GH_REPO names another repository with the same PR number, `gh pr view` (which follows it) answers THAT PR's id, and every booking of this PR was read as a foreign copy:
+// the legacy cost was shown as right, with a wrong warning. The id is read by the writer's route instead, and a reply from another server (GH_HOST) is no id: unavailable, never a smaller total.
+test('#2017 readSummaryComment: bookings are compared with the REST id the writer used, not the `gh pr view` one; another server\'s reply is unavailable; a PR without bookings reads no id', () => {
+  const own = sumC(2, { ...rec(), cost: priced(40) });
+  const booking = bk(9, 'b-1', { ...e2, ...base40 });
+  let reads = 0;
+  const gh = (comments, html = 'https://github.com/acme/widgets/pull/12') => ({
+    viewer: () => 'me', listComments: () => comments, prView: () => ({ id: 'PR_node_other' }), repo: () => ({ slug: 'acme/widgets', host: 'github.com' }),
+    api: (method, path) => { reads += 1; assert.equal(`${method} ${path}`, `GET repos/acme/widgets/pulls/${PR}`); return { node_id: NODE, html_url: html }; },
+  });
+  const cost = readSummaryComment(gh([own, booking]), PR).cost;
+  assert.deepEqual([cost.cost?.total.usd, cost.warnings], [42, []]);
+  assert.match(readSummaryComment(gh([own, booking], 'https://ghe.example/acme/widgets/pull/12'), PR).cost.unavailable, /node id could not be read/);
+  reads = 0;
+  assert.equal(readSummaryComment(gh([own]), PR).cost.mode, 'legacy');
+  assert.equal(reads, 0, 'no booking: no extra read');
 });
 
 // The replay is never written back, so it caps no session: whichever side (frozen base or bookings) holds 20, every session stays and the guard-deny read sees them all.
@@ -1156,6 +1174,38 @@ test('P cost: USD from list prices (--model, transcript models); --usd wins; tok
 
 const summary = (s, args, env = {}) => cli(['summary', '--pr', String(PR), '--outcome', 'merged', ...args], { dir: s.repo.dir, fake: s.fake, env: { ...s.env, ...env } });
 const withCost = (patch) => applyCheckpoint(rec(), { cost: patch }, { host: 'h', now: NOW });
+
+// Failure caught (#2017): the commands handed `gh pr view`'s id (another repository's PR under GH_REPO) to the cost reader; and a reply from another server must not stop the command.
+// (R1-B1) An unpinned `gh pr view` also answered that PR's branch and head: the target's record no longer bound and was replaced by an empty one (tasks, history).
+test('#2017 P summary / comment / checkpoint: a booked PR keeps its booked cost when `gh pr view` answers another PR\'s id; a REST reply from another server leaves the cost unavailable and the command succeeds', () => {
+  const s = scenario();
+  const saved = applyCheckpoint(rec(), { tasks: [{ id: 'T1', title: 'saved task' }] }, { host: 'h', now: NOW });
+  withComment(s, existing({ ...saved, cost: priced(1) }));
+  assertExit(book1(s), 0);
+  // `gh pr view` answers the target only when --repo names the repository the comment is written to; else GH_REPO's PR, on its own branch and head.
+  const view = (match, headRefName, headRefOid) => ({ match, stdoutJson: { title: 'T', headRefOid, headRefName, baseRefName: 'main', id: 'PR_node_other' } });
+  const pinned = view('^pr view 12 --json (title|headRefOid|headRefName)\\S* --repo github\\.com/acme/widgets$', 'agent/feature', s.head);
+  const otherPr = view('^pr view 12 --json (title|headRefOid|headRefName|id)', 'agent/other', 'b'.repeat(40));
+  const swap = (...extra) => { s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra }), { comments: s.fake.comments() }); };
+  const kept = (what) => assert.deepEqual(summaryNow(s).record.tasks.map((t) => t.title), ['saved task'], `${what}: the saved task survives`);
+  swap(pinned, otherPr);
+  const r = summary(s, []);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.cost?.total.usd, 3, JSON.stringify(r.json.warnings));
+  assert.doesNotMatch(r.json.warnings.join('\n'), /another PR|unavailable/);
+  kept('summary');
+  for (const args of [['checkpoint', '--pr', String(PR), '--step', 'review'], ['comment', '--pr', String(PR), '--kind', 'summary', '--outcome', 'merged', '--built', 'A widget.']]) {
+    const c = cli(args, { dir: s.repo.dir, fake: s.fake, env: s.env });
+    assertExit(c, 0, c.stderr + c.stdout);
+    assert.match(summaryBody(s), /\*\*Cost:\*\* \$3\.00/, args[0]);
+    kept(args[0]);
+  }
+  swap(pinned, otherPr, { match: '^api repos/acme/widgets/pulls/12$', stdoutJson: { node_id: 'PR_node_12', html_url: 'https://ghe.example/acme/widgets/pull/12' } });
+  const u = summary(s, []);
+  assertExit(u, 0, u.stderr + u.stdout);
+  assert.equal(u.json.cost, null);
+  assert.match(u.json.warnings.join('\n'), /booked cost is unavailable: the PR's node id could not be read/);
+});
 
 test('P summary: an old record with no cost section works; the output cost is null and no cost line is written', () => {
   const s = scenario();
