@@ -14,6 +14,7 @@ import { LABELS } from '../pipeline/commands/labels.mjs';
 import { GITHUB_ACTIONS_APP_ID, foreignPins, readCurrentProtection, unpinnedChecks } from '../pipeline/commands/protect.mjs';
 import { GhError } from '../pipeline/lib/proc.mjs';
 import { claimVerdict } from '../pipeline/lib/issue-claim.mjs';
+import { defuseMarkdown } from '../pipeline/lib/codex.mjs';
 
 const bin = join(dirname(fileURLToPath(import.meta.url)), '..', 'pipeline', 'bin', 'pipeline.mjs');
 
@@ -255,6 +256,21 @@ test('issues claim --issue: a merged PR, a default-branch commit on the Location
     maybeFixed: [{ issue: 170, prs: [41, 40], commits: [{ sha: fix, subject: 'fix: a no longer drifts' }] }],
     fold: [{ issue: 170, prs: [12] }], warnings: [],
   });
+});
+
+test('issues claim --issue: a Location path with an @ in it, as a follow-up issue body holds it, is still found', () => {
+  // failure caught: the filed body defuses every @ with a zero-width space, so packages/@scope/... matches no commit and no open PR
+  const { repo } = repoWithOrigin();
+  repo.write('packages/@scope/widget.js', 'export const w = 1;\n');
+  const fix = repo.commit('fix: the widget');
+  const body = defuseMarkdown('Location: `packages/@scope/widget.js:3`\n');
+  const fake = createFakeGh([...claimable(170), history(170, { body }),
+    { match: '^api repos/acme/widgets/pulls\\?state=open', stdoutJson: [{ number: 12 }] },
+    { match: '^api repos/acme/widgets/pulls/12/files', stdoutJson: [{ filename: 'packages/@scope/widget.js' }] }]);
+  const r = cli(['issues', 'claim', '--issue', '170'], { repo, fake });
+  assertExit(r, 0);
+  assert.deepEqual(r.json.maybeFixed, [{ issue: 170, prs: [], commits: [{ sha: fix, subject: 'fix: the widget' }] }]);
+  assert.deepEqual(r.json.fold, [{ issue: 170, prs: [12] }]);
 });
 
 test('issues claim --issue: the PR whose review filed the issue is not named as its fix', () => {

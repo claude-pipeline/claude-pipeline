@@ -148,10 +148,10 @@ const FOUND_MAX = 5;
 const HISTORY_QUERY = `query ClaimHistory($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){body createdAt timelineItems(last:${EVENTS},itemTypes:[CROSS_REFERENCED_EVENT]){nodes{... on CrossReferencedEvent{source{... on PullRequest{number merged mergedAt repository{nameWithOwner}}}}}}}}}`;
 
 // The file of the body's `Location:` line, without its line number; null when there is none. The body is untrusted text: only a clean repository path is taken,
-// never one that could read as an option or as pathspec magic.
+// never one that could read as an option or as pathspec magic. A filed body holds every `@` followed by a zero-width space (codex.mjs#defuseMarkdown), which no path has.
 function locationFile(body) {
   const m = /^Location:[ \t]*(?:`([^`\r\n]+)`|([^\s`]+))[ \t]*\r?$/m.exec(String(body ?? ''));
-  const file = (m?.[1] ?? m?.[2] ?? '').replace(/:\d+(?:-\d+)?$/, '');
+  const file = (m?.[1] ?? m?.[2] ?? '').replace(/@\u200B/g, '@').replace(/:\d+(?:-\d+)?$/, '');
   return locationProblem(file) === null && !/^[-:]|[\x00-\x1f]/.test(file) ? file : null;
 }
 
