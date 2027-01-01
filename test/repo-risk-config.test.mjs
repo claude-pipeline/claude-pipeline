@@ -448,7 +448,7 @@ test('repo config: every review.display_only file exists, and its code files alw
   const paths = raw.review.display_only.flatMap((m) => m.paths);
   assert.ok(paths.length > 0, 'display_only lists files');
   for (const p of paths) {
-    assert.ok(fs.existsSync(path.join(root, p)), `${p} does not exist`);
+    assert.ok(fs.statSync(path.join(root, p), { throwIfNoEntry: false })?.isFile(), `${p} is not a file (a folder would cover everything under it)`);
     if (p.endsWith('.mjs')) assert.ok(matchAny(p, sensitive, { nocase: true }), `${p} is in neither risk.high_risk_paths nor review.arbiter_always_paths`);
   }
 });

@@ -164,7 +164,7 @@ review:
   display_only:
     - name: cost-figures
       paths: ["pipeline/commands/cost.mjs", "pipeline/commands/round.mjs", "pipeline/commands/stats.mjs", "pipeline/commands/summary.mjs",
-        "pipeline/lib/cost-booking.mjs", "pipeline/lib/round-ask.mjs", "pipeline/lib/round-stats.mjs", "pipeline/lib/round-status.mjs",
+        "pipeline/commands/triage.mjs", "pipeline/lib/run-record.mjs", "pipeline/lib/cost-booking.mjs", "pipeline/lib/round-ask.mjs", "pipeline/lib/round-stats.mjs", "pipeline/lib/round-status.mjs",
         "pipeline/lib/run-cost.mjs", "pipeline/lib/summary-comment.mjs", "skills/review/SKILL.md", "skills/review/reference/cost-booking.md"]
       text: "Covered: a wrong, missing or doubled dollar, token or call figure of a PR's own agent cost that is only shown to the owner or an agent (the extra-round ask, the round status, stats, the summary's status block, a command's JSON). NOT covered, judge it as usual: the shape, size or first-booking match of the cost section stored in the run record (it decides whether that record is valid), a booking or any other write that lands on another PR or repository, a lost or overwritten comment or record, and any value that a gate, a proof, a review route or an admission reads."
 
