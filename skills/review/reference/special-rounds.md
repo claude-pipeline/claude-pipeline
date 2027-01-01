@@ -1,6 +1,6 @@
 # Special rounds and the one-command-at-a-time flow
 
-The old, still valid way to run a round one command at a time (what `P round codex` / `P round publish` chain), and the special cases: an interrupted round (discard-round), `baseOnly`, `resolutionOnly`, `empty-range`, base/head moves, a job that is `lost`, `replaced` or `missing` (reconcile: never discard a round because of `replaced` alone, another session may own it).
+The old, still valid way to run a round one command at a time (what `P round codex` / `P round publish` / `P round apply` / `P round fixed` chain; `apply` and `fixed` run ONCE: after a stop, do what `result` says and go on with the single commands in `remaining`), and the special cases: an interrupted round (discard-round), `baseOnly`, `resolutionOnly`, `empty-range`, base/head moves, a job that is `lost`, `replaced` or `missing` (reconcile: never discard a round because of `replaced` alone, another session may own it).
 
 
 
@@ -35,6 +35,8 @@ In a repo whose base branch has a merge queue, main is merged into a PR branch o
 4. Second answer: one push of both commits, a normal counted round (a `conflict` round when the merge conflicted and the evidence is complete, else the whole PR), nothing special.
 
 ## Old 2.5 and 2.6 (publish, fix, outcome)
+
+After the fix push, `P round fixed --pr N --round R --ids <ids>` is `P state mark-implemented --ids <ids> --pr N` and `P state outcome` in one (the implementer's `P cost` is its own line: `cost-booking.md`); an item of an older round, `--fixed-by-base-merge` and a by-hand round use those single commands.
 
 5. **Publish and fix.** `P triage cap-defer --pr N --round R` FIRST (what `round publish` runs: at the last allowed round, accepts that are all low become follow-ups unapplied; `applied: false` is the normal answer, it never stops the flow; then `followups create` for EACH round in its `rounds`), then `P comment --pr N --kind triage`, then `P followups create --round R` for FOLLOW-UP items, then the triage comment again
    (issue links). ACCEPT items: one `implementer` dispatch with `P state show --round R --accepted`; it fixes (a test only when the accepted item is a behaviour bug or a database / permission item, per the implementer's test rules), runs `verify.quick`, commits (same line: return immediately when done; no background work; waits only via `job wait`, max 3).

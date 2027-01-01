@@ -881,7 +881,7 @@ adds `sizeOnly`, `drivers`, `reviewer`, `laneReasons`, the lane `note` and, when
 
 ## round
 
-run Codex's review round (codex) or the publish half of a round (publish) as one command.
+one command for Codex's review round (codex), the publish half of a round (publish), a returned judge or arbiter (apply) or a pushed fix (fixed).
 
 ```
 pipeline round codex --pr N --round R [--base B] [--head H] [--max-minutes M] [--repo DIR]   (M default 60, max 120)   RUN IT IN THE BACKGROUND (Bash run_in_background): it waits for Codex
@@ -908,6 +908,17 @@ pipeline round publish --pr N --round R [--repo DIR]
   capDeferral = `triage cap-defer` verbatim: at the last allowed round, accepts that are ALL low severity are turned into follow-up issues UNAPPLIED (review.cap_low_accepts): applied true when it did so now, ids = every deferred item of the state (also on a rerun, when applied is false), rounds = the rounds still to file; accepted.ids then excludes them: no implementer for them. A refusal is applied false and never stops the bundle
   identity: .review/state.json is for PR N and records round R, else exit 1 identity-mismatch before anything runs
   the first failing step stops it: {ok:false, step, ran:[steps done], error, result:<that step's JSON>} with that step's exit code; every step is repeat-safe, so the recovery is to run it again
+pipeline round apply --pr N --round R --agent-id ID [--repo DIR]   ONE SHOT: run it once per agent call (the judge or the arbiter), never again for the same id
+  -> exit 0 {ok, applied, cost, warnings, ...the answer of round publish}; applied = the JSON of the ruling; cost = the whole `cost` JSON plus its exitCode (a failed booking never stops the bundle)
+  -> judge only, nothing published: {ok, next:"settle", settle:[ids], remaining} (a test can still decide them) or {ok, next:"arbiter", arbiter:<`arbiter needed` JSON>, remaining:[]} (run it, then `round apply` with its id)
+  checks first, read only (exit 2, nothing booked or written): identity-mismatch (PR N, round R recorded) · not-found (no transcript of ID yet: the one stop where the same line is run again) · not-this-round (its description is neither the round's arbiter tag nor `pipeline-judge R<R> <d8>`, or it has the judge's description and is no `judge` agent) · fable-round
+  steps, in order: cost · arbiter apply --agent-id, or triage validate --agent-id (judge) · arbiter needed (judge) · round publish
+  the first failing step stops it: {ok:false, step, ran, error?, result:<that step's JSON>, remaining, cost, warnings?} with that step's exit code. Do what `result` says, then run the single commands in `remaining` ([] = result alone says what to do); never the bundle again
+pipeline round fixed --pr N --round R --ids a,b [--repo DIR]   ONE SHOT, run after the fix push: never again for the same ids
+  -> exit 0 {ok, warnings, marked:[ids], outcome, next}; outcome is `state outcome` verbatim; next says in words what comes (round N, rulings, extra round, clean) and starts nothing
+  checks first, read only (exit 2, nothing written): identity-mismatch · not-accepted (every id is an accepted, unimplemented item of round R, as `state show --round R --accepted` lists them)
+  steps, in order: state mark-implemented --ids a,b --pr N · state outcome. It books no cost (the implementer's `cost` is its own command).
+  the first failing step stops it as in round apply, with no cost; remaining is [] when mark-implemented refused (fix that first) and the two state commands when it could not look (exit 3)
 ```
 
 ## smoke
@@ -985,6 +996,7 @@ pipeline state mark-implemented --ids a,b [--fixed-by-base-merge] [--pr N] [--re
      exit 2 {error:no-base-merge} when there is none, {error:base-merge-conflicted} when the only candidates conflicted or were edited. The mark gets implementedVia 'base-merge' and pins that merge as baseMergeSha (state version 15): the next codex-review round is then a confirm round
      (counted; never base-only, catch-up or empty-range while the pinned merge is in the history of HEAD, even when it is already behind the head of the last round) over the classified range; the prompt names the merge by its sha as default-branch code to check at HEAD; review-complete waits for a confirmation made after the mark
   -> every mark records item.implementedAfterRound, the newest round number at that time (triage defer-fixes uses it to tell a fix made before the last reviewed round from a later one)
+  -> {ok, marked}
   -> exit 3 {ok:false, unavailable:true, reason:base-refresh} and nothing is marked when the trusted default branch (GitHub's default) cannot be fetched (offline, remote down) while the
      hash would be measured from it - also with no origin remote but a leftover origin/<branch> ref: a stale base would count the default branch's commits as the fix
   -> exit 3 {ok:false, unavailable:true, reason:untrusted-anchor, error:untrusted-anchor, message} and nothing is marked when the default branch cannot be anchored on the remote (the hash would be measured from the PR-editable default_branch); the message names the fix `git remote set-head origin -a`
@@ -1094,8 +1106,9 @@ Without `.review/state.json` only `--outcome blocked`, `awaiting-review`, `stopp
 apply the judge triage, settle disputed bugs with test results, close the light lane, ask for and record owner rulings made in chat, record Claude's own rulings, run the blind Codex second review.
 
 ```
-pipeline triage validate --round R (--from-tag TAG | --file F) [--projects-dir DIR] [--max-age-ms N] [--repo DIR]
+pipeline triage validate --round R (--from-tag TAG | --file F | --agent-id ID) [--projects-dir DIR] [--max-age-ms N] [--repo DIR]
   -> {ok, round, counts:{ACCEPT,FOLLOW-UP,REJECT}, settled, unsettled, judgeProof}; exit 1 + errors when the judge output is invalid (state untouched)
+  -> --agent-id ID: that agent's transcript, and only when its description is `pipeline-judge R<n> <d8>` (d8: the first 8 hex of the sha256 of .review/round-n/codex.json) and its agent type is `judge`: another one is exit 2 not-this-round, none (or no description yet) exit 2 not-found
 pipeline triage settle --id ID --result bug-confirmed|bug-disproved --test-cmd CMD --test-file FILE [--repo DIR]
   -> the CLI runs CMD in the repo itself (free-text evidence is not accepted): bug-disproved needs exit 0, bug-confirmed needs a failing exit; FILE must be a committed, clean test file at HEAD named in CMD
   -> only for a disputed bug with a possible settle test and no test result yet; exit 1 for an item that needs a human, was ruled by the arbiter or is implemented, or (error settle-head-moved, next `arbiter needed --pr N --round R --force`) when the tree differs from the round's reviewed head in a file that is not a test file, or a tracked file that is not a test file has uncommitted changes

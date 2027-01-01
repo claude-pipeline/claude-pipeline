@@ -1,21 +1,30 @@
-// Two bundles that chain existing, repeat-safe pipeline steps so the controller spends one turn where it spent four to ten:
+// Bundles that chain existing pipeline steps so the controller spends one turn where it spent two to ten. codex and publish chain repeat-safe steps
+// and may be run again; apply and fixed are ONE SHOT (their steps are not all repeat-safe).
 //
 //   round codex   --pr N --round R [--base B] [--head H] [--max-minutes 60]   Codex's round, start to finish. Run it in the BACKGROUND
 //                 (Bash run_in_background): it waits for the Codex job, so the controller is woken once. codex-review --plan, job start,
 //                 the wait, the result, and (a Fable round with no arbiter record) `arbiter needed`.
 //   round publish --pr N --round R                                              the publish half of a round: cap-low deferral, triage comment, follow-up
 //                 issues, the comment again (issue links), the accepted items, state outcome.
+//   round apply   --pr N --round R --agent-id ID                                the judge or the arbiter came back: its cost, its ruling, then publish.
+//   round fixed   --pr N --round R --ids a,b                                    the fix is pushed: mark-implemented, state outcome (it books nothing).
 //
 // Each step is the existing command, run as its own CLI process, so it keeps its own admission, lock, lease and JSON; a failing step's JSON
-// is handed back unchanged. Nothing here decides anything a step does not: no cost booking, no ruling, no discard-round.
+// is handed back unchanged. Nothing here decides anything a step does not: codex and publish book and rule nothing, apply applies the ruling of
+// the agent it is given, and no bundle discards a round, pushes, merges or asks the owner.
 // Exit codes follow the step that stopped the bundle (0 ok, 1 refused / failed, 2 usage / environment, 3 dependency unavailable).
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { claudeCodeStatus } from '../lib/claude-code-version.mjs';
-import { EXIT, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
+import { EXIT, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
 import { Fail, guarded, requireConfig, resolveRepo } from '../lib/cmd-common.mjs';
+import { expectationOf } from '../lib/fix-verify.mjs';
+import { findSubagentTranscript } from '../lib/transcript.mjs';
+import { isAccepted } from './state.mjs';
+import { judgeTag, settleRefusal } from './triage.mjs';
+import { shQuote } from './update.mjs';
 import { revParse } from '../lib/git.mjs';
 import { readJob, waitJob } from '../lib/jobs.mjs';
 import { defaultRoundRange } from '../lib/review-round.mjs';
@@ -24,7 +33,7 @@ import { loadState } from '../lib/state.mjs';
 import { ensureRoundDir, roundDir, setAsideRemedy, writeFileAtomic } from '../lib/review-context.mjs';
 
 export const meta = {
-  summary: 'run Codex\'s review round (codex) or the publish half of a round (publish) as one command',
+  summary: 'one command for Codex\'s review round (codex), the publish half of a round (publish), a returned judge or arbiter (apply) or a pushed fix (fixed)',
   usage: [
     'pipeline round codex --pr N --round R [--base B] [--head H] [--max-minutes M] [--repo DIR]   (M default 60, max 120)   RUN IT IN THE BACKGROUND (Bash run_in_background): it waits for Codex',
     '  -> exit 0 {ok, codex:{counts, codexPath, baseOnly?, resolutionOnly?, catchUp?, testOnly?, reviewKind?, resolutionIneligible?, fromState?}, reviewer, arbiter?}   reviewKind = what the round reviewed (merge-base | previous | synthetic | resolution | conflict (a round on the changes of the PR itself plus how each conflict with the default branch was resolved; counted unless catchUp or testOnly is true: reviewed in full, not counted, no owner grant) | whole-pr; synthetic with no change of its own is baseOnly), resolutionIneligible = why the free resolution-only round was refused (the short code, e.g. history-nonmerge), display only   arbiter: the JSON of `arbiter needed --pr N --round R` verbatim, run once when reviewer is fable and the round has no arbiter record',
@@ -50,6 +59,17 @@ export const meta = {
     '  capDeferral = `triage cap-defer` verbatim: at the last allowed round, accepts that are ALL low severity are turned into follow-up issues UNAPPLIED (review.cap_low_accepts): applied true when it did so now, ids = every deferred item of the state (also on a rerun, when applied is false), rounds = the rounds still to file; accepted.ids then excludes them: no implementer for them. A refusal is applied false and never stops the bundle',
     '  identity: .review/state.json is for PR N and records round R, else exit 1 identity-mismatch before anything runs',
     '  the first failing step stops it: {ok:false, step, ran:[steps done], error, result:<that step\'s JSON>} with that step\'s exit code; every step is repeat-safe, so the recovery is to run it again',
+    'pipeline round apply --pr N --round R --agent-id ID [--repo DIR]   ONE SHOT: run it once per agent call (the judge or the arbiter), never again for the same id',
+    '  -> exit 0 {ok, applied, cost, warnings, ...the answer of round publish}; applied = the JSON of the ruling; cost = the whole `cost` JSON plus its exitCode (a failed booking never stops the bundle)',
+    '  -> judge only, nothing published: {ok, next:"settle", settle:[ids], remaining} (a test can still decide them) or {ok, next:"arbiter", arbiter:<`arbiter needed` JSON>, remaining:[]} (run it, then `round apply` with its id)',
+    '  checks first, read only (exit 2, nothing booked or written): identity-mismatch (PR N, round R recorded) · not-found (no transcript of ID yet: the one stop where the same line is run again) · not-this-round (its description is neither the round\'s arbiter tag nor `pipeline-judge R<R> <d8>`, or it has the judge\'s description and is no `judge` agent) · fable-round',
+    '  steps, in order: cost · arbiter apply --agent-id, or triage validate --agent-id (judge) · arbiter needed (judge) · round publish',
+    '  the first failing step stops it: {ok:false, step, ran, error?, result:<that step\'s JSON>, remaining, cost, warnings?} with that step\'s exit code. Do what `result` says, then run the single commands in `remaining` ([] = result alone says what to do); never the bundle again',
+    'pipeline round fixed --pr N --round R --ids a,b [--repo DIR]   ONE SHOT, run after the fix push: never again for the same ids',
+    '  -> exit 0 {ok, warnings, marked:[ids], outcome, next}; outcome is `state outcome` verbatim; next says in words what comes (round N, rulings, extra round, clean) and starts nothing',
+    '  checks first, read only (exit 2, nothing written): identity-mismatch · not-accepted (every id is an accepted, unimplemented item of round R, as `state show --round R --accepted` lists them)',
+    '  steps, in order: state mark-implemented --ids a,b --pr N · state outcome. It books no cost (the implementer\'s `cost` is its own command).',
+    '  the first failing step stops it as in round apply, with no cost; remaining is [] when mark-implemented refused (fix that first) and the two state commands when it could not look (exit 3)',
   ].join('\n'),
 };
 
@@ -479,9 +499,161 @@ async function roundPublish(rest, ctx) {
   };
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// round apply: a ONE-SHOT bundle. Its steps are not all repeat-safe, so it runs them once: when it stops, `result` is the failing step's JSON and
+// `remaining` the single commands still to run ([]: a blocked stop, or a new agent, the owner or a fix comes first). Nobody reruns the bundle.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+const wrong = (error, message) => new Fail(EXIT.USAGE, { ok: false, error, message });
+
+// Who and what, read only: a mismatch is exit 2 before the first write. -> the record of round R.
+function recordedRound(root, pr, round) {
+  const state = readState(root);
+  if (state?.pr !== pr) throw wrong('identity-mismatch', state ? `.review/state.json belongs to PR #${state.pr}, not #${pr}: nothing was run` : 'there is no review state here: nothing was run');
+  const rec = state.rounds.find((r) => r.n === round);
+  if (!rec) throw wrong('identity-mismatch', `round ${round} is not recorded in the review state: nothing was run`);
+  return rec;
+}
+
+// The steps of one bundle call: ran[] and the warnings of the steps that passed. `command` is a `remaining` line as the controller types it.
+function bundle(root, ctx, repo) {
+  const ran = [];
+  const warnings = [];
+  const note = (json) => { for (const w of Array.isArray(json?.warnings) ? json.warnings : []) if (!warnings.includes(w)) warnings.push(w); };
+  const noJson = (r) => ({ ok: false, error: 'no-json', stdout: r.stdout.slice(0, 2000), stderr: r.stderr.slice(0, 2000) });
+  return {
+    ran,
+    warnings,
+    command: (line) => (repo === undefined ? line : `${line} --repo=${shQuote(root)}`),
+    run(id, args) {
+      const r = step(root, args, ctx);
+      const passed = r.code === EXIT.OK && r.json !== null;
+      if (passed) { ran.push(id); note(r.json); }
+      return { passed, result: r.json ?? noJson(r), exitCode: r.code === EXIT.OK && r.json === null ? EXIT.FAILED : r.code };
+    },
+    stop(id, s, remaining, extra = {}) {
+      return {
+        exitCode: s.exitCode,
+        output: { ok: false, step: id, ran, ...(typeof s.result.error === 'string' ? { error: s.result.error } : {}), result: s.result, remaining, ...extra, ...(warnings.length > 0 ? { warnings } : {}) },
+      };
+    },
+    // A failed booking never stops a bundle: its whole JSON and exit code stay at `cost`, so an `id` posted but not confirmed is not lost.
+    cost(args) {
+      const r = step(root, args, ctx);
+      ran.push('cost');
+      if (r.code === EXIT.OK) note(r.json);
+      return { ...(r.json ?? noJson(r)), exitCode: r.code };
+    },
+  };
+}
+
+const costArgs = (pr, round, role, transcript) => ['cost', '--pr', String(pr), '--phase', 'review', '--role', role, '--round', String(round), '--from-transcript', transcript];
+
+async function roundApply(rest, ctx) {
+  const { values } = parseCommandArgs(rest, { pr: { type: 'string' }, round: { type: 'string' }, 'agent-id': { type: 'string' }, repo: { type: 'string' } }, { allowPositionals: false });
+  const pr = intOption(values, 'pr', { required: true, min: 1 });
+  const round = intOption(values, 'round', { required: true, min: 1 });
+  const agentId = requireOption(values, 'agent-id');
+  const root = resolveRepo(values, ctx);
+  const rec = recordedRound(root, pr, round);
+
+  const found = findSubagentTranscript({ agentId });
+  if (!found || found.meta === null) throw wrong('not-found', `no subagent transcript (with its description) for agent id ${agentId}: nothing was done; wait a moment and run the same line again`);
+  // The description says which agent this is, and it must be this round's own.
+  const { description } = found.meta;
+  const arbiterTag = rec.arbiter?.tag;
+  let role;
+  if (typeof arbiterTag === 'string' && description === arbiterTag) {
+    role = expectationOf(rec.arbiter).agent.startsWith('arbiter-opus') ? 'arbiter-opus' : 'arbiter';
+  } else {
+    const judge = judgeTag(root, round);
+    if (judge === null || description !== judge) {
+      const expected = [arbiterTag, rec.fableRequired === true ? null : judge].filter((t) => typeof t === 'string').map((t) => JSON.stringify(t));
+      throw wrong('not-this-round', `agent ${agentId} is not an agent of round ${round}: expected the description ${expected.join(' or ') || '(none yet: run `arbiter needed`)'}; nothing was run`);
+    }
+    if (found.meta.agentType !== 'judge') throw wrong('not-this-round', `agent ${agentId} is not a judge (agent type ${JSON.stringify(found.meta.agentType ?? null)}): nothing was run`);
+    if (rec.fableRequired === true) throw wrong('fable-round', `round ${round} is reviewed by the Fable pass, not the judge: nothing was run`);
+    role = 'judge';
+  }
+
+  const b = bundle(root, ctx, values.repo);
+  const byJudge = role === 'judge';
+  const at = ['--pr', String(pr), '--round', String(round)];
+  const publishLine = b.command(`round publish ${at.join(' ')}`);
+  const neededLine = b.command(`arbiter needed ${at.join(' ')}`);
+  const cost = b.cost(costArgs(pr, round, role, found.jsonlPath));
+
+  const rulingStep = byJudge ? 'triage-validate' : 'arbiter-apply';
+  const ruling = b.run(rulingStep, byJudge ? ['triage', 'validate', '--round', String(round), '--agent-id', agentId] : ['arbiter', 'apply', ...at, '--agent-id', agentId]);
+  if (!ruling.passed) {
+    const r = ruling.result;
+    let remaining = [];
+    if (r.error === 'model-floor-busy') remaining = [b.command(`arbiter apply ${at.join(' ')} --agent-id ${agentId}`), publishLine];
+    // An unproven pass saved its items as needsHuman: a judge round publishes them; a Fable round needs `needed` and the arbiter once more first.
+    else if (Array.isArray(r.items) && r.error === undefined && r.restartRequired !== true && !(rec.fableRequired === true && rec.baseOnly !== true)) remaining = [publishLine];
+    return b.stop(rulingStep, ruling, remaining, { cost });
+  }
+  const applied = ruling.result;
+  const next = (more) => ({ exitCode: EXIT.OK, output: { ok: true, ...more, applied, cost, warnings: b.warnings } });
+
+  if (byJudge) {
+    const settle = readState(root).rounds.find((r) => r.n === round).items.filter((i) => settleRefusal(i, i.id) === null).map((i) => i.id);
+    if (settle.length > 0) return next({ next: 'settle', settle, remaining: [neededLine, publishLine] });
+    const needed = b.run('arbiter-needed', ['arbiter', 'needed', ...at]);
+    if (!needed.passed) return b.stop('arbiter-needed', needed, [neededLine, publishLine], { applied, cost });
+    if (needed.result.needed === true) return next({ next: 'arbiter', arbiter: needed.result, remaining: [] });
+  }
+
+  const published = b.run('round-publish', ['round', 'publish', ...at]);
+  if (!published.passed) return b.stop('round-publish', published, [publishLine], { applied, cost });
+  return { exitCode: EXIT.OK, output: { ...published.result, applied, cost, warnings: b.warnings } };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// round fixed: a ONE-SHOT bundle, run after the fix push.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+// `state outcome` in words. It starts nothing: the next round, a ruling and the extra-round ask are the controller's.
+function nextAfterFix(o) {
+  if (o.clean) return 'clean: leave the review loop';
+  if (o.needsHuman.length > 0) return `rulings needed: ${o.needsHuman.join(', ')}`;
+  const open = [...new Set([...o.pending, ...o.unimplemented])];
+  if (open.length > 0) return `still open before the next round (not ruled or not fixed): ${open.join(', ')}`;
+  if (o.fablePending.length > 0) return `a Fable pass is owed for round ${o.fablePending.join(', ')}`;
+  if (o.reachedMax) return 'no round left: ask for an extra round (owner_approval: chat) or park';
+  return o.extraRound ? `round ${o.nextRound.round}, the one extra round` : `round ${o.nextRound.round}`;
+}
+
+async function roundFixed(rest, ctx) {
+  const { values } = parseCommandArgs(rest, { pr: { type: 'string' }, round: { type: 'string' }, ids: { type: 'string' }, repo: { type: 'string' } }, { allowPositionals: false });
+  const pr = intOption(values, 'pr', { required: true, min: 1 });
+  const round = intOption(values, 'round', { required: true, min: 1 });
+  const ids = [...new Set(requireOption(values, 'ids').split(',').map((s) => s.trim()).filter(Boolean))];
+  if (ids.length === 0) throw new UsageError('--ids must list at least one item id');
+  const root = resolveRepo(values, ctx);
+  const accepted = new Set(recordedRound(root, pr, round).items.filter(isAccepted).map((i) => i.id));
+  const others = ids.filter((id) => !accepted.has(id));
+  if (others.length > 0) {
+    throw wrong('not-accepted', `not an accepted, unimplemented item of round ${round}: ${others.join(', ')} (an item of an older round goes by \`state mark-implemented\`); nothing was run`);
+  }
+
+  const b = bundle(root, ctx, values.repo);
+  const markArgs = ['state', 'mark-implemented', '--ids', ids.join(','), '--pr', String(pr)];
+  const outcomeArgs = ['state', 'outcome'];
+  const outcomeLine = b.command(outcomeArgs.join(' '));
+  const marked = b.run('mark-implemented', markArgs);
+  // Only a dependency that could not be read is worth the same command again; a refusal needs a fix or a look first.
+  if (!marked.passed) return b.stop('mark-implemented', marked, marked.exitCode === EXIT.UNAVAILABLE ? [b.command(markArgs.join(' ')), outcomeLine] : []);
+  const outcome = b.run('outcome', outcomeArgs);
+  if (!outcome.passed) return b.stop('outcome', outcome, [outcomeLine], { marked: ids });
+  return { exitCode: EXIT.OK, output: { ok: true, warnings: b.warnings, marked: ids, outcome: outcome.result, next: nextAfterFix(outcome.result) } };
+}
+
 export const run = guarded(async (argv, ctx) => {
   const [sub, ...rest] = argv;
   if (sub === 'codex') return roundCodex(rest, ctx);
   if (sub === 'publish') return roundPublish(rest, ctx);
-  throw new UsageError('usage: pipeline round (codex --pr N --round R [--base B] [--head H] [--max-minutes M] | publish --pr N --round R)');
+  if (sub === 'apply') return roundApply(rest, ctx);
+  if (sub === 'fixed') return roundFixed(rest, ctx);
+  throw new UsageError('usage: pipeline round (codex --pr N --round R [--base B] [--head H] [--max-minutes M] | publish --pr N --round R | apply --pr N --round R --agent-id ID | fixed --pr N --round R --ids a,b)');
 });

@@ -2,6 +2,8 @@
 
 Book every agent call right after it returns.
 
+`P round apply` books the judge or arbiter call: do not book it by hand. Its answer carries the whole `cost` JSON plus `exitCode` at `cost` (also on a stop); a failed booking never stops it, so read it as below. `P round fixed` books nothing. Every other call, the review-round implementer included, is booked with `P cost` as below.
+
 Book every agent call (implementer, judge, arbiter, substitute; an `arbiter-fix` call is booked as role `arbiter`; an `arbiter-opus` / `arbiter-opus-fix` call as role `arbiter-opus`) right after it returns:
 `P cost --pr N --phase <build|review> --role <implementer|judge|arbiter|arbiter-opus|substitute-opus|substitute-fable> --from-transcript <the agent's transcript>` (add `--retry` on a fix retry). Every review-round call carries `--round R`, the round it served: the judge and arbiter of round R, and the implementer that fixes round R's accepts (a build-phase call has no `--round`); the extra-round ask and `P stats rounds` read it. An implementer you continued (SendMessage) is booked after EACH leg like any call, with that leg's `--round`, because `P cost` remembers per transcript what it already booked and books only what the transcript gained since. The transcript is
 `~/.claude/projects/<encoded-cwd>/<session-id>/subagents/agent-<agentId>.jsonl`; the `agentId` is in the Agent tool's result. Calls made before the PR exists (no `N` yet)
