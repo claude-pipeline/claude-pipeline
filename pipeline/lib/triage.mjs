@@ -1351,6 +1351,7 @@ const byLabel = (item) => {
   // who reviewed it second is part of the bound Rulings row (R5-5): claude+codex | claude+substitute-opus | claude+substitute-fable
   if (by === 'claude') return item.secondReview !== undefined ? `claude+${secondReviewerOf(item.secondReview)}` : 'claude';
   if (by === 'arbiter' && typeof item.final?.outOfModel === 'string' && item.final.outOfModel !== '') return `arbiter (outside threat model ${asciiLine(item.final.outOfModel, 40)})`;
+  if (by === 'arbiter' && item.bucket === 'BLOCKING' && typeof item.final?.displayOnly === 'string' && item.final.displayOnly !== '') return `arbiter (shown figure ${asciiLine(item.final.displayOnly, 40)})`;
   if (by === 'arbiter' && isSameOnBase(item)) return item.final.scope === SAME_ON_BASE ? 'arbiter (same as merge-base)' : 'arbiter (regression-only path)';
   return typeof by === 'string' && by !== '' ? by : 'unknown';
 };
@@ -1630,6 +1631,10 @@ export function reviewEligibilityProblems(state, gate = DEFAULT_GATE, { holdsMer
   // An arbiter FOLLOW-UP ruled outside a threat model (final.outOfModel) leaves the merge only through its issue, like the Claude-ruled one above (#374). Only here: roundOutcome is untouched.
   const noModelIssue = allItems(state).filter((i) => typeof i.final?.outOfModel === 'string' && i.final.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
   if (noModelIssue.length > 0) problems.push(`out-of-model follow-up(s) without a filed issue: ${noModelIssue.join(', ')} (run followups create)`);
+  // The same for a BLOCKING wrong shown figure (final.displayOnly): it was not parked for a human, so its issue is all that is left of it. No state version bump: the marker needs
+  // review.display_only in the TRUSTED config, and an older install refuses a config with a key it does not know.
+  const noShownIssue = allItems(state).filter((i) => i.bucket === 'BLOCKING' && typeof i.final?.displayOnly === 'string' && i.final.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
+  if (noShownIssue.length > 0) problems.push(`shown-figure follow-up(s) without a filed issue: ${noShownIssue.join(', ')} (run followups create)`);
   // A settled FOLLOW-UP on a regression-only file (final.sameOnBase, review.regression_only_paths) leaves the merge only through its issue (#559). Only here: roundOutcome is untouched.
   const noSameIssue = allItems(state).filter((i) => isSameOnBase(i) && i.final.decision === 'FOLLOW-UP' && i.final.needsHuman !== true && !i.followupIssue).map((i) => i.id);
   if (noSameIssue.length > 0) problems.push(`same-on-base follow-up(s) without a filed issue: ${noSameIssue.join(', ')} (run followups create)`);
@@ -1920,9 +1925,10 @@ const reasonTexts = (item) => [item?.final?.reason, item?.arbiter?.reasoning, it
 export const needsOpenIssue = (item) => isOwnerRuled(item) || isOwnerDeferral(item) || isRoundCapDeferral(item) || isCapLowFinal(item) || isPostMaxFinal(item)
   || reasonTexts(item).some((text) => REAL_CASE.test(String(text ?? '')));
 // THE predicate of followups.file `real` (followups create, `state outcome`'s followupsPending and the triage comment): which FOLLOW-UPs still get an issue. Beside the above: a security
-// or data category (except a wrong shown figure, final.displayOnly), every kind reviewEligibilityProblems demands an issue for (keep the two in step, or a PR sticks at review-complete),
-// and a reason hidden by a redaction, which may have said "Real case:".
+// or data category (except a wrong shown figure, final.displayOnly), every BLOCKING one (a wrong shown figure too: the merge defers it), every kind reviewEligibilityProblems demands an
+// issue for (keep the two in step, or a PR sticks at review-complete), and a reason hidden by a redaction, which may have said "Real case:".
 export const filedWhenReal = (item) => needsOpenIssue(item)
+  || item?.bucket === 'BLOCKING'
   || (SECURITY_CATEGORIES.includes(item?.category) && !item.final?.displayOnly)
   || isClaudeRuled(item) || typeof item?.final?.outOfModel === 'string' || isSameOnBase(item)
   || reasonTexts(item).some(isStandIn);

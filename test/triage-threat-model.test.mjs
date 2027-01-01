@@ -206,6 +206,15 @@ test('F5: an unfiled marked FOLLOW-UP blocks review-complete; filing it clears; 
   assert.deepEqual(reviewEligibilityProblems(stateOf([plain])), [], 'an ordinary arbiter follow-up is not this rule');
 });
 
+// Catches: a wrong shown figure that would have blocked leaves the merge with no issue, and the owner's Rulings block does not say why no human was asked.
+test('display-only: an unfiled BLOCKING one blocks review-complete and its row names the entry; a lower bucket does neither', () => {
+  const shown = (over = {}) => item({ id: 'R1-B1', final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: false, reason: 'shown', displayOnly: 'cost' }, ...over });
+  assert.match(reviewEligibilityProblems(stateOf([shown()])).join(';'), /shown-figure follow-up\(s\) without a filed issue: R1-B1/);
+  assert.deepEqual(reviewEligibilityProblems(stateOf([shown({ followupIssue: 'https://github.com/a/b/issues/9' })])), []);
+  assert.deepEqual(reviewEligibilityProblems(stateOf([shown({ bucket: 'SUGGESTION' })])), []);
+  assert.equal(rulingsInventory(stateOf([shown()])).rows[0].split(' · ')[4], 'by arbiter (shown figure cost)');
+});
+
 test('the merge gate sees it: the Rulings block (what the final gate binds the owner\'s "merge" to) lists "outside threat model guards" and its digest moves with the attribution; a legacy block is unchanged', () => {
   const legacy = marked({ final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: false, reason: 'outside' } });
   const block = rulingsBlock(stateOf([marked()]));

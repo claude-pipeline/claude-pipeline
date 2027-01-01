@@ -1078,6 +1078,9 @@ test('followups.file real: security, data and gate-demanded follow-ups are filed
     ['owner deferral', (i) => { i.final.ownerDeferral = { accepted: 'judge', ruledAt: 'x' }; }],
     ['wrong shown figure', (i) => { i.category = 'data-integrity'; i.final.displayOnly = 'cost'; }],
     ['design idea', () => {}],
+    // a BLOCKING one is filed whatever its category: the owner's merge defers a bug, and the issue is all that tracks it
+    ['blocking broken behaviour', (i) => { i.bucket = 'BLOCKING'; i.category = 'broken-behaviour'; }],
+    ['blocking wrong shown figure', (i) => { i.bucket = 'BLOCKING'; i.category = 'data-integrity'; i.final.displayOnly = 'cost'; }],
   ];
   const w = collectWorld(t, cases.map(() => null), { yml: `${pipelineYml()}followups:\n  file: real\n` });
   const gh = collectGh();
@@ -1086,7 +1089,7 @@ test('followups.file real: security, data and gate-demanded follow-ups are filed
   editState(w, (s) => { s.rounds[0].items.forEach((item, i) => cases[i][1](item)); });
   assert.equal(w.cli(['state', 'outcome']).json.followupsPending, true);
   const r = w.create();
-  assert.deepEqual([r.notFiled, r.created.length], [['R1-W11', 'R1-W12'], 10]);
+  assert.deepEqual([r.notFiled, r.created.length], [['R1-W11', 'R1-W12'], 12]);
   assert.equal(w.cli(['state', 'outcome']).json.followupsPending, false);
   w.setGh([...gh, { match: '^api -X POST repos/acme/widgets/issues/7/comments', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/7#issuecomment-9' } }]);
   assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0);

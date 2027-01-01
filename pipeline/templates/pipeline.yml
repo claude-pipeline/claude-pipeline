@@ -199,7 +199,7 @@ review:
 
 # followups:                     # default off. `followups create` files a set-aside finding on a matching file as usual, then closes that issue at once (label agent-collected); reopen it if it really happens.
 #   collect: ["pipeline/hooks/**", "test/guard-*"]   # globs; `!` entries are refused. Stays open: an owner ruling or deferral, an accepted fix left out, a reviewer's `Real case:`.
-#   file: real                   # default all. real: an issue only for a real failure (`Real case:`), a security or data gap, and what a merge gate needs an issue for; the rest stays in the PR's triage comment.
+#   file: real                   # default all. real: an issue only for a real failure (`Real case:`), a security or data gap, every BLOCKING one, and what a merge gate needs an issue for;the rest stays in the PR's triage comment.
 #                                # Read from the default branch's config, never the PR's own. Set it only once the installed pipeline and the vendored CI runner know the key (`pipeline vendor --check`).
 
 agent_log: docs/agent-log.md   # one line per run; kept on the orphan branch `pipeline-agent-log` (`pipeline agent-log publish`), never committed to a PR branch
