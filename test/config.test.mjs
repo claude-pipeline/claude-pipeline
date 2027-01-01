@@ -309,7 +309,10 @@ test('review.regression_only_paths: a `!` entry is refused; a glob with a wildca
 
 // #1938. Failure caught: a mistyped setting (or a `!` line read as an exclusion this list does not have) is accepted and closes the wrong set-aside issues, or none, while the owner believes it works.
 test('followups.collect: default off; an array of globs; a `!` exclusion, an unusable glob, a non-string and an unknown key are refused', () => {
-  assert.deepEqual(validateConfig(minimal()).config.followups, { collect: [] });
+  assert.deepEqual(validateConfig(minimal()).config.followups, { collect: [], file: 'all' });
+  // followups.file: a typo (`file: Real`) accepted as `all` would keep filing what the owner switched off.
+  assert.equal(validateConfig({ ...minimal(), followups: { file: 'real' } }).config.followups.file, 'real');
+  assert.ok(has(validateConfig({ ...minimal(), followups: { file: 'Real' } }), 'followups.file must be one of all|real'));
   const ok = validateConfig({ ...minimal(), ...parseYaml('followups:\n  collect: ["pipeline/hooks/**", "test/guard-*"]\n') });
   assert.equal(ok.ok, true, ok.errors.join('; '));
   assert.deepEqual(ok.config.followups.collect, ['pipeline/hooks/**', 'test/guard-*']);

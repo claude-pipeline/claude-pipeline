@@ -157,7 +157,8 @@ export const DEFAULTS = deepFreeze({
   agent_log: 'docs/agent-log.md',
   // collect: globs. `followups create` closes the issue it files for a set-aside finding on a matching file at once (label agent-collected; reopen it if it really happens).
   // Read from the TRUSTED default-branch config only, so a PR cannot change how its own findings are filed. Empty = off.
-  followups: { collect: [] },
+  // file: all (every FOLLOW-UP becomes an issue) | real (only a real failure, a security or data gap, and what a merge gate demands; the rest stays in the triage comment). Trusted the same way.
+  followups: { collect: [], file: 'all' },
 });
 
 // The two required statuses pipeline-guards.yml posts (templates/scripts/pipeline/ci-guards-run.mjs CONTEXTS).
@@ -241,7 +242,7 @@ const KEYS = {
   review_codex_budget: ['soft', 'hard'],
   review_substitute: ['mode', 'min_wait_minutes', 'max_packet_mb'],
   threat_model: ['name', 'paths', 'text'],
-  followups: ['collect'],
+  followups: ['collect', 'file'],
   smoke: ['path', 'status', 'contains', 'location_contains'],
 };
 
@@ -916,7 +917,10 @@ export function validateConfig(obj) {
   }
 
   const followups = section(config, 'followups', errors);
-  if (followups) checkCollect(followups.collect, errors);
+  if (followups) {
+    checkCollect(followups.collect, errors);
+    if (!['all', 'real'].includes(followups.file)) errors.push('followups.file must be one of all|real');
+  }
 
   const risk = section(config, 'risk', errors);
   if (risk) {
