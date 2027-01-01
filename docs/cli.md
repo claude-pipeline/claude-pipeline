@@ -471,7 +471,7 @@ label the issues being built as in-progress, and release a mark nothing is build
 ```
 pipeline issues claim --issue N[,M...] [--repo DIR]   -> {ok, claimed:[issue numbers][, maybeFixed:[{issue, prs:[n], commits:[{sha, subject}]}]][, fold:[{issue, prs:[n]}]], warnings}
   maybeFixed (only when found): merged PRs of this repository that cross-reference a claimed issue, and commits on origin's default branch (fetched first) since the
-  issue was created that change the file of its body's Location: line, at most 5 of each, newest first; fold: open PRs (the 20 newest are read) that change that file.
+  issue was created that change the file of its body's Location: line, at most 5 of each, newest first (not the PR whose review filed the issue); fold: open PRs (the 20 newest are read) that change that file.
   Both are read after the claim and are hints only: a git or GitHub error is a warning, never a refusal, and the claim stands
   when a build starts (1 to 20 distinct issue numbers): adds in-progress to each, then one marker comment. Exit 1, and nothing is claimed, when one already
   carries the label ({error: "already-claimed", taken:[{issue, by, at}], notOpen, free, claimed, message}) or is closed or no issue

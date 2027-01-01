@@ -155,6 +155,9 @@ function locationFile(body) {
   return locationProblem(file) === null && !/^[-:]|[\x00-\x1f]/.test(file) ? file : null;
 }
 
+// The PR whose review filed this issue (the marker of `followups create`), else null: it left the finding open, so its own merge is no sign of a fix.
+const originPr = (body) => Number(/^<!-- claude-pipeline:followup pr=(\d+) /.exec(String(body ?? ''))?.[1] ?? NaN) || null;
+
 // Read AFTER the claim, and only a hint: every failure is a warning, never a refusal and never an undone claim.
 // -> { maybeFixed: [{issue, prs:[n], commits:[{sha, subject}]}], fold: [{issue, prs:[n]}], warnings }
 export function priorWork(gh, issues, { cwd, env } = {}) {
@@ -168,10 +171,11 @@ export function priorWork(gh, issues, { cwd, env } = {}) {
       const { owner, name, slug } = gh.repo();
       const item = gh.graphql(HISTORY_QUERY, { owner, name, number: issue })?.repository?.issue;
       if (!item) throw new Error('the reply holds no readable issue');
+      const origin = originPr(item.body);
       const merged = (item.timelineItems?.nodes ?? []).map((e) => e?.source)
-        .filter((p) => p?.merged === true && Number.isInteger(p.number) && String(p.repository?.nameWithOwner).toLowerCase() === slug.toLowerCase())
+        .filter((p) => p?.merged === true && Number.isInteger(p.number) && p.number !== origin && String(p.repository?.nameWithOwner).toLowerCase() === slug.toLowerCase())
         .sort((a, b) => String(b.mergedAt).localeCompare(String(a.mergedAt)));
-      read.push({ issue, prs: [...new Set(merged.map((p) => p.number))].slice(0, FOUND_MAX), file: locationFile(item.body), since: ms(item.createdAt) });
+      read.push({ issue, prs: [...new Set(merged.map((p) => p.number))].slice(0, FOUND_MAX), origin, file: locationFile(item.body), since: ms(item.createdAt) });
     } catch (err) {
       warn(`could not check whether issue #${issue} is already fixed`, err);
     }
@@ -191,7 +195,9 @@ export function priorWork(gh, issues, { cwd, env } = {}) {
     let commits = [];
     if (ref !== null && r.file !== null && r.since !== null) {
       try {
-        commits = commitsTouching(ref, r.file, { since: new Date(r.since).toISOString(), limit: FOUND_MAX }, { cwd, env });
+        // One more than is shown: the squash commit of the PR that filed the issue ("… (#N)") is left out.
+        commits = commitsTouching(ref, r.file, { since: new Date(r.since).toISOString(), limit: FOUND_MAX + 1 }, { cwd, env })
+          .filter((c) => r.origin === null || !c.subject.endsWith(`(#${r.origin})`)).slice(0, FOUND_MAX);
       } catch (err) {
         warn(`could not read the commits that change the file of issue #${r.issue}`, err);
       }

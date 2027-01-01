@@ -257,6 +257,19 @@ test('issues claim --issue: a merged PR, a default-branch commit on the Location
   });
 });
 
+test('issues claim --issue: the PR whose review filed the issue is not named as its fix', () => {
+  // failure caught: every issue the pipeline filed itself warns "maybe fixed" by the PR it came from, so the warning is ignored when it is real
+  const { repo, fix } = repoWithOrigin();
+  repo.write('src/a.js', 'export const a = 2;\n');
+  repo.commit('feat: the reviewed change (#40)');
+  const body = '<!-- claude-pipeline:followup pr=40 fp=abc -->\n\nLocation: `src/a.js:3`\n';
+  const fake = createFakeGh([...claimable(170), history(170, { body, sources: [xref(40), xref(41)] }),
+    { match: '^api repos/acme/widgets/pulls\\?state=open', stdoutJson: [] }]);
+  const r = cli(['issues', 'claim', '--issue', '170'], { repo, fake });
+  assertExit(r, 0);
+  assert.deepEqual(r.json.maybeFixed, [{ issue: 170, prs: [41], commits: [{ sha: fix, subject: 'fix: a no longer drifts' }] }]);
+});
+
 test('issues claim --issue: a hostile Location line reaches no git command, and a GitHub error leaves the claim standing', () => {
   // failure caught: untrusted issue text is read by git as an option or pathspec magic, or a failed hint read refuses or undoes the claim
   for (const hostile of ['../x', ':(top)x', '-x']) {
