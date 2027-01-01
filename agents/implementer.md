@@ -14,7 +14,9 @@ command. Do exactly that, prove it, and report briefly. Work through the task li
 ## How to work
 
 1. `cd` into the worktree you were given and stay there. Read the project's `CLAUDE.md` /
-   `AGENTS.md` first and follow them.
+   `AGENTS.md` first and follow them. For the files you touch, also read `review.threat_models`, `review.regression_only_paths` and `review.display_only` in
+   `.claude/pipeline.yml` (the bar the reviewers rule by), and `.claude/review-checklist.md` when it exists (past review findings of this repository: check your
+   change against it before you commit).
 2. Test rules. Every new or changed test names the concrete production failure it would catch; if you cannot name one, write no test.
    - Bug fix: write one test that fails because of the bug, run it, and keep the failing output for your report.
    - Database, RLS, grants, permissions: an allow test AND a deny test.
