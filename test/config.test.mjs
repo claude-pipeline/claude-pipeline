@@ -251,6 +251,19 @@ test('review.threat_models: valid entries are kept in order; invalid ones are re
   assert.ok(has(withModels([{ ...model(), x: 1 }]), 'unknown key: review.threat_models[0].x'));
 });
 
+// Catches: a display_only entry that waives a human accepted unchecked (no paths, no text, a bad glob), or the key refused as unknown.
+test('review.display_only: default off; checked like threat_models, errors naming its own key', () => {
+  assert.deepEqual(validateConfig(minimal()).config.review.display_only, []);
+  const set = (display_only) => validateConfig({ ...minimal(), review: { display_only } });
+  const ok = set([model({ name: 'cost' })]);
+  assert.equal(ok.ok, true, ok.errors.join('; '));
+  assert.deepEqual(ok.config.review.display_only.map((m) => m.name), ['cost']);
+  assert.ok(has(set('x'), 'review.display_only must be an array'));
+  assert.ok(has(set([model({ paths: [] })]), 'review.display_only[0].paths'));
+  assert.ok(has(set([model({ text: '' })]), 'review.display_only[0].text'));
+  assert.ok(has(set([{ ...model(), x: 1 }]), 'unknown key: review.display_only[0].x'));
+});
+
 test('review.regression_only_paths: default off; a list of at most 20 usable globs each covered by risk.high_risk_paths or review.arbiter_always_paths; anything else is refused naming the key', () => {
   assert.deepEqual(validateConfig(minimal()).config.review.regression_only_paths, []);
   assert.deepEqual(DEFAULTS.review.regression_only_paths, []);
@@ -296,7 +309,10 @@ test('review.regression_only_paths: a `!` entry is refused; a glob with a wildca
 
 // #1938. Failure caught: a mistyped setting (or a `!` line read as an exclusion this list does not have) is accepted and closes the wrong set-aside issues, or none, while the owner believes it works.
 test('followups.collect: default off; an array of globs; a `!` exclusion, an unusable glob, a non-string and an unknown key are refused', () => {
-  assert.deepEqual(validateConfig(minimal()).config.followups, { collect: [] });
+  assert.deepEqual(validateConfig(minimal()).config.followups, { collect: [], file: 'all' });
+  // followups.file: a typo (`file: Real`) accepted as `all` would keep filing what the owner switched off.
+  assert.equal(validateConfig({ ...minimal(), followups: { file: 'real' } }).config.followups.file, 'real');
+  assert.ok(has(validateConfig({ ...minimal(), followups: { file: 'Real' } }), 'followups.file must be one of all|real'));
   const ok = validateConfig({ ...minimal(), ...parseYaml('followups:\n  collect: ["pipeline/hooks/**", "test/guard-*"]\n') });
   assert.equal(ok.ok, true, ok.errors.join('; '));
   assert.deepEqual(ok.config.followups.collect, ['pipeline/hooks/**', 'test/guard-*']);

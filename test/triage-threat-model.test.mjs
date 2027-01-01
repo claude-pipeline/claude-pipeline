@@ -206,6 +206,15 @@ test('F5: an unfiled marked FOLLOW-UP blocks review-complete; filing it clears; 
   assert.deepEqual(reviewEligibilityProblems(stateOf([plain])), [], 'an ordinary arbiter follow-up is not this rule');
 });
 
+// Catches: a wrong shown figure that would have blocked leaves the merge with no issue, and the owner's Rulings block does not say why no human was asked.
+test('display-only: an unfiled BLOCKING one blocks review-complete and its row names the entry; a lower bucket does neither', () => {
+  const shown = (over = {}) => item({ id: 'R1-B1', final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: false, reason: 'shown', displayOnly: 'cost' }, ...over });
+  assert.match(reviewEligibilityProblems(stateOf([shown()])).join(';'), /shown-figure follow-up\(s\) without a filed issue: R1-B1/);
+  assert.deepEqual(reviewEligibilityProblems(stateOf([shown({ followupIssue: 'https://github.com/a/b/issues/9' })])), []);
+  assert.deepEqual(reviewEligibilityProblems(stateOf([shown({ bucket: 'SUGGESTION' })])), []);
+  assert.equal(rulingsInventory(stateOf([shown()])).rows[0].split(' · ')[4], 'by arbiter (shown figure cost)');
+});
+
 test('the merge gate sees it: the Rulings block (what the final gate binds the owner\'s "merge" to) lists "outside threat model guards" and its digest moves with the attribution; a legacy block is unchanged', () => {
   const legacy = marked({ final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: false, reason: 'outside' } });
   const block = rulingsBlock(stateOf([marked()]));
@@ -216,4 +225,53 @@ test('the merge gate sees it: the Rulings block (what the final gate binds the o
   assert.notEqual(rulingsBlockDigest(block), rulingsBlockDigest(rulingsBlock(stateOf([legacy]))));
   assert.doesNotMatch(rulingsBlock(stateOf([legacy])), /threat model/, 'a ruling without the marker renders exactly as before');
   assert.equal(rulingsBlockDigest(rulingsBlock(stateOf([]))), 'none');
+});
+
+// ---- review.display_only: a wrong shown figure alone never blocks a merge (#2016) ---------------------------------------------------------------------
+
+const DISPLAY = [{ name: 'cost', paths: ['commands/cost.mjs', 'lib/cost-*.mjs'], text: 't' }, { name: 'shown', paths: ['lib/shown.mjs'], text: 's' }];
+const DIFF = [entry('commands/cost.mjs'), entry('lib/shown.mjs'), entry('lib/gate.mjs'), entry('lib/cost-new.mjs', { oldPath: 'lib/gate-old.mjs', status: 'R' })];
+const costItem = (over = {}) => item({ category: 'data-integrity', file: 'commands/cost.mjs', ...over });
+const shownRule = (it, over = {}) => rule(it, { scope: 'display-only', ...over });
+const applyShown = (items, rulings, opts = {}) => apply(items, rulings, { models: [], display: DISPLAY, diffFiles: DIFF, ...opts });
+const shownFinding = (over = {}) => ({ bucket: 'BLOCKING', category: 'data-integrity', title: 't', file: 'commands/cost.mjs', line: 3, detail: 'd', ruling: 'FOLLOW-UP', confidence: 'high', reasoning: 'r', scope: 'display-only', ...over });
+
+// Catches: the shown-figure ruling refused by the validator, or still parked, so a wrong cost figure keeps blocking the merge.
+test('display-only: a BLOCKING data-integrity FOLLOW-UP on a listed file is final and marked, on a ruling and on a Fable finding; ACCEPT and REJECT may not carry it', () => {
+  const it = costItem();
+  assert.equal(validateRulings({ rulings: [shownRule(it)] }, [it.id]).ok, true);
+  for (const ruling of ['ACCEPT', 'REJECT']) assert.equal(validateRulings({ rulings: [shownRule(it, { ruling })] }, [it.id]).ok, false, ruling);
+  const [out] = applyShown([it], [shownRule(it)]);
+  assert.deepEqual(out.final, { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: false, reason: 'outside the model', displayOnly: 'cost' });
+  const [found] = fableFindingItems([shownFinding()], 1, { display: DISPLAY, diffFiles: DIFF });
+  assert.equal(found.final.needsHuman, false);
+  assert.equal(found.final.displayOnly, 'cost');
+});
+
+// Catches: the waiver reaching security, auth, permissions or data-loss items, a file outside the entries, a rename in from outside, a guess, or a repository without the key.
+test('display-only: every other case stays parked for a human, without the marker', () => {
+  const cases = [
+    ...['security', 'auth', 'permissions', 'data-loss'].map((category) => [category, costItem({ category }), {}, {}]),
+    ['file outside every entry', costItem({ file: 'lib/gate.mjs' }), {}, {}],
+    ['renamed in from outside', costItem({ file: 'lib/cost-new.mjs' }), {}, {}],
+    ['file not in the reviewed diff', costItem({ file: 'lib/cost-other.mjs' }), {}, {}],
+    ['unclean path', costItem({ file: './commands/cost.mjs' }), {}, {}],
+    ['no reviewed diff', costItem(), {}, { diffFiles: null }],
+    ['no entries', costItem(), {}, { display: [] }],
+    ['a threat model is not a display entry', costItem(), {}, { display: [], models: DISPLAY }],
+    ['low confidence', costItem(), { confidence: 'low' }, {}],
+    ['no scope', costItem(), { scope: undefined }, {}],
+    ['the other scope', costItem(), { scope: 'out-of-model' }, {}],
+    ['a REJECT', costItem(), { ruling: 'REJECT' }, {}],
+  ];
+  for (const [what, it, over, opts] of cases) {
+    const [out] = applyShown([it], [shownRule(it, over)], opts);
+    assert.equal(out.final.needsHuman, true, what);
+    assert.equal(out.final.displayOnly, undefined, what);
+  }
+  for (const over of [{ category: 'data-loss' }, { file: 'lib/gate.mjs' }, { confidence: 'low' }]) {
+    const [found] = fableFindingItems([shownFinding(over)], 1, { display: DISPLAY, diffFiles: DIFF });
+    assert.equal(found.final.needsHuman, true, JSON.stringify(over));
+    assert.equal(found.final.displayOnly, undefined, JSON.stringify(over));
+  }
 });

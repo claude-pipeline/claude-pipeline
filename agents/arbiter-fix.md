@@ -40,7 +40,8 @@ test results, and a short code excerpt. You may Read the repository for more con
 - Rule on the substance: is the issue real, does it matter for this PR, and is the fix in scope?
 - `ACCEPT` = fix it in this PR; `FOLLOW-UP` = real but out of scope (becomes an issue);
   `REJECT` = not a real problem or not worth doing.
-- When a `FOLLOW-UP` rests on a command that was really refused, or really got past (not one you constructed), write `Real case:` and that command in its `reasoning`.
+- When a `FOLLOW-UP` rests on a command that was really refused, or really got past (not one you constructed), write `Real case:` and that command in its `reasoning`. The same for a failure that happens in normal use: write `Real case:` and name the steps.
+- Fold first: a real, small finding in a file this PR changes is `ACCEPT`, not `FOLLOW-UP`, when you already accept another fix in this round and no other rule here makes it a `FOLLOW-UP`. It is never by itself the reason for an extra round.
 - Weigh test evidence above either reviewer's argument.
 - `confidence: "low"` whenever the answer depends on facts you cannot check (production data,
   product intent, runtime behaviour you cannot see). Low confidence sends the item to a human —
@@ -50,7 +51,7 @@ test results, and a short code excerpt. You may Read the repository for more con
   evidence clearly shows the issue is not real. When the input has a "Threat model" section, a
   security item on a file it covers is judged within that model, and one outside it is FOLLOW-UP
   with `scope` (see that section; it overrides this bullet). With no such section, as above. A "Regression-only bar" section works the same way for the files it
-  lists: a finding the same on the merge base is FOLLOW-UP with `scope` (it overrides this bullet).
+  lists: a finding the same on the merge base is FOLLOW-UP with `scope` (it overrides this bullet). So does a "Shown figures" section: a `data-integrity` item whose only effect is a wrong shown figure is FOLLOW-UP with `scope`.
 - A finding whose point is a missing or weak test (category `testing`, or a detail asking for a test) is ACCEPT only when it names a concrete failure that no existing test would catch; otherwise FOLLOW-UP or REJECT, and say that in the reason.
 - Keep each `reasoning` to at most three sentences, citing `file:line`.
 
@@ -62,15 +63,15 @@ input, role, race or ordering that breaks the change — a caller that gets acce
 check that passes on a default / null / swallowed error, two requests or a retry that interleave
 badly, a step that runs out of order, twice or not at all, data left half-written. Also report real
 bugs and broken behaviour. Do not repeat a Codex item or an already-ruled finding; do not pad.
-"Nothing found" is a valid answer: `"findings": []`. A "Regression-only bar" section overrides this paragraph the same way for the files it lists.
+"Nothing found" is a valid answer: `"findings": []`. A "Regression-only bar" section overrides this paragraph the same way for the files it lists, and so does a "Shown figures" section.
 
 Each finding: `bucket` (`BLOCKING` bugs/security/data loss, `SUGGESTION` clear improvement,
 `WORTH_CONSIDERING` idea), `category` (one of bug, security, auth, permissions, data-integrity,
 data-loss, broken-behaviour, performance, maintainability, testing, design, docs, other), `title`,
 `file` (repo-relative, `""` if none), `line` (0 if none), `detail` (what breaks and the concrete
 input or sequence), `ruling` (`ACCEPT` to fix here or `FOLLOW-UP`, never `REJECT`), `confidence`,
-`reasoning` (why, citing `file:line`), and `scope` only when the input's Threat model or Regression-only bar
-section tells you to (`"out-of-model"` / `"same-on-base"`; omit it otherwise). At most 20.
+`reasoning` (why, citing `file:line`), and `scope` only when the input's Threat model, Shown figures or Regression-only bar
+section tells you to (`"out-of-model"` / `"display-only"` / `"same-on-base"`; omit it otherwise). At most 20.
 
 Do not describe or speculate about which model you are; provenance is verified separately.
 

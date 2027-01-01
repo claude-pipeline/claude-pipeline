@@ -205,6 +205,19 @@ export function resolutionBaseNote(resolution) {
   ];
 }
 
+// review.display_only of the TRUSTED default-branch config for the paths at hand (owner-committed, so plain text): nothing when there are none, so an ordinary prompt is byte-identical.
+// `verdict` says what this reviewer does with a finding whose only effect is a wrong shown figure.
+function displayOnlyLines(displayOnly, verdict) {
+  const entries = (Array.isArray(displayOnly) ? displayOnly : []).filter((m) => typeof m?.name === 'string' && Array.isArray(m.paths) && typeof m.text === 'string');
+  if (entries.length === 0) return [];
+  return [
+    '',
+    '## Shown figures',
+    `The repository owner lists files below whose figures are only shown to a person. For a file matching an entry's paths, a finding whose ONLY effect is a wrong figure that is shown ${verdict}. A wrong value that a gate or any decision reads, or that goes to another PR or repository, is more than that. Security, auth, permissions, data loss and every other effect are judged as usual, and so is every other file.`,
+    ...entries.flatMap((m) => ['', `Entry ${oneLine(m.name)} (paths: ${m.paths.map(oneLine).join(', ')}):`, String(m.text).trim()]),
+  ];
+}
+
 // review.regression_only_paths of the TRUSTED default-branch config, for a Fable-lane round and the files it touches (owner-committed, so plain text). `regressionOnly` = { globs, forkPoint } or
 // null/empty: then nothing is added, so an ordinary prompt is byte-identical. The reviewer KEEPS the bucket and category it would give and only SAYS, in its reasoning, whether the problem is the same
 // on the merge base or a regression: the arbiter alone applies the bar (a reviewer that downgraded a finding here would hide it from the Rulings block and the filing gate).
@@ -237,7 +250,7 @@ export function regressionOnlyLines(regressionOnly) {
 // brief naming them (at most SENSITIVE_LIMIT, as data in a fence: a file name is chosen by the change author).
 // confirmFixed: [{ id, title, file, detail }] of accepted items marked implemented through other files (state.mjs addRound documents
 // round.confirmFixed); the prompt asks whether each is really fixed ("## Confirm fixed", data in fences). Nothing is added when empty.
-export function buildReviewPrompt({ pr, title, body, base, head, risk, round, lightLane, priorRulings = [], rulesRef = base, largeBinaries = [], baseKind, sensitivePaths = [], resolution, conflict, confirmFixed = [], threatModels = [], regressionOnly = null }) {
+export function buildReviewPrompt({ pr, title, body, base, head, risk, round, lightLane, priorRulings = [], rulesRef = base, largeBinaries = [], baseKind, sensitivePaths = [], resolution, conflict, confirmFixed = [], threatModels = [], displayOnly = [], regressionOnly = null }) {
   assertRev('base', base);
   assertRev('rulesRef', rulesRef);
   assertRev('head', head);
@@ -289,14 +302,16 @@ export function buildReviewPrompt({ pr, title, body, base, head, risk, round, li
   }
   // review.threat_models of the TRUSTED default-branch config for the paths this round touches (owner-committed, so plain text): absent when there are none, so an ordinary prompt is byte-identical.
   const models = (Array.isArray(threatModels) ? threatModels : []).filter((m) => typeof m?.name === 'string' && Array.isArray(m.paths) && typeof m.text === 'string');
+  const shown = displayOnlyLines(displayOnly, 'is at most a SUGGESTION, never BLOCKING');
   if (models.length > 0) {
     lines.push(
       '',
       '## Threat model',
-      "The repository owner's threat model for the paths below. For a file matching a model's paths, attack only within that model: a security construction outside it is at most a SUGGESTION, never BLOCKING. Bugs, broken behaviour, data loss, data integrity, auth and permissions stay BLOCKING whatever the model says, and every other file is reviewed as above. A file matching several models: judge it against the union.",
+      `The repository owner's threat model for the paths below. For a file matching a model's paths, attack only within that model: a security construction outside it is at most a SUGGESTION, never BLOCKING. Bugs, broken behaviour, data loss, data integrity, auth and permissions stay BLOCKING whatever the model says${shown.length > 0 ? ' (except a wrong figure covered by "Shown figures" below)' : ''}, and every other file is reviewed as above. A file matching several models: judge it against the union.`,
     );
     for (const m of models) lines.push('', `Model ${oneLine(m.name)} (paths: ${m.paths.map(oneLine).join(', ')}):`, String(m.text).trim());
   }
+  lines.push(...shown);
   lines.push(...regressionOnlyLines(regressionOnly));
   if (resolving) lines.push(...resolutionSection(resolution, { base, head }));
   if (conflicting) lines.push(...conflictSection(conflict));
@@ -371,7 +386,7 @@ export const SECOND_REVIEW_SCOPED_SCHEMA_PATH = fileURLToPath(new URL('../schema
 // regressionOnly: { globs, forkPoint } for a Fable-lane round with a finding on a matched file (see regressionOnlyLines), else null: the packet is then byte-identical.
 // With it the reviewer also answers `scope` and `effect` (#1815: settleSecondReview reads these two fields, never the prose), from the two committed sides, not the checked-out
 // file (it can change while the reviewer runs). The Claude substitute gets no regressionOnly: it cannot read the merge base, so it gets no relief.
-export function buildSecondReviewPrompt({ pr, title, risk, head, items, regressionOnly = null }) {
+export function buildSecondReviewPrompt({ pr, title, risk, head, items, displayOnly = [], regressionOnly = null }) {
   assertRev('head', head);
   if (!isPositiveInt(pr)) throw new Error(`invalid pr ${JSON.stringify(pr)}: expected a positive integer`);
   if (!Array.isArray(items) || items.length === 0) throw new Error('items: expected at least one finding');
@@ -413,6 +428,7 @@ export function buildSecondReviewPrompt({ pr, title, risk, head, items, regressi
     }
   }
   lines.push(
+    ...displayOnlyLines(displayOnly, 'is real but does not block: answer FOLLOW-UP, not ACCEPT (one that is not real is still REJECT)'),
     ...bar,
     '',
     '## How to answer',

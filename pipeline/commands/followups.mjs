@@ -6,21 +6,24 @@ import { EXIT, OutboundScanBlocked, UsageError, intOption, parseCommandArgs } fr
 import { defuseMarkdown } from '../lib/codex.mjs';
 import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
 import { baseConfigAt } from '../lib/config.mjs';
-import { createGitHub, guardGh } from '../lib/github.mjs';
+import path from 'node:path';
+import { createGitHub, guardGh, openPrsTouching } from '../lib/github.mjs';
 import { matchAny } from '../lib/glob.mjs';
 import { GhError } from '../lib/proc.mjs';
 import { saveState, updateItems } from '../lib/state.mjs';
-import { isCapLowFinal, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isRoundCapDeferral } from '../lib/triage.mjs';
+import { filedWhenReal, isCapLowFinal, isOwnerDeferral, needsOpenIssue } from '../lib/triage.mjs';
 import { createHash } from 'node:crypto';
-import { allItems, findRound, oneLine, requireState, withStateLock } from '../lib/review-context.mjs';
+import { allItems, findRound, followupsOnlyReal, oneLine, requireState, withStateLock } from '../lib/review-context.mjs';
 
 export const meta = {
   summary: 'open an agent-suggestion issue for each FOLLOW-UP item of a round',
   usage: [
     'pipeline followups create --round R [--repo DIR]',
     '  -> {ok, round, created:[{id, number, url}], reused:[{id, number, url}], duplicates:[{id, canonical, others:[url]}],',
-    '      skipped:[ids already filed], held:[ids waiting for a human][, reopened:[{id, number, url}]][, warnings]}',
+    '      skipped:[ids already filed], held:[ids waiting for a human][, notFiled:[ids]][, fold:[{id, prs:[n]}]][, reopened:[{id, number, url}]][, warnings]}',
     '  one issue per fingerprint across the whole review; a FOLLOW-UP that needs a human is held, not filed.',
+    '  followups.file (all | real, default all; read only from the TRUSTED default-branch config pinned as round.trustedConfigSha): with real, an issue is filed only for a reason saying "Real case:" (or a redacted reason), a security, auth, permissions, data-integrity or data-loss item (not a wrong shown figure, final.displayOnly), every BLOCKING follow-up (a wrong shown figure too), an owner ruling or deferral, an accepted fix left out, and what a merge gate demands an issue for (a Claude-ruled, out-of-model, same-on-base or post-limit follow-up); the others are not filed (also when followups.collect matches them), are listed in notFiled, stay in the triage comment under "Not filed as an issue", and `state outcome` does not count them in followupsPending',
+    '  fold (followups.file real only; else no open PR is read): a created or reused issue\'s file is also changed by these other OPEN PRs (the 20 newest are read, this PR left out); a new issue\'s body names them. A GitHub error or a longer list is a warning, and the issue is filed all the same',
     '  Each issue body starts with <!-- claude-pipeline:followup pr=N fp=FINGERPRINT -->; before creating, an issue of ours',
     '  (any state) with that marker is REUSED (several: lowest number is canonical, the rest are listed, never closed)',
     '  (the scan reads 100 per page under its own 180 s limit and, when the PR creation time is readable, only issues updated since 1 h before it)',
@@ -38,11 +41,6 @@ const lastLine = (collected) => (collected
   ? 'Collected and closed on purpose (followups.collect). Reopen it if it really happens, then relabel `agent-suggestion` to `agent-build` to have it built.'
   : 'Promote this by relabelling `agent-suggestion` to `agent-build`.');
 
-// followups.collect never closes these: an owner's decision, an accepted fix that was left out, or a command a reviewer says was really
-// refused or got past (agents/judge.md, agents/arbiter.md).
-const REAL_CASE = /\breal case:/i;
-const needsOpenIssue = (item) => isOwnerRuled(item) || isOwnerDeferral(item) || isRoundCapDeferral(item) || isCapLowFinal(item) || isPostMaxFinal(item)
-  || [item.final?.reason, item.arbiter?.reasoning, item.judge?.reason].some((text) => REAL_CASE.test(String(text ?? '')));
 // The round's pinned TRUSTED config, so a PR cannot change how its own findings are filed. No pin or an unreadable config = off.
 const collectGlobs = (round, root) => {
   const read = baseConfigAt(round.trustedConfigSha, root);
@@ -82,9 +80,14 @@ export function followupMarker(pr, item) {
   return `<!-- claude-pipeline:followup pr=${pr} fp=${fp} -->`;
 }
 
+// Fold first: another open PR already has the file in hand.
+const foldLine = (prs) => `Open PR(s) that change the same file (the fix may fold into one of them): ${prs.map((p) => `#${p}`).join(', ')}.`;
+// The item's file as GitHub lists it; none for an item without a readable one.
+const repoFile = (item) => (item.file && !isStandIn(item.file) ? path.posix.normalize(item.file) : null);
+
 // Everything in the issue came from a model that has read untrusted PR text: defuse hidden comments and @mentions
 // (the marker is ours and goes in first, after the defusing).
-export function issueBody(item, pr, collected = false) {
+export function issueBody(item, pr, collected = false, foldPrs = []) {
   const where = item.file ? (item.line > 0 ? `${shownText(item.file)}:${item.line}` : shownText(item.file)) : null;
   const deferral = item.roundCapDeferral;
   const decidedBy = item.final?.by === 'owner' || isOwnerDeferral(item) ? 'Owner' : deferral ? 'Claude (round limit)' : item.arbiter && item.final?.by === 'arbiter' ? 'Arbiter' : 'Judge';
@@ -107,6 +110,7 @@ export function issueBody(item, pr, collected = false) {
     lines.push(`The ${item.final.postMax.by === 'judge' ? 'judge' : 'arbiter'} ACCEPTED a fix at the round limit; it was deferred unapplied (review.cap_low_accepts); it is NOT in PR #${pr}.`, '');
   }
   if (where) lines.push(`Location: \`${oneLine(where)}\``, '');
+  if (foldPrs.length > 0) lines.push(foldLine(foldPrs), '');
   // A fix deferred past the round limit (triage defer-fixes) was written and taken out again: say where it is. No cherry-pick claim: the fix head may hold other work.
   if (deferral && typeof deferral.fixHead === 'string' && typeof deferral.reviewedHead === 'string') {
     lines.push(`A fix was written on PR #${pr} at ${deferral.fixHead} and taken out before merge to keep the review closed; compare it with the reviewed code: git diff ${deferral.reviewedHead} ${deferral.fixHead}`, '');
@@ -116,13 +120,14 @@ export function issueBody(item, pr, collected = false) {
 }
 
 // The same issue without the quoted finding text (#1424): the marker (a re-run and the reuse scan find the issue by it) and the PR link stay.
-export function standInIssue(item, pr, round, collected = false) {
+export function standInIssue(item, pr, round, collected = false, foldPrs = []) {
   const id = oneLine(item.id);
   return {
     title: clip(`${TITLE_PREFIX}PR #${pr} follow-up ${id}`, TITLE_MAX),
     body: `${followupMarker(pr, item)}\n${defuseMarkdown([
       `The repository's outbound scan refused the review-finding text of this follow-up, so it is left out here (the PR's triage comment shows stand-ins too). Read it from the review state of the machine that ran the review: \`pipeline state show --round ${round}\` (item ${id}).`,
       '',
+      ...(foldPrs.length > 0 ? [foldLine(foldPrs), ''] : []),
       `From PR #${pr}, item ${id}.`,
       '',
       lastLine(collected),
@@ -162,6 +167,10 @@ export const run = guarded(async (argv, ctx) => {
     const openFingerprints = new Set(ready.filter(needsOpenIssue).map((i) => i.fingerprint).filter(Boolean));
     const isCollected = (item) => Boolean(item.file) && !isStandIn(item.file) && !needsOpenIssue(item) && !openFingerprints.has(item.fingerprint)
       && matchAny(item.file, globs, { nocase: true });
+    // followups.file `real`: the rest is not filed; it stays in the triage comment, marked there.
+    const real = followupsOnlyReal(round, root);
+    const filing = real ? todo.filter(filedWhenReal) : todo;
+    const spare = real ? todo.filter((i) => !filedWhenReal(i)) : [];
 
     return guardGh(() => {
       const gh = createGitHub({ cwd: root, env: ctx.env });
@@ -183,7 +192,12 @@ export const run = guarded(async (argv, ctx) => {
         const marker = followupMarker(state.pr, item);
         return known.filter((i) => i.body.startsWith(marker)).sort((a, b) => a.number - b.number);
       };
-      for (const item of todo) {
+      // The fold lookup is part of `real`: a repository that does not set the key makes no extra GitHub call.
+      const open = openPrsTouching(gh, real ? filing.map(repoFile).filter(Boolean) : [], { except: state.pr });
+      warnings.push(...open.warnings);
+      const fold = [];
+      const noteFold = (item) => { const prs = open.byFile.get(repoFile(item)); if (prs) fold.push({ id: item.id, prs }); };
+      for (const item of filing) {
         // Two items of this round can share a fingerprint: the first one's issue serves both.
         const existing = item.fingerprint ? filed.get(item.fingerprint) : undefined;
         if (existing) {
@@ -203,7 +217,8 @@ export const run = guarded(async (argv, ctx) => {
           omitted = false;
           const have = findFiled(item);
           if (have.length === 0) {
-            const fields = { title: clip(`${TITLE_PREFIX}${oneLine(shownText(item.title))}`, TITLE_MAX), body: issueBody(item, state.pr, collect) };
+            const prs = open.byFile.get(repoFile(item)) ?? [];
+            const fields = { title: clip(`${TITLE_PREFIX}${oneLine(shownText(item.title))}`, TITLE_MAX), body: issueBody(item, state.pr, collect, prs) };
             try {
               issue = gh.issueCreate({ ...fields, labels });
             } catch (err) {
@@ -211,7 +226,7 @@ export const run = guarded(async (argv, ctx) => {
               const kinds = err instanceof OutboundScanBlocked && typeof err.extra?.exited === 'number' ? String(err.extra.kinds).split(', ') : [];
               if (!kinds.includes('title') && !kinds.includes('body')) throw err;
               omitted = true;
-              issue = gh.issueCreate({ ...standInIssue(item, state.pr, n, collect), labels });
+              issue = gh.issueCreate({ ...standInIssue(item, state.pr, n, collect, prs), labels });
             }
           }
           return have;
@@ -222,6 +237,7 @@ export const run = guarded(async (argv, ctx) => {
           saveState(root, state);
           if (item.fingerprint) filed.set(item.fingerprint, canonical.url);
           reused.push({ id: item.id, number: canonical.number, url: canonical.url });
+          noteFold(item);
           if (others.length > 0) duplicates.push({ id: item.id, canonical: canonical.url, others: others.map((o) => o.url) });
           continue;
         }
@@ -230,6 +246,7 @@ export const run = guarded(async (argv, ctx) => {
         if (item.fingerprint) filed.set(item.fingerprint, issue.url);
         const entry = { id: item.id, number: issue.number, url: issue.url, ...(omitted ? { findingsOmitted: true } : {}) };
         created.push(entry);
+        noteFold(item);
         if (omitted) warnings.push(`the outbound scan refused the text of the follow-up issue ${item.id}: it was filed with a stand-in title and body (read the finding text with \`pipeline state show --round ${n}\` on the machine that ran the review)`);
         // Only an issue this run filed is closed (a found one may have been reopened by hand), and only after its URL is recorded.
         if (collect) {
@@ -241,6 +258,19 @@ export const run = guarded(async (argv, ctx) => {
             warnings.push(`could not close the collected follow-up issue ${item.id} (${issue.url}), so it stays open: ${oneLine(err.message).slice(0, 200)}`);
           }
         }
+      }
+
+      // A left-out item that shares its fingerprint with a filed one links that issue; the others stay unfiled.
+      const notFiled = [];
+      for (const item of spare) {
+        const url = item.fingerprint ? filed.get(item.fingerprint) : undefined;
+        if (!url) {
+          notFiled.push(item.id);
+          continue;
+        }
+        state = updateItems(state, n, [{ ...item, followupIssue: url }]);
+        saveState(root, state);
+        skipped.push(item.id);
       }
 
       // An item that needs an open issue may link to one this command closed (an earlier run or round). Only a closed issue that
@@ -282,7 +312,7 @@ export const run = guarded(async (argv, ctx) => {
           }
         }
       }
-      return { exitCode: EXIT.OK, output: { ok: true, round: n, created, reused, duplicates, skipped, held, ...(reopened.length > 0 ? { reopened } : {}), ...(warnings.length > 0 ? { warnings } : {}) } };
+      return { exitCode: EXIT.OK, output: { ok: true, round: n, created, reused, duplicates, skipped, held, ...(notFiled.length > 0 ? { notFiled } : {}), ...(fold.length > 0 ? { fold } : {}), ...(reopened.length > 0 ? { reopened } : {}), ...(warnings.length > 0 ? { warnings } : {}) } };
     });
   });
 });

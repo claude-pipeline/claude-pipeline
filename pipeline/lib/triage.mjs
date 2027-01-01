@@ -85,7 +85,7 @@ export function validateRulings(json, itemIds, { review = false } = {}) {
     if (!oneOf(r.ruling, DECISIONS)) errors.push(`${r.id}: ruling must be one of ${DECISIONS.join('|')}`);
     if (!oneOf(r.confidence, CONFIDENCES)) errors.push(`${r.id}: confidence must be one of ${CONFIDENCES.join('|')}`);
     if (typeof r.reasoning !== 'string') errors.push(`${r.id}: reasoning must be a string`);
-    if (r.scope !== undefined && !SCOPES.includes(r.scope)) errors.push(`${r.id}: scope must be "${OUT_OF_MODEL}" or "${SAME_ON_BASE}" when given`);
+    if (r.scope !== undefined && !SCOPES.includes(r.scope)) errors.push(`${r.id}: scope must be "${OUT_OF_MODEL}", "${SAME_ON_BASE}" or "${DISPLAY_ONLY}" when given`);
     else if (r.scope !== undefined && r.ruling !== 'FOLLOW-UP') errors.push(`${r.id}: scope is only allowed with ruling FOLLOW-UP`);
   }
   if (review) errors.push(...findingErrors(json.findings));
@@ -100,7 +100,9 @@ export function validateRulings(json, itemIds, { review = false } = {}) {
 export const OUT_OF_MODEL = 'out-of-model';
 // The other value (review.regression_only_paths, #559): the finding is on a file the bar covers and exists identically at the merge base, so it is no regression of this PR.
 export const SAME_ON_BASE = 'same-on-base';
-const SCOPES = [OUT_OF_MODEL, SAME_ON_BASE];
+// The third (review.display_only): the only effect of the finding is a wrong figure that is shown.
+export const DISPLAY_ONLY = 'display-only';
+const SCOPES = [OUT_OF_MODEL, SAME_ON_BASE, DISPLAY_ONLY];
 const modelsAmong = (models, paths) => threatModelsFor(paths.map((p) => ({ path: p })), { review: { threat_models: Array.isArray(models) ? models : [] } });
 
 // -> { name, waive } | null. `name` is the first model (config order) whose paths match the item's file: the marker `final.outOfModel`, set for every validated
@@ -112,13 +114,23 @@ function outOfModelOf(item, { models, files }) {
   if (!Array.isArray(models) || models.length === 0 || typeof item.file !== 'string' || item.file === '') return null;
   const hit = modelsAmong(models, [item.file])[0];
   if (hit === undefined) return null;
-  const entries = Array.isArray(files) && locationProblem(item.file) === null ? files.filter((f) => entryPaths(f).includes(item.file)) : [];
-  if (item.category === 'security' && entries.length === 1) {
-    const paths = entryPaths(entries[0]);
-    const whole = models.find((m) => modelsAmong([m], paths).length === 1 && paths.every((p) => modelsAmong([m], [p]).length === 1));
-    if (whole !== undefined) return { name: whole.name, waive: true };
-  }
-  return { name: hit.name, waive: false };
+  const whole = item.category === 'security' ? wholeEntryModel(models, item.file, files) : null;
+  return whole === null ? { name: hit.name, waive: false } : { name: whole.name, waive: true };
+}
+
+// The first of `models` (config order) that matches EVERY path, old and new, of the one entry of the reviewed diff that the clean repo path `file` resolves to. null = none.
+function wholeEntryModel(models, file, files) {
+  const entries = Array.isArray(files) && locationProblem(file) === null ? files.filter((f) => entryPaths(f).includes(file)) : [];
+  if (entries.length !== 1) return null;
+  const paths = entryPaths(entries[0]);
+  return models.find((m) => paths.every((p) => modelsAmong([m], [p]).length === 1)) ?? null;
+}
+
+// -> the name of the review.display_only entry | null: the marker `final.displayOnly` of a display-only FOLLOW-UP, which lifts the BLOCKING needsHuman park. Only for a category that is
+// literally `data-integrity` (security, auth, permissions and data-loss never), with every path of the file's one diff entry inside ONE entry. The caller has already refused low confidence.
+function displayOnlyOf(item, { display, files }) {
+  if (item.category !== 'data-integrity' || !Array.isArray(display) || typeof item.file !== 'string' || item.file === '') return null;
+  return wholeEntryModel(display, item.file, files)?.name ?? null;
 }
 
 // review.regression_only_paths: the globs of `globs` matching these paths, in config order.
@@ -215,7 +227,7 @@ function findingErrors(findings) {
     if (!Number.isInteger(f.line) || f.line < 0) errors.push(`${at}.line must be an integer >= 0`);
     if (!oneOf(f.ruling, FINDING_DECISIONS)) errors.push(`${at}.ruling must be one of ${FINDING_DECISIONS.join('|')}`);
     if (!oneOf(f.confidence, CONFIDENCES)) errors.push(`${at}.confidence must be one of ${CONFIDENCES.join('|')}`);
-    if (f.scope !== undefined && !SCOPES.includes(f.scope)) errors.push(`${at}.scope must be "${OUT_OF_MODEL}" or "${SAME_ON_BASE}" when given`);
+    if (f.scope !== undefined && !SCOPES.includes(f.scope)) errors.push(`${at}.scope must be "${OUT_OF_MODEL}", "${SAME_ON_BASE}" or "${DISPLAY_ONLY}" when given`);
     else if (f.scope !== undefined && f.ruling !== 'FOLLOW-UP') errors.push(`${at}.scope is only allowed with ruling FOLLOW-UP`);
   });
   return errors;
@@ -225,9 +237,9 @@ function findingErrors(findings) {
 // PROVEN answer: an unproven one adds nothing (the round stays Fable-pending, see fablePendingRounds). Low confidence, or
 // deferring a BLOCKING security / data finding to a follow-up, goes to a human exactly like an arbiter ruling would.
 // `fingerprintFor(finding)` gives the cache fingerprint (it reads the code at head, so it is the caller's).
-// `models` / `diffFiles`: the threat models in force and the reviewed diff (see outOfModelOf); none = today's rules. `regression` = { globs, files } (review.regression_only_paths in force and the
+// `models` / `diffFiles`: the threat models in force and the reviewed diff (see outOfModelOf); `display` = the review.display_only entries in force (see displayOnlyOf); none = today's rules. `regression` = { globs, files } (review.regression_only_paths in force and the
 // whole PR's diff from the merge base, see sameOnBaseOf); none = today's rules.
-export function fableFindingItems(findings, round, { transcript = null, fingerprintFor = () => null, models = [], diffFiles = null, regression = null } = {}) {
+export function fableFindingItems(findings, round, { transcript = null, fingerprintFor = () => null, models = [], display = [], diffFiles = null, regression = null } = {}) {
   if (!Number.isInteger(round) || round < 1) throw new Error(`invalid round ${String(round)}`);
   const errors = findingErrors(findings);
   if (errors.length > 0) throw new Error(`invalid findings: ${errors.join('; ')}`);
@@ -243,9 +255,10 @@ export function fableFindingItems(findings, round, { transcript = null, fingerpr
     if (f.confidence === 'low') final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence', scopeContradicted: contradicted, ...parkedMark };
     else {
       const oom = f.scope === OUT_OF_MODEL && f.ruling === 'FOLLOW-UP' ? outOfModelOf(f, { models, files: diffFiles }) : null;
-      const waived = oom?.waive === true || (sob?.waive === true && f.scope === SAME_ON_BASE);
+      const shown = f.scope === DISPLAY_ONLY && f.ruling === 'FOLLOW-UP' ? displayOnlyOf(f, { display, files: diffFiles }) : null;
+      const waived = oom?.waive === true || shown !== null || (sob?.waive === true && f.scope === SAME_ON_BASE);
       if ((defersBlockingSecurity && !waived) || contradicted) final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: defersBlockingSecurity ? 'would defer a blocking security/data finding' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted, ...(contradicted && sob.nearLine ? { contradictedNearLine: true } : {}), ...parkedMark };
-      else final = { ...final, ...(oom === null ? {} : { outOfModel: oom.name }), ...(sob === null ? {} : { sameOnBase: sob.name, ...(f.scope === SAME_ON_BASE ? { scope: SAME_ON_BASE } : {}) }) };
+      else final = { ...final, ...(oom === null ? {} : { outOfModel: oom.name }), ...(shown === null ? {} : { displayOnly: shown }), ...(sob === null ? {} : { sameOnBase: sob.name, ...(f.scope === SAME_ON_BASE ? { scope: SAME_ON_BASE } : {}) }) };
     }
     const item = {
       id: `R${round}-F${i + 1}`,
@@ -548,7 +561,7 @@ export function finalizeWithoutArbiter(items, opts = {}) {
 // `proofCause` names why an unproven answer is unproven when it is not the plain model-proof failure ('stale-model': the proof failed on the
 // Fable floor alone).
 // `models` / `diffFiles`: the threat models in force and the reviewed diff (see outOfModelOf); none = today's rules. `regression` = { globs, files }: see fableFindingItems.
-export function applyRulings(items, rulings, { proofOk, transcript, proofCause, models = [], diffFiles = null, regression = null } = {}) {
+export function applyRulings(items, rulings, { proofOk, transcript, proofCause, models = [], display = [], diffFiles = null, regression = null } = {}) {
   const list = Array.isArray(rulings) ? rulings : (rulings?.rulings ?? []);
   const byId = new Map(list.map((r) => [r.id, r]));
   return items.map((item) => {
@@ -592,11 +605,12 @@ export function applyRulings(items, rulings, { proofOk, transcript, proofCause, 
       next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence', scopeContradicted: contradicted, ...parkedMark };
     } else {
       const oom = r.scope === OUT_OF_MODEL && r.ruling === 'FOLLOW-UP' ? outOfModelOf(item, { models, files: diffFiles }) : null;
-      const waived = oom?.waive === true || (sob?.waive === true && r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP');
+      const shown = r.scope === DISPLAY_ONLY && r.ruling === 'FOLLOW-UP' ? displayOnlyOf(item, { display, files: diffFiles }) : null;
+      const waived = oom?.waive === true || shown !== null || (sob?.waive === true && r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP');
       if ((dismissesBlockingSecurity && !waived) || contradicted) {
         next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: dismissesBlockingSecurity ? 'would dismiss a blocking security/data item' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted, ...(contradicted && sob.nearLine ? { contradictedNearLine: true } : {}), ...parkedMark };
       } else {
-        next.final = { decision: r.ruling, by: 'arbiter', needsHuman: false, reason: r.reasoning, ...(oom === null ? {} : { outOfModel: oom.name }), ...(sob === null ? {} : { sameOnBase: sob.name, ...(r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP' ? { scope: SAME_ON_BASE } : {}) }) };
+        next.final = { decision: r.ruling, by: 'arbiter', needsHuman: false, reason: r.reasoning, ...(oom === null ? {} : { outOfModel: oom.name }), ...(shown === null ? {} : { displayOnly: shown }), ...(sob === null ? {} : { sameOnBase: sob.name, ...(r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP' ? { scope: SAME_ON_BASE } : {}) }) };
       }
     }
     return next;
@@ -1337,6 +1351,7 @@ const byLabel = (item) => {
   // who reviewed it second is part of the bound Rulings row (R5-5): claude+codex | claude+substitute-opus | claude+substitute-fable
   if (by === 'claude') return item.secondReview !== undefined ? `claude+${secondReviewerOf(item.secondReview)}` : 'claude';
   if (by === 'arbiter' && typeof item.final?.outOfModel === 'string' && item.final.outOfModel !== '') return `arbiter (outside threat model ${asciiLine(item.final.outOfModel, 40)})`;
+  if (by === 'arbiter' && item.bucket === 'BLOCKING' && typeof item.final?.displayOnly === 'string' && item.final.displayOnly !== '') return `arbiter (shown figure ${asciiLine(item.final.displayOnly, 40)})`;
   if (by === 'arbiter' && isSameOnBase(item)) return item.final.scope === SAME_ON_BASE ? 'arbiter (same as merge-base)' : 'arbiter (regression-only path)';
   return typeof by === 'string' && by !== '' ? by : 'unknown';
 };
@@ -1616,6 +1631,10 @@ export function reviewEligibilityProblems(state, gate = DEFAULT_GATE, { holdsMer
   // An arbiter FOLLOW-UP ruled outside a threat model (final.outOfModel) leaves the merge only through its issue, like the Claude-ruled one above (#374). Only here: roundOutcome is untouched.
   const noModelIssue = allItems(state).filter((i) => typeof i.final?.outOfModel === 'string' && i.final.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
   if (noModelIssue.length > 0) problems.push(`out-of-model follow-up(s) without a filed issue: ${noModelIssue.join(', ')} (run followups create)`);
+  // The same for a BLOCKING wrong shown figure (final.displayOnly): it was not parked for a human, so its issue is all that is left of it. No state version bump: the marker needs
+  // review.display_only in the TRUSTED config, and an older install refuses a config with a key it does not know.
+  const noShownIssue = allItems(state).filter((i) => i.bucket === 'BLOCKING' && typeof i.final?.displayOnly === 'string' && i.final.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
+  if (noShownIssue.length > 0) problems.push(`shown-figure follow-up(s) without a filed issue: ${noShownIssue.join(', ')} (run followups create)`);
   // A settled FOLLOW-UP on a regression-only file (final.sameOnBase, review.regression_only_paths) leaves the merge only through its issue (#559). Only here: roundOutcome is untouched.
   const noSameIssue = allItems(state).filter((i) => isSameOnBase(i) && i.final.decision === 'FOLLOW-UP' && i.final.needsHuman !== true && !i.followupIssue).map((i) => i.id);
   if (noSameIssue.length > 0) problems.push(`same-on-base follow-up(s) without a filed issue: ${noSameIssue.join(', ')} (run followups create)`);
@@ -1645,7 +1664,7 @@ export function reviewEligibilityProblems(state, gate = DEFAULT_GATE, { holdsMer
 export const LOW_SEVERITY_CATEGORIES = Object.freeze(['performance', 'maintainability', 'testing', 'design', 'docs', 'other']);
 
 // A location the review can trust: repo-relative POSIX, nothing that climbs out, no drive letter, no leading ./ (git prints none).
-const locationProblem = (file) => {
+export const locationProblem = (file) => {
   if (typeof file !== 'string' || file === '') return 'it names no file';
   if (file.includes('\\') || file.startsWith('/') || /^[A-Za-z]:/.test(file)) return `its location (${asciiLine(file, 60)}) is not repo-relative`;
   if (file.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) return `its location (${asciiLine(file, 60)}) is not a clean repo path`;
@@ -1898,6 +1917,21 @@ export const postMaxPolicy = (configs) => (Array.isArray(configs) && configs.len
 
 // A settled FOLLOW-UP that applyPostMaxDefault made (final.postMax), still the judge's / arbiter's word (or a cached copy of it): not the owner's, not Claude's, not waiting for a human.
 export const isPostMaxFinal = (item) => isObject(item?.final?.postMax) && item.final.decision === 'FOLLOW-UP' && item.final.needsHuman !== true && !isProtectedFinal(item) && !isOwnerRuled(item);
+
+// A FOLLOW-UP whose issue stays OPEN whatever followups.collect says, and is filed whatever followups.file says: an owner's decision, an accepted fix that was left out, or a failure a
+// reviewer says really happens (agents/judge.md, agents/arbiter.md).
+const REAL_CASE = /\breal case:/i;
+const reasonTexts = (item) => [item?.final?.reason, item?.arbiter?.reasoning, item?.judge?.reason];
+export const needsOpenIssue = (item) => isOwnerRuled(item) || isOwnerDeferral(item) || isRoundCapDeferral(item) || isCapLowFinal(item) || isPostMaxFinal(item)
+  || reasonTexts(item).some((text) => REAL_CASE.test(String(text ?? '')));
+// THE predicate of followups.file `real` (followups create, `state outcome`'s followupsPending and the triage comment): which FOLLOW-UPs still get an issue. Beside the above: a security
+// or data category (except a wrong shown figure, final.displayOnly), every BLOCKING one (a wrong shown figure too: the merge defers it), every kind reviewEligibilityProblems demands an
+// issue for (keep the two in step, or a PR sticks at review-complete), and a reason hidden by a redaction, which may have said "Real case:".
+export const filedWhenReal = (item) => needsOpenIssue(item)
+  || item?.bucket === 'BLOCKING'
+  || (SECURITY_CATEGORIES.includes(item?.category) && !item.final?.displayOnly)
+  || isClaudeRuled(item) || typeof item?.final?.outOfModel === 'string' || isSameOnBase(item)
+  || reasonTexts(item).some(isStandIn);
 
 // `ordinal`: the counted ordinal of the round these items belong to (fix-verify.mjs#countedOrdinal; an uncounted round gets the counted rounds before it); `max`: review.max_rounds.
 // Only a round past max + 1 is touched: the first round past the limit (the automatic extra round, or the owner's first grant when there was none) keeps its ACCEPTs; later owner-granted rounds are

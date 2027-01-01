@@ -64,6 +64,24 @@ test('aggregate and renderTable: totals, shares and the table', () => {
   assert.match(text, /past the limit 1 \(33\.3%\)/);
 });
 
+// Failure caught: rounds stored before the two fields existed are read as "Fable never ran / no rule", or file names split one reason into many totals.
+test('aggregate: why Fable ran and which hard-stop rules, file names dropped; a round without the stored fields is unknown', () => {
+  const fable = (paths, arbiter = { proofOk: true }) => ({ fableRequired: true, fableReasons: ['high risk', `sensitive path: ${paths}`], hardStopRules: ['R2-auth'], arbiter });
+  const state = stateOf([
+    round(1, [], fable('src/high risk.js')), round(2, [], fable('lib/b.js, lib/c.js', { proofOk: true, reviewer: 'fable' })),
+    round(3, [], { hardStopRules: [] }), // a judge round of this version: nothing to count
+    round(4, []), // stored by an older version
+    // in the Fable lane, but Fable did not run: an Opus pass, and a pass not proven yet
+    round(5, [], { ...fable('lib/d.js', { proofOk: true, reviewer: 'opus' }), hardStopRules: [] }), round(6, [], { ...fable('lib/e.js', { proofOk: false }), hardStopRules: [] }),
+  ], 9);
+  const t = aggregate([analysePr({ repo: 'acme/widgets', pr: 7, state })]);
+  assert.deepEqual(t.fableWhy, { 'high risk': 2, 'sensitive path': 2, unknown: 1 });
+  assert.deepEqual(t.hardStopRules, { 'R2-auth': 2, unknown: 1 });
+  const text = renderTable({ since: '2026-11-05', repos: ['acme/widgets'], totals: t, prs: [] });
+  assert.match(text, /Why Fable ran \(counted rounds\): high risk 2, sensitive path 2, unknown 1/);
+  assert.match(text, /Hard-stop rules that raised the risk \(counted rounds\): R2-auth 2, unknown 1/);
+});
+
 // ---- the command ---------------------------------------------------------------------------------------------------
 
 const bin = join(dirname(fileURLToPath(import.meta.url)), '..', 'pipeline', 'bin', 'pipeline.mjs');

@@ -12,7 +12,7 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { SHARED_FLOOR_DIR, floorEnv } from './helpers/floor-env.mjs';
 import { createFakeGh, NO_COMMENTS, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { reviewEligibilityProblems, rulingsInventory } from '../pipeline/lib/triage.mjs';
-import { buildReviewPrompt } from '../pipeline/lib/codex.mjs';
+import { buildReviewPrompt, buildSecondReviewPrompt } from '../pipeline/lib/codex.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const bin = join(here, '..', 'pipeline', 'bin', 'pipeline.mjs');
@@ -170,6 +170,63 @@ test('apply: scope "in-model" fails validation (the proof is not accepted)', (t)
   const bad = w.apply(needed, { rulings: [], findings: [finding({ scope: 'in-model' })] });
   assert.notEqual(bad.code, 0);
   assert.match(bad.stdout, /scope must be/);
+});
+
+const shownYml = () => `${pipelineYml()}review:\n  arbiter_always_paths: [src/a.js]\n  display_only:\n    - name: cost\n      paths: [src/a.js]\n      text: "Token figures in the status line."\n`;
+const figure = () => finding({ category: 'data-integrity', title: 'wrong shown total', reasoning: 'only the shown total is wrong', scope: 'display-only' });
+
+// Catches: the section or the stored names lost between `needed` and `apply`, so a wrong shown figure still parks for a human.
+test('display_only end to end: the input states "Shown figures", and apply settles a BLOCKING data-integrity display-only finding with no human', (t) => {
+  const w = world(t, { baseYml: shownYml() });
+  const needed = w.round1();
+  assert.match(w.input(), /\n# Shown figures \(from \.claude\/pipeline\.yml on the base branch\)\n/);
+  assert.match(w.input(), /"scope": "display-only"[\s\S]*## Entry cost\nPaths: src\/a\.js\n\nToken figures in the status line\./);
+  assert.deepEqual(w.state().rounds[0].arbiter.displayOnly, ['cost']);
+  assertExit(w.apply(needed, { rulings: [], findings: [figure()] }), 0);
+  const s = w.state();
+  const item = s.rounds[0].items.find((i) => i.id === 'R1-F1');
+  assert.deepEqual([item.final.decision, item.final.needsHuman, item.final.displayOnly], ['FOLLOW-UP', false, 'cost']);
+  assert.equal(s.version, 1, 'an older install reads it as a plain follow-up');
+  assert.deepEqual(reviewEligibilityProblems(s), ['shown-figure follow-up(s) without a filed issue: R1-F1 (run followups create)'], 'waived, but it leaves the merge only through its issue');
+});
+
+// Catches: a PR switching the waiver on for itself by editing its own pipeline.yml.
+test('display_only comes from the trusted config only: a PR that adds the key itself gets no section and stays parked', (t) => {
+  const baseYml = `${pipelineYml()}review:\n  arbiter_always_paths: [src/a.js]\n`;
+  const w = world(t, { baseYml, prYml: shownYml() });
+  const needed = w.round1();
+  assert.doesNotMatch(w.input(), /Shown figures|display-only/);
+  assert.equal(w.state().rounds[0].arbiter.displayOnly, undefined);
+  assertExit(w.apply(needed, { rulings: [], findings: [figure()] }), 0);
+  const item = w.state().rounds[0].items.find((i) => i.id === 'R1-F1');
+  assert.deepEqual([item.final.needsHuman, item.final.cause, item.final.displayOnly], [true, 'security-dismissal', undefined]);
+});
+
+// Catches: a repository without the key getting a changed prompt, or a reviewer never told that a shown figure does not block.
+test('Codex prompts: Shown figures only when entries are given; the data-integrity sentence of the threat model gets its exception only then', () => {
+  const args = { pr: 7, title: 't', body: 'b', base: 'a'.repeat(40), head: 'b'.repeat(40), risk: 'high', round: 1, lightLane: false };
+  const threatModels = [{ name: 'guards', paths: ['src/a.js'], text: MODEL_TEXT }];
+  const displayOnly = [{ name: 'cost', paths: ['src/a.js'], text: 'Token figures in the status line.' }];
+  assert.equal(buildReviewPrompt({ ...args, displayOnly: [] }), buildReviewPrompt(args));
+  assert.equal(buildReviewPrompt({ ...args, threatModels, displayOnly: [] }), buildReviewPrompt({ ...args, threatModels }));
+  assert.doesNotMatch(buildReviewPrompt({ ...args, threatModels }), /Shown figures/);
+  const first = buildReviewPrompt({ ...args, displayOnly });
+  assert.match(first, /## Shown figures\n.*ONLY effect is a wrong figure that is shown is at most a SUGGESTION, never BLOCKING.*\n\nEntry cost \(paths: src\/a\.js\):\nToken figures/s);
+  assert.match(buildReviewPrompt({ ...args, threatModels, displayOnly }), /stay BLOCKING whatever the model says \(except a wrong figure covered by "Shown figures" below\)/);
+  const second = { pr: 7, title: 't', risk: 'high', head: 'b'.repeat(40), items: [{ id: 'R1-B1', bucket: 'BLOCKING', category: 'data-integrity', title: 'x', file: 'src/a.js', line: 1, detail: 'd' }] };
+  assert.equal(buildSecondReviewPrompt({ ...second, displayOnly: [] }), buildSecondReviewPrompt(second));
+  assert.match(buildSecondReviewPrompt({ ...second, displayOnly }), /## Shown figures\n.*answer FOLLOW-UP, not ACCEPT[\s\S]*Token figures/);
+});
+
+// Catches: the trusted config's entries never reaching the real Codex prompt of a round.
+test('the Codex prompt of a Fable round carries Shown figures from the trusted config, not from the PR', (t) => {
+  const prompt = (w) => readFileSync(join(w.repo.dir, '.review', 'round-1', 'prompt.md'), 'utf8');
+  const on = world(t, { baseYml: shownYml() });
+  on.round1();
+  assert.match(prompt(on), /## Shown figures\n[\s\S]*Token figures in the status line\./);
+  const own = world(t, { baseYml: `${pipelineYml()}review:\n  arbiter_always_paths: [src/a.js]\n`, prYml: shownYml() });
+  own.round1();
+  assert.doesNotMatch(prompt(own), /## Shown figures/);
 });
 
 test('Codex prompt: the Threat model block is present only when models are given', () => {

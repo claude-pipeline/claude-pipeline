@@ -130,6 +130,10 @@ export const DEFAULTS = deepFreeze({
     // (list a modelled path in risk.high_risk_paths or review.arbiter_always_paths to have it apply to every PR touching it). A security finding
     // outside a model is FOLLOW-UP, not merge-blocking. Empty = off (today's behaviour).
     threat_models: [],
+    // Up to 10 { name, paths, text } (shaped like threat_models, TRUSTED default-branch config only): the files whose figures are only SHOWN to a person. A `data-integrity` item on a
+    // matching file whose ONLY effect is a wrong shown figure may be ruled FOLLOW-UP with scope display-only and needs no human; security, auth, permissions and data loss are never
+    // loosened. Like threat_models it applies to Fable-lane rounds only. Empty = off (today's behaviour).
+    display_only: [],
     // Up to 20 globs (set in the TRUSTED default-branch config; each must also be covered by risk.high_risk_paths or review.arbiter_always_paths there, or it never applies): on a
     // Fable-lane round, the arbiter judges a finding on a matching file by "is it worse than at the merge base?": the same weakness already on the base is a FOLLOW-UP
     // (scope same-on-base, filed as an issue and bound to the owner's merge), a regression stays merge-blocking. Empty = off (today's behaviour).
@@ -153,7 +157,8 @@ export const DEFAULTS = deepFreeze({
   agent_log: 'docs/agent-log.md',
   // collect: globs. `followups create` closes the issue it files for a set-aside finding on a matching file at once (label agent-collected; reopen it if it really happens).
   // Read from the TRUSTED default-branch config only, so a PR cannot change how its own findings are filed. Empty = off.
-  followups: { collect: [] },
+  // file: all (every FOLLOW-UP becomes an issue) | real (only a real failure, a security or data gap, and what a merge gate demands; the rest stays in the triage comment). Trusted the same way.
+  followups: { collect: [], file: 'all' },
 });
 
 // The two required statuses pipeline-guards.yml posts (templates/scripts/pipeline/ci-guards-run.mjs CONTEXTS).
@@ -233,11 +238,11 @@ const KEYS = {
   hard_stops: ['paths', 'patterns', 'auth_calls', 'disable_rules', 'report_only_rules', 'report_only_paths'],
   pattern: ['name', 'regex', 'paths'],
   integrity: ['test_globs'],
-  review: ['codex_model', 'effort', 'max_rounds', 'light_lane_max_lines', 'size_only_medium_reviewer', 'later_rounds_reviewer', 'arbiter_always_paths', 'docs_exempt_paths', 'substitute', 'codex_round_budget', 'codex_budget', 'threat_models', 'regression_only_paths', 'fix_verify_after_round', 'fix_round_max_lines', 'post_max_suggestions', 'cap_low_accepts', 'trip_wire_extra_rounds', 'trip_wire_not_falling'],
+  review: ['codex_model', 'effort', 'max_rounds', 'light_lane_max_lines', 'size_only_medium_reviewer', 'later_rounds_reviewer', 'arbiter_always_paths', 'docs_exempt_paths', 'substitute', 'codex_round_budget', 'codex_budget', 'threat_models', 'display_only', 'regression_only_paths', 'fix_verify_after_round', 'fix_round_max_lines', 'post_max_suggestions', 'cap_low_accepts', 'trip_wire_extra_rounds', 'trip_wire_not_falling'],
   review_codex_budget: ['soft', 'hard'],
   review_substitute: ['mode', 'min_wait_minutes', 'max_packet_mb'],
   threat_model: ['name', 'paths', 'text'],
-  followups: ['collect'],
+  followups: ['collect', 'file'],
   smoke: ['path', 'status', 'contains', 'location_contains'],
 };
 
@@ -651,16 +656,16 @@ function checkPatterns(patterns, errors) {
   });
 }
 
-// review.threat_models: at most MAX_THREAT_MODELS mappings { name, paths, text }, names unique.
+// review.threat_models and review.display_only (`label`): at most MAX_THREAT_MODELS mappings { name, paths, text }, names unique.
 export const MAX_THREAT_MODELS = 10;
 export const MAX_THREAT_MODEL_TEXT = 4000;
 const THREAT_MODEL_NAME = /^[a-z0-9-]{1,40}$/;
-function checkThreatModels(models, errors) {
-  if (!Array.isArray(models)) return errors.push('review.threat_models must be an array');
-  if (models.length > MAX_THREAT_MODELS) errors.push(`review.threat_models has ${models.length} entries; at most ${MAX_THREAT_MODELS}`);
+function checkThreatModels(models, errors, label = 'review.threat_models') {
+  if (!Array.isArray(models)) return errors.push(`${label} must be an array`);
+  if (models.length > MAX_THREAT_MODELS) errors.push(`${label} has ${models.length} entries; at most ${MAX_THREAT_MODELS}`);
   const seen = new Set();
   models.forEach((item, i) => {
-    const at = `review.threat_models[${i}]`;
+    const at = `${label}[${i}]`;
     if (!isObj(item)) return errors.push(`${at} must be a mapping with name, paths and text`);
     unknownKeys(item, KEYS.threat_model, `${at}.`, errors);
     if (typeof item.name !== 'string' || !THREAT_MODEL_NAME.test(item.name)) errors.push(`${at}.name must match ${THREAT_MODEL_NAME}`);
@@ -873,6 +878,7 @@ export function validateConfig(obj) {
     checkPosInt(review.light_lane_max_lines, 'review.light_lane_max_lines', errors);
     checkStrArray(review.arbiter_always_paths, 'review.arbiter_always_paths', errors);
     checkThreatModels(review.threat_models, errors);
+    checkThreatModels(review.display_only, errors, 'review.display_only');
     checkRegressionOnly(review.regression_only_paths, review, isObj(config.risk) ? config.risk : null, errors);
     if (review.fix_verify_after_round !== null && !inRange(review.fix_verify_after_round, 1, 10)) errors.push('review.fix_verify_after_round must be null or an integer 1..10');
     checkPosInt(review.fix_round_max_lines, 'review.fix_round_max_lines', errors);
@@ -911,7 +917,10 @@ export function validateConfig(obj) {
   }
 
   const followups = section(config, 'followups', errors);
-  if (followups) checkCollect(followups.collect, errors);
+  if (followups) {
+    checkCollect(followups.collect, errors);
+    if (!['all', 'real'].includes(followups.file)) errors.push('followups.file must be one of all|real');
+  }
 
   const risk = section(config, 'risk', errors);
   if (risk) {

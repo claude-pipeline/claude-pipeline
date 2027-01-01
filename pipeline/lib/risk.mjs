@@ -123,7 +123,9 @@ export function assessRisk({ files, hits, config }) {
   if (discounted.length > 0) reasons.push(`ignored hard-stop rules: ${rules(discounted)} (risk.ignore_hard_stop_rules)`);
   const drivers = { hardStop: heavy.length > 0, advisory: reportOnly.length > 0, path: riskyPaths.length > 0, size };
   const sizeOnly = level === 'medium' && size && hits.length === 0 && riskyPaths.length === 0;
-  return { level, reasons, changedLines, fileCount, drivers, sizeOnly };
+  // The ids of the hard-stop rules that raised the level, as data (`stats rounds` counts them).
+  const hardStopRules = [...new Set(counted.map((h) => h?.rule).filter((r) => typeof r === 'string'))];
+  return { level, reasons, changedLines, fileCount, drivers, sizeOnly, hardStopRules };
 }
 
 // The light lane skips the arbiter, so it is only for changes that are low risk, hit nothing, and are small.
@@ -148,7 +150,16 @@ export function isSensitivePath(file, config) {
 // `files` is a TypeError (a forgotten await must not quietly mean "no threat model").
 export function threatModelsFor(files, config) {
   if (!Array.isArray(files)) throw new TypeError('threatModelsFor: files must be an array');
-  const list = config?.review?.threat_models;
+  return entriesMatching(config?.review?.threat_models, files);
+}
+
+// review.display_only: the entries matching the changed files, exactly as threatModelsFor.
+export function displayOnlyFor(files, config) {
+  if (!Array.isArray(files)) throw new TypeError('displayOnlyFor: files must be an array');
+  return entriesMatching(config?.review?.display_only, files);
+}
+
+function entriesMatching(list, files) {
   if (!Array.isArray(list)) return [];
   return list.filter((m) => m && typeof m.name === 'string' && Array.isArray(m.paths) && m.paths.every((g) => typeof g === 'string')
     && files.some((f) => pathsOf(f).some((p) => matches(p, m.paths))));
@@ -354,6 +365,7 @@ export async function rateBranch({ root, head, config, prBase, base }) {
       hardStop: rated.some((r) => r.risk.drivers.hardStop), advisory: rated.some((r) => r.risk.drivers.advisory),
       path: rated.some((r) => r.risk.drivers.path), size: rated.some((r) => r.risk.drivers.size),
     },
+    hardStopRules: [...new Set(rated.flatMap((r) => r.risk.hardStopRules))].sort(),
     sizeOnly, reviewer, laneReasons, laneNotes, sensitivePaths, ...(sizeOnlyJudge ? { sizeOnlyJudge: true, note: SIZE_ONLY_NOTE } : {}),
     hits, files, lightLane: rated.every((r) => r.lightLane), trustedFork, baseConfig: trustedOk ? { ok: true, same: sameConfig } : { ok: false, reason: trusted.ok ? mismatch : trusted.reason }, stacked, defaultBranch, anchor, untrusted,
   };

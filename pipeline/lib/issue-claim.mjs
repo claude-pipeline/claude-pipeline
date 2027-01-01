@@ -18,6 +18,8 @@
 // so remove and add it again (or run `P issues sweep` first, then claim).
 // Best effort by design: a GitHub error (a missing label, a rate limit, an unreadable PR) is a warning, never a failed step.
 import { closingNumbers } from './closing-keywords.mjs';
+import { openPrsTouching } from './github.mjs';
+import { locationProblem } from './triage.mjs';
 
 export const CLAIM_LABEL = 'in-progress';
 // The hidden first line of the one comment a restore posts; the verdict trusts it only from the label event's own actor.
@@ -138,6 +140,71 @@ export function claimAtStart(gh, numbers) {
     }
   }
   return out;
+}
+
+// ---- "already fixed?": what may already answer an issue just claimed -----------------------------------------------------------------
+const FOUND_MAX = 5;
+const HISTORY_QUERY = `query ClaimHistory($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){body createdAt timelineItems(last:${EVENTS},itemTypes:[CROSS_REFERENCED_EVENT]){nodes{... on CrossReferencedEvent{source{... on PullRequest{number merged mergedAt repository{nameWithOwner}}}}}}}}}`;
+
+// The file of the body's `Location:` line, without its line number; null when there is none. The body is untrusted text: only a clean repository path is taken,
+// never one that could read as an option or as pathspec magic. A filed body holds every `@` followed by a zero-width space (codex.mjs#defuseMarkdown), which no path has.
+function locationFile(body) {
+  const m = /^Location:[ \t]*(?:`([^`\r\n]+)`|([^\s`]+))[ \t]*\r?$/m.exec(String(body ?? ''));
+  const file = (m?.[1] ?? m?.[2] ?? '').replace(/@\u200B/g, '@').replace(/:\d+(?:-\d+)?$/, '');
+  return locationProblem(file) === null && !/^[-:]|[\x00-\x1f]/.test(file) ? file : null;
+}
+
+// The PR whose review filed this issue (the marker of `followups create`), else null: it left the finding open, so its own merge is no sign of a fix.
+const originPr = (body) => Number(/^<!-- claude-pipeline:followup pr=(\d+) /.exec(String(body ?? ''))?.[1] ?? NaN) || null;
+
+// Read AFTER the claim, and only a hint: every failure is a warning, never a refusal and never an undone claim.
+// -> { maybeFixed: [{issue, prs:[n], commits:[{sha, subject}]}], fold: [{issue, prs:[n]}], warnings }
+export function priorWork(gh, issues) {
+  const maybeFixed = [];
+  const fold = [];
+  const warnings = [];
+  const warn = (what, err) => warnings.push(`${CLAIM_LABEL}: ${what}: ${clip(err)}`);
+  const read = [];
+  for (const issue of issues) {
+    try {
+      const { owner, name, slug } = gh.repo();
+      const item = gh.graphql(HISTORY_QUERY, { owner, name, number: issue })?.repository?.issue;
+      if (!item) throw new Error('the reply holds no readable issue');
+      const origin = originPr(item.body);
+      const merged = (item.timelineItems?.nodes ?? []).map((e) => e?.source)
+        .filter((p) => p?.merged === true && Number.isInteger(p.number) && p.number !== origin && String(p.repository?.nameWithOwner).toLowerCase() === slug.toLowerCase())
+        .sort((a, b) => String(b.mergedAt).localeCompare(String(a.mergedAt)));
+      read.push({ issue, slug, prs: [...new Set(merged.map((p) => p.number))].slice(0, FOUND_MAX), origin, file: locationFile(item.body), since: ms(item.createdAt) });
+    } catch (err) {
+      warn(`could not check whether issue #${issue} is already fixed`, err);
+    }
+  }
+  const withFile = read.filter((r) => r.file !== null);
+  for (const r of read) {
+    let commits = [];
+    if (r.file !== null && r.since !== null) {
+      try {
+        // The default branch of the repository the history was read from, never of a local remote: a fork's `origin` holds other commits.
+        // One more than is shown: the squash commit of the PR that filed the issue ("… (#N)") is left out.
+        const list = gh.api('GET', `repos/${r.slug}/commits?path=${encodeURIComponent(r.file)}&since=${encodeURIComponent(new Date(r.since).toISOString())}&per_page=${FOUND_MAX + 1}`);
+        if (!Array.isArray(list)) throw new Error('the commit list reply was not a list');
+        commits = list.map((c) => ({ sha: c?.sha, subject: String(c?.commit?.message ?? '').split(/\r?\n/)[0] }))
+          .filter((c) => r.origin === null || !c.subject.endsWith(`(#${r.origin})`)).slice(0, FOUND_MAX)
+          .map((c) => ({ ...c, subject: c.subject.slice(0, 200) })); // cut only now: the `(#N)` sits at the end of a long subject
+      } catch (err) {
+        warn(`could not read the commits that change the file of issue #${r.issue}`, err);
+      }
+    }
+    if (r.prs.length > 0 || commits.length > 0) maybeFixed.push({ issue: r.issue, prs: r.prs, commits });
+  }
+  try {
+    const open = openPrsTouching(gh, withFile.map((r) => r.file));
+    warnings.push(...open.warnings);
+    for (const r of withFile) if (open.byFile.has(r.file)) fold.push({ issue: r.issue, prs: open.byFile.get(r.file) });
+  } catch (err) {
+    warn('could not check which open PRs change the same files', err);
+  }
+  return { maybeFixed, fold, warnings };
 }
 
 // ---- the sweep: release a mark stranded by a PR that closed unmerged (#1229) ---------------------------------------------------------

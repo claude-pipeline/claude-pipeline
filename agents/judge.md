@@ -26,7 +26,7 @@ job is to decide, for every finding, what this PR should do about it. You read; 
 
 - **ACCEPT** — in scope for this PR, small, and a clear benefit (or a real bug/security/data
   problem). It will be implemented in this PR.
-- **FOLLOW-UP** — worthwhile but out of scope or too large for this PR. It becomes a GitHub issue. If it rests on a command that was really refused, or really got past (not one you constructed), write `Real case:` and that command in the reason.
+- **FOLLOW-UP** — worthwhile but out of scope or too large for this PR. It becomes a GitHub issue. If it rests on a command that was really refused, or really got past (not one you constructed), write `Real case:` and that command in the reason; the same for a failure that happens in normal use (write `Real case:` and name the steps). Fold first: a real, small finding in a file this PR changes is ACCEPT, not FOLLOW-UP, when you already accept another fix in this round; it is never by itself the reason for an extra round.
 - **REJECT** — wrong, not worth it, or contrary to project rules. Give the reason.
 - **confidence** — `high` when the code makes the answer clear; `low` when it depends on intent,
   product judgment, or facts you could not verify. Do not inflate confidence. (`medium` is accepted but
