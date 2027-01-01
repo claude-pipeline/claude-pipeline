@@ -172,6 +172,36 @@ test('apply: scope "in-model" fails validation (the proof is not accepted)', (t)
   assert.match(bad.stdout, /scope must be/);
 });
 
+const shownYml = () => `${pipelineYml()}review:\n  arbiter_always_paths: [src/a.js]\n  display_only:\n    - name: cost\n      paths: [src/a.js]\n      text: "Token figures in the status line."\n`;
+const figure = () => finding({ category: 'data-integrity', title: 'wrong shown total', reasoning: 'only the shown total is wrong', scope: 'display-only' });
+
+// Catches: the section or the stored names lost between `needed` and `apply`, so a wrong shown figure still parks for a human.
+test('display_only end to end: the input states "Shown figures", and apply settles a BLOCKING data-integrity display-only finding with no human', (t) => {
+  const w = world(t, { baseYml: shownYml() });
+  const needed = w.round1();
+  assert.match(w.input(), /\n# Shown figures \(from \.claude\/pipeline\.yml on the base branch\)\n/);
+  assert.match(w.input(), /"scope": "display-only"[\s\S]*## Entry cost\nPaths: src\/a\.js\n\nToken figures in the status line\./);
+  assert.deepEqual(w.state().rounds[0].arbiter.displayOnly, ['cost']);
+  assertExit(w.apply(needed, { rulings: [], findings: [figure()] }), 0);
+  const s = w.state();
+  const item = s.rounds[0].items.find((i) => i.id === 'R1-F1');
+  assert.deepEqual([item.final.decision, item.final.needsHuman, item.final.displayOnly], ['FOLLOW-UP', false, 'cost']);
+  assert.equal(s.version, 1, 'an older install reads it as a plain follow-up');
+  assert.deepEqual(reviewEligibilityProblems(s), []);
+});
+
+// Catches: a PR switching the waiver on for itself by editing its own pipeline.yml.
+test('display_only comes from the trusted config only: a PR that adds the key itself gets no section and stays parked', (t) => {
+  const baseYml = `${pipelineYml()}review:\n  arbiter_always_paths: [src/a.js]\n`;
+  const w = world(t, { baseYml, prYml: shownYml() });
+  const needed = w.round1();
+  assert.doesNotMatch(w.input(), /Shown figures|display-only/);
+  assert.equal(w.state().rounds[0].arbiter.displayOnly, undefined);
+  assertExit(w.apply(needed, { rulings: [], findings: [figure()] }), 0);
+  const item = w.state().rounds[0].items.find((i) => i.id === 'R1-F1');
+  assert.deepEqual([item.final.needsHuman, item.final.cause, item.final.displayOnly], [true, 'security-dismissal', undefined]);
+});
+
 test('Codex prompt: the Threat model block is present only when models are given', () => {
   const args = { pr: 7, title: 't', body: 'b', base: 'a'.repeat(40), head: 'b'.repeat(40), risk: 'high', round: 1, lightLane: false };
   assert.doesNotMatch(buildReviewPrompt(args), /## Threat model/);

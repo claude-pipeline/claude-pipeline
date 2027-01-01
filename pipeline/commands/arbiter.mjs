@@ -19,7 +19,7 @@ import { baseConfigAt, loadConfig } from '../lib/config.mjs';
 import { collectHardStops } from '../lib/hardstops.mjs';
 import { BRIEFS, BRIEF_FIX_VERIFY, BRIEF_FULL, OPUS_PREFIX, acceptedEfforts, countedOrdinal, expectationOf, fixRoundCandidate, fixRoundScope, opusRoundProblem, postMaxSettings } from '../lib/fix-verify.mjs';
 import { applyPostMaxDefault } from '../lib/triage.mjs';
-import { assessRisk, regressionOnlyFor, reviewLane, riskHits, sensitiveSidePaths, threatModelsFor, trustedBase } from '../lib/risk.mjs';
+import { assessRisk, displayOnlyFor, regressionOnlyFor, reviewLane, riskHits, sensitiveSidePaths, threatModelsFor, trustedBase } from '../lib/risk.mjs';
 import { claudeCodeStatus } from '../lib/claude-code-version.mjs';
 import { floorBypass, floorOutput, judgeAndPublish, judgeFloor } from '../lib/floor-proof.mjs';
 import { MIN_OPUS, checkOpusModels, readFloor, readReviewGate } from '../lib/model-floor.mjs';
@@ -53,6 +53,8 @@ export const meta = {
     '    medium/high for paths alone; never with a hard-stop hit (only P-path is discounted besides risk.ignore_hard_stop_rules), a size or report-only driver, or a fix scope over review.fix_round_max_lines / with a new non-test source file (lib/fix-verify.mjs#fixRoundScope, computed live)',
     '  threat model (review.threat_models, read from the TRUSTED default-branch config pinned as round.trustedConfigSha): a review input for a diff touching a model\'s paths starts with a "Threat model" section that stands alone; an out-of-model',
     '    security finding is then ruled FOLLOW-UP with scope "out-of-model" and needs no human (category security only, a file that resolves to one diff entry wholly inside the model); the round stores arbiter.threatModels',
+    '  shown figures (review.display_only, same TRUSTED config and Fable review inputs only): a review input for a diff touching an entry\'s paths has a "Shown figures" section that stands alone; a data-integrity item whose only effect is a wrong shown figure is then',
+    '    ruled FOLLOW-UP with scope "display-only" and needs no human (category data-integrity only, every path of its one diff entry inside one entry, confidence not low); the round stores arbiter.displayOnly',
     '  regression-only bar (review.regression_only_paths, read from the same TRUSTED config; Fable review inputs only): a review input for a diff touching a listed path has a "Regression-only bar" section that stands alone: a finding on such a file that',
     '    exists identically at the merge base is ruled FOLLOW-UP with scope "same-on-base" and needs no human (only a plainly modified file of the whole PR diff, for a finding that cites a real line the PR does not add: an added or renamed file, or a finding with no line, is a human\'s); every arbiter FOLLOW-UP / REJECT on such a file is',
     '    listed in the Rulings block and bound to the owner\'s merge, every FOLLOW-UP held until its issue is filed (one the arbiter parked for a human: once claude-ruling dismisses it, not while it waits); the round stores arbiter.regressionOnly (globs, merge base and the regression-base.md view of the changes of the PR to those files that the read-only arbiter reads, bound by digest)',
@@ -406,11 +408,25 @@ export function regressionSection({ globs, forkPoint, basePath, baseDigest }) {
   ];
 }
 
-// What the review input and `apply` need from the threat models: { section, names, models, sha, pin } (section null = none to show).
+// The review.display_only section: owner-committed config, standing alone like the threat-model one, so a stale agent file cannot undo it.
+export function displayOnlySection(entries) {
+  const out = [
+    '# Shown figures (from .claude/pipeline.yml on the base branch)',
+    '',
+    'This section stands alone. For an item or finding on a file matching one of the entries below whose ONLY effect is a wrong figure that is shown to a person, it OVERRIDES "Review as an attacker", "prefer ACCEPT" and the rule that a BLOCKING data finding is never dismissed in your instructions.',
+    'Rule such a `data-integrity` item or finding FOLLOW-UP (bucket SUGGESTION for your own findings) and add `"scope": "display-only"` to that ruling or finding object. Omit `scope` in every other case.',
+    'A wrong value that a gate or any decision reads, or that goes to another PR or repository, is more than a shown figure. That, and anything else on these files, is ruled as usual. Security, auth, permissions and data loss are never covered.',
+  ];
+  for (const m of entries) out.push('', `## Entry ${m.name}`, `Paths: ${m.paths.join(', ')}`, '', String(m.text).trim());
+  out.push('');
+  return out;
+}
+
+// What the review input and `apply` need from the threat models and the shown figures: { section, names, models, shownNames, shownSection, sha, pin } (a null section = none to show).
 async function threatModelContext(round, files, items, root, forkPoint = null, given = null) {
   const anchor = given ?? await trustedAnchor(round, root);
   const touched = [...(Array.isArray(files) ? files : []), ...items.filter((i) => typeof i.file === 'string' && i.file !== '').map((i) => ({ path: i.file }))];
-  const base = { sha: anchor.sha, pin: anchor.pin, config: anchor.config, names: [], models: [], section: null, regression: null };
+  const base = { sha: anchor.sha, pin: anchor.pin, config: anchor.config, names: [], models: [], section: null, shownNames: [], shownSection: null, regression: null };
   let working = null;
   try {
     const loaded = await loadConfig(root);
@@ -422,7 +438,9 @@ async function threatModelContext(round, files, items, root, forkPoint = null, g
   }
   // review.regression_only_paths of the trusted config: only with a merge base to compare with (a 40-hex commit), else no bar.
   const globs = typeof forkPoint === 'string' && /^[0-9a-f]{40}$/.test(forkPoint) ? regressionOnlyFor(touched, anchor.config) : [];
-  const withBar = globs.length > 0 ? { ...base, regression: { globs, forkPoint } } : base;
+  const shown = displayOnlyFor(touched, anchor.config);
+  const withShown = shown.length > 0 ? { ...base, shownNames: shown.map((m) => m.name), shownSection: displayOnlySection(shown) } : base;
+  const withBar = globs.length > 0 ? { ...withShown, regression: { globs, forkPoint } } : withShown;
   const models = threatModelsFor(touched, anchor.config);
   if (models.length === 0) return withBar;
   const changedInPr = working !== null && JSON.stringify(working.review?.threat_models ?? []) !== JSON.stringify(anchor.config.review?.threat_models ?? []);
@@ -704,7 +722,7 @@ async function neededLocked(values, n, root, ctx) {
     : [];
   // The machine header comes first: ahead of the notes, the threat model and the items, whose text a PR or a config can write (checkInputFile reads it only from here).
   const machineHeader = review ? [`REVIEW-HEADER: reviewer=${reviewer} brief=${fix ? BRIEF_FIX_VERIFY : BRIEF_FULL} scope=${diff.scope} range=${range.from}..${range.to}`, ''] : [];
-  const body = [...machineHeader, ...moved, ...(review ? [...(tm.section ? [tm.section.join('\n')] : []), ...(regression ? [regressionSection(regression).join('\n')] : []), reviewSection(state, round, diff, fix, reviewer), ''] : []), ...itemsPart].join('\n');
+  const body = [...machineHeader, ...moved, ...(review ? [...(tm.section ? [tm.section.join('\n')] : []), ...(tm.shownSection ? [tm.shownSection.join('\n')] : []), ...(regression ? [regressionSection(regression).join('\n')] : []), reviewSection(state, round, diff, fix, reviewer), ''] : []), ...itemsPart].join('\n');
   const digest = sha256(body);
   const digest8 = digest.slice(0, 8);
   const tag = `pipeline-arbiter R${n} ${digest8}`;
@@ -713,7 +731,7 @@ async function neededLocked(values, n, root, ctx) {
   const ids = items.map((i) => i.id);
   const kept = round.arbiter?.failure;
   // The brief rides with a Fable review round only: a dispute round (and any round stored before this existed) has none, which `apply` reads as full.
-  const stored = { inputDigest: digest, items: ids, tag, mode, ...(review ? { brief: expectation.brief, briefReason, effort: expectation.effort, agent: expectation.agent, reviewer, reviewerReason, range, ...(inventory === null ? {} : { inventory }) } : {}), ...(forcedFull ? { forcedFull: true } : {}), ...(forcedFable ? { forcedFable: true } : {}), ...(forcedAll ? { forced: true } : {}), ...(kept ? { failure: kept } : {}), ...(diff ? { diffPath: diff.diffPath, diffDigest: diff.diffDigest, scope: diff.scope } : {}), ...(diff?.sidesPath ? { conflictSides: { path: diff.sidesPath, digest: diff.sidesDigest } } : {}), ...(tm?.names.length > 0 ? { threatModels: tm.names, diffFrom: diff.tmFrom } : {}), ...(regression ? { regressionOnly: regression } : {}) };
+  const stored = { inputDigest: digest, items: ids, tag, mode, ...(review ? { brief: expectation.brief, briefReason, effort: expectation.effort, agent: expectation.agent, reviewer, reviewerReason, range, ...(inventory === null ? {} : { inventory }) } : {}), ...(forcedFull ? { forcedFull: true } : {}), ...(forcedFable ? { forcedFable: true } : {}), ...(forcedAll ? { forced: true } : {}), ...(kept ? { failure: kept } : {}), ...(diff ? { diffPath: diff.diffPath, diffDigest: diff.diffDigest, scope: diff.scope } : {}), ...(diff?.sidesPath ? { conflictSides: { path: diff.sidesPath, digest: diff.sidesDigest } } : {}), ...(tm?.names.length > 0 ? { threatModels: tm.names, diffFrom: diff.tmFrom } : {}), ...(tm?.shownNames.length > 0 ? { displayOnly: tm.shownNames, diffFrom: diff.tmFrom } : {}), ...(regression ? { regressionOnly: regression } : {}) };
   saveState(root, patchRound(state, n, { arbiter: stored, ...(tm?.pin ? { trustedConfigSha: tm.sha } : {}) }));
   const promptHeader = `ROUND: ${n}\nINPUT-DIGEST: ${digest}`;
   return {
@@ -888,9 +906,12 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
   // The threat models the input stated (apply recomputes nothing: the trusted config is pinned by sha, the names were stored by `needed`).
   let tmModels = [];
   let tmFiles = null;
-  if (Array.isArray(stored.threatModels) && stored.threatModels.length > 0 && typeof round.trustedConfigSha === 'string') {
+  let shownEntries = [];
+  const stated = (names) => Array.isArray(names) && names.length > 0;
+  if ((stated(stored.threatModels) || stated(stored.displayOnly)) && typeof round.trustedConfigSha === 'string') {
     const read = baseConfigAt(round.trustedConfigSha, root);
-    if (read.ok) tmModels = (read.config.review?.threat_models ?? []).filter((m) => stored.threatModels.includes(m.name));
+    if (read.ok) tmModels = (read.config.review?.threat_models ?? []).filter((m) => stored.threatModels?.includes(m.name));
+    if (read.ok) shownEntries = (read.config.review?.display_only ?? []).filter((m) => stored.displayOnly?.includes(m.name));
     try { tmFiles = diffFiles(stored.diffFrom, round.toHead, { cwd: root }); } catch { /* no diff: no waiver */ }
   }
   // The regression-only bar the input stated: the stored globs, still in the pinned trusted config, and the WHOLE PR's diff from the stored merge base (so an added or renamed file reads as one).
@@ -990,12 +1011,12 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
       : { rulings: stored.items.map((id) => ({ id, ruling: null, confidence: 'low', reasoning: 'unverified' })) };
     // The floor alone failed a proof that was otherwise good (or the only other fault is the outage that ended a below-floor run): the items wait with the cause stale-model (restart, then rule again), not model-proof.
     const floorOnly = (baseOk || outageBelowFloor) && judged.applies === true && judged.restartRequired === true && judged.unparseable.length === 0 && judged.unreadable !== true;
-    const ruled = applyRulings(round.items, applied, { proofOk, transcript: found.jsonlPath, models: tmModels, diffFiles: tmFiles, regression, ...(floorOnly ? { proofCause: 'stale-model' } : {}) });
+    const ruled = applyRulings(round.items, applied, { proofOk, transcript: found.jsonlPath, models: tmModels, display: shownEntries, diffFiles: tmFiles, regression, ...(floorOnly ? { proofCause: 'stale-model' } : {}) });
     // Fable's own findings count only when proven; an unproven answer adds nothing (the round stays Fable-pending).
     // A finding an earlier round already settled (same fingerprint, bucket and category) takes that ruling from the cache,
     // like a repeated Codex item, so re-raising it does not start a fresh ACCEPT (the cache keeps its security exceptions).
     const fresh = proofOk && review
-      ? fableFindingItems(rulings.findings, n, { transcript: found.jsonlPath, fingerprintFor: fingerprintAt(round.toHead, state.currentContentHash, root), models: tmModels, diffFiles: tmFiles, regression })
+      ? fableFindingItems(rulings.findings, n, { transcript: found.jsonlPath, fingerprintFor: fingerprintAt(round.toHead, state.currentContentHash, root), models: tmModels, display: shownEntries, diffFiles: tmFiles, regression })
       : [];
     // Only a ruling at least as strong as this proven pass may stand in for it: an earlier Fable (arbiter) ruling or the
     // owner's word. A judge's REJECT or an earlier cache copy must never overrule what Fable just raised.
