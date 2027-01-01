@@ -17,7 +17,7 @@ import { Fail, guarded, requireConfig, resolveRepo, untrustedAnchorRefusal } fro
 import { CATEGORIES, SECOND_REVIEW_SCHEMA_PATH, SECOND_REVIEW_SCOPED_SCHEMA_PATH, buildCodexArgs, buildSecondReviewPrompt } from '../lib/codex.mjs';
 import { execCodex, readCodexAnswer } from '../lib/codex-exec.mjs';
 import { GitError, diffFiles, git, headSha, isAncestor, isClean, mergeBase, revParse, reviewContentHash, showFile } from '../lib/git.mjs';
-import { hashBranch, regressionOnlyFor } from '../lib/risk.mjs';
+import { displayOnlyFor, hashBranch, regressionOnlyFor } from '../lib/risk.mjs';
 import { matchAny } from '../lib/glob.mjs';
 import { GhError, runShellAsync } from '../lib/proc.mjs';
 import { findSubagentTranscript, proveModel, extractJsonBlock } from '../lib/transcript.mjs';
@@ -781,15 +781,19 @@ async function secondReview(rest, ctx) {
   }
   // review.regression_only_paths of the round's pinned TRUSTED config (a Fable-lane round only), for the files the findings name: the second reviewer is told to say "same on base" or "regression"
   // in its reasoning and in two fields, `scope` and `effect` (its decision is unchanged). Anything unreadable: no section, the packet is byte-identical.
+  // review.display_only comes from the same config and lane; it is text only (no new answer field), so the substitute's packet carries it too.
   let regressionOnly = null;
-  if (asked.fableRound && typeof asked.trustedConfigSha === 'string' && typeof asked.forkPoint === 'string') {
+  let displayOnly = [];
+  if (asked.fableRound && typeof asked.trustedConfigSha === 'string') {
     try {
       const read = baseConfigAt(asked.trustedConfigSha, root);
-      const globs = read.ok ? regressionOnlyFor(asked.items.filter((i) => typeof i.file === 'string' && i.file !== '').map((i) => ({ path: i.file })), read.config) : [];
+      const files = asked.items.filter((i) => typeof i.file === 'string' && i.file !== '').map((i) => ({ path: i.file }));
+      if (read.ok) displayOnly = displayOnlyFor(files, read.config);
+      const globs = read.ok && typeof asked.forkPoint === 'string' ? regressionOnlyFor(files, read.config) : [];
       if (globs.length > 0) regressionOnly = { globs, forkPoint: asked.forkPoint };
     } catch { /* no section */ }
   }
-  const packet = { pr, title, risk: asked.risk, head: asked.head, items: asked.items };
+  const packet = { pr, title, risk: asked.risk, head: asked.head, items: asked.items, displayOnly };
   const prompt = buildSecondReviewPrompt({ ...packet, regressionOnly });
   const promptBytes = Buffer.from(prompt, 'utf8');
   const inputDigest = createHash('sha256').update(promptBytes).digest('hex');

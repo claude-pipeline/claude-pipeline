@@ -26,7 +26,7 @@ import { createGitHub } from './github.mjs';
 import { assertPublishedHistory, decisionsArePublished, readPublished } from './review-publish.mjs';
 import { isRateLimited } from './gh-retry.mjs';
 import { GhError } from './proc.mjs';
-import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase, trustedDefaultBranch } from './risk.mjs';
+import { displayOnlyFor, isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase, trustedDefaultBranch } from './risk.mjs';
 import { matchAny } from './glob.mjs';
 import { DEFAULTS, EFFORTS, EFFORT_LANES, baseConfigAt } from './config.mjs';
 import { addRound, emptyState, higherRisk, loadState, lowerCapTo, maxRiskOf, saveState } from './state.mjs';
@@ -561,6 +561,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   // review.regression_only_paths comes from the same source in the same lane: the matching globs and the merge base the reviewer compares with. Unlike a threat model it does not move a bucket:
   // the reviewer keeps it and only SAYS "same on base"; the arbiter applies the bar.
   let threatModels = [];
+  let displayOnly = [];
   let regressionOnly = null;
   if (trustedConfigSha !== null && !baseOnly && fable) {
     const trustedRead = baseConfigAt(trustedConfigSha, root);
@@ -569,6 +570,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
         // A 'conflict' round's base is a tree: the files the models and the regression bar are read from are the whole PR's (fork point..head), as a whole-PR round's.
         const files = diffFiles(review.kind === 'conflict' ? c.forkPoint : review.base, head, o);
         threatModels = threatModelsFor(files, trustedRead.config);
+        displayOnly = displayOnlyFor(files, trustedRead.config); // review.display_only, same source and lane as the threat models
         const globs = regressionOnlyFor(files, trustedRead.config);
         if (globs.length > 0) regressionOnly = { globs, forkPoint: c.forkPoint };
       }
@@ -577,7 +579,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
 
   return {
     ...c, state, view, slug, host, prNode, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
-    baseOnly, catchUp, testOnly, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
+    baseOnly, catchUp, testOnly, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, displayOnly, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
   };
 }
 
@@ -585,7 +587,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
 export const roundPrompt = (adm) => buildReviewPrompt({
   pr: adm.pr, title: adm.view.title, body: adm.view.body, base: adm.review.base, head: adm.head, risk: adm.level, round: adm.round,
   lightLane: adm.lightLane, priorRulings: adm.priorRulings, rulesRef: adm.forkPoint, largeBinaries: adm.largeBinaries, baseKind: adm.review.kind,
-  sensitivePaths: adm.lane.sensitivePaths, threatModels: adm.threatModels,
+  sensitivePaths: adm.lane.sensitivePaths, threatModels: adm.threatModels, displayOnly: adm.displayOnly,
   ...(adm.regressionOnly ? { regressionOnly: adm.regressionOnly } : {}),
   ...(adm.confirmItems.length > 0 ? { confirmFixed: adm.confirmItems.map((i) => ({ id: i.id, title: i.title, file: i.file, detail: i.detail, via: i.implementedVia, merge: i.baseMergeSha })) } : {}),
   ...(adm.resolutionOnly ? { resolution: { from: adm.base, forkPoint: adm.forkPoint, ...adm.resolutionView } } : {}),
