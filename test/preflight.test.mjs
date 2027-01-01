@@ -219,8 +219,9 @@ test('gh not authenticated: ok false and canMerge false', async () => {
 
 const userHosts = (fake) => fake.calls().filter((c) => c.argv[0] === 'api' && c.argv[1] === 'user').map((c) => c.ghHost);
 
-// Failure caught (R3-B1): with GH_HOST naming another server, preflight reports that server's login beside the repository's own branch protection.
-test('gh.login is asked on the repository\'s own server, not GH_HOST\'s; outside a repository gh\'s own host still answers', async () => {
+// Failure caught (R3-B1, R5-B1): with GH_HOST naming another server, preflight reports that server's login beside the repository's own branch protection,
+// also when the repository lookup fails where `repoRoot` fails too (a directory that reads as no repository).
+test('gh.login is asked on the repository\'s own server, not GH_HOST\'s; outside a repository a failed lookup asks no server for it', async () => {
   const inside = world([], { env: { GH_HOST: 'b.example' } });
   await runPreflight({ cwd: repoWith('github').dir, env: inside.env });
   assert.deepEqual(userHosts(inside.fake), ['github.com']);
@@ -229,15 +230,15 @@ test('gh.login is asked on the repository\'s own server, not GH_HOST\'s; outside
   try {
     const outside = world([{ match: '^repo view', code: 1, stderr: 'not a git repository' }], { env: { GH_HOST: 'b.example' } });
     const r = await runPreflight({ cwd: dir, env: outside.env });
-    assert.deepEqual(r.gh, { authed: true, login: 'me' });
-    assert.deepEqual(userHosts(outside.fake), ['b.example']);
+    assert.deepEqual(r.gh, { authed: false, login: null });
+    assert.deepEqual(userHosts(outside.fake), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
 // Failure caught (R4-B1): one failed `repo view` inside a checkout let GH_HOST's login count as authenticated, so a gate-mode repository could read as mergeable.
-test('inside a checkout a failed repository lookup leaves gh unauthenticated; a missing pipeline.yml is still a checkout', async () => {
+test('inside a checkout a failed repository lookup leaves gh unauthenticated; with no pipeline.yml the login still comes from the repository\'s server', async () => {
   const failing = world([{ match: '^repo view', code: 1, stderr: 'dial tcp: i/o timeout' }], { env: { GH_HOST: 'b.example' } });
   const r = await runPreflight({ cwd: repoWith('gate').dir, env: failing.env });
   assert.deepEqual(userHosts(failing.fake), []);

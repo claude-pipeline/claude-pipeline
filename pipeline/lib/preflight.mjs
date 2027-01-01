@@ -100,11 +100,9 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   const off = env.PIPELINE_OFF === '1';
 
   let root = cwd;
-  let inCheckout = false;
   let loaded;
   try {
     root = repoRoot(cwd);
-    inCheckout = true;
     loaded = await loadConfig(root);
   } catch (err) {
     loaded = { ok: false, errors: [`not inside a git repository: ${message(err)}`], config: null, path: null };
@@ -112,22 +110,20 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   const config = { ok: loaded.ok, errors: loaded.errors, path: loaded.path ?? null };
   const cfg = loaded.config;
 
-  const declared = cfg?.enforcement ?? null;
-  const enforcement = await probeEnforcement(gh, declared, requiredChecks(cfg?.ci));
-
   let authed = false;
   let login = null;
   let authError = null;
   try {
     const status = await gh.authStatus();
     if (!status.ok) throw new Error(status.message || 'gh auth status failed');
-    // In a checkout the login comes from the repository's server only, and a failed lookup leaves gh unauthenticated; anyHost is for no checkout at all.
-    login = await gh.viewer({ anyHost: !inCheckout });
+    login = await gh.viewer();
     authed = true;
   } catch (err) {
     authError = message(err);
   }
 
+  const declared = cfg?.enforcement ?? null;
+  const enforcement = await probeEnforcement(gh, declared, requiredChecks(cfg?.ci));
   const pause = await openIssues(gh, 'pipeline-pause');
   const rollback = await openIssues(gh, 'pipeline-rollback');
 

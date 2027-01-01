@@ -201,7 +201,7 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     },
 
     // A login picks the comments and issues that count as ours, so it must come from the server they are listed on: the repository first (see exec), and a
-    // failed lookup throws. `anyHost` is only for a caller that addresses no repository of the checkout (preflight, a report given --repo-slug): gh's own host.
+    // failed lookup throws. `anyHost` is only for a caller that addresses no repository of the checkout (a report given --repo-slug): gh's own host.
     viewer({ anyHost = false } = {}) {
       if (!anyHost) self.repo();
       const host = repoCache?.host ?? '';

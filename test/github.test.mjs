@@ -33,7 +33,7 @@ test('viewer() returns the trimmed login and is cached', () => {
   assert.equal(fake.calls().length, 2, 'one `repo view` and one `api user`');
 });
 
-// Failure caught (R2-B1): a login taken from gh's own host although the repository could not be read; and preflight (no repository) failing outside one.
+// Failure caught (R2-B1): a login taken from gh's own host although the repository could not be read; and a report given --repo-slug failing outside one.
 test('viewer() throws when the repository cannot be read; { anyHost: true } asks gh\'s own host without reading it', () => {
   const strict = mk([ME]);
   assert.throws(() => strict.gh.viewer(), GhError);
