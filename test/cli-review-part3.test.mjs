@@ -1100,19 +1100,24 @@ test('followups.file: a setting present only in the PR\'s own config leaves noth
   const w = collectWorld(t, ['src/a.js'], { yml: pipelineYml() });
   w.repo.write('.claude/pipeline.yml', `${pipelineYml()}followups:\n  file: real\n`);
   w.repo.commit('turn real on in this PR');
+  w.setGh([...collectGh(), { match: '^api repos/acme/widgets/pulls', stdoutJson: [{ number: 12 }] }]);
   const r = w.create();
-  assert.deepEqual([r.created.length, 'notFiled' in r], [1, false]);
+  assert.deepEqual([r.created.length, 'notFiled' in r, 'fold' in r], [1, false, false]);
+  // Without the trusted key no open PR is read and the issue body names none.
+  assert.equal(w.fake.calls().filter((c) => c.argv.join(' ').includes('/pulls?state=open')).length, 0);
+  assert.doesNotMatch(posted(w)[0].body, /change the same file/);
 });
 
 // Failure caught: another open PR with the same file is never mentioned (or this PR is), or a GitHub hiccup on that lookup stops the filing.
 test('followups create: another open PR that changes the file is named, this PR left out; a failed lookup is a warning and the issue is still filed', (t) => {
   const pulls = (reply) => [{ match: '^api repos/acme/widgets/pulls\\?state=open', ...reply }, { match: '^api repos/acme/widgets/pulls/12/files', stdoutJson: [{ filename: 'src/new.js', previous_filename: 'src/a.js' }] }];
-  const w = collectWorld(t, ['src/a.js'], { yml: pipelineYml() });
+  const opts = { yml: `${pipelineYml()}followups:\n  file: real\n`, reasons: { 'R1-W1': { reason: 'Real case: the command is refused' } } };
+  const w = collectWorld(t, ['src/a.js'], opts);
   w.setGh([...collectGh(), ...pulls({ stdoutJson: [{ number: 12 }, { number: 7 }] })]);
   assert.deepEqual(w.create().fold, [{ id: 'R1-W1', prs: [12] }]);
   assert.match(posted(w)[0].body, /Open PR\(s\) that change the same file[^\n]*#12\./);
 
-  const down = collectWorld(t, ['src/a.js'], { yml: pipelineYml() });
+  const down = collectWorld(t, ['src/a.js'], opts);
   down.setGh([...collectGh(), ...pulls({ code: 1, stderr: 'HTTP 502' })]);
   const r = down.create();
   assert.deepEqual([r.created.length, 'fold' in r], [1, false]);
