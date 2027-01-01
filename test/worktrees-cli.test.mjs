@@ -69,7 +69,7 @@ function world() {
   const repo = createTmpRepo();
   repo.git(['init', '--bare', '-q', '-b', 'main', dirs.origin]);
   repo.write('a.txt', 'a\n');
-  repo.write('.gitignore', 'node_modules/\n.review/\n.verify/\n*.log\n.env*\nscreenshots from mac/\n');
+  repo.write('.gitignore', 'node_modules/\n.next/\n.review/\n.verify/\n*.log\n.env*\nscreenshots from mac/\n');
   repo.write('.claude/pipeline.yml', pipelineYml());
   repo.commit('init');
   // The origin is named like GitHub (so the repo-identity check passes) while fetches go to the bare repo.
@@ -757,6 +757,98 @@ test('--just-merged: HEAD behind the merged PR head (update-branch / catch-up le
   w.fake.setScript(w.script());
   const ahead = w.cli(['prune', '--only', 'local', '--just-merged']);
   assert.match(w.keptReason(ahead.json, 'local'), /merged less than 24h ago; HEAD is not in the merged PR #3/);
+});
+
+// ---- kept right after its merge: the rebuildable caches (node_modules, .next) still go -----------------------------------------
+// `done`, merged minutes ago, plus a .next cache and an untracked file that exists only there (so it has to stay).
+function keptWorld() {
+  const w = world();
+  w.setMode('on');
+  mkdirSync(join(w.wtPath('done'), '.next', 'cache'), { recursive: true });
+  writeFileSync(join(w.wtPath('done'), '.next', 'cache', 'c.bin'), 'c'.repeat(2000));
+  writeFileSync(join(w.wtPath('done'), 'mine.txt'), 'only here\n');
+  merged(w);
+  return w;
+}
+const cachesThere = (w) => existsSync(join(w.wtPath('done'), 'node_modules', 'x.js')) && existsSync(join(w.wtPath('done'), '.next', 'cache', 'c.bin'));
+
+// Catches: every merged-but-kept worktree holding gigabytes of rebuildable caches until someone cleans it by hand.
+test('--just-merged: a worktree that has to stay loses its node_modules and .next, nothing else', { skip: !INSPECTS && 'process inspection needs /proc or lsof' }, () => {
+  const w = keptWorld();
+  const r = w.cli(JM);
+  assert.equal(r.code, 0, r.stderr);
+  const [kept] = r.json.kept;
+  assert.match(kept.reason, /^files that exist only here \(mine\.txt\)$/);
+  assert.deepEqual([kept.cachesDeleted, kept.cachesBytes], [['node_modules', '.next'], 2002]);
+  assert.match(r.json.summary, / — files that exist only here \(mine\.txt\) · deleted node_modules, \.next \(2\.0 KB\)$/);
+  assert.equal(existsSync(join(w.wtPath('done'), 'node_modules')), false);
+  assert.equal(existsSync(join(w.wtPath('done'), '.next')), false);
+  for (const f of ['mine.txt', 'done.txt', join('.review', 'state.json')]) assert.ok(existsSync(join(w.wtPath('done'), f)), f);
+  assert.match(w.repo.git(['worktree', 'list', '--porcelain']), /\.worktrees\/done\n/);
+  // the other way to be kept with nobody there: another session only MENTIONED it lately
+  const w2 = world();
+  w2.setMode('on');
+  merged(w2);
+  const dir = join(w2.dirs.home, '.claude', 'projects', '-p');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'ffffffff-0000-4000-8000-000000000000.jsonl'), `${JSON.stringify({ type: 'user', cwd: w2.wtPath('done') })}\n`);
+  const [mentioned] = w2.cli(JM).json.kept;
+  assert.match(mentioned.reason, /^a Claude session mentioned it recently/);
+  assert.deepEqual(mentioned.cachesDeleted, ['node_modules']);
+  assert.ok(existsSync(join(w2.wtPath('done'), 'done.txt')));
+});
+
+// Catches: caches pulled from under a running dev server or an open session, or deleted by a run that promised to change nothing.
+test('a kept worktree keeps its caches when someone is in it, in report mode, on --dry-run and in the nightly run', async () => {
+  const w = keptWorld();
+  const { run: runCli } = await import('../pipeline/commands/worktrees.mjs');
+  const idle = { processesInside: () => ({ available: true, pids: [], hidden: 0 }), liveSessions: () => ({ available: true, sessions: [], unplaced: [] }) };
+  const inProcess = async (pruneDeps) => {
+    const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    process.env.HOME = w.dirs.home; // in-process: transcript and memory lookups must not read the real home
+    process.env.USERPROFILE = w.dirs.home;
+    try {
+      return (await runCli(JM, { cwd: w.repo.dir, env: w.env, pruneDeps })).output;
+    } finally {
+      for (const [k, v] of Object.entries(before)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  };
+  for (const [what, pruneDeps] of [
+    ['a process inside', { ...idle, processesInside: () => ({ available: true, pids: [123], hidden: 0 }) }],
+    ['processes unknown', { ...idle, processesInside: () => ({ available: false, pids: [], hidden: 0 }) }],
+    ['a session open there', { ...idle, liveSessions: () => ({ available: true, sessions: [{ id: 'abcdef01', pid: 99, cwd: w.wtPath('done') }], unplaced: [] }) }],
+    ['a session that cannot be placed', { ...idle, liveSessions: () => ({ available: true, sessions: [], unplaced: ['a record'] }) }],
+    ['changed meanwhile', { ...idle, listWorktrees: () => [] }],
+  ]) {
+    const out = await inProcess(pruneDeps);
+    assert.equal(out.kept[0].cachesDeleted, undefined, what);
+    assert.ok(cachesThere(w), what);
+  }
+  const before = w.snapshot();
+  assert.equal(w.cli([...JM, '--dry-run']).json.kept[0].cachesDeleted, undefined);
+  w.setMode('report');
+  assert.equal(w.cli(JM).json.kept[0].cachesDeleted, undefined);
+  w.setMode('on');
+  assert.deepEqual(w.snapshot().holding, before.holding);
+  for (const args of [['prune'], ['prune', '--only', 'done']]) assert.equal(w.cli(args).code, 0);
+  assert.ok(cachesThere(w), 'without --just-merged nothing is freed');
+  // and the same seams with nobody there do free them (so the rows above are not vacuous)
+  assert.deepEqual((await inProcess(idle)).kept[0].cachesDeleted, ['node_modules', '.next']);
+});
+
+// Catches: following a node_modules link and emptying the main checkout's (or another project's) install.
+test('--just-merged: a symlinked node_modules is never followed', { skip: (!INSPECTS && 'process inspection needs /proc or lsof') || (process.platform === 'win32' && 'symlinks need privileges on Windows CI') }, () => {
+  const w = keptWorld();
+  const outside = tmp('cp-wtshared-');
+  writeFileSync(join(outside, 'keep.js'), 'keep\n');
+  rmSync(join(w.wtPath('done'), 'node_modules'), { recursive: true });
+  symlinkSync(outside, join(w.wtPath('done'), 'node_modules'));
+  writeFileSync(join(w.repo.dir, '.git', 'info', 'exclude'), 'node_modules\n'); // ignored as a link too, like `/node_modules`
+  const r = w.cli(JM);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.json.kept[0].cachesDeleted, ['node_modules', '.next'], JSON.stringify(r.json.kept));
+  assert.throws(() => lstatSync(join(w.wtPath('done'), 'node_modules')), { code: 'ENOENT' });
+  assert.equal(readFileSync(join(outside, 'keep.js'), 'utf8'), 'keep\n');
 });
 
 test('holding: lists batches; --purge needs mode: on', () => {

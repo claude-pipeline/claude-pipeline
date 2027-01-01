@@ -494,6 +494,7 @@ function reinspect(q, cfg, runStartMs, procOpts, live, mainRoot) {
 }
 
 // Delete one cache path inside q without following links: unlink a file or link, recurse only into a real directory.
+// -> the bytes of the file or link removed (0 for a directory), null when it was already gone.
 function deleteInside(q, rel) {
   const abs = resolveInside(q, rel, 'delete');
   assertNoSymlinkBetween(q, abs);
@@ -501,12 +502,33 @@ function deleteInside(q, rel) {
   try {
     st = lstatSync(abs);
   } catch (err) {
-    if (err?.code === 'ENOENT') return;
+    if (err?.code === 'ENOENT') return null;
     throw err;
   }
-  if (st.isDirectory() && !st.isSymbolicLink()) rmSync(abs, { recursive: true, force: false });
+  const dir = st.isDirectory() && !st.isSymbolicLink();
+  if (dir) rmSync(abs, { recursive: true, force: false });
   else unlinkSync(abs);
   pruneEmptyParents(path.dirname(abs), q); // cache parents the delete emptied, never q itself
+  return dir ? 0 : st.size;
+}
+
+// Delete these ignored files (worktree-relative, from classifyEntries' `del`) of a worktree that STAYS (`prune --just-merged`).
+// One that cannot be deleted is skipped and the first such error reported; never throws. -> { deleted: [rels], bytes, error }
+export function deleteCaches(wtPath, rels) {
+  const deleted = [];
+  let bytes = 0;
+  let error = null;
+  for (const rel of rels) {
+    try {
+      const size = deleteInside(wtPath, rel);
+      if (size === null) continue;
+      deleted.push(rel);
+      bytes += size;
+    } catch (err) {
+      error ??= gitMessage(err);
+    }
+  }
+  return { deleted, bytes, error };
 }
 
 // spec §2: move the worktree to <worktree_dir>/.prune-quarantine/<slug>.<runId> (its known path stops existing), wait,

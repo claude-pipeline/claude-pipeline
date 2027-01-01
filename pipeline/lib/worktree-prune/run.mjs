@@ -14,14 +14,14 @@ import { listWorktrees } from '../local-branches.mjs';
 import { LockTimeoutError, withLock } from '../locks.mjs';
 import { parseRemote } from '../remote-url.mjs';
 import { isInside, samePath } from '../paths.mjs';
-import { QUARANTINE_DIR, holdingRoot, listHolding, purgeHoldingLocked, removeWorktree, restoreLeftovers } from './act.mjs';
+import { QUARANTINE_DIR, holdingRoot, listHolding, purgeHoldingLocked, deleteCaches, removeWorktree, restoreLeftovers } from './act.mjs';
 import {
   checkAncestry, defaultTranscriptDirs, entriesFor, listCandidates, memoryMentions, pathSpellings, processesInside, recentFiles,
   resolveCanonicalRoot, transcriptMentions, walkTree,
 } from './inspect.mjs';
 import { callerOf, isSessionTranscript, liveSessionsIn, psAncestors, scanLiveSessions, withoutCaller } from './live-sessions.mjs';
 import { checkRepoIdentity, fetchBranchPrs } from './prs.mjs';
-import { classifyEntries, inUseReasons, lockNameFor, modeAllows, selectLifecycle } from './rules.mjs';
+import { classifyEntries, inUseReasons, liveSessionReasons, lockNameFor, modeAllows, selectLifecycle } from './rules.mjs';
 
 const HOUR_MS = 3600e3;
 const LOG_LINES = 30;
@@ -171,6 +171,7 @@ function treeBytes(wtPath, walk) {
 }
 
 // spec §4 rules 2–6 for one candidate. -> { ok: true, pr, bytes } | { reason }. The first failing rule is the reason.
+// `merged` on a refusal: the just-merged waiver holds, so the caller may still free the worktree's caches (freeCaches).
 // `hiddenProcesses`: processes that could not be inspected (other users'); reported by the run, never a keep reason.
 // `justMerged` (--just-merged): the merged-long-enough wait and the idle wait (recently changed files) are waived, but ONLY when
 // the newest PR is MERGED and the worktree's HEAD is its head or one of its ancestors (checkAncestry, as the nightly run); the calling session (`caller()`, its own transcript
@@ -189,7 +190,7 @@ function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInsi
   if (!ancestry.ok) return { reason: ancestry.reason, pr };
   const walk = walkTree(c.path);
   const { blockers } = classifyEntries(entriesFor(c.path, { mainRoot: root }), w);
-  if (blockers.length) return { reason: `files that exist only here (${blockers.slice(0, 3).join(', ')})`, pr };
+  if (blockers.length) return { reason: `files that exist only here (${blockers.slice(0, 3).join(', ')})`, pr, merged: waived };
   const sinceMs = nowMs - w.min_idle_hours * HOUR_MS;
   const processes = procs(c.path);
   const self = justMerged ? caller() : null;
@@ -203,7 +204,7 @@ function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInsi
     memoryNotes: memoryMentions({ slug: c.slug, branch: c.branch }, { dirs: w.memory_dirs }),
     recentFiles: waived ? [] : recentFiles(walk, { sinceMs, ignore: [...w.delete, ...w.archive] }),
   });
-  if (busy.length) return { reason: busy.join('; '), pr, hiddenProcesses: processes.hidden };
+  if (busy.length) return { reason: busy.join('; '), pr, hiddenProcesses: processes.hidden, merged: waived };
   return { ok: true, pr, bytes: treeBytes(c.path, walk), hiddenProcesses: processes.hidden };
 }
 
@@ -225,6 +226,29 @@ function inTree(cwds, wtPath) {
 function unchangedSince(root, c, list = listWorktrees) {
   const now = list(root).find((e) => samePath(e.path, c.path));
   return Boolean(now) && now.locked === null && now.head === c.head && now.branch === c.branch;
+}
+
+// A merged worktree that has to stay (files only here, a recent mention, a memory note) still gives up what a build recreates:
+// the ignored files under its root node_modules/ and .next/ that the removal itself would delete. Only with nobody in it (no
+// process, no open session but the caller's) and unchanged since it was judged, both checked last. Never throws.
+// -> {} | { cachesDeleted, cachesBytes } and, when something could not be done, cachesError
+const CACHE_DIRS = ['node_modules', '.next'];
+const under = (rel, dir) => rel === dir || rel.startsWith(`${dir}/`);
+function freeCaches(c, { root, w, procs = processesInside, live, caller, list }) {
+  try {
+    const rels = classifyEntries(entriesFor(c.path, { mainRoot: root }), w).del.filter((p) => CACHE_DIRS.some((d) => under(p, d)));
+    if (!rels.length) return {};
+    const processes = procs(c.path);
+    if (!processes.available || processes.pids.length) return {};
+    const self = caller();
+    const open = withoutCaller(liveSessionsIn(live(), pathSpellings(c.path), { full: self !== null }), self);
+    if (liveSessionReasons(open).length || !unchangedSince(root, c, list)) return {};
+    const { deleted, bytes, error } = deleteCaches(c.path, rels);
+    const dirs = CACHE_DIRS.filter((d) => deleted.some((p) => under(p, d)));
+    return { ...(dirs.length ? { cachesDeleted: dirs, cachesBytes: bytes } : {}), ...(error ? { cachesError: oneLine(error) } : {}) };
+  } catch (err) {
+    return { cachesError: oneLine(err) };
+  }
 }
 
 function settleMs(env) {
@@ -276,7 +300,9 @@ async function evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStart
     }
     hiddenProcesses = Math.max(hiddenProcesses, v.hiddenProcesses ?? 0);
     if (!v.ok) {
-      kept.push({ slug: c.slug, reason: v.reason, ...(v.pr ? { pr: v.pr } : {}) });
+      const freed = v.merged && modeAllows(mode, 'remove', { dryRun })
+        ? freeCaches(c, { root, w, procs: deps.processesInside, live: scanLive, caller, list: deps.listWorktrees }) : {};
+      kept.push({ slug: c.slug, reason: v.reason, ...(v.pr ? { pr: v.pr } : {}), ...freed });
       continue;
     }
     const item = { slug: c.slug, branch: c.branch, pr: v.pr, bytes: v.bytes };
@@ -418,7 +444,8 @@ export function onlyLine({ name, mode, dryRun, only, justMerged, removed, wouldR
   const item = (x) => `${x.slug}${x.pr ? ` #${x.pr}` : ''}`;
   if (removed.length) return `${head}: removed ${item(removed[0])} (${formatBytes(removed[0].bytes ?? 0)})`;
   if (wouldRemove.length) return `${head}: ${item(wouldRemove[0])} could be removed, nothing removed (${dryRun ? 'dry run' : `${mode} mode`})`;
-  return `${head}: kept ${kept[0]?.slug ?? only} — ${kept[0]?.reason ?? 'not a candidate'}`;
+  const freed = kept[0]?.cachesDeleted ? ` · deleted ${kept[0].cachesDeleted.join(', ')} (${formatBytes(kept[0].cachesBytes)})` : '';
+  return `${head}: kept ${kept[0]?.slug ?? only} — ${kept[0]?.reason ?? 'not a candidate'}${freed}`;
 }
 
 // The one line for a run that evaluated nothing: skipped (already running, git busy) or disabled (off mode).
