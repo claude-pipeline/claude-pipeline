@@ -1096,6 +1096,22 @@ test('followups.file real: security, data and gate-demanded follow-ups are filed
   assert.match(body, /Idea 12/);
 });
 
+// Failure caught: a held finding that shares its fingerprint with an unfiled one hides it from the comment, though neither has an issue.
+test('followups.file real: a held follow-up does not stand in for an unfiled one with the same fingerprint', (t) => {
+  const w = collectWorld(t, ['src/a.js', 'src/a.js'], { yml: `${pipelineYml()}followups:\n  file: real\n` });
+  editState(w, (s) => {
+    const [idea, held] = s.rounds[0].items;
+    held.fingerprint = idea.fingerprint;
+    held.category = 'security';
+    held.final.needsHuman = true;
+  });
+  assert.deepEqual([w.create().notFiled, w.create().held], [['R1-W1'], ['R1-W2']]);
+  w.setGh([...collectGh(), { match: '^api -X POST repos/acme/widgets/issues/7/comments', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/7#issuecomment-9' } }]);
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0);
+  const body = w.fake.calls().map((c) => c.stdin ?? '').filter((s) => s.includes('Pipeline review triage')).at(-1);
+  assert.match(body, /Not filed as an issue[^]*\n- R1-W1 \(src\/a\.js:1\): /);
+});
+
 // Failure caught: a PR that switches `real` on in its own config keeps its own findings out of the issue list.
 test('followups.file: a setting present only in the PR\'s own config leaves nothing unfiled', (t) => {
   const w = collectWorld(t, ['src/a.js'], { yml: pipelineYml() });

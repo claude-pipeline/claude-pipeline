@@ -250,9 +250,10 @@ export const followupsPending = (state, root) => (state.rounds ?? []).some((roun
   return waiting.length > 0 && (waiting.some(filedWhenReal) || !followupsOnlyReal(round, root));
 });
 
-// The ids left unfiled on purpose, for the triage comment. An item that shares its fingerprint with one that has, or gets, an issue is not one of them.
+// The ids left unfiled on purpose, for the triage comment. An item that shares its fingerprint with one that has, or gets, an issue is not one of them; one still waiting
+// for a human gets none yet (followups create holds it).
 export function leftUnfiled(state, root) {
-  const served = new Set(allItems(state).filter((i) => i.followupIssue || (i.final?.decision === 'FOLLOW-UP' && filedWhenReal(i))).map((i) => i.fingerprint).filter(Boolean));
+  const served = new Set(allItems(state).filter((i) => i.followupIssue || (i.final?.decision === 'FOLLOW-UP' && i.final.needsHuman !== true && filedWhenReal(i))).map((i) => i.fingerprint).filter(Boolean));
   return (state.rounds ?? []).flatMap((round) => {
     const spare = unfiled(round).filter((i) => !filedWhenReal(i) && !served.has(i.fingerprint));
     return spare.length > 0 && followupsOnlyReal(round, root) ? spare.map((i) => i.id) : [];
