@@ -441,3 +441,14 @@ test('repo config: review.regression_only_paths is exactly the guards threat mod
   assert.equal(raw.review.regression_only_paths.length, 17);
   for (const p of raw.review.regression_only_paths) assert.ok(matchAny(p, raw.risk.high_risk_paths, { nocase: true }), `${p} is not covered by risk.high_risk_paths`);
 });
+
+// #2016. Failure caught: a cost file is renamed, or leaves the lists that send it to Fable, and the shown-figures rule (Fable rounds only) silently stops applying to it.
+test('repo config: every review.display_only file exists, and its code files always get a Fable round', () => {
+  const sensitive = [...raw.risk.high_risk_paths, ...raw.review.arbiter_always_paths];
+  const paths = raw.review.display_only.flatMap((m) => m.paths);
+  assert.ok(paths.length > 0, 'display_only lists files');
+  for (const p of paths) {
+    assert.ok(fs.statSync(path.join(root, p), { throwIfNoEntry: false })?.isFile(), `${p} is not a file (a folder would cover everything under it)`);
+    if (p.endsWith('.mjs')) assert.ok(matchAny(p, sensitive, { nocase: true }), `${p} is in neither risk.high_risk_paths nor review.arbiter_always_paths`);
+  }
+});
