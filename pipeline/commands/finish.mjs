@@ -19,9 +19,9 @@ export const meta = {
   usage: [
     'pipeline finish --pr N [--repo DIR]   ONE SHOT per head, RUN IT IN THE BACKGROUND (Bash run_in_background): it waits for CI',
     '  -> exit 0 {ok, pr, head, base, draft:false, ran, level, hardstops:{blocking, advisory, ownerMerge}, integrity:{violations, ownerMerge}, label?, ci:<the ci-wait JSON>, recheckError?, warnings}',
-    '  checks first, nothing run: exit 2 identity-mismatch (the review state is another PR\'s) · base-not-default (the PR\'s base is not GitHub\'s default branch) · no-config (that branch has no valid .claude/pipeline.yml) · protected-label (ci.e2e_label there is an approval, guard or pipeline label, or holds a comma, a double quote or a line break); exit 3 github',
-    '  steps, in order: review-complete (its review.base and review.head pin the next three) · risk, hardstops (also written to .review/hardstops.json) and integrity · one look at the PR (exit 1 pr-closed, head-moved, base-changed or withdrawn: a draft that was turned back into one after this head was reviewed) · the label of the default branch when risk is high · ready (skipped on a ready PR), then wait until GitHub shows it (every 2 s, at most 60 s) · ci-wait, once',
-    '  the first failing step stops it: {ok:false, step, ran, error?, result:<that step\'s JSON>, remaining, draft (as last seen), recheckError?, warnings?} with that step\'s exit code. Do what `result` says, then run the single commands in `remaining` ([] = a fix, a look or the owner comes first); never finish that head again. The `remaining` of `withdrawn` is only for a draft this session made itself with `redraft`',
+    '  checks first, nothing run: exit 2 identity-mismatch (the review state is another PR\'s, or another repository\'s) · base-not-default (the PR\'s base is not GitHub\'s default branch) · no-config (that branch has no valid .claude/pipeline.yml) · protected-label (ci.e2e_label there is an approval, guard or pipeline label, or holds a comma, a double quote or a line break); exit 3 github',
+    '  steps, in order: review-complete (its review.base and review.head pin the next three) · risk, hardstops (also written to .review/hardstops.json) and integrity · one look at the PR (exit 1 pr-closed, head-moved, base-changed or withdrawn: a draft that was turned back into one after this head was reviewed; exit 3 no-marker: a draft with no unedited review marker of yours for this head) · the label of the default branch when risk is high · ready (skipped on a ready PR), then wait until GitHub shows it (every 2 s, at most 60 s) · ci-wait, once',
+    '  the first failing step stops it: {ok:false, step, ran, error?, result:<that step\'s JSON>, remaining, head? and base? (once review-complete passed), draft (as last seen), priorReadyAt? (ready-not-visible: the newest ready event before this one, or null), recheckError?, warnings?} with that step\'s exit code. Do what `result` says, then run the single commands in `remaining` ([] = a fix, a look or the owner comes first); never finish that head again. The `remaining` of `withdrawn` is only for a draft this session made itself with `redraft`',
   ].join('\n'),
 };
 
@@ -48,13 +48,18 @@ export const run = guarded(async (argv, ctx) => {
   if (state && state.pr !== pr) throw wrong('identity-mismatch', `.review/state.json belongs to PR #${state.pr}, not #${pr}: nothing was run`);
   let first;
   let at;
-  let slug;
+  let repo;
   try {
-    first = gh.prView(pr, ['isDraft', 'baseRefName']);
+    first = gh.prView(pr, ['isDraft', 'baseRefName', 'id']);
     at = configAtDefault(gh, first.baseRefName);
-    slug = gh.repo().slug;
+    repo = gh.repo();
   } catch (err) {
     throw new Fail(EXIT.UNAVAILABLE, { ok: false, pr, error: 'github', message: `${ghOnly(err)}: nothing was run` });
+  }
+  const { slug, host } = repo;
+  // The number alone is not the PR (a fork and its upstream can both have it): its permanent id where the state recorded one, else the repository and host.
+  if (state?.prNode ? state.prNode !== first.id : state?.repo && (state.repo.toLowerCase() !== slug.toLowerCase() || (state.host && state.host.toLowerCase() !== host))) {
+    throw wrong('identity-mismatch', `.review/state.json is another repository's PR #${pr} (${state.repo}), not the one gh resolves (${slug}): nothing was run`);
   }
   if (!at.config) throw wrong(at.why, `${at.why === 'no-config' ? 'the default branch has no valid .claude/pipeline.yml' : `PR #${pr} targets ${first.baseRefName}, which is not GitHub's default branch`}: nothing was run`);
   const branch = first.baseRefName;
@@ -67,13 +72,15 @@ export const run = guarded(async (argv, ctx) => {
   const ciLine = b.command(`ci-wait --pr ${pr}`);
   let draft = first.isDraft === true;
   let recheckError;
-  const halt = (id, s, remaining) => b.stop(id, s, remaining, { draft, ...(recheckError ? { recheckError } : {}) });
-  const fail = (id, exitCode, error, message, remaining = []) => halt(id, { exitCode, result: { ok: false, error, message } }, remaining);
+  let reviewedShas; // in every stop once review-complete passed: a command from `remaining` is judged against them
+  const halt = (id, s, remaining, extra) => b.stop(id, s, remaining, { ...reviewedShas, draft, ...(recheckError ? { recheckError } : {}), ...extra });
+  const fail = (id, exitCode, error, message, remaining = [], extra) => halt(id, { exitCode, result: { ok: false, error, message } }, remaining, extra);
 
   // 1. The review stands for the head on the PR; its answer pins base and head for everything below.
   const reviewed = b.run('review-complete', ['review-complete', '--pr', String(pr)]);
   if (!reviewed.passed) return halt('review-complete', reviewed, reviewed.exitCode === EXIT.UNAVAILABLE ? [b.command(`review-complete --pr ${pr}`)] : []);
   const { base, head } = reviewed.result.review;
+  reviewedShas = { head, base };
   recheckError = reviewed.result.recheckError;
 
   // 2. The diff checks (they read local commits only, so a failure is never worth the same command again).
@@ -89,6 +96,7 @@ export const run = guarded(async (argv, ctx) => {
   }
   const { level } = checks.risk;
   const labelled = level === 'high' && Boolean(label);
+  const labelLines = labelled ? [`gh pr edit ${pr} --repo ${slug} --add-label ${/^[\w.:/-]+$/.test(label) ? label : shQuote(label)}`] : [];
 
   // 3. One look before anything changes the PR.
   let view;
@@ -97,7 +105,11 @@ export const run = guarded(async (argv, ctx) => {
   try {
     view = gh.prView(pr, ['state', 'isDraft', 'headRefOid', 'baseRefName']);
     events = gh.timelineOf(pr);
-    marker = gh.listComments(pr).filter((c) => parseReviewRecord(c.body)?.head === head).sort((x, y) => Number(x.id) - Number(y.id)).at(0); // the oldest: a later marker of this head erases nothing
+    // Only our own, never edited marker counts (as review-complete reads it): anyone can post or edit one. The oldest: a later marker of this head erases nothing.
+    const me = gh.viewer();
+    marker = gh.listComments(pr)
+      .filter((c) => c.user?.login === me && String(c.updated_at ?? '') === String(c.created_at ?? '') && parseReviewRecord(c.body)?.head === head)
+      .sort((x, y) => Number(x.id) - Number(y.id)).at(0);
   } catch (err) {
     return fail('pr-read', EXIT.UNAVAILABLE, 'github', ghOnly(err));
   }
@@ -105,9 +117,10 @@ export const run = guarded(async (argv, ctx) => {
   if (view.state !== 'OPEN') return fail('pr-read', EXIT.FAILED, 'pr-closed', `PR #${pr} is ${String(view.state).toLowerCase()}`);
   if (view.headRefOid !== head) return fail('pr-read', EXIT.FAILED, 'head-moved', `the head of PR #${pr} is ${view.headRefOid}, not the reviewed ${head}`);
   if (view.baseRefName !== branch) return fail('pr-read', EXIT.FAILED, 'base-changed', `PR #${pr} now targets ${view.baseRefName}, not ${branch}`);
-  // Somebody took this reviewed head back to draft: it stays one.
-  if (draft && marker && events.some((e) => e?.event === 'convert_to_draft' && Date.parse(e.created_at) >= Date.parse(marker.created_at))) {
-    return fail('pr-read', EXIT.FAILED, 'withdrawn', `PR #${pr} was turned back into a draft after this head was reviewed: run \`remaining\` only when this session drafted it itself (\`redraft\`); otherwise follow the \`draft\` rule of ready-and-handoff.md`, [readyLine, ciLine]);
+  // Somebody took this reviewed head back to draft: it stays one. Without the marker nothing dates that, so a draft stays one too.
+  if (draft && !marker) return fail('pr-read', EXIT.UNAVAILABLE, 'no-marker', `PR #${pr} is a draft with no unedited review-complete comment of yours for ${head}, so a withdrawal cannot be ruled out: look at the PR, then go by hand`);
+  if (draft && events.some((e) => e?.event === 'convert_to_draft' && Date.parse(e.created_at) >= Date.parse(marker.created_at))) {
+    return fail('pr-read', EXIT.FAILED, 'withdrawn', `PR #${pr} was turned back into a draft after this head was reviewed: run \`remaining\` only when this session drafted it itself (\`redraft\`); otherwise follow the \`draft\` rule of ready-and-handoff.md`, [...labelLines, readyLine, ciLine]);
   }
 
   // 4. The label first (it must be there when the ready event starts CI), then ready.
@@ -115,8 +128,7 @@ export const run = guarded(async (argv, ctx) => {
     try {
       gh.addLabels(pr, [label], { retry: true });
     } catch (err) {
-      const line = `gh pr edit ${pr} --repo ${slug} --add-label ${/^[\w.:/-]+$/.test(label) ? label : shQuote(label)}`;
-      return fail('label', EXIT.UNAVAILABLE, 'label-failed', ghOnly(err), [line, ...(draft ? [readyLine] : []), ciLine]);
+      return fail('label', EXIT.UNAVAILABLE, 'label-failed', ghOnly(err), [...labelLines, ...(draft ? [readyLine] : []), ciLine]);
     }
     b.ran.push('label');
   }
@@ -136,15 +148,19 @@ export const run = guarded(async (argv, ctx) => {
       return fail('ready', EXIT.FAILED, code, `PR #${pr} was made ready at another ${code === 'head-moved' ? 'head' : 'base'} than the reviewed one: take it back to draft`, [b.command(`redraft --pr ${pr}`)]);
     }
     // ci-wait dates the checks by the newest ready event: started before GitHub shows this one, it could accept a draft-era skipped run.
-    const readies = (list) => list.filter((e) => e?.event === 'ready_for_review').length;
+    const readies = (list) => list.filter((e) => e?.event === 'ready_for_review');
     const deadline = clock.now() + VISIBLE_MAX_MS;
     for (;;) {
       try {
-        if (readies(gh.timelineOf(pr)) > readies(events)) break;
+        if (readies(gh.timelineOf(pr)).length > readies(events).length) break;
       } catch (err) {
         ghOnly(err);
       }
-      if (clock.now() >= deadline) return fail('ready-visible', EXIT.UNAVAILABLE, 'ready-not-visible', `GitHub did not show PR #${pr} as ready within ${VISIBLE_MAX_MS / 1000} s`, [ciLine]);
+      if (clock.now() >= deadline) {
+        const priorReadyAt = readies(events).map((e) => e.created_at).sort().at(-1) ?? null;
+        const message = `GitHub did not show PR #${pr} as ready within ${VISIBLE_MAX_MS / 1000} s: run ci-wait again while its \`readyAt\` is not newer than ${priorReadyAt ?? 'the PR\'s creation'}`;
+        return fail('ready-visible', EXIT.UNAVAILABLE, 'ready-not-visible', message, [ciLine], { priorReadyAt });
+      }
       await clock.sleep(VISIBLE_EVERY_MS);
     }
   }

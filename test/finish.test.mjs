@@ -22,7 +22,7 @@ const marker = (head, at = MARKED_AT, id = 900) => ({
   id, user: { login: 'me' }, created_at: at, updated_at: at,
   body: reviewCompleteBody({ contentHash: 'c'.repeat(64), base: BASE, head, rounds: 1, codexModel: 'm', modelProofDigest: null }),
 });
-const view = (over = {}) => ({ state: 'OPEN', isDraft: true, headRefOid: HEAD, baseRefName: 'main', ...over });
+const view = (over = {}) => ({ state: 'OPEN', isDraft: true, headRefOid: HEAD, baseRefName: 'main', id: 'PR_7', ...over });
 const readyAnswer = (over = {}) => ({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false, headRefOid: HEAD, baseRefName: 'main', ...over } } } });
 const contents = (text) => ({ stdoutJson: ['file', 'base64', Buffer.from(text).toString('base64')] });
 const withLabel = (label) => `${pipelineYml()}  e2e_label: ${JSON.stringify(label)}\n`;
@@ -47,6 +47,7 @@ function world(t, { label = 'run-e2e', file, views = [view()], timeline = [[], [
     { match: 'query=query PrNodeId', stdoutJson: { data: { repository: { pullRequest: { id: 'PR_7' } } } } },
     { match: 'query=mutation MarkReady', stdoutJson: answer },
     { match: 'issues/7/timeline', stdoutJsonSeq: timeline },
+    { match: '^api user', stdout: 'me\n' },
     { match: 'issues/7/comments', stdoutJson: comments },
     { match: '^pr edit 7 --add-label', code: labelCode, stderr: labelCode ? 'gh: could not add label' : '' },
   ]);
@@ -113,6 +114,14 @@ test('finish: another PR\'s review state, an unknown PR, a stacked PR, no readab
   saveState(other.repo.dir, emptyState({ repo: 'acme/widgets', host: 'github.com', pr: 3, prNode: 'PR_3', branch: 'feat/x', risk: 'low' }));
   r = await other.run();
   assert.deepEqual([r.exitCode, r.output.error, other.ran, other.fake.lines()], [2, 'identity-mismatch', [], []]);
+  // the same number at the same head in another repository (a fork and its upstream): the PR's permanent id where recorded, else the repository and host
+  const mine = { repo: 'acme/widgets', host: 'github.com', pr: 7, branch: 'feat/x', risk: 'low' };
+  for (const [over, code] of [[{ repo: 'acme/upstream' }, 2], [{ host: 'github.example.com' }, 2], [{ prNode: 'PR_OTHER' }, 2], [{ prNode: 'PR_7', repo: 'acme/old-name' }, 0]]) {
+    const w = world(t);
+    saveState(w.repo.dir, emptyState({ ...mine, ...over }));
+    r = await w.run();
+    assert.deepEqual([r.exitCode, r.output.error, w.ran.length > 0], [code, code ? 'identity-mismatch' : undefined, code === 0], JSON.stringify(over));
+  }
 });
 
 test('finish: a failed step makes nothing ready, and only a step that could not look leaves its line to run', async (t) => {
@@ -132,7 +141,7 @@ test('finish: a failed step makes nothing ready, and only a step that could not 
 test('finish: a label that cannot be added stops before ready', async (t) => {
   const w = world(t, { labelCode: 1 });
   const r = await w.run();
-  assert.deepEqual([r.exitCode, r.output.error, r.output.draft], [3, 'label-failed', true]);
+  assert.deepEqual([r.exitCode, r.output.error, r.output.draft, r.output.head, r.output.base], [3, 'label-failed', true, HEAD, BASE]);
   assert.deepEqual(r.output.remaining, ['gh pr edit 7 --repo acme/widgets --add-label run-e2e', 'gh pr ready 7 --repo acme/widgets', 'ci-wait --pr 7']);
   assert.ok(!w.writes().includes('mark-ready'));
   assert.ok(!w.names().includes('ci-wait'));
@@ -154,11 +163,28 @@ test('finish: a reviewed head somebody took back to draft stays a draft; a redra
     const w = world(t, { comments, timeline: [[event('ready_for_review', '10:30'), back]] });
     const r = await w.run();
     assert.deepEqual([r.exitCode, r.output.error, r.output.draft, w.writes()], [1, 'withdrawn', true, []]);
-    assert.deepEqual(r.output.remaining, ['gh pr ready 7 --repo acme/widgets', 'ci-wait --pr 7']);
+    assert.deepEqual(r.output.remaining, ['gh pr edit 7 --repo acme/widgets --add-label run-e2e', 'gh pr ready 7 --repo acme/widgets', 'ci-wait --pr 7']);
   }
   // redrafted for a fix: the marker of the new head is newer than that event, and the older head's marker is not this head's
   const fixed = world(t, { comments: [marker(OTHER, '2026-11-05T09:00:00Z', 899), marker(HEAD, '2026-11-05T11:30:00Z')], timeline: [[back], [back, event('ready_for_review', '12:00')]] });
   assert.equal((await fixed.run()).exitCode, 0);
+});
+
+test('finish: only your own unedited marker dates a withdrawal, and a draft without one stays a draft', async (t) => {
+  const back = event('convert_to_draft', '11:00');
+  const timeline = [[back], [back, event('ready_for_review', '12:00')]];
+  const theirs = { ...marker(HEAD, '2026-11-05T08:00:00Z', 10), user: { login: 'outsider' } };
+  const edited = { ...marker(HEAD, '2026-11-05T08:00:00Z', 11), updated_at: '2026-11-05T11:45:00Z' };
+  const forged = world(t, { comments: [theirs, edited, marker(HEAD, '2026-11-05T11:30:00Z')], timeline });
+  const r = await forged.run();
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  for (const comments of [[], [theirs], [edited]]) {
+    const w = world(t, { comments, timeline });
+    const stop = await w.run();
+    assert.deepEqual([stop.exitCode, stop.output.error, stop.output.remaining, w.writes()], [3, 'no-marker', [], []], JSON.stringify(comments));
+  }
+  const ready = world(t, { comments: [], views: [view({ isDraft: false })] });
+  assert.equal((await ready.run()).exitCode, 0);
 });
 
 // #2014
@@ -179,9 +205,13 @@ test('finish: CI is not asked before GitHub shows the new ready event', async (t
   assert.equal(late.ran.at(-1).timelineReads, 4);
   assert.deepEqual(late.clock.sleeps, [2000, 2000]);
 
-  const never = world(t, { timeline: [[old]] });
+  const never = world(t, { timeline: [[old, event('ready_for_review', '08:00')]] });
   const gone = await never.run();
   assert.deepEqual([gone.exitCode, gone.output.error, gone.output.draft, gone.output.remaining], [3, 'ready-not-visible', false, ['ci-wait --pr 7']]);
+  // ci-wait would date the checks by that earlier event: the stop says which `readyAt` is still the old one
+  assert.equal(gone.output.priorReadyAt, old.created_at);
+  assert.match(gone.output.result.message, /`readyAt` is not newer than 2026-11-05T09:00:00Z/);
+  assert.equal((await world(t, { timeline: [[]] }).run()).output.priorReadyAt, null);
   assert.ok(!never.names().includes('ci-wait'));
   assert.equal(never.clock.now(), 60_000);
 });
@@ -203,7 +233,7 @@ test('finish: every step run as the real CLI', async (t) => {
   assertExit(w.codex(1, findingsOf()), 0);
   const ready = { event: 'ready_for_review', created_at: '2026-11-05T11:00:00Z' };
   const script = (isDraft, events) => [
-    { match: '^pr view 7', stdoutJson: { ...view({ isDraft, headRefOid: w.head }), title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', createdAt: '2026-11-05T09:00:00Z', id: 'PR_7' } },
+    { match: '^pr view 7', stdoutJson: { ...view({ isDraft, headRefOid: w.head, id: 'PR_node_7' }), title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', createdAt: '2026-11-05T09:00:00Z' } },
     { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: w.slug, url: `https://github.com/${w.slug}` } },
     { match: 'contents/\\.claude/pipeline\\.yml', ...contents(readFileSync(join(w.repo.dir, '.claude', 'pipeline.yml'), 'utf8')) },
     { match: '^pr edit 7 ', code: 0 },
