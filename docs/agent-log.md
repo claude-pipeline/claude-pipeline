@@ -760,3 +760,5 @@ full record.
 - 2027-01-01 · #2018 · One command from a clean review to a ready PR: pipeline finish · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · merged · Codex 7d: 818 runs (329 high)
 - 2027-01-01 · #2021 · Smarter reviews: shown figures, fewer issues, fold first, already fixed? · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 871 runs (352 high)
 - 2027-01-01 · #2021 · Smarter reviews: shown figures, fewer issues, fold first, already fixed? · risk high · rounds 3 · arbiter 3 · merged · Codex 7d: 873 runs (353 high)
+- 2027-01-01 · #2024 · Turn on the two new review settings for this repository · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 888 runs (357 high)
+- 2027-01-01 · #2024 · Turn on the two new review settings for this repository · risk high · rounds 2 · arbiter 2 · merged · Codex 7d: 891 runs (358 high)
