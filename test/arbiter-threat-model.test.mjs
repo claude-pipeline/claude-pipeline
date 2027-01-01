@@ -187,7 +187,7 @@ test('display_only end to end: the input states "Shown figures", and apply settl
   const item = s.rounds[0].items.find((i) => i.id === 'R1-F1');
   assert.deepEqual([item.final.decision, item.final.needsHuman, item.final.displayOnly], ['FOLLOW-UP', false, 'cost']);
   assert.equal(s.version, 1, 'an older install reads it as a plain follow-up');
-  assert.deepEqual(reviewEligibilityProblems(s), []);
+  assert.deepEqual(reviewEligibilityProblems(s), ['shown-figure follow-up(s) without a filed issue: R1-F1 (run followups create)'], 'waived, but it leaves the merge only through its issue');
 });
 
 // Catches: a PR switching the waiver on for itself by editing its own pipeline.yml.

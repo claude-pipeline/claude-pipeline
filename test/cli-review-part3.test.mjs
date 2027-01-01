@@ -1093,7 +1093,7 @@ test('followups.file real: security, data and gate-demanded follow-ups are filed
   assert.equal(w.cli(['state', 'outcome']).json.followupsPending, false);
   w.setGh([...gh, { match: '^api -X POST repos/acme/widgets/issues/7/comments', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/7#issuecomment-9' } }]);
   assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0);
-  const body = w.fake.calls().map((c) => c.stdin ?? '').filter((s) => s.includes('Pipeline review triage')).at(-1);
+  const body = w.fake.calls().map((c) => c.stdin ?? '').filter((s) => s.includes('Pipeline review triage')).map((s) => JSON.parse(s).body).at(-1);
   // The visible list holds where each one is and what it says: no issue does.
   assert.match(body, /Not filed as an issue[^]*\n- R1-W11 \(src\/a\.js:11\): [^\n]+\n- R1-W12 \(src\/a\.js:12\): /);
   assert.match(body, /Idea 12/);
@@ -1111,7 +1111,7 @@ test('followups.file real: a held follow-up does not stand in for an unfiled one
   assert.deepEqual([w.create().notFiled, w.create().held], [['R1-W1'], ['R1-W2']]);
   w.setGh([...collectGh(), { match: '^api -X POST repos/acme/widgets/issues/7/comments', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/7#issuecomment-9' } }]);
   assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0);
-  const body = w.fake.calls().map((c) => c.stdin ?? '').filter((s) => s.includes('Pipeline review triage')).at(-1);
+  const body = w.fake.calls().map((c) => c.stdin ?? '').filter((s) => s.includes('Pipeline review triage')).map((s) => JSON.parse(s).body).at(-1);
   assert.match(body, /Not filed as an issue[^]*\n- R1-W1 \(src\/a\.js:1\): /);
 });
 
