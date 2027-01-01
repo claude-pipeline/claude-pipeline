@@ -150,7 +150,9 @@ export const run = guarded(async (argv, ctx) => {
   const gh = createGitHub({ cwd: root, env: ctx.env });
   const ciUsage = await pushedWhileReadyOf({ root, gh, pr }); // ci.draft_while_iterating only; report only, never throws
   return guardGh(async () => {
-    const view = gh.prView(pr, ['title', 'headRefName', 'baseRefName', 'headRefOid']);
+    // Pinned to the repository the comment is written to: GH_REPO's PR of the same number has another branch, and the saved record would not bind to it.
+    const { slug, host } = gh.repo();
+    const view = gh.prView(pr, ['title', 'headRefName', 'baseRefName', 'headRefOid'], { repo: host ? `${host}/${slug}` : slug });
     const { title } = view;
     const testsAddedLine = await testsAddedFor(view.baseRefName);
     // The weekly Codex spend rides at the end of the line (agent-log close's pending-line match tolerates it).

@@ -1176,23 +1176,31 @@ const summary = (s, args, env = {}) => cli(['summary', '--pr', String(PR), '--ou
 const withCost = (patch) => applyCheckpoint(rec(), { cost: patch }, { host: 'h', now: NOW });
 
 // Failure caught (#2017): the commands handed `gh pr view`'s id (another repository's PR under GH_REPO) to the cost reader; and a reply from another server must not stop the command.
+// (R1-B1) An unpinned `gh pr view` also answered that PR's branch and head: the target's record no longer bound and was replaced by an empty one (tasks, history).
 test('#2017 P summary / comment / checkpoint: a booked PR keeps its booked cost when `gh pr view` answers another PR\'s id; a REST reply from another server leaves the cost unavailable and the command succeeds', () => {
   const s = scenario();
-  withComment(s, existing({ ...rec(), cost: priced(1) }));
+  const saved = applyCheckpoint(rec(), { tasks: [{ id: 'T1', title: 'saved task' }] }, { host: 'h', now: NOW });
+  withComment(s, existing({ ...saved, cost: priced(1) }));
   assertExit(book1(s), 0);
-  const otherPr = { match: '^pr view 12 --json (title|headRefOid|headRefName|id)', stdoutJson: { title: 'T', headRefOid: s.head, headRefName: 'agent/feature', baseRefName: 'main', id: 'PR_node_other' } };
+  // `gh pr view` answers the target only when --repo names the repository the comment is written to; else GH_REPO's PR, on its own branch and head.
+  const view = (match, headRefName, headRefOid) => ({ match, stdoutJson: { title: 'T', headRefOid, headRefName, baseRefName: 'main', id: 'PR_node_other' } });
+  const pinned = view('^pr view 12 --json (title|headRefOid|headRefName)\\S* --repo github\\.com/acme/widgets$', 'agent/feature', s.head);
+  const otherPr = view('^pr view 12 --json (title|headRefOid|headRefName|id)', 'agent/other', 'b'.repeat(40));
   const swap = (...extra) => { s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra }), { comments: s.fake.comments() }); };
-  swap(otherPr);
+  const kept = (what) => assert.deepEqual(summaryNow(s).record.tasks.map((t) => t.title), ['saved task'], `${what}: the saved task survives`);
+  swap(pinned, otherPr);
   const r = summary(s, []);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.cost?.total.usd, 3, JSON.stringify(r.json.warnings));
   assert.doesNotMatch(r.json.warnings.join('\n'), /another PR|unavailable/);
+  kept('summary');
   for (const args of [['checkpoint', '--pr', String(PR), '--step', 'review'], ['comment', '--pr', String(PR), '--kind', 'summary', '--outcome', 'merged', '--built', 'A widget.']]) {
     const c = cli(args, { dir: s.repo.dir, fake: s.fake, env: s.env });
     assertExit(c, 0, c.stderr + c.stdout);
     assert.match(summaryBody(s), /\*\*Cost:\*\* \$3\.00/, args[0]);
+    kept(args[0]);
   }
-  swap(otherPr, { match: '^api repos/acme/widgets/pulls/12$', stdoutJson: { node_id: 'PR_node_12', html_url: 'https://ghe.example/acme/widgets/pull/12' } });
+  swap(pinned, otherPr, { match: '^api repos/acme/widgets/pulls/12$', stdoutJson: { node_id: 'PR_node_12', html_url: 'https://ghe.example/acme/widgets/pull/12' } });
   const u = summary(s, []);
   assertExit(u, 0, u.stderr + u.stdout);
   assert.equal(u.json.cost, null);

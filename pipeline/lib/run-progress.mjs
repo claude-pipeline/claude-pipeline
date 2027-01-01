@@ -10,9 +10,8 @@ import { hostname } from 'node:os';
 import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
 import { carriedLine } from './render.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
-import { GITHUB_MAX_BODY, prNodeReader, readSummaryComment,summaryBody, writeSummaryComment } from './summary-comment.mjs';
+import { GITHUB_MAX_BODY, prNodeReader, readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
 
-// (`id`, the PR's node id, is LAST so a scripted gh that matches the field list as a prefix still matches: it is what cost bookings are bound to)
 // The warning prCost (cost-booking.mjs) gives when the run record's cost section no longer matches what the first booking froze; defined here so the writer can test for it without importing cost-booking.
 export const DRIFT = 'the run record\'s cost changed after the first booking (an older CLI booked here?): that spend is not in this total';
 export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefName']);
@@ -272,8 +271,8 @@ export function createRunRecorder({ gh, pr, host = hostname(), now = () => Date.
     // `initialStep`: the step a brand-new record starts at (an existing record keeps its own unless the patch sets it).
     update(patch, { initialStep = 'build' } = {}) {
       try {
-        view ??= gh.prView(pr, [...VIEW_FIELDS]);
-        const repo = gh.repo().slug;
+        const { slug: repo, host: repoHost } = gh.repo();
+        view ??= gh.prView(pr, [...VIEW_FIELDS], { repo: repoHost ? `${repoHost}/${repo}` : repo }); // the repository the record is written to, not GH_REPO's
         const build = (fresh) => {
           const base = baseRecordFor(fresh, { repo, pr, branch: view.headRefName, baseRef: view.baseRefName, step: initialStep, host, now: now(), head: view.headRefOid, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
           base.warnings.forEach(warn);

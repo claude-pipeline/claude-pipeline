@@ -102,7 +102,8 @@ export const run = guarded(async (argv, ctx) => {
   const local = headSha({ cwd: root });
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => {
-    const view = gh.prView(pr, [...VIEW_FIELDS]);
+    const { slug, host } = gh.repo();
+    const view = gh.prView(pr, [...VIEW_FIELDS], { repo: host ? `${host}/${slug}` : slug }); // the repository the record is written to, not GH_REPO's
     const remote = view.headRefOid;
     if (local !== remote) {
       // ahead of the remote = unpushed work; an ancestor of it = someone pushed past us; anything else (including a PR

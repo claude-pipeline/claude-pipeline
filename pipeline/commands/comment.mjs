@@ -71,7 +71,8 @@ async function reportPath(root) {
 // The summary comment also carries the run record: write the sections through the one writer, which keeps an existing
 // record (and sets how the run ended on it).
 function summaryKind(gh, pr, sections, outcome) {
-  const view = gh.prView(pr, ['headRefName', 'baseRefName', 'headRefOid']);
+  const { slug, host } = gh.repo();
+  const view = gh.prView(pr, ['headRefName', 'baseRefName', 'headRefOid'], { repo: host ? `${host}/${slug}` : slug }); // the repository the comment is written to, not GH_REPO's
   const prNode = prNodeReader(gh, pr);
   const existing = readSummaryComment(gh, pr, { prNode });
   if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
