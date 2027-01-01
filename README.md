@@ -148,7 +148,8 @@ working exactly as before.
   On a Mac the job is the LaunchAgent `com.claude-pipeline.auto-update` (it also runs when loaded,
   so a Mac that slept catches up). On Linux or WSL it is one crontab line. Native Windows is not
   supported (`unsupported-platform`). The job runs the **installed** pipeline; `git` and `gh` must
-  be on your `PATH` when you install it, and its log is `~/.local/state/pipeline/cron-auto-update.log`.
+  be on your `PATH` when you install it, and its log is `~/.local/state/pipeline/cron-auto-update.log`
+  (over 1 MB it is moved to `.log.1`).
 - **What one run does.**
   - Up to date: nothing, and no message.
   - Behind `main`: downloads it, then installs it **only if nothing is in flight** (no pipeline command or job running right then). If something is, it
@@ -191,7 +192,8 @@ working exactly as before.
 - **When it tells you.** A banner on a Mac, a line in the job's log and a line in
   `~/.local/state/pipeline/pipeline-update-notices.log`, only when you have to act or something was
   installed:
-  - after an install: "pipeline updated to <sha7> (<PR title>)";
+  - after an install: "pipeline updated to <sha7> (<PR title>)", at most once a day (the next one
+    says how many more updates there were);
   - a blocked install (modified, incomplete, ahead, diverged), a failed check, or any other
     failure: once per reason and `main` sha, with the command to run;
   - a temporary problem (GitHub cannot be reached to look up or compare `main`, or another install

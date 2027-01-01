@@ -8,7 +8,7 @@
 // --install arranges for the guard hooks to be replaced unattended: owner only, once per machine, so it refuses inside Claude Code exactly like
 // `pipeline update`. --status and --remove (which only take the job away) run anywhere.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EXIT, UsageError, parseCommandArgs } from './cli.mjs';
@@ -191,6 +191,23 @@ export function plistLogFile(plistPath, readFn = (f) => readFileSync(f, 'utf8'))
     return path.posix.isAbsolute(file) && !/[\x00-\x1f]/.test(file) ? file : null;
   } catch {
     return null;
+  }
+}
+
+// The job's log only grows (launchd and cron append; nothing else trims it), so each `--scheduled` run moves a big one to
+// <file>.1, replacing the previous .1. The next run reopens the file by name; this run's own output still lands in .1. The file is
+// found as the kick finds it: on macOS the installed plist's StandardOutPath, else where `--install` points it. Only a regular
+// file is moved. -> whether it was rotated. Never throws.
+export const LOG_MAX_BYTES = 1024 * 1024;
+export function rotateScheduledLog({ env = process.env, platform = process.platform, userHome = os.homedir(), maxBytes = LOG_MAX_BYTES } = {}) {
+  try {
+    const file = (platform === 'darwin' ? plistLogFile(autoUpdatePlistPath(userHome)) : null) ?? path.join(pruneLogDir(env), `cron-${AUTO_UPDATE_NAME}.log`);
+    const st = lstatSync(file);
+    if (!st.isFile() || st.size <= maxBytes) return false;
+    renameSync(file, `${file}.1`);
+    return true;
+  } catch {
+    return false;
   }
 }
 

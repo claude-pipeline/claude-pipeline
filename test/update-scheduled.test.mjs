@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { run as update, meta } from '../pipeline/commands/update.mjs';
@@ -16,6 +16,7 @@ import {
 import { scanLiveWork } from '../pipeline/lib/live-work-scan.mjs';
 import { BANNER_MAX, defaultNotify } from '../pipeline/lib/queue-sweep.mjs';
 import { openOrRenewLease } from '../pipeline/lib/review-lease.mjs';
+import { autoUpdatePlistPath, rotateScheduledLog } from '../pipeline/lib/update-schedule.mjs';
 
 const made = [];
 process.on('exit', () => { for (const d of made) rmSync(d, { recursive: true, force: true }); });
@@ -110,7 +111,7 @@ test('behind: installs with expectInstalled + requireNoLiveReviews, tells the ow
   assert.equal(t.calls.install[0].requireNoLiveReviews, true);
   assert.deepEqual(t.calls.notify, ['pipeline updated to aaaaaaa (Add the thing (#99))']);
   assert.deepEqual(t.status(), { version: 1, state: 'current', checkedAt: new Date(T0).toISOString(), installedSha: SHA_A, mainSha: SHA_A, mainTitle: 'Add the thing (#99)' });
-  assert.equal(t.bookkeeping(), null);
+  assert.deepEqual(t.bookkeeping(), { updateNotice: { at: new Date(T0).toISOString(), skipped: 0 } });
   const lines = printed(r).out.trimEnd().split('\n');
   assert.equal(lines.length, 1, 'one compact line for the job log');
   assert.equal(JSON.parse(lines[0]).action, 'updated');
@@ -650,7 +651,7 @@ test('a 24 hour notice that could not be delivered is retried on the next run; a
   t.w.install = OK_INSTALL;
   t.w.clock += 60 * 1000;
   await t.go({ notify });
-  assert.equal(t.bookkeeping(), null);
+  assert.deepEqual(Object.keys(t.bookkeeping()), ['updateNotice'], 'the streak is forgotten');
   t.w.install = DEFERRED;
   t.w.id = pristine();
   t.w.clock += 60 * 1000;
@@ -1069,4 +1070,94 @@ test('R2-F1: with a short, fixed-length status path the whole pointer fits (comm
   const n = composeNotice({ head, cause: 'c'.repeat(300), action: { lead: 'Fix that', hintLead: 'Fix that: ', hints: [hint], tail: 'run it', pointer, fallbacks } });
   assert.ok(n.banner.length <= BANNER_MAX, `${n.banner.length}`);
   assert.ok(n.banner.endsWith(`Fix that: run: ${cmd} (or see ${statusPath}).`), n.banner);
+});
+
+// ---- the "updated" notice: at most one a day --------------------------------------------------------------------------------------------
+// Catches: a macOS banner for every install, 10 to 25 on a busy day, until the owner stops reading the ones that need them.
+test('two installs an hour apart: one notice; 24 h after it the next one names what was skipped; a deferral or a good run does not reset the count', async () => {
+  const t = rig();
+  await t.go();
+  t.w.clock = T0 + HOUR;
+  const second = await t.go();
+  assert.deepEqual([second.output.action, second.output.notify], ['updated', { sent: false, reason: 'daily-limit' }]);
+  assert.equal(t.calls.notify.length, 1);
+  // a run with nothing to do and a deferred one both rewrite the bookkeeping file: the count must survive them
+  t.w.id = pristine(SHA_A);
+  await t.go();
+  t.w.id = pristine();
+  t.w.install = DEFERRED;
+  await t.go();
+  t.w.install = OK_INSTALL;
+  t.w.clock = T0 + 24 * HOUR;
+  assert.deepEqual((await t.go()).output.notify, { sent: true });
+  assert.equal(t.calls.notify[1], 'pipeline updated to aaaaaaa (Add the thing (#99)); 1 more update since the last notice');
+  t.w.clock += HOUR;
+  await t.go();
+  t.w.clock += HOUR;
+  await t.go();
+  t.w.clock += 24 * HOUR;
+  await t.go();
+  assert.match(t.calls.notify[2], /; 2 more updates since the last notice$/);
+});
+
+// Catches: the daily limit swallowing a failure the owner must act on, or a notice that never went out silencing the next day.
+test('the daily limit is only for "updated": a failure in between is still told; a notice that threw, or a time in the future, does not count as sent', async () => {
+  const t = rig();
+  await t.go();
+  t.w.install = failInstall('fetch-failed', 'm');
+  t.w.clock = T0 + HOUR;
+  await t.go();
+  assert.equal(t.calls.notify.length, 2);
+  assert.match(t.calls.notify[1], /failed \(fetch-failed\)/);
+  t.w.install = OK_INSTALL;
+  t.w.clock = T0 - HOUR; // the clock went back: the last notice now lies in the future and is not trusted
+  await t.go();
+  assert.equal(t.calls.notify.length, 3);
+  const u = rig();
+  await u.go({ notify: async () => { throw new Error('banner down'); } });
+  u.w.clock += HOUR;
+  assert.deepEqual((await u.go()).output.notify, { sent: true });
+});
+
+// ---- the scheduled job's own log ----------------------------------------------------------------------------------------------------------
+// Catches: cron-auto-update.log growing without bound (7 MB seen), or a rotation that moves some other file.
+test('rotateScheduledLog: over the limit it becomes .1 (the old .1 replaced); smaller, missing or a symlink stays', { skip: process.platform === 'win32' && 'symlinks need privileges on Windows CI' }, () => {
+  const dir = scratch();
+  const env = { PIPELINE_PRUNE_LOG_DIR: dir };
+  const log = join(dir, 'cron-auto-update.log');
+  const rotate = () => rotateScheduledLog({ env, platform: 'linux', userHome: dir, maxBytes: 10 });
+  assert.equal(rotate(), false, 'missing');
+  writeFileSync(log, 'short');
+  assert.equal(rotate(), false);
+  assert.equal(readFileSync(log, 'utf8'), 'short');
+  writeFileSync(log, 'x'.repeat(11));
+  writeFileSync(`${log}.1`, 'older');
+  assert.equal(rotate(), true);
+  assert.equal(existsSync(log), false);
+  assert.equal(readFileSync(`${log}.1`, 'utf8'), 'x'.repeat(11));
+  const target = join(dir, 'elsewhere');
+  writeFileSync(target, 'y'.repeat(50));
+  symlinkSync(target, log);
+  assert.equal(rotate(), false);
+  assert.equal(lstatSync(log).isSymbolicLink(), true);
+  // on macOS the installed plist says where the job really writes (its installer's env may differ from this one's)
+  const real = join(dir, 'job.log');
+  writeFileSync(real, 'z'.repeat(11));
+  const plist = autoUpdatePlistPath(dir);
+  mkdirSync(join(dir, 'Library', 'LaunchAgents'), { recursive: true });
+  writeFileSync(plist, `<key>StandardOutPath</key>\n<string>${real}</string>\n`);
+  assert.equal(rotateScheduledLog({ env, platform: 'darwin', userHome: dir, maxBytes: 10 }), true);
+  assert.equal(existsSync(`${real}.1`), true);
+});
+
+// Catches: the rotation written but never called; and a rename that cannot happen (here .1 is a folder) failing the update run.
+test('a --scheduled run rotates its log once; a rotation that cannot happen is just false', async () => {
+  const t = rig({ id: pristine(SHA_A) });
+  let rotations = 0;
+  const r = await t.go({ rotateLog: () => { rotations += 1; } });
+  assert.deepEqual([rotations, r.exitCode, r.output.action], [1, 0, 'none']);
+  const dir = scratch();
+  writeFileSync(join(dir, 'cron-auto-update.log'), 'x'.repeat(11));
+  mkdirSync(join(dir, 'cron-auto-update.log.1', 'in-the-way'), { recursive: true });
+  assert.equal(rotateScheduledLog({ env: { PIPELINE_PRUNE_LOG_DIR: dir }, platform: 'linux', userHome: dir, maxBytes: 10 }), false);
 });
