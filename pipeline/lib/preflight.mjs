@@ -100,9 +100,11 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   const off = env.PIPELINE_OFF === '1';
 
   let root = cwd;
+  let inCheckout = false;
   let loaded;
   try {
     root = repoRoot(cwd);
+    inCheckout = true;
     loaded = await loadConfig(root);
   } catch (err) {
     loaded = { ok: false, errors: [`not inside a git repository: ${message(err)}`], config: null, path: null };
@@ -119,8 +121,8 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   try {
     const status = await gh.authStatus();
     if (!status.ok) throw new Error(status.message || 'gh auth status failed');
-    // After probeEnforcement, which reads the repository, so the login is asked on its server. anyHost: outside a repository gh's own host answers.
-    login = await gh.viewer({ anyHost: true });
+    // In a checkout the login comes from the repository's server only, and a failed lookup leaves gh unauthenticated; anyHost is for no checkout at all.
+    login = await gh.viewer({ anyHost: !inCheckout });
     authed = true;
   } catch (err) {
     authError = message(err);
