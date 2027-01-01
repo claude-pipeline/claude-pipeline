@@ -2,7 +2,7 @@
 
 **Steps 1 and 2 are `P finish --pr N`** (HEAD pushed; Bash `run_in_background: true`; ONE SHOT per head): `review-complete`, `risk`, `hardstops`, `integrity`, the default branch's `ci.e2e_label` when risk is high, ready, `ci-wait`. Exit 0 ⇒ judge `ci` by step 2's rules. A stop ⇒ do what `result` says, then run `remaining`; `result.reason` / `result.verdict` follow the rules below; where they say "back to step 1" on the same head, go by hand. Exit 2 (nothing ran), a `label` blocking item, or a `remaining` that ends early ⇒ by hand. `withdrawn` ⇒ `remaining` only when this session drafted the PR (`P redraft`), else the `draft` rule below.
 
-By hand (the label from the default branch):
+By hand (the label from the default branch; a reviewed head somebody else turned back into a draft stays one; `ci-wait`'s `head` must be `review.head` of `review-complete`, else back to step 1):
 
 1. `P review-complete --pr N` (HEAD pushed and equal to the PR head). Exit 0 posts the marker comment and takes `awaiting-review` off. Exit 1 ⇒ read
    `reason` (a commit since the last round, an unmarked ACCEPT, a Fable pass owed) and go back to the round it names. A reason naming `fable-refresh` (a Fable proof below the newest Fable) ⇒ `P state fable-refresh --pr N` (an uncounted Fable-only round on the pushed head), then 2.4 for that round (the pass reviews the whole PR diff), 2.5 and 2.6 as usual, then `P review-complete` again. A reason `behind-base` (a draft behind its base) ⇒ run its `remedy` (`P update-branch --pr N`, `git pull --ff-only`, the baseOnly `codex-review` round, `review-complete` again) BEFORE `gh pr ready`, so CI runs once on current main. Any later commit that changes
