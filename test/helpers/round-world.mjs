@@ -58,6 +58,7 @@ export function roundWorld(t, { max = 1, review = '', yml = '', comments = [], s
     { match: `^api repos/${slug}/pulls/7$`, stdoutJson: { node_id: 'PR_node_7', head: { ref: 'feat/x' }, base: { repo: { id: 1007 } }, html_url: `https://github.com/${slug}/pull/7` } },
     { match: '^pr edit 7 ', code: 0 },
     { match: `^api repos/${slug}/issues\\?creator=me&state=all&per_page=100 --paginate`, stdout: '[]' },
+    { match: `^api repos/${slug}/pulls\\?state=open`, stdout: '[]' }, // `followups create`'s fold lookup: no other open PR
     { match: `^api -X POST repos/${slug}/issues `, stdoutJson: { number: 31, html_url: issueUrl(31) } },
     { match: '^pr edit 7 --remove-label', code: 0 },
   ];
