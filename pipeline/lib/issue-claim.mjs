@@ -188,8 +188,9 @@ export function priorWork(gh, issues) {
         // One more than is shown: the squash commit of the PR that filed the issue ("… (#N)") is left out.
         const list = gh.api('GET', `repos/${r.slug}/commits?path=${encodeURIComponent(r.file)}&since=${encodeURIComponent(new Date(r.since).toISOString())}&per_page=${FOUND_MAX + 1}`);
         if (!Array.isArray(list)) throw new Error('the commit list reply was not a list');
-        commits = list.map((c) => ({ sha: c?.sha, subject: String(c?.commit?.message ?? '').split(/\r?\n/)[0].slice(0, 200) }))
-          .filter((c) => r.origin === null || !c.subject.endsWith(`(#${r.origin})`)).slice(0, FOUND_MAX);
+        commits = list.map((c) => ({ sha: c?.sha, subject: String(c?.commit?.message ?? '').split(/\r?\n/)[0] }))
+          .filter((c) => r.origin === null || !c.subject.endsWith(`(#${r.origin})`)).slice(0, FOUND_MAX)
+          .map((c) => ({ ...c, subject: c.subject.slice(0, 200) })); // cut only now: the `(#N)` sits at the end of a long subject
       } catch (err) {
         warn(`could not read the commits that change the file of issue #${r.issue}`, err);
       }

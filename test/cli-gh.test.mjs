@@ -277,7 +277,7 @@ test('issues claim --issue: the PR whose review filed the issue is not named as 
   // failure caught: every issue the pipeline filed itself warns "maybe fixed" by the PR it came from, so the warning is ignored when it is real
   const body = '<!-- claude-pipeline:followup pr=40 fp=abc -->\n\nLocation: `src/a.js:3`\n';
   const fake = createFakeGh([...claimable(170), history(170, { body, sources: [xref(40), xref(41)] }),
-    commitList('src/a.js', [['b'.repeat(40), 'feat: the reviewed change (#40)\n\nThe body.'], FIX]),
+    commitList('src/a.js', [['b'.repeat(40), 'feat: the reviewed change (#40)\n\nThe body.'], ['c'.repeat(40), `feat: ${'a long title '.repeat(16)}(#40)`], FIX]),
     { match: '^api repos/acme/widgets/pulls\\?state=open', stdoutJson: [] }]);
   const r = cli(['issues', 'claim', '--issue', '170'], { repo: repoWith(), fake });
   assertExit(r, 0);
