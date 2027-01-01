@@ -128,7 +128,7 @@ const TRIAGE_LEFT_OUT = '_Left out: the repository\'s outbound scan refused the 
 
 // `omitFindings`: the comment without the reviewers' and arbiter's free text (finding titles, files, reasoning, arbiter failure causes), for a repository whose outbound scan refused it (#1424).
 // The owner's own words (rulings, grants) and the embedded state marker are unchanged, so the compare-and-swap on the state (lib/review-publish.mjs) sees the same state.
-export function triageComment(state, { omitFindings = false } = {}) {
+export function triageComment(state, { omitFindings = false, notFiled = [] } = {}) {
   const rounds = state.rounds ?? [];
   const rows = rounds.flatMap((r) => (r.items ?? []).map((item) => triageRow(r.n, item, omitFindings)));
   const out = [MARKERS.triage, '', '### Pipeline review triage', '', TRIAGE_HEADER, '|---|---|---|---|---|---|---|---|', ...rows];
@@ -136,6 +136,8 @@ export function triageComment(state, { omitFindings = false } = {}) {
   else if (rows.length === 0) out.push('', '_Codex raised no findings._');
   const claudeLines = claudeRulingLines(rounds, omitFindings);
   if (claudeLines.length > 0) out.push('', '#### Claude rulings', '', ...claudeLines);
+  // followups.file `real` (review-context.mjs#leftUnfiled): the rows above still show these in full.
+  if (notFiled.length > 0) out.push('', '#### Not filed as an issue', '', `Follow-ups with no real failure, security gap or data gap named (followups.file: real); no issue is filed for: ${notFiled.map((id) => line(id, 60)).join(', ')}`);
   const standIns = substituteLines(rounds);
   if (standIns.length > 0) out.push('', '#### Substitute reviews', '', ...standIns);
   const refusals = modelRefusalLines(rounds);

@@ -54,7 +54,7 @@ export const meta = {
     '     a job that exited 0 while the state records round R at another base:head (round discarded and recorded again during the wait) is exit 1 identity-mismatch with next `state show --pr N`: nothing reported, never `arbiter needed`',
     '  the command exits early when the process that started it is gone (the job keeps running; rerun it)',
     'pipeline round publish --pr N --round R [--repo DIR]',
-    '  -> exit 0 {ok, capDeferral:{applied, ids, refusals, rounds}, accepted:{ids, path, count}, followups:[{id, issue}], held:[ids], warnings, findingsOmitted?, outcome}; outcome is `state outcome` verbatim, needsHuman included (published first, then read); findingsOmitted:true when the outbound scan refused review-finding text and a step left it out (#1424)',
+    '  -> exit 0 {ok, capDeferral:{applied, ids, refusals, rounds}, accepted:{ids, path, count}, followups:[{id, issue}], held:[ids][, notFiled:[ids]][, fold:[{id, prs}]] (`followups create`\'s, over every round it ran for), warnings, findingsOmitted?, outcome}; outcome is `state outcome` verbatim, needsHuman included (published first, then read); findingsOmitted:true when the outbound scan refused review-finding text and a step left it out (#1424)',
     '  steps, in order: triage cap-defer --pr N --round R · comment --pr N --kind triage · followups create --round R (and once more for each other round capDeferral.rounds names) · comment --pr N --kind triage · state show --round R --accepted · state outcome',
     '  capDeferral = `triage cap-defer` verbatim: at the last allowed round, accepts that are ALL low severity are turned into follow-up issues UNAPPLIED (review.cap_low_accepts): applied true when it did so now, ids = every deferred item of the state (also on a rerun, when applied is false), rounds = the rounds still to file; accepted.ids then excludes them: no implementer for them. A refusal is applied false and never stops the bundle',
     '  identity: .review/state.json is for PR N and records round R, else exit 1 identity-mismatch before anything runs',
@@ -482,6 +482,8 @@ async function roundPublish(rest, ctx) {
     .map((i) => ({ id: i.id, issue: i.followupIssue }));
   const stepIds = ['cap-defer', 'comment', ...ran.filter((id) => id.startsWith('followups')), 'comment-links', 'accepted'];
   const warnings = [...new Set(stepIds.flatMap((id) => (Array.isArray(results[id].warnings) ? results[id].warnings : [])))]; // the two triage comment passes warn alike
+  // `followups create`'s own answers for the owner's hand-off, over every round it ran for: the ids left unfiled (followups.file real) and the fold candidates.
+  const [notFiled, fold] = ['notFiled', 'fold'].map((key) => stepIds.flatMap((id) => (Array.isArray(results[id][key]) ? results[id][key] : [])));
   // The outbound scan refused review-finding text that a step then left out (#1424): one flag for the bundle, the warnings say where.
   const findingsOmitted = stepIds.some((id) => results[id].findingsOmitted === true || (Array.isArray(results[id].created) && results[id].created.some((c) => c.findingsOmitted === true)));
   return {
@@ -492,6 +494,8 @@ async function roundPublish(rest, ctx) {
       accepted: { ids: items.map((i) => i.id), path: file, count: results.accepted.count ?? items.length },
       followups,
       held: Array.isArray(results.followups.held) ? results.followups.held : [],
+      ...(notFiled.length > 0 ? { notFiled } : {}),
+      ...(fold.length > 0 ? { fold } : {}),
       warnings,
       ...(findingsOmitted ? { findingsOmitted: true } : {}),
       outcome: results.outcome,

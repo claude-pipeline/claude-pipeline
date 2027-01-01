@@ -1063,6 +1063,62 @@ test('followups.collect: an item that needs an open issue reopens the collected 
   assert.deepEqual(posted(same)[0].labels, ['agent-suggestion']);
 });
 
+// Failure caught: `real` mode drops a security or data gap, or a follow-up a merge gate demands an issue for (the PR sticks at review-complete), or reports a deliberately unfiled one as work owed for ever.
+test('followups.file real: security, data and gate-demanded follow-ups are filed; a design idea and a wrong shown figure stay unfiled, shown in the comment, and owed by nobody', (t) => {
+  const cases = [
+    ['security', (i) => { i.category = 'security'; }],
+    ['auth', (i) => { i.category = 'auth'; }],
+    ['permissions', (i) => { i.category = 'permissions'; }],
+    ['data-loss', (i) => { i.category = 'data-loss'; }],
+    ['data-integrity', (i) => { i.category = 'data-integrity'; }],
+    ['Claude-ruled', (i) => { i.final.by = 'claude'; }],
+    ['out of model', (i) => { i.final.outOfModel = 'agent'; }],
+    ['same on base', (i) => { i.final.sameOnBase = 'src/**'; }],
+    ['past the limit', (i) => { i.final.postMax = { by: 'judge', rule: 'post-max', ordinal: 4, max: 2 }; }],
+    ['owner deferral', (i) => { i.final.ownerDeferral = { accepted: 'judge', ruledAt: 'x' }; }],
+    ['wrong shown figure', (i) => { i.category = 'data-integrity'; i.final.displayOnly = 'cost'; }],
+    ['design idea', () => {}],
+  ];
+  const w = collectWorld(t, cases.map(() => null), { yml: `${pipelineYml()}followups:\n  file: real\n` });
+  const gh = collectGh();
+  gh.find((e) => e.match.includes('POST')).stdoutJsonSeq = cases.map((_, i) => filed(60 + i));
+  w.setGh(gh);
+  editState(w, (s) => { s.rounds[0].items.forEach((item, i) => cases[i][1](item)); });
+  assert.equal(w.cli(['state', 'outcome']).json.followupsPending, true);
+  const r = w.create();
+  assert.deepEqual([r.notFiled, r.created.length], [['R1-W11', 'R1-W12'], 10]);
+  assert.equal(w.cli(['state', 'outcome']).json.followupsPending, false);
+  w.setGh([...gh, { match: '^api -X POST repos/acme/widgets/issues/7/comments', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/7#issuecomment-9' } }]);
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0);
+  const body = w.fake.calls().map((c) => c.stdin ?? '').filter((s) => s.includes('Pipeline review triage')).at(-1);
+  assert.match(body, /Not filed as an issue[^]*no issue is filed for: R1-W11, R1-W12/);
+  assert.match(body, /Idea 12/);
+});
+
+// Failure caught: a PR that switches `real` on in its own config keeps its own findings out of the issue list.
+test('followups.file: a setting present only in the PR\'s own config leaves nothing unfiled', (t) => {
+  const w = collectWorld(t, ['src/a.js'], { yml: pipelineYml() });
+  w.repo.write('.claude/pipeline.yml', `${pipelineYml()}followups:\n  file: real\n`);
+  w.repo.commit('turn real on in this PR');
+  const r = w.create();
+  assert.deepEqual([r.created.length, 'notFiled' in r], [1, false]);
+});
+
+// Failure caught: another open PR with the same file is never mentioned (or this PR is), or a GitHub hiccup on that lookup stops the filing.
+test('followups create: another open PR that changes the file is named, this PR left out; a failed lookup is a warning and the issue is still filed', (t) => {
+  const pulls = (reply) => [{ match: '^api repos/acme/widgets/pulls\\?state=open', ...reply }, { match: '^api repos/acme/widgets/pulls/12/files', stdoutJson: [{ filename: 'src/new.js', previous_filename: 'src/a.js' }] }];
+  const w = collectWorld(t, ['src/a.js'], { yml: pipelineYml() });
+  w.setGh([...collectGh(), ...pulls({ stdoutJson: [{ number: 12 }, { number: 7 }] })]);
+  assert.deepEqual(w.create().fold, [{ id: 'R1-W1', prs: [12] }]);
+  assert.match(posted(w)[0].body, /Open PR\(s\) that change the same file[^\n]*#12\./);
+
+  const down = collectWorld(t, ['src/a.js'], { yml: pipelineYml() });
+  down.setGh([...collectGh(), ...pulls({ code: 1, stderr: 'HTTP 502' })]);
+  const r = down.create();
+  assert.deepEqual([r.created.length, 'fold' in r], [1, false]);
+  assert.match(r.warnings.join('\n'), /could not read which open PRs change/);
+});
+
 // #1956. Failure caught: one finding the outbound scan refuses takes the text of the other findings with it.
 test('followups.collect: the outbound scan refuses one of three findings: only that one is a stand-in, the other two keep their text', (t) => {
   const w = collectWorld(t, ['src/a.js', 'src/a.js', 'src/a.js'], { detail: (i) => (i === 1 ? `seen ${PLANTED}` : `detail number ${i + 1}`) });

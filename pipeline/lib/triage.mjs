@@ -1913,6 +1913,20 @@ export const postMaxPolicy = (configs) => (Array.isArray(configs) && configs.len
 // A settled FOLLOW-UP that applyPostMaxDefault made (final.postMax), still the judge's / arbiter's word (or a cached copy of it): not the owner's, not Claude's, not waiting for a human.
 export const isPostMaxFinal = (item) => isObject(item?.final?.postMax) && item.final.decision === 'FOLLOW-UP' && item.final.needsHuman !== true && !isProtectedFinal(item) && !isOwnerRuled(item);
 
+// A FOLLOW-UP whose issue stays OPEN whatever followups.collect says, and is filed whatever followups.file says: an owner's decision, an accepted fix that was left out, or a failure a
+// reviewer says really happens (agents/judge.md, agents/arbiter.md).
+const REAL_CASE = /\breal case:/i;
+const reasonTexts = (item) => [item?.final?.reason, item?.arbiter?.reasoning, item?.judge?.reason];
+export const needsOpenIssue = (item) => isOwnerRuled(item) || isOwnerDeferral(item) || isRoundCapDeferral(item) || isCapLowFinal(item) || isPostMaxFinal(item)
+  || reasonTexts(item).some((text) => REAL_CASE.test(String(text ?? '')));
+// THE predicate of followups.file `real` (followups create, `state outcome`'s followupsPending and the triage comment): which FOLLOW-UPs still get an issue. Beside the above: a security
+// or data category (except a wrong shown figure, final.displayOnly), every kind reviewEligibilityProblems demands an issue for (keep the two in step, or a PR sticks at review-complete),
+// and a reason hidden by a redaction, which may have said "Real case:".
+export const filedWhenReal = (item) => needsOpenIssue(item)
+  || (SECURITY_CATEGORIES.includes(item?.category) && !item.final?.displayOnly)
+  || isClaudeRuled(item) || typeof item?.final?.outOfModel === 'string' || isSameOnBase(item)
+  || reasonTexts(item).some(isStandIn);
+
 // `ordinal`: the counted ordinal of the round these items belong to (fix-verify.mjs#countedOrdinal; an uncounted round gets the counted rounds before it); `max`: review.max_rounds.
 // Only a round past max + 1 is touched: the first round past the limit (the automatic extra round, or the owner's first grant when there was none) keeps its ACCEPTs; later owner-granted rounds are
 // affected. Only an ACCEPT the judge or arbiter made on a SUGGESTION / WORTH_CONSIDERING item that itemSeverity rates LOW (a low-severity category, a location that resolves to one file of the reviewed

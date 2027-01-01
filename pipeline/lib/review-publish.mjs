@@ -21,7 +21,7 @@ import { fieldsOfJson } from './github.mjs';
 import { MARKERS, triageComment } from './render.mjs';
 import { SUPPORTED_STATE_VERSION, decodeFromComment, loadState, newerFormatInComment, saveState } from './state.mjs';
 import { REVIEW_COMPLETE_MARKER, latestReviewComment } from './review-marker.mjs';
-import { STAND_IN, canonicalJson, comparableRounds, compareHistory, decisionsDiff, historyDiff, historyPreserved, holdsStandIn, redactRound, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
+import { STAND_IN, canonicalJson, comparableRounds, compareHistory, decisionsDiff, historyDiff, historyPreserved, holdsStandIn, leftUnfiled, redactRound, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
 
 const roundsHash = (state) => sha256(canonicalJson(state?.rounds ?? []));
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -204,7 +204,8 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   const pickCandidate = () => {
     // The state is read twice: as JSON text (keys, and what the marker holds) and as its decoded string values (JSON escaping hides a quote, a newline or a backslash of a value from a literal pattern).
     const scanned = (s, body) => [{ kind: 'body', text: body }, { kind: 'state', text: JSON.stringify(s) }, ...fieldsOfJson(s, 'state').map((f) => ({ kind: 'state', text: f.text })), ...namesOf(s).map((text) => ({ kind: 'state', text }))];
-    const full = { state: bare, body: triageComment(bare), omitted: false };
+    const notFiled = leftUnfiled(bare, root); // judged on the full state: a redacted copy hides the reasons it depends on
+    const full = { state: bare, body: triageComment(bare, { notFiled }), omitted: false };
     if (typeof gh.scanOutbound !== 'function') return full;
     // True when the scan itself refuses the comment or the state; every other scan failure throws.
     const refused = (c) => {
@@ -221,7 +222,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
     const without = (omitPaths) => {
       const rounds = (bare.rounds ?? []).map((r) => redactRound(r, { omitPaths, publish: true }));
       const redacted = { ...bare, redacted: true, fullHash: roundsHash(bare), redactedHash: roundsHash({ rounds }), rounds };
-      return { state: redacted, body: triageComment(redacted, { omitFindings: true }), omitted: true };
+      return { state: redacted, body: triageComment(redacted, { omitFindings: true, notFiled }), omitted: true };
     };
     const first = without(false);
     if (!refused(first)) return first;

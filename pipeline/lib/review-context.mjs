@@ -7,12 +7,13 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameS
 import path from 'node:path';
 import { EXIT } from './cli.mjs';
 import { Fail } from './cmd-common.mjs';
+import { baseConfigAt } from './config.mjs';
 import { GitError, NETWORK_TIMEOUT_MS, git, reviewBaseRef as gitReviewBaseRef, reviewContentHash } from './git.mjs';
 import { LockTimeoutError, withLock } from './locks.mjs';
 import { parseRemote } from './remote-url.mjs';
 import { hashBranch, trustedDefaultBranch } from './risk.mjs';
 import { loadState } from './state.mjs';
-import { RULING_TEXT_KEY, SCOPE_CONTRADICTED_REASON, STAND_IN, fablePendingRounds, isStandIn, needsHumanCause, rulingTextStamp, standInFor } from './triage.mjs';
+import { RULING_TEXT_KEY, SCOPE_CONTRADICTED_REASON, STAND_IN, fablePendingRounds, filedWhenReal, isStandIn, needsHumanCause, rulingTextStamp, standInFor } from './triage.mjs';
 export { STAND_IN };
 
 export const EXCERPT_RADIUS = 20;
@@ -235,11 +236,28 @@ export function excerptWindow(content, line, { radius = EXCERPT_RADIUS, maxLines
 
 // ---- review replay (published vs local state) -----------------------------------------------
 
-// A follow-up that is ready to be filed (not waiting for a human) but has no issue yet: resume replays
-// `followups create` from the published items before the gate.
-export const followupsPending = (state) => allItems(state).some(
-  (i) => i.final?.decision === 'FOLLOW-UP' && i.final.needsHuman !== true && !i.followupIssue,
-);
+// followups.file of the round's pinned TRUSTED config, never the working tree (a PR cannot change how its own findings are filed). No pin or an unreadable config = `all`.
+export const followupsOnlyReal = (round, root) => {
+  const read = baseConfigAt(round.trustedConfigSha, root);
+  return read.ok && read.config.followups.file === 'real';
+};
+// A follow-up that is ready to be filed (not waiting for a human) but has no issue yet.
+const unfiled = (round) => (round.items ?? []).filter((i) => i.final?.decision === 'FOLLOW-UP' && i.final.needsHuman !== true && !i.followupIssue);
+
+// Is an issue still owed? Resume replays `followups create` from the published items before the gate. An item `real` mode leaves unfiled on purpose is not owed.
+export const followupsPending = (state, root) => (state.rounds ?? []).some((round) => {
+  const waiting = unfiled(round);
+  return waiting.length > 0 && (waiting.some(filedWhenReal) || !followupsOnlyReal(round, root));
+});
+
+// The ids left unfiled on purpose, for the triage comment. An item that shares its fingerprint with one that has, or gets, an issue is not one of them.
+export function leftUnfiled(state, root) {
+  const served = new Set(allItems(state).filter((i) => i.followupIssue || (i.final?.decision === 'FOLLOW-UP' && filedWhenReal(i))).map((i) => i.fingerprint).filter(Boolean));
+  return (state.rounds ?? []).flatMap((round) => {
+    const spare = unfiled(round).filter((i) => !filedWhenReal(i) && !served.has(i.fingerprint));
+    return spare.length > 0 && followupsOnlyReal(round, root) ? spare.map((i) => i.id) : [];
+  });
+}
 
 // JSON with sorted keys and no undefined, so two copies of the same decision compare equal whatever order a writer
 // emitted the keys in.

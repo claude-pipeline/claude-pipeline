@@ -413,8 +413,10 @@ open an agent-suggestion issue for each FOLLOW-UP item of a round.
 ```
 pipeline followups create --round R [--repo DIR]
   -> {ok, round, created:[{id, number, url}], reused:[{id, number, url}], duplicates:[{id, canonical, others:[url]}],
-      skipped:[ids already filed], held:[ids waiting for a human][, reopened:[{id, number, url}]][, warnings]}
+      skipped:[ids already filed], held:[ids waiting for a human][, notFiled:[ids]][, fold:[{id, prs:[n]}]][, reopened:[{id, number, url}]][, warnings]}
   one issue per fingerprint across the whole review; a FOLLOW-UP that needs a human is held, not filed.
+  followups.file (all | real, default all; read only from the TRUSTED default-branch config pinned as round.trustedConfigSha): with real, an issue is filed only for a reason saying "Real case:" (or a redacted reason), a security, auth, permissions, data-integrity or data-loss item (not a wrong shown figure, final.displayOnly), an owner ruling or deferral, an accepted fix left out, and what a merge gate demands an issue for (a Claude-ruled, out-of-model, same-on-base or post-limit follow-up); the others are not filed (also when followups.collect matches them), are listed in notFiled, stay in the triage comment under "Not filed as an issue", and `state outcome` does not count them in followupsPending
+  fold: a created or reused issue's file is also changed by these other OPEN PRs (the 20 newest are read, this PR left out); a new issue's body names them. A GitHub error or a longer list is a warning, and the issue is filed all the same
   Each issue body starts with <!-- claude-pipeline:followup pr=N fp=FINGERPRINT -->; before creating, an issue of ours
   (any state) with that marker is REUSED (several: lowest number is canonical, the rest are listed, never closed)
   (the scan reads 100 per page under its own 180 s limit and, when the PR creation time is readable, only issues updated since 1 h before it)
@@ -917,7 +919,7 @@ pipeline round codex --pr N --round R [--base B] [--head H] [--max-minutes M] [-
      a job that exited 0 while the state records round R at another base:head (round discarded and recorded again during the wait) is exit 1 identity-mismatch with next `state show --pr N`: nothing reported, never `arbiter needed`
   the command exits early when the process that started it is gone (the job keeps running; rerun it)
 pipeline round publish --pr N --round R [--repo DIR]
-  -> exit 0 {ok, capDeferral:{applied, ids, refusals, rounds}, accepted:{ids, path, count}, followups:[{id, issue}], held:[ids], warnings, findingsOmitted?, outcome}; outcome is `state outcome` verbatim, needsHuman included (published first, then read); findingsOmitted:true when the outbound scan refused review-finding text and a step left it out (#1424)
+  -> exit 0 {ok, capDeferral:{applied, ids, refusals, rounds}, accepted:{ids, path, count}, followups:[{id, issue}], held:[ids][, notFiled:[ids]][, fold:[{id, prs}]] (`followups create`'s, over every round it ran for), warnings, findingsOmitted?, outcome}; outcome is `state outcome` verbatim, needsHuman included (published first, then read); findingsOmitted:true when the outbound scan refused review-finding text and a step left it out (#1424)
   steps, in order: triage cap-defer --pr N --round R · comment --pr N --kind triage · followups create --round R (and once more for each other round capDeferral.rounds names) · comment --pr N --kind triage · state show --round R --accepted · state outcome
   capDeferral = `triage cap-defer` verbatim: at the last allowed round, accepts that are ALL low severity are turned into follow-up issues UNAPPLIED (review.cap_low_accepts): applied true when it did so now, ids = every deferred item of the state (also on a rerun, when applied is false), rounds = the rounds still to file; accepted.ids then excludes them: no implementer for them. A refusal is applied false and never stops the bundle
   identity: .review/state.json is for PR N and records round R, else exit 1 identity-mismatch before anything runs
