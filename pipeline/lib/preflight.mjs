@@ -110,20 +110,22 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   const config = { ok: loaded.ok, errors: loaded.errors, path: loaded.path ?? null };
   const cfg = loaded.config;
 
+  const declared = cfg?.enforcement ?? null;
+  const enforcement = await probeEnforcement(gh, declared, requiredChecks(cfg?.ci));
+
   let authed = false;
   let login = null;
   let authError = null;
   try {
     const status = await gh.authStatus();
     if (!status.ok) throw new Error(status.message || 'gh auth status failed');
-    login = await gh.viewer({ anyHost: true }); // also runs outside a repository: no comment is picked by this login
+    // After probeEnforcement, which reads the repository, so the login is asked on its server. anyHost: outside a repository gh's own host answers.
+    login = await gh.viewer({ anyHost: true });
     authed = true;
   } catch (err) {
     authError = message(err);
   }
 
-  const declared = cfg?.enforcement ?? null;
-  const enforcement = await probeEnforcement(gh, declared, requiredChecks(cfg?.ci));
   const pause = await openIssues(gh, 'pipeline-pause');
   const rollback = await openIssues(gh, 'pipeline-rollback');
 

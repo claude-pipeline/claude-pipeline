@@ -217,6 +217,24 @@ test('gh not authenticated: ok false and canMerge false', async () => {
   assert.match(r.reasons.join('|'), /gh .*auth/i);
 });
 
+// Failure caught (R3-B1): with GH_HOST naming another server, preflight reports that server's login beside the repository's own branch protection.
+test('gh.login is asked on the repository\'s own server, not GH_HOST\'s; outside a repository gh\'s own host still answers', async () => {
+  const userHosts = (fake) => fake.calls().filter((c) => c.argv[0] === 'api' && c.argv[1] === 'user').map((c) => c.ghHost);
+  const inside = world([], { env: { GH_HOST: 'b.example' } });
+  await runPreflight({ cwd: repoWith('github').dir, env: inside.env });
+  assert.deepEqual(userHosts(inside.fake), ['github.com']);
+
+  const dir = mkdtempSync(join(tmpdir(), 'cp-pre-norepo-'));
+  try {
+    const outside = world([{ match: '^repo view', code: 1, stderr: 'not a git repository' }], { env: { GH_HOST: 'b.example' } });
+    const r = await runPreflight({ cwd: dir, env: outside.env });
+    assert.deepEqual(r.gh, { authed: true, login: 'me' });
+    assert.deepEqual(userHosts(outside.fake), ['b.example']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a dirty working tree is reported in clean (and does not by itself block)', async () => {
   const repo = repoWith('github');
   repo.write('scratch.txt', 'wip');
