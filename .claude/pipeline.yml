@@ -158,11 +158,23 @@ review:
   fix_verify_after_round: 3
   # Past the limit (from the second round past it), a low-severity SUGGESTION / WORTH CONSIDERING ruled ACCEPT is filed as a follow-up instead of fixed.
   post_max_suggestions: follow-up
+  # #2016 (owner 2026-12-31): a cost figure that is only SHOWN wrong never blocks a merge. Read from the default branch's config only, so it applies
+  # from the PR after this one, and on Fable-reviewed rounds only: each .mjs file below is in risk.high_risk_paths or in arbiter_always_paths here.
+  arbiter_always_paths: ["pipeline/lib/cost-booking.mjs", "pipeline/lib/round-ask.mjs", "pipeline/commands/stats.mjs"]
+  display_only:
+    - name: cost-figures
+      paths: ["pipeline/commands/cost.mjs", "pipeline/commands/round.mjs", "pipeline/commands/stats.mjs", "pipeline/commands/summary.mjs",
+        "pipeline/lib/cost-booking.mjs", "pipeline/lib/round-ask.mjs", "pipeline/lib/round-stats.mjs", "pipeline/lib/round-status.mjs",
+        "pipeline/lib/run-cost.mjs", "pipeline/lib/summary-comment.mjs", "skills/review/SKILL.md", "skills/review/reference/cost-booking.md"]
+      text: "Covered: a wrong, missing or doubled dollar, token or call figure of a PR's own agent cost that is only shown to the owner or an agent (the extra-round ask, the round status, stats, the summary's status block, a command's JSON). NOT covered, judge it as usual: the shape, size or first-booking match of the cost section stored in the run record (it decides whether that record is valid), a booking or any other write that lands on another PR or repository, a lost or overwritten comment or record, and any value that a gate, a proof, a review route or an admission reads."
 
 # Owner 2026-12-29 (#1938, #1956): a set-aside review finding on a command-guard file (the guards threat model's list) or its tests is still
 # filed as its own issue, then closed at once (label agent-collected), so the open list stays short. Owner rulings and deferrals, accepted
 # fixes left out and a `Real case:` stay open. So do findings on the owner-approval and live-database hooks and the three owner-approval tests.
+# file: real (owner 2026-12-30): only security, permission and data findings, blocking findings that became follow-ups and items a merge gate demands
+# are filed as issues; every other set-aside finding stays in full in the PR's review comment.
 followups:
+  file: real
   collect: ["pipeline/hooks/guard-files.mjs", "pipeline/hooks/guard-git.mjs",
     "pipeline/hooks/lib/command-fields.mjs", "pipeline/hooks/lib/deny-log.mjs", "pipeline/hooks/lib/files-policy.mjs",
     "pipeline/hooks/lib/git-policy.mjs", "pipeline/hooks/lib/git-wiring.mjs", "pipeline/hooks/lib/guarded-text.mjs",
