@@ -1659,7 +1659,7 @@ export function reviewEligibilityProblems(state, gate = DEFAULT_GATE, { holdsMer
 export const LOW_SEVERITY_CATEGORIES = Object.freeze(['performance', 'maintainability', 'testing', 'design', 'docs', 'other']);
 
 // A location the review can trust: repo-relative POSIX, nothing that climbs out, no drive letter, no leading ./ (git prints none).
-const locationProblem = (file) => {
+export const locationProblem = (file) => {
   if (typeof file !== 'string' || file === '') return 'it names no file';
   if (file.includes('\\') || file.startsWith('/') || /^[A-Za-z]:/.test(file)) return `its location (${asciiLine(file, 60)}) is not repo-relative`;
   if (file.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) return `its location (${asciiLine(file, 60)}) is not a clean repo path`;

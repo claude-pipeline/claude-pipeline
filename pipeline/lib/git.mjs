@@ -1107,6 +1107,30 @@ export function remoteDefaultBranch(o) {
 // has no remote to anchor the default branch on.
 export const hasOriginRemote = (o) => gitOrNull(['config', '--get', 'remote.origin.url'], 1, o) !== null;
 
+// For "was this already fixed?" (`issues claim`): the ref of origin's default branch, fetched first so a fix merged minutes ago is seen. Never throws on a git
+// failure: -> { ref: string|null, warning: string|null }. A failed fetch leaves the local copy of the branch, which may be old, and says so.
+export function freshDefaultRef(o) {
+  const branch = remoteDefaultBranch(o) ?? lsRemoteDefaultBranch(o);
+  if (!branch) return { ref: null, warning: 'the default branch of origin is unknown' };
+  const ref = `refs/remotes/origin/${branch}`;
+  try {
+    git(['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${branch}:${ref}`], { ...o, timeoutMs: NETWORK_TIMEOUT_MS, env: { ...o?.env, GIT_TERMINAL_PROMPT: '0' } });
+    return { ref, warning: null };
+  } catch (err) {
+    if (!(err instanceof GitError)) throw err;
+    return { ref, warning: `could not fetch origin/${branch}, so the newest commits may be missing` };
+  }
+}
+
+// The commits of `ref` since `since` that change `file`, newest first, at most `limit`: [{ sha, subject }]. `file` is a path from the repository root, taken
+// literally (no glob or pathspec magic in it is read).
+export function commitsTouching(ref, file, { since, limit }, o) {
+  const parts = git(['log', '-z', `--max-count=${limit}`, `--since=${since}`, '--pretty=format:%H%x00%s', ref, '--', `:(top,literal)${file}`], o).split('\0');
+  const commits = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) commits.push({ sha: parts[i], subject: parts[i + 1].slice(0, 200) });
+  return commits;
+}
+
 // What the remote says its default branch is, asked over the wire (`git ls-remote --symref origin HEAD`), for a clone that has no refs/remotes/origin/HEAD (#377). The
 // answer of the remote is a source a PR cannot edit, like origin/HEAD. Read-only (no ref is written), best effort (a network failure, a timeout or a remote that names no
 // branch is null, never a throw) and bounded by NETWORK_TIMEOUT_MS. Asked once per repository per process: the callers (trustedBase) run many times and must not each

@@ -4,12 +4,15 @@
 // or a start claim older than 24 h with no open or merged PR (the queue-sweep LaunchAgent runs the same sweep every 6 h per repo).
 import { EXIT, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { createGitHub, commandCwd } from '../lib/github.mjs';
-import { claimAtStart, claimIssues, sweepClaims } from '../lib/issue-claim.mjs';
+import { claimAtStart, claimIssues, priorWork, sweepClaims } from '../lib/issue-claim.mjs';
 
 export const meta = {
   summary: 'label the issues being built as in-progress, and release a mark nothing is building any more',
   usage: [
-    'pipeline issues claim --issue N[,M...] [--repo DIR]   -> {ok, claimed:[issue numbers], warnings}',
+    'pipeline issues claim --issue N[,M...] [--repo DIR]   -> {ok, claimed:[issue numbers][, maybeFixed:[{issue, prs:[n], commits:[{sha, subject}]}]][, fold:[{issue, prs:[n]}]], warnings}',
+    '  maybeFixed (only when found): merged PRs of this repository that cross-reference a claimed issue, and commits on origin\'s default branch (fetched first) since the',
+    '  issue was created that change the file of its body\'s Location: line, at most 5 of each, newest first; fold: open PRs (the 20 newest are read) that change that file.',
+    '  Both are read after the claim and are hints only: a git or GitHub error is a warning, never a refusal, and the claim stands',
     '  when a build starts (1 to 20 distinct issue numbers): adds in-progress to each, then one marker comment. Exit 1, and nothing is claimed, when one already',
     '  carries the label ({error: "already-claimed", taken:[{issue, by, at}], notOpen, free, claimed, message}) or is closed or no issue',
     '  ({error: "not-open", issues:[{issue, why}], free, claimed, message}); each is read again right before its label, and a refusal found then keeps the',
@@ -40,9 +43,13 @@ function issueList(text) {
 
 const hashes = (numbers) => numbers.map((n) => `#${n}`).join(', ');
 
-function claimStart(gh, numbers) {
+function claimStart(gh, numbers, where) {
   const { taken, notOpen, free, claimed, warnings } = claimAtStart(gh, numbers);
-  if (taken.length === 0 && notOpen.length === 0) return { exitCode: EXIT.OK, output: { ok: true, claimed, warnings } };
+  if (taken.length === 0 && notOpen.length === 0) {
+    const prior = priorWork(gh, claimed, where);
+    const found = { ...(prior.maybeFixed.length > 0 ? { maybeFixed: prior.maybeFixed } : {}), ...(prior.fold.length > 0 ? { fold: prior.fold } : {}) };
+    return { exitCode: EXIT.OK, output: { ok: true, claimed, ...found, warnings: [...warnings, ...prior.warnings] } };
+  }
   // Both reasons are always named: a controller may go on past its own claim, and must still see a wrong number and what was left unclaimed.
   const message = [
     taken.length > 0 && `${hashes(taken.map((x) => x.issue))} already carries the in-progress label: another session is building it, unless this session (or the owner) added the label itself.`,
@@ -68,7 +75,7 @@ export async function run(argv, ctx) {
   if ((values.pr === undefined) === (values.issue === undefined)) throw new UsageError(USAGE);
   if (values.issue !== undefined) {
     const numbers = issueList(values.issue);
-    return claimStart(open(), numbers);
+    return claimStart(open(), numbers, { cwd: commandCwd(values, ctx), env: ctx.env });
   }
   const pr = intOption(values, 'pr', { required: true, min: 1 });
   const { issues, warnings } = claimIssues(open(), pr);

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
-import { writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { createFakeGh, createFakeCodex, fullProtection, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
@@ -223,9 +223,63 @@ test('issues claim --issue: an issue another session holds (or a closed one, or 
   assert.equal(none.calls().length, 0);
 });
 
+// The read behind `maybeFixed` / `fold`, made after the claim. An empty body and no cross-reference: nothing is found and nothing else is read.
+const history = (number, { body = '', createdAt = '2026-01-01T00:00:00Z', sources = [] } = {}) => ({
+  match: `ClaimHistory.* number=${number}$`,
+  stdoutJson: { data: { repository: { issue: { body, createdAt, timelineItems: { nodes: sources.map((source) => ({ source })) } } } } },
+});
+const xref = (number, { merged = true, mergedAt = '2026-12-01T00:00:00Z', repo = 'acme/widgets' } = {}) => ({ number, merged, mergedAt, repository: { nameWithOwner: repo } });
+const claimable = (number) => [REPO, startIssue(number), { match: '^issue edit ', code: 0 }, COMMENT_POST];
+// A repository that is its own origin, with two commits: one changes src/a.js, the other does not.
+const repoWithOrigin = () => {
+  const repo = repoWith();
+  repo.git(['remote', 'add', 'origin', repo.dir]);
+  repo.write('src/a.js', 'export const a = 1;\n');
+  const fix = repo.commit('fix: a no longer drifts');
+  repo.write('src/b.js', 'export const b = 1;\n');
+  repo.commit('feat: unrelated');
+  return { repo, fix };
+};
+
+test('issues claim --issue: a merged PR, a default-branch commit on the Location file and an open PR on it are named', () => {
+  // failure caught: an issue already fixed (or about to be, by an open PR) is built a second time because the claim says nothing
+  const { repo, fix } = repoWithOrigin();
+  const sources = [xref(40), xref(41, { mergedAt: '2026-12-02T00:00:00Z' }), xref(42, { merged: false }), xref(43, { repo: 'other/widgets' })];
+  const fake = createFakeGh([...claimable(170), history(170, { body: 'Detail.\n\nLocation: `src/a.js:3`\n', sources }),
+    { match: '^api repos/acme/widgets/pulls\\?state=open', stdoutJson: [{ number: 12 }] },
+    { match: '^api repos/acme/widgets/pulls/12/files', stdoutJson: [{ filename: 'src/a.js' }] }]);
+  const r = cli(['issues', 'claim', '--issue', '170'], { repo, fake });
+  assertExit(r, 0);
+  assert.deepEqual(r.json, {
+    ok: true, claimed: [170],
+    maybeFixed: [{ issue: 170, prs: [41, 40], commits: [{ sha: fix, subject: 'fix: a no longer drifts' }] }],
+    fold: [{ issue: 170, prs: [12] }], warnings: [],
+  });
+});
+
+test('issues claim --issue: a hostile Location line reaches no git command, and a GitHub error leaves the claim standing', () => {
+  // failure caught: untrusted issue text is read by git as an option or pathspec magic, or a failed hint read refuses or undoes the claim
+  for (const hostile of ['../x', ':(top)x', '-x']) {
+    const { repo } = repoWithOrigin();
+    const trace = join(repo.dir, '.git', 'trace.log');
+    const fake = createFakeGh([...claimable(170), history(170, { body: `Location: \`${hostile}:1\`\n` })]);
+    const r = cli(['issues', 'claim', '--issue', '170'], { repo, fake, env: { GIT_TRACE: trace } });
+    assertExit(r, 0);
+    assert.deepEqual(r.json, { ok: true, claimed: [170], warnings: [] }, hostile);
+    assert.doesNotMatch(existsSync(trace) ? readFileSync(trace, 'utf8') : '', /git (fetch|log|ls-remote)\b/, hostile);
+    assert.ok(!fake.lines().some((l) => l.includes('/pulls')), hostile);
+  }
+  const down = createFakeGh([...claimable(170), { match: 'ClaimHistory', code: 1, stderr: 'HTTP 502' }]);
+  const w = cli(['issues', 'claim', '--issue', '170'], { repo: repoWith(), fake: down });
+  assertExit(w, 0);
+  assert.deepEqual(w.json.claimed, [170]);
+  assert.match(w.json.warnings.join('\n'), /could not check whether issue #170 is already fixed/);
+  assert.ok(!down.lines().some((l) => l.includes('--remove-label')));
+});
+
 test('issues claim --issue: a free issue gets the label, then the marker comment; a GitHub failure is a warning, never a stop', () => {
   // failure caught: a start claim without its marker is never released by the sweep, or a GitHub hiccup stops the build before it starts
-  const fake = createFakeGh([REPO, startIssue(170), startIssue(171), { match: '^issue edit ', code: 0 }, COMMENT_POST]);
+  const fake = createFakeGh([REPO, startIssue(170), startIssue(171), history(170), history(171), { match: '^issue edit ', code: 0 }, COMMENT_POST]);
   const r = cli(['issues', 'claim', '--issue', '170,171'], { repo: repoWith(), fake });
   assertExit(r, 0);
   assert.deepEqual(r.json, { ok: true, claimed: [170, 171], warnings: [] });
