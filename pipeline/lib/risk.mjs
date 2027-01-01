@@ -148,7 +148,16 @@ export function isSensitivePath(file, config) {
 // `files` is a TypeError (a forgotten await must not quietly mean "no threat model").
 export function threatModelsFor(files, config) {
   if (!Array.isArray(files)) throw new TypeError('threatModelsFor: files must be an array');
-  const list = config?.review?.threat_models;
+  return entriesMatching(config?.review?.threat_models, files);
+}
+
+// review.display_only: the entries matching the changed files, exactly as threatModelsFor.
+export function displayOnlyFor(files, config) {
+  if (!Array.isArray(files)) throw new TypeError('displayOnlyFor: files must be an array');
+  return entriesMatching(config?.review?.display_only, files);
+}
+
+function entriesMatching(list, files) {
   if (!Array.isArray(list)) return [];
   return list.filter((m) => m && typeof m.name === 'string' && Array.isArray(m.paths) && m.paths.every((g) => typeof g === 'string')
     && files.some((f) => pathsOf(f).some((p) => matches(p, m.paths))));

@@ -251,6 +251,19 @@ test('review.threat_models: valid entries are kept in order; invalid ones are re
   assert.ok(has(withModels([{ ...model(), x: 1 }]), 'unknown key: review.threat_models[0].x'));
 });
 
+// Catches: a display_only entry that waives a human accepted unchecked (no paths, no text, a bad glob), or the key refused as unknown.
+test('review.display_only: default off; checked like threat_models, errors naming its own key', () => {
+  assert.deepEqual(validateConfig(minimal()).config.review.display_only, []);
+  const set = (display_only) => validateConfig({ ...minimal(), review: { display_only } });
+  const ok = set([model({ name: 'cost' })]);
+  assert.equal(ok.ok, true, ok.errors.join('; '));
+  assert.deepEqual(ok.config.review.display_only.map((m) => m.name), ['cost']);
+  assert.ok(has(set('x'), 'review.display_only must be an array'));
+  assert.ok(has(set([model({ paths: [] })]), 'review.display_only[0].paths'));
+  assert.ok(has(set([model({ text: '' })]), 'review.display_only[0].text'));
+  assert.ok(has(set([{ ...model(), x: 1 }]), 'unknown key: review.display_only[0].x'));
+});
+
 test('review.regression_only_paths: default off; a list of at most 20 usable globs each covered by risk.high_risk_paths or review.arbiter_always_paths; anything else is refused naming the key', () => {
   assert.deepEqual(validateConfig(minimal()).config.review.regression_only_paths, []);
   assert.deepEqual(DEFAULTS.review.regression_only_paths, []);
