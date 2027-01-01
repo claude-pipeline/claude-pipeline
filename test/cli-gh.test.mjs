@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { createFakeGh, createFakeCodex, fullProtection, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
@@ -231,73 +231,75 @@ const history = (number, { body = '', createdAt = '2026-01-01T00:00:00Z', source
 });
 const xref = (number, { merged = true, mergedAt = '2026-12-01T00:00:00Z', repo = 'acme/widgets' } = {}) => ({ number, merged, mergedAt, repository: { nameWithOwner: repo } });
 const claimable = (number) => [REPO, startIssue(number), { match: '^issue edit ', code: 0 }, COMMENT_POST];
-// A repository that is its own origin, with two commits: one changes src/a.js, the other does not.
-const repoWithOrigin = () => {
+// The claimed repository's commit list of one file, as GitHub answers it (newest first). `replies`: [sha, whole message].
+const commitList = (file, replies) => ({
+  match: `^api repos/acme/widgets/commits\\?path=${encodeURIComponent(file)}&since=2026-01-01T00%3A00%3A00\\.000Z&per_page=6$`,
+  stdoutJson: replies.map(([sha, message]) => ({ sha, commit: { message } })),
+});
+const FIX = ['a'.repeat(40), 'fix: a no longer drifts\n\nThe body.'];
+const FIXED = { sha: FIX[0], subject: 'fix: a no longer drifts' };
+
+test('issues claim --issue: a merged PR, a default-branch commit on the Location file and an open PR on it are named', () => {
+  // failure caught: an issue already fixed (or about to be, by an open PR) is built a second time because the claim says nothing; or, in a
+  // fork checkout, a commit that only `origin` (another repository) holds is shown as the fix of this repository's issue
   const repo = repoWith();
   repo.git(['remote', 'add', 'origin', repo.dir]);
   repo.write('src/a.js', 'export const a = 1;\n');
-  const fix = repo.commit('fix: a no longer drifts');
-  repo.write('src/b.js', 'export const b = 1;\n');
-  repo.commit('feat: unrelated');
-  return { repo, fix };
-};
-
-test('issues claim --issue: a merged PR, a default-branch commit on the Location file and an open PR on it are named', () => {
-  // failure caught: an issue already fixed (or about to be, by an open PR) is built a second time because the claim says nothing
-  const { repo, fix } = repoWithOrigin();
+  repo.commit('fix: only in the fork');
   const sources = [xref(40), xref(41, { mergedAt: '2026-12-02T00:00:00Z' }), xref(42, { merged: false }), xref(43, { repo: 'other/widgets' })];
   const fake = createFakeGh([...claimable(170), history(170, { body: 'Detail.\n\nLocation: `src/a.js:3`\n', sources }),
+    commitList('src/a.js', [FIX]),
     { match: '^api repos/acme/widgets/pulls\\?state=open', stdoutJson: [{ number: 12 }] },
     { match: '^api repos/acme/widgets/pulls/12/files', stdoutJson: [{ filename: 'src/a.js' }] }]);
   const r = cli(['issues', 'claim', '--issue', '170'], { repo, fake });
   assertExit(r, 0);
   assert.deepEqual(r.json, {
     ok: true, claimed: [170],
-    maybeFixed: [{ issue: 170, prs: [41, 40], commits: [{ sha: fix, subject: 'fix: a no longer drifts' }] }],
+    maybeFixed: [{ issue: 170, prs: [41, 40], commits: [FIXED] }],
     fold: [{ issue: 170, prs: [12] }], warnings: [],
   });
 });
 
 test('issues claim --issue: a Location path with an @ in it, as a follow-up issue body holds it, is still found', () => {
   // failure caught: the filed body defuses every @ with a zero-width space, so packages/@scope/... matches no commit and no open PR
-  const { repo } = repoWithOrigin();
-  repo.write('packages/@scope/widget.js', 'export const w = 1;\n');
-  const fix = repo.commit('fix: the widget');
   const body = defuseMarkdown('Location: `packages/@scope/widget.js:3`\n');
   const fake = createFakeGh([...claimable(170), history(170, { body }),
+    commitList('packages/@scope/widget.js', [FIX]),
     { match: '^api repos/acme/widgets/pulls\\?state=open', stdoutJson: [{ number: 12 }] },
     { match: '^api repos/acme/widgets/pulls/12/files', stdoutJson: [{ filename: 'packages/@scope/widget.js' }] }]);
-  const r = cli(['issues', 'claim', '--issue', '170'], { repo, fake });
+  const r = cli(['issues', 'claim', '--issue', '170'], { repo: repoWith(), fake });
   assertExit(r, 0);
-  assert.deepEqual(r.json.maybeFixed, [{ issue: 170, prs: [], commits: [{ sha: fix, subject: 'fix: the widget' }] }]);
+  assert.deepEqual(r.json.maybeFixed, [{ issue: 170, prs: [], commits: [FIXED] }]);
   assert.deepEqual(r.json.fold, [{ issue: 170, prs: [12] }]);
 });
 
 test('issues claim --issue: the PR whose review filed the issue is not named as its fix', () => {
   // failure caught: every issue the pipeline filed itself warns "maybe fixed" by the PR it came from, so the warning is ignored when it is real
-  const { repo, fix } = repoWithOrigin();
-  repo.write('src/a.js', 'export const a = 2;\n');
-  repo.commit('feat: the reviewed change (#40)');
   const body = '<!-- claude-pipeline:followup pr=40 fp=abc -->\n\nLocation: `src/a.js:3`\n';
   const fake = createFakeGh([...claimable(170), history(170, { body, sources: [xref(40), xref(41)] }),
+    commitList('src/a.js', [['b'.repeat(40), 'feat: the reviewed change (#40)\n\nThe body.'], FIX]),
     { match: '^api repos/acme/widgets/pulls\\?state=open', stdoutJson: [] }]);
-  const r = cli(['issues', 'claim', '--issue', '170'], { repo, fake });
+  const r = cli(['issues', 'claim', '--issue', '170'], { repo: repoWith(), fake });
   assertExit(r, 0);
-  assert.deepEqual(r.json.maybeFixed, [{ issue: 170, prs: [41], commits: [{ sha: fix, subject: 'fix: a no longer drifts' }] }]);
+  assert.deepEqual(r.json.maybeFixed, [{ issue: 170, prs: [41], commits: [FIXED] }]);
 });
 
-test('issues claim --issue: a hostile Location line reaches no git command, and a GitHub error leaves the claim standing', () => {
-  // failure caught: untrusted issue text is read by git as an option or pathspec magic, or a failed hint read refuses or undoes the claim
+test('issues claim --issue: a hostile Location line reaches no GitHub call, and a GitHub error leaves the claim standing', () => {
+  // failure caught: untrusted issue text walks out of the path or adds a query parameter, or a failed hint read refuses or undoes the claim
   for (const hostile of ['../x', ':(top)x', '-x']) {
-    const { repo } = repoWithOrigin();
-    const trace = join(repo.dir, '.git', 'trace.log');
     const fake = createFakeGh([...claimable(170), history(170, { body: `Location: \`${hostile}:1\`\n` })]);
-    const r = cli(['issues', 'claim', '--issue', '170'], { repo, fake, env: { GIT_TRACE: trace } });
+    const r = cli(['issues', 'claim', '--issue', '170'], { repo: repoWith(), fake });
     assertExit(r, 0);
     assert.deepEqual(r.json, { ok: true, claimed: [170], warnings: [] }, hostile);
-    assert.doesNotMatch(existsSync(trace) ? readFileSync(trace, 'utf8') : '', /git (fetch|log|ls-remote)\b/, hostile);
-    assert.ok(!fake.lines().some((l) => l.includes('/pulls')), hostile);
+    assert.ok(!fake.lines().some((l) => /\/(pulls|commits)\b/.test(l)), hostile);
   }
+  const noList = createFakeGh([...claimable(170), history(170, { body: 'Location: `src/a&sha=x.js`\n', sources: [xref(41)] }),
+    { match: '^api repos/acme/widgets/commits\\?path=src%2Fa%26sha%3Dx\\.js&', code: 1, stderr: 'HTTP 502' },
+    { match: '^api repos/acme/widgets/pulls\\?state=open', stdoutJson: [] }]);
+  const half = cli(['issues', 'claim', '--issue', '170'], { repo: repoWith(), fake: noList });
+  assertExit(half, 0);
+  assert.deepEqual(half.json.maybeFixed, [{ issue: 170, prs: [41], commits: [] }]);
+  assert.match(half.json.warnings.join('\n'), /could not read the commits that change the file of issue #170: HTTP 502/);
   const down = createFakeGh([...claimable(170), { match: 'ClaimHistory', code: 1, stderr: 'HTTP 502' }]);
   const w = cli(['issues', 'claim', '--issue', '170'], { repo: repoWith(), fake: down });
   assertExit(w, 0);

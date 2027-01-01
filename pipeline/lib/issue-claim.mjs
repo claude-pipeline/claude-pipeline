@@ -18,7 +18,6 @@
 // so remove and add it again (or run `P issues sweep` first, then claim).
 // Best effort by design: a GitHub error (a missing label, a rate limit, an unreadable PR) is a warning, never a failed step.
 import { closingNumbers } from './closing-keywords.mjs';
-import { commitsTouching, freshDefaultRef } from './git.mjs';
 import { openPrsTouching } from './github.mjs';
 import { locationProblem } from './triage.mjs';
 
@@ -160,7 +159,7 @@ const originPr = (body) => Number(/^<!-- claude-pipeline:followup pr=(\d+) /.exe
 
 // Read AFTER the claim, and only a hint: every failure is a warning, never a refusal and never an undone claim.
 // -> { maybeFixed: [{issue, prs:[n], commits:[{sha, subject}]}], fold: [{issue, prs:[n]}], warnings }
-export function priorWork(gh, issues, { cwd, env } = {}) {
+export function priorWork(gh, issues) {
   const maybeFixed = [];
   const fold = [];
   const warnings = [];
@@ -175,28 +174,21 @@ export function priorWork(gh, issues, { cwd, env } = {}) {
       const merged = (item.timelineItems?.nodes ?? []).map((e) => e?.source)
         .filter((p) => p?.merged === true && Number.isInteger(p.number) && p.number !== origin && String(p.repository?.nameWithOwner).toLowerCase() === slug.toLowerCase())
         .sort((a, b) => String(b.mergedAt).localeCompare(String(a.mergedAt)));
-      read.push({ issue, prs: [...new Set(merged.map((p) => p.number))].slice(0, FOUND_MAX), origin, file: locationFile(item.body), since: ms(item.createdAt) });
+      read.push({ issue, slug, prs: [...new Set(merged.map((p) => p.number))].slice(0, FOUND_MAX), origin, file: locationFile(item.body), since: ms(item.createdAt) });
     } catch (err) {
       warn(`could not check whether issue #${issue} is already fixed`, err);
     }
   }
   const withFile = read.filter((r) => r.file !== null);
-  let ref = null;
-  if (withFile.length > 0) {
-    try {
-      const fresh = freshDefaultRef({ cwd, env });
-      ref = fresh.ref;
-      if (fresh.warning) warnings.push(`${CLAIM_LABEL}: ${fresh.warning}`);
-    } catch (err) {
-      warn('could not read the default branch', err);
-    }
-  }
   for (const r of read) {
     let commits = [];
-    if (ref !== null && r.file !== null && r.since !== null) {
+    if (r.file !== null && r.since !== null) {
       try {
+        // The default branch of the repository the history was read from, never of a local remote: a fork's `origin` holds other commits.
         // One more than is shown: the squash commit of the PR that filed the issue ("… (#N)") is left out.
-        commits = commitsTouching(ref, r.file, { since: new Date(r.since).toISOString(), limit: FOUND_MAX + 1 }, { cwd, env })
+        const list = gh.api('GET', `repos/${r.slug}/commits?path=${encodeURIComponent(r.file)}&since=${encodeURIComponent(new Date(r.since).toISOString())}&per_page=${FOUND_MAX + 1}`);
+        if (!Array.isArray(list)) throw new Error('the commit list reply was not a list');
+        commits = list.map((c) => ({ sha: c?.sha, subject: String(c?.commit?.message ?? '').split(/\r?\n/)[0].slice(0, 200) }))
           .filter((c) => r.origin === null || !c.subject.endsWith(`(#${r.origin})`)).slice(0, FOUND_MAX);
       } catch (err) {
         warn(`could not read the commits that change the file of issue #${r.issue}`, err);

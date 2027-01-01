@@ -10,9 +10,9 @@ export const meta = {
   summary: 'label the issues being built as in-progress, and release a mark nothing is building any more',
   usage: [
     'pipeline issues claim --issue N[,M...] [--repo DIR]   -> {ok, claimed:[issue numbers][, maybeFixed:[{issue, prs:[n], commits:[{sha, subject}]}]][, fold:[{issue, prs:[n]}]], warnings}',
-    '  maybeFixed (only when found): merged PRs of this repository that cross-reference a claimed issue, and commits on origin\'s default branch (fetched first) since the',
+    '  maybeFixed (only when found): merged PRs of this repository that cross-reference a claimed issue, and commits GitHub lists on this repository\'s default branch since the',
     '  issue was created that change the file of its body\'s Location: line, at most 5 of each, newest first (not the PR whose review filed the issue); fold: open PRs (the 20 newest are read) that change that file.',
-    '  Both are read after the claim and are hints only: a git or GitHub error is a warning, never a refusal, and the claim stands',
+    '  Both are read after the claim and are hints only: a GitHub error is a warning, never a refusal, and the claim stands',
     '  when a build starts (1 to 20 distinct issue numbers): adds in-progress to each, then one marker comment. Exit 1, and nothing is claimed, when one already',
     '  carries the label ({error: "already-claimed", taken:[{issue, by, at}], notOpen, free, claimed, message}) or is closed or no issue',
     '  ({error: "not-open", issues:[{issue, why}], free, claimed, message}); each is read again right before its label, and a refusal found then keeps the',
@@ -43,10 +43,10 @@ function issueList(text) {
 
 const hashes = (numbers) => numbers.map((n) => `#${n}`).join(', ');
 
-function claimStart(gh, numbers, where) {
+function claimStart(gh, numbers) {
   const { taken, notOpen, free, claimed, warnings } = claimAtStart(gh, numbers);
   if (taken.length === 0 && notOpen.length === 0) {
-    const prior = priorWork(gh, claimed, where);
+    const prior = priorWork(gh, claimed);
     const found = { ...(prior.maybeFixed.length > 0 ? { maybeFixed: prior.maybeFixed } : {}), ...(prior.fold.length > 0 ? { fold: prior.fold } : {}) };
     return { exitCode: EXIT.OK, output: { ok: true, claimed, ...found, warnings: [...warnings, ...prior.warnings] } };
   }
@@ -75,7 +75,7 @@ export async function run(argv, ctx) {
   if ((values.pr === undefined) === (values.issue === undefined)) throw new UsageError(USAGE);
   if (values.issue !== undefined) {
     const numbers = issueList(values.issue);
-    return claimStart(open(), numbers, { cwd: commandCwd(values, ctx), env: ctx.env });
+    return claimStart(open(), numbers);
   }
   const pr = intOption(values, 'pr', { required: true, min: 1 });
   const { issues, warnings } = claimIssues(open(), pr);
