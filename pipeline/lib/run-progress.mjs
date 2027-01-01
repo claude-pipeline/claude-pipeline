@@ -10,12 +10,13 @@ import { hostname } from 'node:os';
 import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
 import { carriedLine } from './render.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
+import { prNodeReader } from './cost-booking.mjs';
 import { GITHUB_MAX_BODY, readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
 
 // (`id`, the PR's node id, is LAST so a scripted gh that matches the field list as a prefix still matches: it is what cost bookings are bound to)
 // The warning prCost (cost-booking.mjs) gives when the run record's cost section no longer matches what the first booking froze; defined here so the writer can test for it without importing cost-booking.
 export const DRIFT = 'the run record\'s cost changed after the first booking (an older CLI booked here?): that spend is not in this total';
-export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefName', 'id']);
+export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefName']);
 
 // The record to build on: the one in the summary comment when it is readable and belongs to this PR, else a fresh one
 // (with a warning when a record existed but was not usable). `existing` is a readSummaryComment result.
@@ -263,6 +264,7 @@ export function createRunRecorder({ gh, pr, host = hostname(), now = () => Date.
   const warn = (w) => { if (!warnings.includes(w)) warnings.push(w); };
   let view = null;
   let previous = null;
+  const prNode = prNodeReader(gh, pr);
   return {
     warnings,
     host,
@@ -279,7 +281,7 @@ export function createRunRecorder({ gh, pr, host = hostname(), now = () => Date.
           previous = base.record;
           return applyCheckpoint(base.record, patch, { host, now: now() });
         };
-        const posted = writeRunRecord(gh, pr, { record: build, host, now: now(), prNode: view.id });
+        const posted = writeRunRecord(gh, pr, { record: build, host, now: now(), prNode });
         posted.warnings.forEach(warn);
         return posted.record;
       } catch (err) {

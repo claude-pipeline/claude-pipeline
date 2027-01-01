@@ -2,7 +2,7 @@
 // `P summary`, `P comment --kind summary` and `P checkpoint` all go through it, so whichever part the caller does not
 // supply (the run record, or the summary sections) is kept from the comment already on the PR instead of being lost.
 import { MARKERS } from './render.mjs';
-import { prCost } from './cost-booking.mjs';
+import { prCost, prNodeReader } from './cost-booking.mjs';
 import { MAX_PROOFS, MAX_PROOF_STEP, STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock } from './run-record.mjs';
 
 // GitHub refuses a comment over 65,536 characters; a body over this is not posted (a margin for the count GitHub keeps).
@@ -43,10 +43,10 @@ export function summaryFromComments(comments, viewerLogin, pr, prNode) {
   return withCost({ ...decoded, sections: sectionsOf(found.body), url: found.html_url ?? null, id: found.id });
 }
 
-// `prNode`: the PR's node id when the caller holds it (a string), else read lazily (`gh pr view --json id`), only if a cost is displayed and the PR has a booking comment.
+// `prNode`: the caller's prNodeReader when it reads the comment more than once, else one is made here; the id is read only if a cost is displayed and the PR has a booking comment.
 export function readSummaryComment(gh, pr, { prNode } = {}) {
   const me = gh.viewer(); // asked first: without a viewer there is nothing to match, so the comments are not even read
-  return summaryFromComments(gh.listComments(pr), me, pr, prNode ?? (() => gh.prView(pr, ['id']).id));
+  return summaryFromComments(gh.listComments(pr), me, pr, prNode ?? prNodeReader(gh, pr));
 }
 
 // `record` / `sections` left undefined are kept from the existing comment; pass `existing` (a readSummaryComment result)

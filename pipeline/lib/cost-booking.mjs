@@ -91,6 +91,22 @@ export function legacyBase(comments, viewer, pr, live = {}) {
 }
 
 
+// The `prNode` every reader hands to `prCost`, read by the route the writer (postCostBooking) uses: the path names the repository, so GH_REPO (which `gh pr view` follows) has no say (#2017).
+// The function reads until it has an id, then keeps it. undefined when the id cannot be read or the reply comes from another server than the repository's (GH_HOST). Never throws.
+export function prNodeReader(gh, pr) {
+  let node;
+  return () => {
+    if (node !== undefined) return node;
+    try {
+      const { slug, host } = gh.repo();
+      const live = gh.api('GET', `repos/${slug}/pulls/${pr}`);
+      const answered = /^https?:\/\/([^/]+)\//i.exec(String(live?.html_url ?? ''))?.[1];
+      if (answered && host && answered.toLowerCase() === host.toLowerCase()) node = live.node_id;
+    } catch { /* unreadable: no id */ }
+    return node;
+  };
+}
+
 // The cost of a PR, the ONE reader every display uses. `prNode`: the PR's live node id, or a function returning it (called at most once, only when the viewer wrote at least one booking comment: a PR
 // without one costs no read). -> { mode: 'legacy', warnings } (no booking: the caller shows the run record's own cost section, as main does) | { mode: 'bookings', cost, contributions: Map<id, totals>, warnings }
 // | { unavailable: <why>, warnings }. A number that cannot be trusted is never a smaller total. Never throws.
