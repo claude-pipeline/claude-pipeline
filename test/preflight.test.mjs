@@ -214,7 +214,7 @@ test('gh not authenticated: ok false and canMerge false', async () => {
   assert.equal(r.gh.authed, false);
   assert.equal(r.ok, false);
   assert.equal(r.canMerge, false);
-  assert.match(r.reasons.join('|'), /gh .*auth/i);
+  assert.match(r.reasons.join('|'), /gh is not authenticated \(run `gh auth login`\): .*not logged in/);
 });
 
 const userHosts = (fake) => fake.calls().filter((c) => c.argv[0] === 'api' && c.argv[1] === 'user').map((c) => c.ghHost);
@@ -232,6 +232,9 @@ test('gh.login is asked on the repository\'s own server, not GH_HOST\'s; outside
     const r = await runPreflight({ cwd: dir, env: outside.env });
     assert.deepEqual(r.gh, { authed: false, login: null });
     assert.deepEqual(userHosts(outside.fake), []);
+    // Failure caught (#2025): a logged-in gh with no repository to ask was told to run `gh auth login`, which cannot help.
+    assert.match(r.reasons.join('|'), /the GitHub login for this repository could not be determined \(gh itself is logged in\): .*not a git repository/);
+    assert.doesNotMatch(r.reasons.join('|'), /gh auth login|gh is not authenticated/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -244,7 +247,7 @@ test('inside a checkout a failed repository lookup leaves gh unauthenticated; wi
   assert.deepEqual(userHosts(failing.fake), []);
   assert.equal(r.gh.authed, false);
   assert.equal(r.canMerge, false);
-  assert.match(r.reasons.join('|'), /gh is not authenticated.*i\/o timeout/);
+  assert.match(r.reasons.join('|'), /the GitHub login for this repository could not be determined \(gh itself is logged in\): .*i\/o timeout/);
 
   const noConfig = world([], { env: { GH_HOST: 'b.example' } });
   await runPreflight({ cwd: createTmpRepo().dir, env: noConfig.env });
