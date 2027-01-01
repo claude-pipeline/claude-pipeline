@@ -345,7 +345,7 @@ test('ci-wait #1211 allow: the default branch lists the red check and the workin
 });
 
 test('ci-wait #1211 deny: only the PR\'s own working tree lists the red check (a PR exempting itself), the default branch does not (or has no file, or the PR is stacked on another branch): failed, source unrequired', async () => {
-  for (const o of [{ working: 'claude-review', defaultFile: pipelineYml('github', ['ci']) }, { working: 'claude-review' }, { working: 'claude-review', defaultFile: withAdvisory, prBase: 'feature-a' }]) {
+  for (const o of [{ working: 'claude-review', defaultFile: pipelineYml('github', ['ci']) }, { working: 'claude-review' }, { working: 'claude-review', defaultFile: 'version: [' }, { working: 'claude-review', defaultFile: withAdvisory, prBase: 'feature-a' }]) {
     const r = await advisoryRun(o);
     assert.equal(r.output.verdict, 'failed', JSON.stringify(o) + JSON.stringify(r.output));
     assert.deepEqual(r.output.failures.map((f) => [f.name, f.source]), [['claude-review', 'unrequired']]);

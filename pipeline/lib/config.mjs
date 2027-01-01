@@ -1046,6 +1046,22 @@ export function baseConfigAt(forkPoint, root) {
   return { ok: true, config: parsed.config };
 }
 
+// The config as GitHub's DEFAULT branch has it, read through the GitHub client: never the working tree's copy, never a remote or a PR's unmerged base branch an
+// author controls. `base` is the PR's base branch. -> { config } | { why: 'base-not-default' | 'no-config' (absent or invalid) }; a read that could not look THROWS.
+export function configAtDefault(gh, base) {
+  const repo = gh.repo();
+  const def = repo.defaultBranch;
+  if (repo.defaultBranchReported !== true || typeof def !== 'string' || def === '' || base !== def) return { why: 'base-not-default' }; // a fallback 'main' (no default branch reported) is no confirmation
+  const file = gh.fileAt('.claude/pipeline.yml', def);
+  if (file?.found !== true) return { why: 'no-config' };
+  try {
+    const parsed = validateConfig(parseYaml(file.text));
+    return parsed.ok ? { config: parsed.config } : { why: 'no-config' };
+  } catch {
+    return { why: 'no-config' };
+  }
+}
+
 /** Read <repoDir>/.claude/pipeline.yml and validate it. IO is injectable for tests. */
 export async function loadConfig(repoDir, { readFile = fs.promises.readFile } = {}) {
   const file = path.join(repoDir, '.claude', 'pipeline.yml');
