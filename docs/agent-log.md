@@ -754,3 +754,4 @@ full record.
 - 2026-12-30 · #2007 · Quick savings: shorter instructions and help, named binaries, early stale-terminal stop · risk high · rounds 4 · arbiter 4 (opus 3) · merged · Codex 7d: 660 runs (262 high)
 - 2026-12-30 · #2009 · Guard refusals say what is allowed instead; the refusal log records the rule · risk high · rounds 6 · arbiter 6 (fix-verify 2, opus 5) · substitute 1 · merged · Codex 7d: 628 runs (244 high)
 - 2026-12-31 · #2015 · Cost command refuses another PR's number and reads the PR where it writes · risk high · rounds 7 · arbiter 7 (fix-verify 4, opus 3) · merged · Codex 7d: 782 runs (314 high)
+- 2027-01-01 · #2011 · Fewer steps per PR: round apply and round fixed · risk high · rounds 9 · arbiter 9 (fix-verify 3, opus 5) · awaiting-owner-merge · Codex 7d: 797 runs (320 high)
