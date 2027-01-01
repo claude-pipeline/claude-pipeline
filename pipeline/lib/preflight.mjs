@@ -113,9 +113,11 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   let authed = false;
   let login = null;
   let authError = null;
+  let loggedIn = false; // gh's own login passed, so a later failure is the repository's (no checkout, a failed lookup), not a missing `gh auth login`
   try {
     const status = await gh.authStatus();
     if (!status.ok) throw new Error(status.message || 'gh auth status failed');
+    loggedIn = true;
     login = await gh.viewer();
     authed = true;
   } catch (err) {
@@ -202,7 +204,7 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   const enforcementOk = declared === 'gate' || enforcement.mode === 'github';
   const reasons = [];
   if (!config.ok) reasons.push(`pipeline config is not usable: ${config.errors.join('; ')}`);
-  if (!authed) reasons.push(`gh is not authenticated (run \`gh auth login\`): ${authError}`);
+  if (!authed) reasons.push(`${loggedIn ? 'the GitHub login for this repository could not be determined (gh itself is logged in)' : 'gh is not authenticated (run `gh auth login`)'}: ${authError}`);
   if (off) reasons.push('PIPELINE_OFF=1 is set: the pipeline is switched off');
   reasons.push(...issueReasons('pipeline-pause', pause), ...issueReasons('pipeline-rollback', rollback));
   if (config.ok && !enforcementOk) reasons.push(protectionReason(enforcement));
