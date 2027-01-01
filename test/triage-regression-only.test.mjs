@@ -40,11 +40,11 @@ test('validateRulings: scope same-on-base is accepted with FOLLOW-UP only, on a 
     assert.match(r.errors.join(';'), /R1-B1: scope is only allowed with ruling FOLLOW-UP/, ruling);
   }
   const bad = validateRulings({ rulings: [{ ...ok.rulings[0], scope: 'same-as-base' }] }, ['R1-B1']);
-  assert.match(bad.errors.join(';'), /R1-B1: scope must be "out-of-model" or "same-on-base" when given/);
+  assert.match(bad.errors.join(';'), /R1-B1: scope must be "out-of-model", "same-on-base" or "display-only" when given/);
   const finding = { bucket: 'SUGGESTION', category: 'security', title: 't', file: 'a', line: 1, detail: 'd', ruling: 'FOLLOW-UP', confidence: 'high', reasoning: 'r', scope: 'same-on-base' };
   assert.equal(validateRulings({ rulings: [], findings: [finding] }, [], { review: true }).ok, true);
   assert.match(validateRulings({ rulings: [], findings: [{ ...finding, ruling: 'ACCEPT' }] }, [], { review: true }).errors.join(';'), /findings\[0\]\.scope is only allowed with ruling FOLLOW-UP/);
-  assert.match(validateRulings({ rulings: [], findings: [{ ...finding, scope: 'nope' }] }, [], { review: true }).errors.join(';'), /findings\[0\]\.scope must be "out-of-model" or "same-on-base"/);
+  assert.match(validateRulings({ rulings: [], findings: [{ ...finding, scope: 'nope' }] }, [], { review: true }).errors.join(';'), /findings\[0\]\.scope must be "out-of-model", "same-on-base" or "display-only"/);
 });
 
 // ---- the waiver ------------------------------------------------------------------------------------------------------------------------------------
