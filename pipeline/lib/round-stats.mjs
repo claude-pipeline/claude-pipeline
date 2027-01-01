@@ -28,7 +28,10 @@ const capLowReopenedOf = (state) => {
   for (const r of state.rounds) for (const i of r?.items ?? []) if (i?.final?.by === 'claude' && i.final.claude?.overruled?.postMax?.rule === CAP_LOW_RULE) ids.add(i.id);
   return ids.size;
 };
-const money = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
+// The kind of a stored Fable reason, its file names and error text dropped. `sensitive path` before the risk levels: a file name can hold those words.
+const WHY_KINDS = ['trusted base config unreadable', 'sensitive path', 'high risk', 'medium risk', 'reviewed by Fable in an earlier round'];
+const whyKind = (reason) => WHY_KINDS.find((k) => String(reason).includes(k)) ?? 'other';
+const money = (v)=> (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
 const share = (n, d) => (d > 0 ? Math.round((n / d) * 1000) / 1000 : null);
 
 // How a past-limit round was let in: 'owner-granted', 'auto-extra' (recorded, or the first round past the limit with no record), else 'unknown'.
@@ -66,6 +69,11 @@ export function analysePr({ repo, pr, state, record, cost = record?.cost }) {
     k += 1;
     const items = r.items ?? [];
     const row = { n: r.n, k, pastCap: max !== null && k > max, reviewKind: kindOf(r), resolutionIneligible: ineligibleOf(r), usd: money(byRound[String(r.n)]?.usd), acceptedBlocking: items.some((i) => i.bucket === 'BLOCKING' && isNewAccept(i)) };
+    // A round without `hardStopRules` was stored by an older version: what it cannot say is `unknown`, never "nothing".
+    const stored = Array.isArray(r.hardStopRules);
+    const reasons = r.fableRequired === true && Array.isArray(r.fableReasons) ? r.fableReasons : [];
+    row.fableWhy = reasons.length > 0 ? [...new Set(reasons.map(whyKind))] : stored ? [] : ['unknown'];
+    row.hardStopRules = stored ? [...new Set(r.hardStopRules)] : ['unknown'];
     if (row.pastCap) {
       const prevAccepts = newAccepts(prev);
       row.admission = admissionOf(r, k, max);
@@ -89,7 +97,7 @@ const bump = (o, key) => { o[key] = (o[key] ?? 0) + 1; };
 // { prs, prsPastCap, countedRounds, pastCapRounds, pastCapShare, admission, previous, found, blockingLoopPrs, usd, pastCapUsd } over analysed PRs (nulls dropped).
 export function aggregate(analysed) {
   const prs = analysed.filter(Boolean);
-  const t = { prs: prs.length, prsPastCap: 0, countedRounds: 0, pastCapRounds: 0, pastCapShare: null, admission: {}, previous: {}, found: {}, kind: {}, ineligible: {}, blockingLoopPrs: 0, capDeferredPrs: 0, capDeferredItems: 0, capDeferReopened: 0, capLowNotDeferred: 0, usd: 0, pastCapUsd: null };
+  const t = { prs: prs.length, prsPastCap: 0, countedRounds: 0, pastCapRounds: 0, pastCapShare: null, admission: {}, previous: {}, found: {}, kind: {}, ineligible: {}, fableWhy: {}, hardStopRules: {},blockingLoopPrs: 0, capDeferredPrs: 0, capDeferredItems: 0, capDeferReopened: 0, capLowNotDeferred: 0, usd: 0, pastCapUsd: null };
   let pastUsd = 0;
   let pastKnown = 0;
   for (const p of prs) {
@@ -104,6 +112,8 @@ export function aggregate(analysed) {
     t.usd += p.usd ?? 0;
     for (const r of p.rounds) {
       bump(t.kind, r.reviewKind);
+      for (const why of r.fableWhy) bump(t.fableWhy, why);
+      for (const rule of r.hardStopRules) bump(t.hardStopRules, rule);
       if (r.resolutionIneligible !== null) bump(t.ineligible, r.resolutionIneligible);
     }
     for (const r of p.rounds.filter((x) => x.pastCap)) {
@@ -137,6 +147,7 @@ export function renderTable({ since, repos, totals, prs, withoutState, warnings 
   out.push('', `PRs ${totals.prs} (${totals.prsPastCap} went past the limit) · counted rounds ${totals.countedRounds} · past the limit ${totals.pastCapRounds}${totals.pastCapShare === null ? '' : ` (${(totals.pastCapShare * 100).toFixed(1)}%)`} · booked ${leftOut > 0 ? `(known) ${usdText(totals.usd)}; ${leftOut} PR${leftOut === 1 ? '' : 's'} left out` : usdText(totals.usd)}`);
   out.push(`Past-limit admission: ${list(totals.admission)}`, `Round before them: ${list(totals.previous)}`, `What they found: ${list(totals.found)}`);
   out.push(`Round kinds (counted rounds): ${list(totals.kind)}`, `Why a conflict resolution was not reviewed alone: ${list(totals.ineligible)}`);
+  out.push(`Why Fable ran (counted rounds): ${list(totals.fableWhy)}`, `Hard-stop rules that raised the risk (counted rounds): ${list(totals.hardStopRules)}`);
   out.push(`Cap-low deferral (review.cap_low_accepts): PRs ${totals.capDeferredPrs} · items ${totals.capDeferredItems} · tightened back to ACCEPT ${totals.capDeferReopened} · PRs whose last-round accepts were all low but ran an extra round ${totals.capLowNotDeferred}`);
   out.push(`PRs without a review state: ${Number.isFinite(withoutState) ? withoutState : 0}`);
   out.push(`PRs with a BLOCKING loop (BLOCKING accepted in 2+ consecutive rounds): ${totals.blockingLoopPrs}${totals.pastCapUsd ? ` · past-limit rounds with a booking: ${totals.pastCapUsd.rounds}, ${usdText(totals.pastCapUsd.usd)}` : ''}`);

@@ -57,6 +57,8 @@ test('(d) any hard-stop hit -> high, reason lists the rules', () => {
   const r = assessRisk({ files: [file('lib/a.ts', 2)], hits: [hit('R1-destructive'), hit('R2-auth'), hit('R2-auth', 'b.ts')], config: config() });
   assert.equal(r.level, 'high');
   assert.equal(r.reasons[0], 'hard-stop: R1-destructive, R2-auth');
+  // Failure caught: `stats rounds` loses which rules raised the risk (each id once, as data).
+  assert.deepEqual(r.hardStopRules, ['R1-destructive', 'R2-auth']);
 });
 
 test('(e) a high_risk_paths match -> high (old or new path)', () => {

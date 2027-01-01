@@ -851,7 +851,7 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
     const reasons = adm.lane.reasons.length > 0 ? adm.lane.reasons : ['reviewed by Fable in an earlier round'];
     // maxRisk is read from the state as it was BEFORE this round overwrites state.risk (a legacy state without maxRisk starts it from what it recorded).
     const next = addRound({ ...base0, ...(fresh ? { maxRisk: maxRiskOf(fresh) } : {}), risk: adm.level, lightLane: reviewer === 'fable' ? false : adm.lightLane, reviewer, currentContentHash: adm.hashAtHead }, {
-      n: round, fromHead: base, toHead: head, contentHashAtToHead: adm.hashAtHead, items: ruled, risk: adm.level,
+      n: round, fromHead: base, toHead: head, contentHashAtToHead: adm.hashAtHead, items: ruled, risk: adm.level, hardStopRules: adm.rated.hardStopRules,
       reviewBase: adm.review.base, reviewBaseKind: adm.review.kind, ...(adm.resolutionIneligible === undefined ? {} : { resolutionIneligible: String(adm.resolutionIneligible).split(':')[0] }), forkPoint: adm.forkPoint, trustedConfigSha: adm.trustedConfigSha, ...roundFields, ...(adm.baseOnly ? { baseOnly: true } : {}),
       ...(admission === 'uncounted' ? {} : { admission }), ...(ownerGrant === undefined ? {} : { ownerGrant }),
       ...(adm.confirmItems.length > 0 ? { confirmFixed: adm.confirmItems.map(confirmedEntry) } : {}),

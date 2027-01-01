@@ -332,7 +332,7 @@ export function newerFormatInComment(body) {
 // review.threat_models are read from; null = pinned as unavailable (no model applies). Absent only on a round written before it existed (arbiter needed then pins it once).
 export function addRound(state, {
   n, fromHead, toHead, contentHashAtToHead, items, reviewBase, reviewBaseKind, baseOnly, resolutionOnly, conflicted, conflictedCount, records, blocks, blockCount, blocksWithDrops, droppedTheirsTotal, forkPoint, codexModel, promptSha256, fableRequired, fableReasons, sensitivePaths, admission, ownerGrant, confirmFixed, fableRefresh, catchUp, testOnly,
-  firstReviewer, substitute, wholePr, patchSha256, risk, governor, budget, effort, trustedConfigSha, resolutionIneligible, escalated,
+  firstReviewer, substitute, wholePr, patchSha256, risk, governor, budget, effort, trustedConfigSha, resolutionIneligible, escalated, hardStopRules,
 }) {
   if (!Array.isArray(items)) throw new Error(`round ${n}: items must be an array`);
   if (state.rounds.some((r) => r.n === n)) throw new Error(`round ${n} already exists in the review state`);
@@ -359,6 +359,7 @@ export function addRound(state, {
       ...(trustedConfigSha === undefined ? {} : { trustedConfigSha }),
       ...(typeof resolutionIneligible === 'string' && resolutionIneligible !== '' ? { resolutionIneligible } : {}),
       ...(escalated === true ? { escalated: true } : {}),
+      ...(Array.isArray(hardStopRules) ? { hardStopRules: [...hardStopRules] } : {}),
       ...(baseOnly === true ? { baseOnly: true } : {}),
       ...(fableRefresh === true ? { fableRefresh: true } : {}),
       ...(catchUp === true ? { catchUp: true } : {}),

@@ -69,6 +69,14 @@ test('currentContentHash: hashes against origin/<default> when that ref exists, 
 
 // ---- codex-review -----------------------------------------------------------------------------
 
+// Failure caught: the round is stored without the rule ids that raised its risk, so `stats rounds` reads every new round as unknown.
+test('codex-review: the round stores the ids of the hard-stop rules that raised its risk', (t) => {
+  const w = world(t, { featFiles: { 'supabase/migrations/20270101000000_drop.sql': 'DROP TABLE widgets;\n' } });
+  assertExit(w.codex(1, standardFindings()), 0);
+  const ids = w.state().rounds[0].hardStopRules;
+  assert.ok(ids.includes('R1-destructive'), JSON.stringify(ids));
+});
+
 test('codex-review: a valid findings file becomes round 1 with ids, state, codex.json and codex.md', async (t) => {
   const w = world(t);
   const r = w.codex(1, standardFindings());

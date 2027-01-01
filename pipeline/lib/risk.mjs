@@ -123,7 +123,9 @@ export function assessRisk({ files, hits, config }) {
   if (discounted.length > 0) reasons.push(`ignored hard-stop rules: ${rules(discounted)} (risk.ignore_hard_stop_rules)`);
   const drivers = { hardStop: heavy.length > 0, advisory: reportOnly.length > 0, path: riskyPaths.length > 0, size };
   const sizeOnly = level === 'medium' && size && hits.length === 0 && riskyPaths.length === 0;
-  return { level, reasons, changedLines, fileCount, drivers, sizeOnly };
+  // The ids of the hard-stop rules that raised the level, as data (`stats rounds` counts them).
+  const hardStopRules = [...new Set(counted.map((h) => h?.rule).filter((r) => typeof r === 'string'))];
+  return { level, reasons, changedLines, fileCount, drivers, sizeOnly, hardStopRules };
 }
 
 // The light lane skips the arbiter, so it is only for changes that are low risk, hit nothing, and are small.
@@ -363,6 +365,7 @@ export async function rateBranch({ root, head, config, prBase, base }) {
       hardStop: rated.some((r) => r.risk.drivers.hardStop), advisory: rated.some((r) => r.risk.drivers.advisory),
       path: rated.some((r) => r.risk.drivers.path), size: rated.some((r) => r.risk.drivers.size),
     },
+    hardStopRules: [...new Set(rated.flatMap((r) => r.risk.hardStopRules))].sort(),
     sizeOnly, reviewer, laneReasons, laneNotes, sensitivePaths, ...(sizeOnlyJudge ? { sizeOnlyJudge: true, note: SIZE_ONLY_NOTE } : {}),
     hits, files, lightLane: rated.every((r) => r.lightLane), trustedFork, baseConfig: trustedOk ? { ok: true, same: sameConfig } : { ok: false, reason: trusted.ok ? mismatch : trusted.reason }, stacked, defaultBranch, anchor, untrusted,
   };
