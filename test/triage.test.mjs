@@ -616,7 +616,7 @@ test('schemas on disk list exactly the enums the validators enforce', () => {
   const rItem = r.properties.rulings.items;
   assert.deepEqual(rItem.properties.ruling.enum, DECISIONS);
   assert.deepEqual(rItem.properties.confidence.enum, CONFIDENCES);
-  assert.deepEqual(rItem.properties.scope.enum, ['out-of-model', 'same-on-base'], 'a scope the validator accepts but the schema forbids would be refused by the model\'s own output check');
+  assert.deepEqual(rItem.properties.scope.enum, ['out-of-model', 'same-on-base', 'display-only'], 'a scope the validator accepts but the schema forbids would be refused by the model\'s own output check');
   assert.deepEqual([...rItem.required].sort(), ['confidence', 'id', 'reasoning', 'ruling']);
   assert.deepEqual(r.required, ['rulings']);
   // Codex strict output refuses a schema with an optional property: every key of the scoped second review is required, and its values are the ones validateSecondReview accepts.
