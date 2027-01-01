@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { GitError, NETWORK_TIMEOUT_MS, git, isAncestor, revParse } from '../git.mjs';
 import { listWorktrees } from '../local-branches.mjs';
-import { expandHome, isInside, samePath } from '../paths.mjs';
+import { expandHome, isInside, samePath, sameSpelling } from '../paths.mjs';
 import { gitCommonDir, repoRoot } from '../repo.mjs';
 import { KEEP_PREFIX, STALE_KEEP_DAYS, isProtectedName, matchesPattern } from './rules.mjs';
 
@@ -297,10 +297,10 @@ function lsofNameForms(raw) {
   return { names: [...new Set([decoded, raw])], prefixes };
 }
 
-// `lsof -F pfn` output -> Map<pid, { names: string[], prefixes: string[], cwd: boolean }>. `p<pid>` starts a process, `f<fd>`
-// a file of it (fcwd, ftxt, numeric fds…), `n<name>` names that file; other field letters are ignored. `names` are decoded
-// absolute paths (plus the raw spelling), `prefixes` the decoded text before an ambiguous escape; `cwd` = a readable
-// absolute fcwd.
+// `lsof -F pfn` output -> Map<pid, { names: string[], fds: string[], prefixes: string[], cwd: boolean }>. `p<pid>` starts a
+// process, `f<fd>` a file of it (fcwd, ftxt, numeric fds…), `n<name>` names that file; other field letters are ignored. `names`
+// are decoded absolute paths (plus the raw spelling), `fds[i]` is the fd `names[i]` came from, `prefixes` the decoded text
+// before an ambiguous escape; `cwd` = a readable absolute fcwd.
 export function parseLsofFields(text) {
   const procs = new Map();
   let cur = null;
@@ -310,7 +310,7 @@ export function parseLsofFields(text) {
     const val = line.slice(1);
     if (tag === 'p') {
       const pid = Number(val);
-      cur = /^\d+$/.test(val) ? procs.get(pid) ?? procs.set(pid, { names: [], prefixes: [], cwd: false }).get(pid) : null;
+      cur = /^\d+$/.test(val) ? procs.get(pid) ?? procs.set(pid, { names: [], fds: [], prefixes: [], cwd: false }).get(pid) : null;
       fd = null;
     } else if (tag === 'f') fd = val;
     else if (tag === 'n' && cur) {
@@ -318,6 +318,7 @@ export function parseLsofFields(text) {
       const names = forms.names.filter((n) => path.isAbsolute(n)).map(unFirm); // sockets and pipes (*:443, ->0x…) are not paths
       if (names.length === 0) continue;
       cur.names.push(...names);
+      cur.fds.push(...names.map(() => fd ?? ''));
       cur.prefixes.push(...forms.prefixes.filter((p) => path.isAbsolute(p)).flatMap((p) => [p, unFirm(p)]));
       if (fd === 'cwd') cur.cwd = true;
     }
@@ -333,6 +334,34 @@ export function prefixMayReach(prefix, root, platform) {
   const p = fold(prefix.replace(/\\/g, '/'));
   const r = `${fold(root.replace(/\\/g, '/')).replace(/\/$/, '')}/`;
   return p.startsWith(r) || r.startsWith(p);
+}
+
+// git's own file watcher (`git fsmonitor--daemon run`, one per folder a session worked in, alive as long as the terminal)
+// holds the worktree's root folder open. It only listens, writes nothing into the work tree and exits by itself once that
+// folder is moved, so it is not "in use". A candidate: everything it holds inside the roots is a root ITSELF through a numeric
+// fd (never its cwd or its program), no ambiguous name of it may reach a root, and its program is `git`.
+function holdsOnlyTheRoot(info, roots, platform) {
+  const onlyRootFds = info.names.every((name, i) => roots.every((root) => !isInside(name, root, platform))
+    || (/^\d+$/.test(info.fds[i]) && roots.some((root) => sameSpelling(name, root, platform))));
+  return onlyRootFds
+    && !roots.some((root) => info.prefixes.some((p) => prefixMayReach(p, root, platform)))
+    && info.names.some((name, i) => info.fds[i] === 'txt' && path.basename(name) === 'git');
+}
+
+// Which candidates' command lines are the watcher's. One `ps` call; any doubt (ps failing, a pid it does not list) leaves the
+// pid out of the answer, so it still counts as in use.
+function watcherPids(candidates, run) {
+  const out = new Set();
+  if (!candidates.length) return out;
+  const ps = run('ps', ['-ww', '-o', 'pid=,command=', '-p', candidates.join(',')], { env: lsofEnv() });
+  if (!ps || ps.error || ps.signal || ps.status !== 0) return out;
+  for (const line of String(ps.stdout ?? '').split('\n')) {
+    const m = /^\s*(\d+)\s+(.+?)\s*$/.exec(line);
+    if (!m) continue;
+    const words = m[2].split(/\s+/);
+    if (path.basename(words[0]) === 'git' && words.at(-2) === 'fsmonitor--daemon' && words.at(-1) === 'run') out.add(Number(m[1]));
+  }
+  return out;
 }
 
 // The environment handed to lsof: a UTF-8 locale and nothing else of ours (no tokens or other secrets), plus PATH only when
@@ -357,11 +386,13 @@ function processesInsideLsof(dir, { platform, run = runCapture, ownPid = process
   const procs = parseLsofFields(String(r.stdout ?? ''));
   if (!procs.get(ownPid)?.cwd) return unavailable;
   const roots = [dir, tolerant(() => realpathSync(dir), dir)].map(unFirm);
-  const pids = [];
+  const inside = [];
   for (const [pid, info] of procs) {
     const hit = roots.some((root) => info.names.some((n) => isInside(n, root, platform)) || info.prefixes.some((p) => prefixMayReach(p, root, platform)));
-    if (hit) pids.push(pid);
+    if (hit) inside.push(pid);
   }
+  const watchers = watcherPids(inside.filter((pid) => holdsOnlyTheRoot(procs.get(pid), roots, platform)), run);
+  const pids = inside.filter((pid) => !watchers.has(pid));
   let hidden = 0;
   const ps = run('ps', ['-axo', 'pid=']);
   if (ps && !ps.error && !ps.signal && ps.status === 0) {
