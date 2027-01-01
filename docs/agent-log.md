@@ -762,3 +762,4 @@ full record.
 - 2027-01-01 · #2021 · Smarter reviews: shown figures, fewer issues, fold first, already fixed? · risk high · rounds 3 · arbiter 3 · merged · Codex 7d: 873 runs (353 high)
 - 2027-01-01 · #2024 · Turn on the two new review settings for this repository · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 888 runs (357 high)
 - 2027-01-01 · #2024 · Turn on the two new review settings for this repository · risk high · rounds 2 · arbiter 2 · merged · Codex 7d: 891 runs (358 high)
+- 2027-01-01 · #2022 · Cost readers take the PR's id by one route; round codex says when an update landed under it · risk high · rounds 6 · arbiter 6 (fix-verify 3, opus 3) · awaiting-owner-merge · Codex 7d: 903 runs (361 high)
