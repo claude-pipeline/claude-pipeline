@@ -100,7 +100,9 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
   let repoIdCache; // undefined = not read yet
   let viewerCache = null;
 
-  const exec = (args, { input, timeoutMs = CALL_TIMEOUT_MS } = {}) => ghFn(args, { cwd, env, input, timeoutMs });
+  // `gh api` picks its server from GH_HOST or gh's default host, while repo() names the repository's own: once that host is known, every api call is sent to
+  // it, so nothing is listed or written on another server that has the same owner/name.
+  const exec = (args, { input, timeoutMs = CALL_TIMEOUT_MS } = {}) => ghFn(args, { cwd, env: args[0] === 'api' && repoCache?.host ? { ...env, GH_HOST: repoCache.host } : env, input, timeoutMs });
   const retrying = makeRetrier({ exec: (args) => exec(args), env, retry });
   const failure = (r, args) => {
     const err = new GhError({ code: r.code, stderr: r.stderr, args, timedOut: r.timedOut, overBuffer: r.overBuffer === true });
@@ -200,6 +202,8 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
 
     viewer() {
       if (viewerCache) return viewerCache;
+      // The repository first, so the login is asked on its host (see exec); outside a repository the call still works.
+      try { self.repo(); } catch { /* no repository here: gh's own host */ }
       const login = ok(['api', 'user', '-q', '.login']).stdout.trim();
       if (!login) throw new GhError({ code: 0, stderr: 'gh api user returned no login', args: ['api', 'user'] });
       viewerCache = login;

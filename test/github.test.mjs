@@ -30,7 +30,7 @@ test('viewer() returns the trimmed login and is cached', () => {
   const { fake, gh } = mk([ME]);
   assert.equal(gh.viewer(), 'me');
   gh.viewer();
-  assert.equal(fake.calls().length, 1);
+  assert.equal(fake.calls().length, 2, 'one `repo view` (fails here: the login is still read) and one `api user`');
 });
 
 test('every method throws GhError when gh fails (an API error is never "fine")', () => {
@@ -145,6 +145,22 @@ test('upsertComment PATCHes the viewer\'s existing marker comment (the newest on
   const patch = fake.calls().find((c) => c.argv.includes('PATCH'));
   assert.deepEqual(JSON.parse(patch.stdin), { body: `${MARKER}\nnew body` });
   assert.ok(!fake.lines().some((l) => l.includes('-X POST')));
+});
+
+// Failure caught (R1-B2): GH_HOST names another server than the repository's: `gh api` listed and wrote the comment there, publishing the local findings to a same-named PR.
+test('gh api calls go to the repository\'s own host, not GH_HOST\'s: the listing, the login, the PATCH and the POST', () => {
+  for (const [mine, method] of [[[{ id: 5, body: `${MARKER}\nold`, user: { login: 'me' } }], 'PATCH'], [[], 'POST']]) {
+    const calls = [];
+    const ghFn = (args, { env }) => {
+      calls.push({ args, host: env?.GH_HOST });
+      const reply = args[0] === 'repo' ? { ...REPO_VIEW, url: 'https://ghe.a.example/acme/widgets' } : args.includes('--paginate') ? mine : { id: 5, html_url: 'u' };
+      return { code: 0, stdout: args[1] === 'user' ? 'me\n' : JSON.stringify(reply), stderr: '' };
+    };
+    createGitHub({ cwd, env: { GH_HOST: 'b.example' }, ghFn }).upsertComment(4, MARKER, `${MARKER}\nnew`);
+    const api = calls.filter((c) => c.args[0] === 'api');
+    assert.deepEqual(api.map((c) => c.host), ['ghe.a.example', 'ghe.a.example', 'ghe.a.example'], JSON.stringify(api));
+    assert.ok(api.some((c) => c.args.includes(method)), method);
+  }
 });
 
 test('upsertComment POSTs when only ANOTHER user has a marker comment (never edit what is not ours)', () => {
