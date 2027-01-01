@@ -602,6 +602,14 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     // copy of the commits, so it is the cross-check for a local diff (--owner-go: an object graph altered here shows up as a difference).
     pullFiles: (n) => pagedList(`repos/${self.repo().slug}/pulls/${prNumber(n)}/files?per_page=100`),
 
+    // The numbers of the OPEN PRs, newest first, at most `limit` (one page, 100 at most).
+    openPulls(limit) {
+      const path = `repos/${self.repo().slug}/pulls?state=open&sort=created&direction=desc&per_page=${limit}`;
+      const list = api('GET', path);
+      if (!Array.isArray(list)) throw new GhError({ code: 0, stderr: 'the open PR list reply was not a list', args: ['api', path] });
+      return list.map((p) => p?.number);
+    },
+
     // PUT pulls/{n}/update-branch: merge the base into the PR branch on GitHub (a merge commit, never a force push), but only
     // if the head is still `expectedHeadSha`. 202 = accepted (the new head appears a moment later). The two 422s are answers,
     // told apart by their message; anything else (403, 404, 5xx, an unrecognised 422) throws, so it can never read as success.
@@ -657,6 +665,29 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
 // never the scanned text or any scanner output (stdout and stderr may hold the hit).
 
 export { OutboundScanBlocked };
+
+export const OPEN_PRS_MAX = 20;
+
+// Which OPEN PRs of this repository (the OPEN_PRS_MAX newest, `except` left out) change each of `files`, old path of a rename included: -> { byFile: Map(file -> [numbers]), warnings }.
+// Each PR's file list is read once. A GitHub error or a longer list of PRs is a warning (the answer may be incomplete), never a failure.
+export function openPrsTouching(gh, files, { except } = {}) {
+  const byFile = new Map();
+  const warnings = [];
+  const wanted = new Set(files);
+  if (wanted.size === 0) return { byFile, warnings };
+  try {
+    const open = gh.openPulls(OPEN_PRS_MAX + 2).filter((n) => n !== except);
+    if (open.length > OPEN_PRS_MAX) warnings.push(`only the ${OPEN_PRS_MAX} newest open PRs were checked for changes to the same files`);
+    for (const n of open.slice(0, OPEN_PRS_MAX)) {
+      const changed = new Set(gh.pullFiles(n).flatMap((f) => [f.filename, f.previous_filename]));
+      for (const file of wanted) if (changed.has(file)) byFile.set(file, [...(byFile.get(file) ?? []), n]);
+    }
+  } catch (err) {
+    if (!(err instanceof GhError)) throw err;
+    warnings.push(`could not read which open PRs change the same files, so that list may be incomplete: ${String(err.message).replace(/\s+/g, ' ').slice(0, 200)}`);
+  }
+  return { byFile, warnings };
+}
 
 export const OUTBOUND_SCAN_TIMEOUT_MS = 60_000;
 const OUTBOUND_SCAN_MAX_BUFFER = 1024 * 1024;
