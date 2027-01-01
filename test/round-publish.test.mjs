@@ -38,6 +38,7 @@ const postFollowupsFail = (w) => w.fake.setScript([
   { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'b', headRefName: 'feat/x', baseRefName: 'main', headRefOid: w.head } },
   { match: '^repo view', stdoutJson: { nameWithOwner: w.slug, defaultBranchRef: { name: 'main' }, url: `https://github.com/${w.slug}` } },
   { match: `^api repos/${w.slug}/issues\\?creator=me&state=all&per_page=100 --paginate`, stdout: '[]' },
+  { match: `^api repos/${w.slug}/pulls\\?state=open`, stdout: '[]' }, // `followups create`'s fold lookup: no other open PR
   { match: `^api -X POST repos/${w.slug}/issues `, code: 1, stderr: 'gh: boom' },
 ]);
 
