@@ -521,6 +521,30 @@ test('cap-low: an earlier accept marked implemented AFTER the last counted round
   assert.equal(cap(proven, { baseConfig: { ...BASE, review: { ...BASE.review, max_rounds: 2 } } }).apply, true, 'a fix marked before round 2 still defers the low accept');
 });
 
+// A settled BLOCKING wrong shown figure with no issue yet: `followups create` files it only after `triage cap-defer` has run.
+const shownFollowUp = (over = {}) => item({
+  id: 'R1-B9', round: 1, bucket: 'BLOCKING', category: 'data-integrity', file: 'src/big.js', implemented: false, implementedAfterRound: undefined,
+  final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: false, reason: 'shown', displayOnly: 'cost' }, ...over,
+});
+
+test('cap-low: an unfiled follow-up of the SAME last round does not cost an extra round (round publish files it next); the merge gate still names it until then', () => {
+  const low = unbuilt({ file: 'src/a.js' });
+  const shown = shownFollowUp();
+  const state = capState([low, shown]);
+  const v = cap(state);
+  assert.deepEqual([v.apply, v.ids, v.refusals], [true, [low.id], []]);
+  assert.match(reviewEligibilityProblems(capped(state)).join(';'), /shown-figure follow-up\(s\) without a filed issue: R1-B9/, 'the dry run must not stand in for the issue');
+});
+
+test('cap-low: an unfiled follow-up of an EARLIER round still refuses (nothing in this publish files it)', () => {
+  const two = (shown) => capState([], { maxRounds: 2, rounds: [round(1, [shown]), round(2, [unbuilt({ id: 'R2-S1', round: 2, file: 'src/a.js' })])] });
+  const over = { baseConfig: { ...BASE, review: { ...BASE.review, max_rounds: 2 } } };
+  const v = cap(two(shownFollowUp()), over);
+  assert.equal(v.apply, false);
+  assert.match(v.refusals.join(';'), /shown-figure follow-up\(s\) without a filed issue: R1-B9/);
+  assert.equal(cap(two(shownFollowUp({ followupIssue: 'https://github.com/o/r/issues/9' })), over).apply, true, 'once filed, the low accept defers');
+});
+
 test('cap-low: only exactly at the limit; an unreadable hash, an under-limit or an over-limit state refuses', () => {
   const x = unbuilt();
   assert.equal(cap(capState([x], { maxRounds: 2 })).apply, false, 'reviewed < max');

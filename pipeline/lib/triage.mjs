@@ -1900,10 +1900,12 @@ export function capLowDeferral(state, { config, baseConfig, files, grants, grant
     const why = capDeferRefusal(item);
     if (why) refusals.push(why);
   }
-  // The state with those accepts deferred must read as a clean review (nothing left but the issues still to file).
+  // The state with those accepts deferred must read as a clean review (nothing left but the issues still to file: every cap-low one, and the LAST round's other settled
+  // follow-ups, which `round publish` files right after this). An unfiled follow-up of an earlier round still refuses: nothing in this publish files it.
   if (refusals.length === 0) {
     const proposed = capDeferItemsInState(state, ids, { max, at: new Date(0).toISOString() });
-    const filed = { ...proposed, rounds: proposed.rounds.map((r) => ({ ...r, items: (r.items ?? []).map((i) => (isCapLowFinal(i) && !i.followupIssue ? { ...i, followupIssue: 'dry-run' } : i)) })) };
+    const filedNext = (r, i) => isCapLowFinal(i) || (r.n === last.n && i.final?.decision === 'FOLLOW-UP' && i.final.needsHuman !== true);
+    const filed = { ...proposed, rounds: proposed.rounds.map((r) => ({ ...r, items: (r.items ?? []).map((i) => (filedNext(r, i) && !i.followupIssue ? { ...i, followupIssue: 'dry-run' } : i)) })) };
     if (!roundOutcome({ ...filed, currentContentHash: last.contentHashAtToHead }).clean) refusals.push('the review would still not be clean after the fixes are deferred');
     const problems = reviewEligibilityProblems(filed, gate);
     if (problems.length > 0) refusals.push(problems.join('; '));
