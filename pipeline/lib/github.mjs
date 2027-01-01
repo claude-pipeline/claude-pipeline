@@ -98,7 +98,7 @@ export function classifyApiError({ stdout = '', stderr = '' } = {}) {
 export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
   let repoCache = null;
   let repoIdCache; // undefined = not read yet
-  let viewerCache = null;
+  const viewers = new Map(); // host ('' = none known) -> the login asked there
 
   // `gh api` picks its server from GH_HOST or gh's default host, while repo() names the repository's own: once that host is known, every api call is sent to
   // it, so nothing is listed or written on another server that has the same owner/name.
@@ -200,14 +200,17 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       return repoCache;
     },
 
-    viewer() {
-      if (viewerCache) return viewerCache;
-      // The repository first, so the login is asked on its host (see exec); outside a repository the call still works.
-      try { self.repo(); } catch { /* no repository here: gh's own host */ }
-      const login = ok(['api', 'user', '-q', '.login']).stdout.trim();
-      if (!login) throw new GhError({ code: 0, stderr: 'gh api user returned no login', args: ['api', 'user'] });
-      viewerCache = login;
-      return login;
+    // A login picks the comments and issues that count as ours, so it must come from the server they are listed on: the repository first (see exec), and a
+    // failed lookup throws. `anyHost` is only for a caller that addresses no repository of the checkout (preflight, a report given --repo-slug): gh's own host.
+    viewer({ anyHost = false } = {}) {
+      if (!anyHost) self.repo();
+      const host = repoCache?.host ?? '';
+      if (!viewers.has(host)) {
+        const login = ok(['api', 'user', '-q', '.login']).stdout.trim();
+        if (!login) throw new GhError({ code: 0, stderr: 'gh api user returned no login', args: ['api', 'user'] });
+        viewers.set(host, login);
+      }
+      return viewers.get(host);
     },
 
     // GET with a jq filter: the filtered stdout text (the caller parses it). Throws GhError on any failure.

@@ -116,7 +116,7 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   try {
     const status = await gh.authStatus();
     if (!status.ok) throw new Error(status.message || 'gh auth status failed');
-    login = await gh.viewer();
+    login = await gh.viewer({ anyHost: true }); // also runs outside a repository: no comment is picked by this login
     authed = true;
   } catch (err) {
     authError = message(err);

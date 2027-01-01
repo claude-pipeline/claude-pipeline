@@ -3,7 +3,7 @@
 //   [{ match: "<regex source>", stdout?, stdoutJson?, stdoutJsonSeq?, stderr?, code? }]
 // stdoutJsonSeq: an array of replies, one per call that matches this entry (the last one repeats): lets a test change what GitHub says between two reads.
 // The first entry whose regex matches the space-joined argv wins. Every call is also appended to
-// PIPELINE_FAKE_GH_LOG (one JSON line: argv, cwd, stdin) so tests can assert what was run.
+// PIPELINE_FAKE_GH_LOG (one JSON line: argv, cwd, stdin, ghHost = its GH_HOST) so tests can assert what was run.
 import { readFileSync, appendFileSync } from 'node:fs';
 
 // stdin is read only when something is piped in; a 200 ms cap means an idle inherited stdin never hangs us.
@@ -31,7 +31,7 @@ const argv = process.argv.slice(2);
 const stdin = await readStdin();
 
 if (process.env.PIPELINE_FAKE_GH_LOG) {
-  appendFileSync(process.env.PIPELINE_FAKE_GH_LOG, `${JSON.stringify({ argv, cwd: process.cwd(), stdin })}\n`);
+  appendFileSync(process.env.PIPELINE_FAKE_GH_LOG, `${JSON.stringify({ argv, cwd: process.cwd(), stdin, ghHost: process.env.GH_HOST })}\n`);
 }
 
 const scriptPath = process.env.PIPELINE_FAKE_GH_SCRIPT;

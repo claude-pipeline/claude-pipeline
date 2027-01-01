@@ -65,12 +65,12 @@ const world = ({ priv = true, flag = true, runs = RUNS, remaining = 4000, extra 
   { match: '^api repos/acme/widgets/issues/7/timeline', stdoutJson: TIMELINE7 },
 ];
 
-function usage(entries, args) {
+function usage(entries, args, extraEnv = {}) {
   const repo = createTmpRepo();
   repo.write('.claude/pipeline.yml', pipelineYml());
   repo.commit('init');
   const fake = createFakeGh(entries);
-  const env = { ...process.env, ...fake.env };
+  const env = { ...process.env, ...fake.env, ...extraEnv };
   delete env.PIPELINE_OFF;
   const r = spawnSync(process.execPath, [bin, 'ci-usage', ...args], { cwd: repo.dir, env, encoding: 'utf8' });
   let json = null;
@@ -104,6 +104,15 @@ test('ci-usage --json: classes, pushes while ready, wasted redrafts, churn and t
   // the runs list asks for runs created since the date
   assert.ok(r.fake.lines().some((l) => l.includes('actions/runs?created=%3E%3D2026-11-05T00%3A00%3A00Z')), r.fake.lines().join('\n'));
   assert.ok(r.fake.lines().some((l) => l.includes('actions/runs/1002/jobs?filter=all')));
+});
+
+// Failure caught (R2-B2): the viewer lookup resolved the checkout's repository and pinned the report's reads to ITS server.
+test('ci-usage --repo-slug: every api call follows GH_HOST, not the checkout\'s server', () => {
+  const r = usage(world(), ['--json', '--since', '2026-11-05', '--repo-slug', 'acme/widgets'], { GH_HOST: 'b.example' });
+  assertExit(r, 0, r.stderr + r.stdout);
+  const api = r.fake.calls().filter((c) => c.argv[0] === 'api');
+  assert.ok(api.length > 1);
+  assert.deepEqual([...new Set(api.map((c) => c.ghHost))], ['b.example']);
 });
 
 test('ci-usage: a public repository is free (usd 0, billing free-public) but the job minutes are still counted', () => {

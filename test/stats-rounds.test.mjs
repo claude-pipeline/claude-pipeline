@@ -71,12 +71,12 @@ const summaryBody = (cost) => `${MARKERS.summary}\n\n${encodeRecord({ ...emptyRe
 const triageBody = (state) => `${MARKERS.triage}\n\n${encodeForComment(state)}`;
 const script = (extra) => [{ match: '^repo view', stdoutJson: REPO_VIEW }, { match: '^api user', stdout: 'me\n' }, ...extra];
 const mine = (id, body) => ({ id, user: { login: 'me' }, body });
-function statsCli(entries, args) {
+function statsCli(entries, args, extraEnv = {}) {
   const repo = createTmpRepo();
   repo.write('.claude/pipeline.yml', pipelineYml());
   repo.commit('init');
   const fake = createFakeGh(script(entries));
-  const env = { ...process.env, ...fake.env };
+  const env = { ...process.env, ...fake.env, ...extraEnv };
   delete env.PIPELINE_OFF;
   const r = spawnSync(process.execPath, [bin, 'stats', 'rounds', ...args], { cwd: repo.dir, env, encoding: 'utf8' });
   let json = null;
@@ -103,6 +103,15 @@ test('stats rounds --json: lists merged PRs since the date, reads their comments
   assert.deepEqual(r.json.warnings, []);
   assert.equal(r.fake.lines().some((l) => /issues\/(8|9)\/comments/.test(l)), false);
   assert.equal(r.fake.lines().some((l) => /-X (POST|PATCH|PUT|DELETE)/.test(l)), false, 'read-only');
+});
+
+// Failure caught (R2-B2): the viewer lookup resolved the checkout's repository and pinned every later call to ITS server: the explicit slug was read from the wrong one.
+test('stats rounds --repo-slug: every api call follows GH_HOST, not the checkout\'s server', () => {
+  const r = statsCli(world, ['--json', '--repo-slug', 'acme/widgets', '--pr', '7'], { GH_HOST: 'b.example' });
+  assertExit(r, 0, r.stderr + r.stdout);
+  const api = r.fake.calls().filter((c) => c.argv[0] === 'api');
+  assert.ok(api.length > 1);
+  assert.deepEqual([...new Set(api.map((c) => c.ghHost))], ['b.example']);
 });
 
 test('stats rounds: without --json the same numbers print as a plain-text table', () => {
