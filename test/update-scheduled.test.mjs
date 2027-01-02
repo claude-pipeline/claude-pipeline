@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync,mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { run as update, meta } from '../pipeline/commands/update.mjs';
@@ -111,7 +111,7 @@ test('behind: installs with expectInstalled + requireNoLiveReviews, tells the ow
   assert.equal(t.calls.install[0].requireNoLiveReviews, true);
   assert.deepEqual(t.calls.notify, ['pipeline updated to aaaaaaa (Add the thing (#99))']);
   assert.deepEqual(t.status(), { version: 1, state: 'current', checkedAt: new Date(T0).toISOString(), installedSha: SHA_A, mainSha: SHA_A, mainTitle: 'Add the thing (#99)' });
-  assert.deepEqual(t.bookkeeping(), { updateNotice: { at: new Date(T0).toISOString(), skipped: 0 } });
+  assert.equal(t.bookkeeping(), null);
   const lines = printed(r).out.trimEnd().split('\n');
   assert.equal(lines.length, 1, 'one compact line for the job log');
   assert.equal(JSON.parse(lines[0]).action, 'updated');
@@ -651,7 +651,7 @@ test('a 24 hour notice that could not be delivered is retried on the next run; a
   t.w.install = OK_INSTALL;
   t.w.clock += 60 * 1000;
   await t.go({ notify });
-  assert.deepEqual(Object.keys(t.bookkeeping()), ['updateNotice'], 'the streak is forgotten');
+  assert.equal(t.bookkeeping(), null);
   t.w.install = DEFERRED;
   t.w.id = pristine();
   t.w.clock += 60 * 1000;
@@ -1119,13 +1119,25 @@ test('the daily limit is only for "updated": a failure in between is still told;
   assert.deepEqual((await u.go()).output.notify, { sent: true });
 });
 
+// Catches: two overlapping runs, the slower one writing back what it read before the other sent its notice, so a second one goes out.
+test('a run that read its bookkeeping before another run sent the notice ends as current and leaves that notice time alone', async () => {
+  const other = rig();
+  await other.go();
+  const t = rig({ id: pristine(SHA_A) });
+  const meanwhile = () => { cpSync(other.stateDir, t.stateDir, { recursive: true }); return t.w.main; };
+  assert.equal((await t.go({ mainSha: meanwhile })).output.action, 'none');
+  t.w.id = pristine();
+  t.w.clock += HOUR;
+  assert.deepEqual((await t.go()).output.notify, { sent: false, reason: 'daily-limit' });
+});
+
 // ---- the scheduled job's own log ----------------------------------------------------------------------------------------------------------
 // Catches: cron-auto-update.log growing without bound (7 MB seen), or a rotation that moves some other file.
 test('rotateScheduledLog: over the limit it becomes .1 (the old .1 replaced); smaller, missing or a symlink stays', { skip: process.platform === 'win32' && 'symlinks need privileges on Windows CI' }, () => {
   const dir = scratch();
   const env = { PIPELINE_PRUNE_LOG_DIR: dir };
   const log = join(dir, 'cron-auto-update.log');
-  const rotate = () => rotateScheduledLog({ env, platform: 'linux', userHome: dir, maxBytes: 10 });
+  const rotate = () => rotateScheduledLog({ env, platform: 'linux', userHome: dir, maxBytes: 10, stdoutTarget: () => log });
   assert.equal(rotate(), false, 'missing');
   writeFileSync(log, 'short');
   assert.equal(rotate(), false);
@@ -1159,5 +1171,19 @@ test('a --scheduled run rotates its log once; a rotation that cannot happen is j
   const dir = scratch();
   writeFileSync(join(dir, 'cron-auto-update.log'), 'x'.repeat(11));
   mkdirSync(join(dir, 'cron-auto-update.log.1', 'in-the-way'), { recursive: true });
-  assert.equal(rotateScheduledLog({ env: { PIPELINE_PRUNE_LOG_DIR: dir }, platform: 'linux', userHome: dir, maxBytes: 10 }), false);
+  assert.equal(rotateScheduledLog({ env: { PIPELINE_PRUNE_LOG_DIR: dir }, platform: 'linux', userHome: dir, maxBytes: 10, stdoutTarget: () => join(dir, 'cron-auto-update.log') }), false);
+});
+
+// Catches: a Linux schedule installed with its own log folder (cron does not pass that setting on) growing there for ever while an old log in the default folder is moved.
+test('rotateScheduledLog on Linux: only the file this run writes to, and only when it is the job log', () => {
+  const dir = scratch();
+  const env = { PIPELINE_PRUNE_LOG_DIR: join(dir, 'default') };
+  const byDefault = join(dir, 'default', 'cron-auto-update.log');
+  const real = join(dir, 'custom', 'cron-auto-update.log');
+  const other = join(dir, 'custom', 'notes.txt');
+  for (const f of [byDefault, real, other]) { mkdirSync(join(f, '..'), { recursive: true }); writeFileSync(f, 'x'.repeat(11)); }
+  const rotate = (stdoutTarget) => rotateScheduledLog({ env, platform: 'linux', userHome: dir, maxBytes: 10, stdoutTarget });
+  for (const target of [() => other, () => 'pipe:[123]', () => '/dev/pts/0', () => { throw new Error('no /proc'); }]) assert.equal(rotate(target), false);
+  assert.equal(rotate(() => real), true);
+  assert.deepEqual([existsSync(`${real}.1`), existsSync(other), existsSync(byDefault), existsSync(`${byDefault}.1`)], [true, true, true, false]);
 });

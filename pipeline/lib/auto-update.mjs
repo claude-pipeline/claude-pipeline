@@ -47,8 +47,9 @@
 // A transient failure that is not yet worth a notice leaves the previous status in place (only checkedAt moves).
 //
 // The notice bookkeeping (which (reason, sha) was already told, the transient streak, the sha whose verify failed) is a second file next
-// to it, update-auto-state.json: { notified: [key], transient: {reason, runs}, noRetry: {sha, reason, message}, deferNotified: ISO,
-// updateNotice: {at: ISO of the last "updated" notice sent, skipped} }. A good run forgets all of it except updateNotice.
+// to it, update-auto-state.json: { notified: [key], transient: {reason, runs}, noRetry: {sha, reason, message}, deferNotified: ISO }.
+// The daily limit of the "updated" notice is its own file there, update-notice.json: { at: ISO of the last one sent, skipped }. It is
+// read only when a notice is decided, so an overlapping run that read its bookkeeping earlier cannot write an old time back.
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -61,6 +62,7 @@ import { BANNER_MAX, defaultNotify } from './queue-sweep.mjs';
 export const STATUS_VERSION = 1;
 export const STATUS_FILE = 'update-status.json';
 export const STATE_FILE = 'update-auto-state.json';
+export const NOTICE_FILE = 'update-notice.json';
 export const TRANSIENT_RUNS = 3;
 export const DEFER_NOTICE_MS = 24 * 60 * 60 * 1000;
 export const UPDATE_NOTICE_MS = 24 * 60 * 60 * 1000;
@@ -225,15 +227,17 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
   };
   const done = (exitCode, o, silent = false) => ({ exitCode, compact: true, ...(silent ? { silent: true } : {}), output: { mode: 'scheduled', home, ...o } });
   // A good run (nothing to do, or installed) ends every streak and forgets every notice, so the next failure tells the owner again.
-  // When the "updated" notice was last sent stays: its daily limit is about good runs.
-  const updateNoticeKept = () => (state.updateNotice ? { updateNotice: state.updateNotice } : {});
-  const clearState = () => { state = updateNoticeKept(); persist(); };
+  const clearState = () => { state = {}; persist(); };
   // The "updated" notice, at most once a day. No readable time, or one in the future (the clock went back), does not hold it back.
+  const noticePath = path.join(path.dirname(statePath), NOTICE_FILE);
+  const readNotice = () => {
+    const n = readJson(noticePath);
+    return { at: n?.at ?? null, skipped: Number.isInteger(n?.skipped) && n.skipped > 0 ? n.skipped : 0 };
+  };
   const tellUpdated = async (text) => {
-    const last = state.updateNotice;
-    const age = nowDate.getTime() - Date.parse(last?.at);
-    const skipped = Number.isInteger(last?.skipped) && last.skipped > 0 ? last.skipped : 0;
-    const skip = () => { state = { ...state, updateNotice: { at: last?.at ?? null, skipped: skipped + 1 } }; persist(); };
+    const { at, skipped } = readNotice();
+    const age = nowDate.getTime() - Date.parse(at);
+    const skip = () => { const now = readNotice(); writeJsonAtomic(noticePath, { at: now.at, skipped: now.skipped + 1 }); };
     if (age >= 0 && age < UPDATE_NOTICE_MS) {
       skip();
       return { sent: false, reason: 'daily-limit' };
@@ -244,8 +248,7 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
       skip();
       return { sent: false, reason: 'error', error: String(err?.message ?? err).slice(0, 200) };
     }
-    state = { ...state, updateNotice: { at: checkedAt, skipped: 0 } };
-    persist();
+    writeJsonAtomic(noticePath, { at: checkedAt, skipped: 0 });
     return { sent: true };
   };
   // Tell the owner once per key; a notify that throws is not marked told, so the next run tries again.
@@ -369,7 +372,7 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
       // The count starts at the first deferral of an unbroken streak; a first-deferral time in the future means the clock went backwards.
       const prevSince = prev?.state === 'deferred-by-review' ? Date.parse(prev.deferredSince) : NaN;
       const since = Number.isFinite(prevSince) && prevSince <= nowDate.getTime() ? prev.deferredSince : checkedAt;
-      const carried = { ...(state.deferNotified ? { deferNotified: state.deferNotified } : {}), ...updateNoticeKept() };
+      const carried = state.deferNotified ? { deferNotified: state.deferNotified } : {};
       // 'deadline' / 'admission-busy' are not a review: they name their own cause, and like a busy install lock they tell the owner only on the 3rd run in a row.
       const cause = dreason === 'live' ? describeLive(by) : (o.message || dreason);
       const unchecked = dreason === 'live' && onlyScanErrors(by); // could not look: not a running review
