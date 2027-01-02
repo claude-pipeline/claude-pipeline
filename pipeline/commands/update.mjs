@@ -16,7 +16,7 @@ import { installedIdentity, isClean as clean } from '../lib/identity.mjs';
 import { readManifest } from '../lib/installer.mjs';
 import { insideClaudeCode } from '../lib/owner-only.mjs';
 import { expandHome } from '../lib/paths.mjs';
-import { runSchedule } from '../lib/update-schedule.mjs';
+import { rotateScheduledLog, runSchedule } from '../lib/update-schedule.mjs';
 import { SEAM_VARS, isInstalledCopy } from '../lib/seams.mjs';
 import { run as runProcess } from '../lib/proc.mjs';
 import { makePrivateTmpDir } from '../lib/private-tmp.mjs';
@@ -188,7 +188,12 @@ export async function run(argv, ctx = {}) {
   }
 
   const home = path.resolve(expandHome(values['claude-home'] || path.join(os.homedir(), '.claude')));
-  if (values.scheduled) return runScheduled({ home, env, ctx, say, deps: { mainSha, installedIdentity, relate, performUpdate, verifyInstalled } });
+  if (values.scheduled) {
+    // an injected run (tests) rotates nothing unless it hands in its own: never the machine's real log
+    if (!ctx.auto) rotateScheduledLog({ env });
+    else ctx.auto.rotateLog?.();
+    return runScheduled({ home, env, ctx, say, deps: { mainSha, installedIdentity, relate, performUpdate, verifyInstalled } });
+  }
   const main = mainSha({ timeoutMs: NETWORK_TIMEOUT_MS, env, home });
   const before = installedIdentity(home);
 

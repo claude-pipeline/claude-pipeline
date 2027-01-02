@@ -288,11 +288,13 @@ const OWN = 4242;
 // fixture: a runner answering lsof then ps. `lsofOut` is lsof -F text; ps defaults to the pids that lsof listed.
 const lsofText = (...procs) => procs.map(({ pid, files }) => `p${pid}\n${files.map(([f, n]) => `f${f}\nn${n}\n`).join('')}`).join('');
 const own = { pid: OWN, files: [['cwd', '/Users/me/work'], ['txt', '/usr/local/bin/node']] };
-function fakeRun({ lsof, ps, lsofResult = {}, psResult = {} } = {}) {
+// There are two ps calls: `-axo pid=` (hidden processes, `ps`) and one asking for command lines (`commands`).
+function fakeRun({ lsof, ps, lsofResult = {}, psResult = {}, commands, commandsResult = {} } = {}) {
   const calls = [];
   const run = (cmd, args, opts) => {
     calls.push([cmd, args, opts]);
     if (/lsof$/.test(cmd)) return { status: 0, signal: null, error: undefined, stdout: lsof, pid: 9001, ...lsofResult };
+    if (args.some((a) => a.includes('command='))) return { status: 0, signal: null, error: undefined, stdout: commands ?? '', pid: 9003, ...commandsResult };
     return { status: 0, signal: null, error: undefined, stdout: ps ?? '', pid: 9002, ...psResult };
   };
   run.calls = calls;
@@ -464,6 +466,54 @@ test('processesInside (darwin): lsof gets a minimal env (LC_ALL, LANG, PATH) and
     if (saved.path === undefined) delete process.env.PATH;
     else process.env.PATH = saved.path;
   }
+});
+
+// git's own file watcher, as measured on macOS (2027-01-02): cwd outside the worktree, txt = git, numeric fds on the worktree
+// root and on each of its parent folders, nothing below the root. It only listens, and it lives as long as the terminal.
+const WATCHED = '/Users/me/projects/app/.worktrees/agent-x';
+const GIT = '/Library/Developer/CommandLineTools/usr/bin/git';
+const WATCHER_ARGS = `${GIT} -c core.autocrlf=false -c core.safecrlf=false fsmonitor--daemon run`;
+const watcherFiles = (extra = [], { cwd = '/Users/me', txt = GIT } = {}) => [
+  ['cwd', cwd], ['txt', txt], ['5', WATCHED], ['6', '/Users/me/projects/app/.worktrees'], ['7', '/Users/me/projects/app'], ...extra,
+];
+const commandsOf = (...rows) => rows.map(([pid, command]) => `  ${pid} ${command}\n`).join('');
+
+test('processesInside (darwin): git\'s fsmonitor watcher holding only the worktree root is not "in use" (it kept every finished worktree from being pruned)', () => {
+  const run = fakeRun({ lsof: lsofText(own, { pid: 201, files: watcherFiles() }), ps: '', commands: commandsOf([201, WATCHER_ARGS]) });
+  assert.deepEqual(darwin(WATCHED, { run }), { available: true, pids: [], hidden: 0 });
+  const asked = run.calls.filter(([, args]) => args.some((a) => a.includes('command=')));
+  assert.equal(asked.length, 1, 'one ps call for the command lines');
+  assert.deepEqual(asked[0][1], ['-ww', '-o', 'pid=,command=', '-p', '201']);
+});
+
+// Each row is a process that may be doing work in the worktree: dropping it would let the prune remove the folder under it.
+test('processesInside (darwin): anything that is not clearly the watcher keeps its pid', () => {
+  const rows = [
+    ['a file below the root', watcherFiles([['9', `${WATCHED}/src/a.ts`]]), WATCHER_ARGS],
+    ['cwd = the root', watcherFiles([], { cwd: WATCHED }), WATCHER_ARGS],
+    ['the root as its txt', [...watcherFiles(), ['txt', WATCHED]], WATCHER_ARGS],
+    ['an ambiguous name that may reach the root', watcherFiles([['9', '/Users/me/projects/app/.worktr\\q']]), WATCHER_ARGS],
+    ['git doing something else', watcherFiles(), `${GIT} status`],
+    ['not a git executable', watcherFiles([], { txt: '/usr/local/bin/node' }), WATCHER_ARGS],
+    ['the command is not git', watcherFiles(), '/usr/local/bin/node x.js fsmonitor--daemon run'],
+  ];
+  for (const [what, files, command] of rows) {
+    const run = fakeRun({ lsof: lsofText(own, { pid: 202, files }), ps: '', commands: commandsOf([202, command]) });
+    assert.deepEqual(darwin(WATCHED, { run }).pids, [202], what);
+  }
+  const lsof = lsofText(own, { pid: 202, files: watcherFiles() });
+  const good = commandsOf([202, WATCHER_ARGS]);
+  assert.deepEqual(darwin(WATCHED, { run: fakeRun({ lsof, ps: '', commands: good, commandsResult: { status: 1 } }) }).pids, [202], 'ps failed');
+  assert.deepEqual(darwin(WATCHED, { run: fakeRun({ lsof, ps: '', commands: good, commandsResult: { status: null, error: new Error('x') } }) }).pids, [202], 'ps could not run');
+  assert.deepEqual(darwin(WATCHED, { run: fakeRun({ lsof, ps: '', commands: commandsOf([999, WATCHER_ARGS]) }) }).pids, [202], 'ps does not list the pid');
+});
+
+test('processesInside (darwin): a watcher next to a real process leaves only the real one', () => {
+  const run = fakeRun({
+    lsof: lsofText(own, { pid: 203, files: watcherFiles() }, { pid: 204, files: [['cwd', WATCHED], ['txt', '/bin/zsh']] }),
+    ps: '', commands: commandsOf([203, WATCHER_ARGS]),
+  });
+  assert.deepEqual(darwin(WATCHED, { run }), { available: true, pids: [204], hidden: 0 });
 });
 
 const hasLsof = spawnSync('lsof', ['-v'], { encoding: 'utf8' }).error === undefined;

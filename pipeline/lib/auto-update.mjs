@@ -5,7 +5,8 @@
 // What it does, in this order:
 //   current and unmodified            -> nothing at all (silent, exit 0)
 //   behind main                       -> download main, run its installer with --require-no-live-reviews and --expect-installed <sha>
-//     installed                       -> notify "pipeline updated to <sha7> (<PR title>)"
+//     installed                       -> notify "pipeline updated to <sha7> (<PR title>)", at most once in 24 h: an install within 24 h of the
+//                                        last notice that was SENT is only counted, and the next one adds "; N more updates since the last notice"
 //     deferred (work is in flight)    -> exit 0, one log line naming what is live; retried every run. Only the install that MOVES an old-layout install (a real
 //                                        <home>/pipeline directory) to the versioned layout waits for a quiet moment (#1525: from then on <home>/pipeline is a link to
 //                                        pipeline-versions/<id>/, a running process keeps loading its own version, and nothing running defers an install). "In flight" =
@@ -47,6 +48,8 @@
 //
 // The notice bookkeeping (which (reason, sha) was already told, the transient streak, the sha whose verify failed) is a second file next
 // to it, update-auto-state.json: { notified: [key], transient: {reason, runs}, noRetry: {sha, reason, message}, deferNotified: ISO }.
+// The daily limit of the "updated" notice is its own file there, update-notice.json: { at: ISO of the last one sent, skipped }. It is
+// read only when a notice is decided, so an overlapping run that read its bookkeeping earlier cannot write an old time back.
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -59,8 +62,10 @@ import { BANNER_MAX, defaultNotify } from './queue-sweep.mjs';
 export const STATUS_VERSION = 1;
 export const STATUS_FILE = 'update-status.json';
 export const STATE_FILE = 'update-auto-state.json';
+export const NOTICE_FILE = 'update-notice.json';
 export const TRANSIENT_RUNS = 3;
 export const DEFER_NOTICE_MS = 24 * 60 * 60 * 1000;
+export const UPDATE_NOTICE_MS = 24 * 60 * 60 * 1000;
 export const NOTIFY_EVENT = 'pipeline-update';
 const NETWORK_TIMEOUT_MS = 15000;
 const LOCK_BUSY = /another install is running|install lock/i;
@@ -223,6 +228,29 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
   const done = (exitCode, o, silent = false) => ({ exitCode, compact: true, ...(silent ? { silent: true } : {}), output: { mode: 'scheduled', home, ...o } });
   // A good run (nothing to do, or installed) ends every streak and forgets every notice, so the next failure tells the owner again.
   const clearState = () => { state = {}; persist(); };
+  // The "updated" notice, at most once a day. No readable time, or one in the future (the clock went back), does not hold it back.
+  const noticePath = path.join(path.dirname(statePath), NOTICE_FILE);
+  const readNotice = () => {
+    const n = readJson(noticePath);
+    return { at: n?.at ?? null, skipped: Number.isInteger(n?.skipped) && n.skipped > 0 ? n.skipped : 0 };
+  };
+  const tellUpdated = async (text) => {
+    const { at, skipped } = readNotice();
+    const age = nowDate.getTime() - Date.parse(at);
+    const skip = () => { const now = readNotice(); writeJsonAtomic(noticePath, { at: now.at, skipped: now.skipped + 1 }); };
+    if (age >= 0 && age < UPDATE_NOTICE_MS) {
+      skip();
+      return { sent: false, reason: 'daily-limit' };
+    }
+    try {
+      await notifier(`${text}${skipped ? `; ${skipped} more update${skipped === 1 ? '' : 's'} since the last notice` : ''}`);
+    } catch (err) {
+      skip();
+      return { sent: false, reason: 'error', error: String(err?.message ?? err).slice(0, 200) };
+    }
+    writeJsonAtomic(noticePath, { at: checkedAt, skipped: 0 });
+    return { sent: true };
+  };
   // Tell the owner once per key; a notify that throws is not marked told, so the next run tries again.
   const tell = async (key, text, opts) => {
     if (Array.isArray(state.notified) && state.notified.includes(key)) return { sent: false, reason: 'already-told' };
@@ -334,12 +362,7 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
       const after = o.installed?.sourceSha ?? sha;
       clearState();
       writeStatus({ state: 'current', installedSha: after, mainSha: sha, mainTitle: o.mainTitle });
-      let told = { sent: true };
-      try {
-        await notifier(`pipeline updated to ${sha7(sha)}${o.mainTitle ? ` (${o.mainTitle})` : ''}`);
-      } catch (err) {
-        told = { sent: false, reason: 'error', error: String(err?.message ?? err).slice(0, 200) };
-      }
+      const told = await tellUpdated(`pipeline updated to ${sha7(sha)}${o.mainTitle ? ` (${o.mainTitle})` : ''}`);
       return done(EXIT.OK, { ok: true, action: 'updated', before: o.before, after: o.after, main: o.main, warnings: o.warnings ?? [], notify: told });
     }
 
