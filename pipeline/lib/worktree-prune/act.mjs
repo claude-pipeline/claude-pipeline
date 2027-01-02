@@ -494,8 +494,8 @@ function reinspect(q, cfg, runStartMs, procOpts, live, mainRoot) {
 }
 
 // Delete one cache path inside q without following links: unlink a file or link, recurse only into a real directory.
-// -> the bytes of the file or link removed (0 for a directory), null when it was already gone.
-function deleteInside(q, rel) {
+// -> the bytes of the file or link removed (0 for a directory), null when it was already gone. `filesOnly`: a real directory throws.
+function deleteInside(q, rel, filesOnly = false) {
   const abs = resolveInside(q, rel, 'delete');
   assertNoSymlinkBetween(q, abs);
   let st;
@@ -506,6 +506,7 @@ function deleteInside(q, rel) {
     throw err;
   }
   const dir = st.isDirectory() && !st.isSymbolicLink();
+  if (dir && filesOnly) throw new Error(`a folder by now, left as it is: ${rel}`);
   if (dir) rmSync(abs, { recursive: true, force: false });
   else unlinkSync(abs);
   pruneEmptyParents(path.dirname(abs), q); // cache parents the delete emptied, never q itself
@@ -520,7 +521,7 @@ export function deleteCaches(wtPath, rels) {
   let error = null;
   for (const rel of rels) {
     try {
-      const size = deleteInside(wtPath, rel);
+      const size = deleteInside(wtPath, rel, true); // judged as a file: what is a folder now was never judged
       if (size === null) continue;
       deleted.push(rel);
       bytes += size;

@@ -230,19 +230,41 @@ function unchangedSince(root, c, list = listWorktrees) {
 
 // A merged worktree that has to stay (files only here, a recent mention, a memory note) still gives up what a build recreates:
 // the ignored files under its root node_modules/ and .next/ that the removal itself would delete. Only with nobody in it (no
-// process, no open session but the caller's) and unchanged since it was judged, both checked last. Never throws.
-// -> {} | { cachesDeleted, cachesBytes } and, when something could not be done, cachesError
+// process, no open session but the caller's), nothing mounted there (Linux) and unchanged since it was judged, all checked
+// last. Never throws. -> {} | { cachesDeleted, cachesBytes } and, when something could not be done, cachesError
 const CACHE_DIRS = ['node_modules', '.next'];
 const under = (rel, dir) => rel === dir || rel.startsWith(`${dir}/`);
-function freeCaches(c, { root, w, procs = processesInside, live, caller, list }) {
+
+// Linux: is anything mounted at or below one of the worktree's cache folders? A bind mount there shares its files with
+// another folder. A mount table that cannot be read counts as yes.
+function cachesMounted(wtPath, { platform = process.platform, mountinfo = () => readFileSync('/proc/self/mountinfo', 'utf8') }) {
+  if (platform !== 'linux') return false;
+  let table;
   try {
-    const rels = classifyEntries(entriesFor(c.path, { mainRoot: root }), w).del.filter((p) => CACHE_DIRS.some((d) => under(p, d)));
+    table = mountinfo();
+  } catch {
+    return true;
+  }
+  const roots = pathSpellings(wtPath).flatMap((s) => CACHE_DIRS.map((d) => path.join(s, d)));
+  return table.split('\n').some((line) => {
+    const at = line.split(' ')[4]?.replace(/\\(040|011|012|134)/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+    return at !== undefined && roots.some((r) => isInside(at, r, platform));
+  });
+}
+
+function freeCaches(c, { root, w, procs = processesInside, live, caller, list, mounts }) {
+  try {
+    const { del, blockers } = classifyEntries(entriesFor(c.path, { mainRoot: root }), w);
+    // a name with U+FFFD may be a non-UTF-8 name Git's text output decoded lossily (sameEnvAsMain): it can name another file
+    const rels = del.filter((p) => !p.includes('\uFFFD') && !blockers.includes(p) && CACHE_DIRS.some((d) => under(p, d)));
     if (!rels.length) return {};
     const processes = procs(c.path);
     if (!processes.available || processes.pids.length) return {};
     const self = caller();
-    const open = withoutCaller(liveSessionsIn(live(), pathSpellings(c.path), { full: self !== null }), self);
-    if (liveSessionReasons(open).length || !unchangedSince(root, c, list)) return {};
+    const scan = live();
+    if (scan?.available !== true) return {}; // open sessions cannot be listed: someone may well be in it
+    const open = withoutCaller(liveSessionsIn(scan, pathSpellings(c.path), { full: self !== null }), self);
+    if (liveSessionReasons(open).length || cachesMounted(c.path, mounts) || !unchangedSince(root, c, list)) return {};
     const { deleted, bytes, error } = deleteCaches(c.path, rels);
     const dirs = CACHE_DIRS.filter((d) => deleted.some((p) => under(p, d)));
     return { ...(dirs.length ? { cachesDeleted: dirs, cachesBytes: bytes } : {}), ...(error ? { cachesError: oneLine(error) } : {}) };
@@ -301,7 +323,7 @@ async function evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStart
     hiddenProcesses = Math.max(hiddenProcesses, v.hiddenProcesses ?? 0);
     if (!v.ok) {
       const freed = v.merged && modeAllows(mode, 'remove', { dryRun })
-        ? freeCaches(c, { root, w, procs: deps.processesInside, live: scanLive, caller, list: deps.listWorktrees }) : {};
+        ? freeCaches(c, { root, w, procs: deps.processesInside, live: scanLive, caller, list: deps.listWorktrees, mounts: { platform: deps.platform, mountinfo: deps.mountinfo } }) : {};
       kept.push({ slug: c.slug, reason: v.reason, ...(v.pr ? { pr: v.pr } : {}), ...freed });
       continue;
     }

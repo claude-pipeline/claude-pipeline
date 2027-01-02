@@ -767,6 +767,7 @@ function keptWorld() {
   mkdirSync(join(w.wtPath('done'), '.next', 'cache'), { recursive: true });
   writeFileSync(join(w.wtPath('done'), '.next', 'cache', 'c.bin'), 'c'.repeat(2000));
   writeFileSync(join(w.wtPath('done'), 'mine.txt'), 'only here\n');
+  mkdirSync(join(w.dirs.home, '.claude', 'sessions'), { recursive: true }); // open sessions can be listed (none are)
   merged(w);
   return w;
 }
@@ -789,6 +790,7 @@ test('--just-merged: a worktree that has to stay loses its node_modules and .nex
   const w2 = world();
   w2.setMode('on');
   merged(w2);
+  mkdirSync(join(w2.dirs.home, '.claude', 'sessions'), { recursive: true });
   const dir = join(w2.dirs.home, '.claude', 'projects', '-p');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'ffffffff-0000-4000-8000-000000000000.jsonl'), `${JSON.stringify({ type: 'user', cwd: w2.wtPath('done') })}\n`);
@@ -813,8 +815,18 @@ test('a kept worktree keeps its caches when someone is in it, in report mode, on
       for (const [k, v] of Object.entries(before)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     }
   };
+  // a Linux mount table naming `p` (a bind mount there shares its files with another folder)
+  const mounted = (p) => ({ ...idle, platform: 'linux', mountinfo: () => `36 35 98:0 /src ${p.replaceAll('\\', '\\134').replaceAll(' ', '\\040')} rw - ext4 /dev/sda1 rw\n` });
+  const at = (...parts) => join(realpathSync(w.wtPath('done')), ...parts);
+  const mountRows = process.platform === 'win32' ? [] : [
+    ['a mount at node_modules', mounted(at('node_modules'))],
+    ['a mount below .next', mounted(at('.next', 'cache'))],
+    ['mount table unreadable', { ...idle, platform: 'linux', mountinfo: () => { throw new Error('EACCES'); } }],
+  ];
   for (const [what, pruneDeps] of [
-    ['a process inside', { ...idle, processesInside: () => ({ available: true, pids: [123], hidden: 0 }) }],
+    ...mountRows,
+    ['sessions unknown', { ...idle, liveSessions: () => ({ available: false, reason: 'no Claude sessions folder found' }) }],
+    ['a process inside',{ ...idle, processesInside: () => ({ available: true, pids: [123], hidden: 0 }) }],
     ['processes unknown', { ...idle, processesInside: () => ({ available: false, pids: [], hidden: 0 }) }],
     ['a session open there', { ...idle, liveSessions: () => ({ available: true, sessions: [{ id: 'abcdef01', pid: 99, cwd: w.wtPath('done') }], unplaced: [] }) }],
     ['a session that cannot be placed', { ...idle, liveSessions: () => ({ available: true, sessions: [], unplaced: ['a record'] }) }],
@@ -833,7 +845,19 @@ test('a kept worktree keeps its caches when someone is in it, in report mode, on
   for (const args of [['prune'], ['prune', '--only', 'done']]) assert.equal(w.cli(args).code, 0);
   assert.ok(cachesThere(w), 'without --just-merged nothing is freed');
   // and the same seams with nobody there do free them (so the rows above are not vacuous)
-  assert.deepEqual((await inProcess(idle)).kept[0].cachesDeleted, ['node_modules', '.next']);
+  assert.deepEqual((await inProcess(mounted(at('node_modules-old')))).kept[0].cachesDeleted, ['node_modules', '.next']);
+});
+
+// Catches: Git's text output decodes a non-UTF-8 name lossily, so deleting by that name can hit another (tracked, edited) file.
+test('--just-merged: a cache file whose name holds U+FFFD is left, its siblings go', { skip: !INSPECTS && 'process inspection needs /proc or lsof' }, () => {
+  const w = keptWorld();
+  const odd = join(w.wtPath('done'), '.next', 'cache', 'a\uFFFD.bin');
+  writeFileSync(odd, 'keep\n');
+  const r = w.cli(JM);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.json.kept[0].cachesDeleted, ['node_modules', '.next'], JSON.stringify(r.json.kept));
+  assert.ok(existsSync(odd));
+  assert.equal(existsSync(join(w.wtPath('done'), '.next', 'cache', 'c.bin')), false);
 });
 
 // Catches: following a node_modules link and emptying the main checkout's (or another project's) install.

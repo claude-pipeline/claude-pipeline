@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { tryAcquire, release } from '../pipeline/lib/locks.mjs';
-import { archivePaths, archivePathsLocked, holdingLockName, listHolding, purgeHolding, purgeHoldingLocked, holdingRoot, removeWorktree as removeWorktreeReal, restoreLeftovers, QUARANTINE_DIR } from '../pipeline/lib/worktree-prune/act.mjs';
+import { archivePaths, archivePathsLocked, deleteCaches, holdingLockName,listHolding, purgeHolding, purgeHoldingLocked, holdingRoot, removeWorktree as removeWorktreeReal, restoreLeftovers, QUARANTINE_DIR } from '../pipeline/lib/worktree-prune/act.mjs';
 
 // removeWorktree scans the open Claude sessions of THIS machine unless told otherwise; these tests never read the real ones.
 const noSessions = () => ({ available: false, reason: 'test' });
@@ -543,4 +543,16 @@ test('removeWorktree: an identical ignored root .env.local goes with the worktre
   assert.equal(b.removed, false);
   assert.match(b.reason, /\.env\.local/);
   assert.equal(readFileSync(join(diff, '.env.local'), 'utf8'), 'KEY=2\n');
+});
+
+// Catches: a cache file replaced by a folder after it was judged, deleted with whatever is in it now (an .env.local).
+test('deleteCaches (a worktree that stays): a path that is a folder by now is left with everything in it', () => {
+  const wt = mkdtempSync(join(tmpdir(), 'wt-'));
+  mkdirSync(join(wt, '.next', 'build'), { recursive: true });
+  writeFileSync(join(wt, '.next', 'build', '.env.local'), 'only here\n');
+  writeFileSync(join(wt, '.next', 'c.bin'), 'cc');
+  const r = deleteCaches(wt, ['.next/build', '.next/c.bin']);
+  assert.equal(readFileSync(join(wt, '.next', 'build', '.env.local'), 'utf8'), 'only here\n');
+  assert.deepEqual([r.deleted, r.bytes], [['.next/c.bin'], 2]);
+  assert.match(r.error, /\.next\/build/);
 });
